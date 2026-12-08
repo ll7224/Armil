@@ -966,17 +966,28 @@ function resolveStreamField(base: string | undefined, full: string | undefined, 
  * 本地缺少补丁要沿用或接上的内容（例如本地视图被旧缓存替换过）时返回 undefined，调用方应重连这条流拿快照。
  */
 export function mergeStreamRound(existing: SessionRound | undefined, patch: SessionRoundPatch): SessionRound | undefined {
-  const byId = new Map((existing?.steps ?? []).map(step => [step.id, step]));
-  const steps: SessionStep[] = [];
-  for (const { same, text, textAppend, keepText, output, outputAppend, keepOutput, ...meta } of patch.steps) {
+  const existingSteps = existing?.steps ?? [];
+  const byId = new Map<string, SessionStep>();
+  for (let i = 0; i < existingSteps.length; i++) byId.set(existingSteps[i].id, existingSteps[i]);
+  const steps: SessionStep[] = new Array(patch.steps.length);
+  for (let i = 0; i < patch.steps.length; i++) {
+    const { same, text, textAppend, keepText, output, outputAppend, keepOutput, ...meta } = patch.steps[i];
     const base = byId.get(meta.id);
     if (same && !base) return undefined;
     const nextText = resolveStreamField(base?.text, text, textAppend, keepText);
     const nextOutput = resolveStreamField(base?.output, output, outputAppend, keepOutput);
     if (nextText === null || nextOutput === null) return undefined;
+    // 未变更步骤直接复用原对象引用，避免每帧无谓分配并保持下游签名缓存命中
+    if (same && base && nextText === base.text && nextOutput === base.output) {
+      steps[i] = base;
+      continue;
+    }
     const { text: _text, output: _output, ...baseMeta } = base ?? { id: meta.id, kind: 'other' as const, name: '' };
-    steps.push({ ...(same ? baseMeta : meta as Omit<SessionStep, 'text' | 'output'>),
-      ...(nextText !== undefined ? { text: nextText } : {}), ...(nextOutput !== undefined ? { output: nextOutput } : {}) });
+    steps[i] = {
+      ...(same ? baseMeta : meta as Omit<SessionStep, 'text' | 'output'>),
+      ...(nextText !== undefined ? { text: nextText } : {}),
+      ...(nextOutput !== undefined ? { output: nextOutput } : {}),
+    };
   }
   const { steps: _steps, ...roundFields } = patch;
   return { ...roundFields, steps };

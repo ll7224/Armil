@@ -38,11 +38,14 @@ export type SessionRoundPatch = Omit<SessionRound, 'steps'> & { steps: SessionSt
 export interface StreamRoundBaseline {
   number: number;
   meta: string;
-  steps: Map<string, { meta: string; text?: string; output?: string }>;
+  stepOrder?: string[];
+  steps: Map<string, { meta: string; text?: string; output?: string; ref?: SessionStep }>;
 }
 
 /** 步骤 input 对象（只读替换，不原地修改）的序列化缓存：避免 500+ 步骤长轮次每 50ms 反复 stringify 同一份参数 */
 const stepInputJsonCache = new WeakMap<Record<string, unknown>, string>();
+/** 不可变步骤对象元数据缓存 */
+const stepMetaCache = new WeakMap<SessionStep, { key: string; kind: string; name: string; status: string | undefined; input: Record<string, unknown> | undefined }>();
 
 function cachedInputJson(input: Record<string, unknown> | undefined): string {
   if (!input) return '';
@@ -54,7 +57,13 @@ function cachedInputJson(input: Record<string, unknown> | undefined): string {
 }
 
 function stepMeta(step: SessionStep): string {
-  return `${step.id}\0${step.kind}\0${step.name}\0${step.status ?? ''}\0${cachedInputJson(step.input)}`;
+  const hit = stepMetaCache.get(step);
+  if (hit && hit.kind === step.kind && hit.name === step.name && hit.status === step.status && hit.input === step.input) {
+    return hit.key;
+  }
+  const key = `${step.id}\0${step.kind}\0${step.name}\0${step.status ?? ''}\0${cachedInputJson(step.input)}`;
+  stepMetaCache.set(step, { key, kind: step.kind, name: step.name, status: step.status, input: step.input });
+  return key;
 }
 
 function roundMeta(round: SessionRound): string {
@@ -64,15 +73,19 @@ function roundMeta(round: SessionRound): string {
 
 /** 由一轮的完整内容得出基线（发快照或完整一轮之后调用） */
 export function roundBaseline(round: SessionRound): StreamRoundBaseline {
-  return {
-    number: round.number,
-    meta: roundMeta(round),
-    steps: new Map(round.steps.map(step => [step.id, {
+  const stepOrder: string[] = new Array(round.steps.length);
+  const steps = new Map<string, { meta: string; text?: string; output?: string; ref?: SessionStep }>();
+  for (let i = 0; i < round.steps.length; i++) {
+    const step = round.steps[i];
+    stepOrder[i] = step.id;
+    steps.set(step.id, {
       meta: stepMeta(step),
       ...(step.text !== undefined ? { text: step.text } : {}),
       ...(step.output !== undefined ? { output: step.output } : {}),
-    }])),
-  };
+      ref: step,
+    });
+  }
+  return { number: round.number, meta: roundMeta(round), stepOrder, steps };
 }
 
 /** 一个字符串字段相对上一帧的变化：没变 / 只追加 / 整段替换 / 清空 */
@@ -93,23 +106,61 @@ function fieldPatch(previous: string | undefined, next: string | undefined, name
  * @returns patch 要发的增量；changed 为 false 表示与上一帧完全相同（不必发）；next 是发出后的新基线
  */
 export function diffStreamRound(baseline: StreamRoundBaseline | undefined, round: SessionRound): { patch: SessionRoundPatch; changed: boolean; next: StreamRoundBaseline } {
-  const next = roundBaseline(round);
   const base = baseline?.number === round.number ? baseline : undefined;
-  let changed = !base || base.meta !== next.meta || base.steps.size !== round.steps.length;
-  const ids = base ? [...base.steps.keys()] : [];
-  const steps = round.steps.map((step, index): SessionStepPatch => {
+  const nextMeta = roundMeta(round);
+  const baseOrder = base ? (base.stepOrder ?? [...base.steps.keys()]) : undefined;
+  let changed = !base || base.meta !== nextMeta || base.steps.size !== round.steps.length;
+  const steps: SessionStepPatch[] = new Array(round.steps.length);
+  const stepMetas: string[] = new Array(round.steps.length);
+  for (let index = 0; index < round.steps.length; index++) {
+    const step = round.steps[index];
     const previous = base?.steps.get(step.id);
-    const current = next.steps.get(step.id)!;
-    if (ids[index] !== step.id) changed = true;
-    const sameMeta = previous?.meta === current.meta;
+    if (baseOrder && baseOrder[index] !== step.id) changed = true;
+    // 快速路径：同一不可变步骤引用且 text/output 未原地修改
+    if (previous && previous.ref === step && previous.text === step.text && previous.output === step.output) {
+      stepMetas[index] = previous.meta;
+      steps[index] = {
+        id: step.id,
+        same: true,
+        ...(step.text !== undefined ? { keepText: true as const } : {}),
+        ...(step.output !== undefined ? { keepOutput: true as const } : {}),
+      };
+      continue;
+    }
+    const currentMeta = stepMeta(step);
+    stepMetas[index] = currentMeta;
+    const sameMeta = previous?.meta === currentMeta;
     const text = fieldPatch(previous?.text, step.text, 'text');
     const output = fieldPatch(previous?.output, step.output, 'output');
-    if (!sameMeta || !text.keepText && step.text !== undefined || !output.keepOutput && step.output !== undefined) changed = true;
+    if (!sameMeta || (!text.keepText && step.text !== undefined) || (!output.keepOutput && step.output !== undefined)) changed = true;
     // 上一帧有值、这一帧没有：给出完整元数据并明确不带该字段（桌面端不会沿用旧值）
     if ((previous?.text !== undefined && step.text === undefined) || (previous?.output !== undefined && step.output === undefined)) changed = true;
-    const { text: _text, output: _output, ...meta } = step;
-    return { ...(sameMeta ? { id: step.id, same: true as const } : meta), ...text, ...output };
-  });
+    if (sameMeta) {
+      steps[index] = { id: step.id, same: true, ...text, ...output };
+    } else {
+      const { text: _text, output: _output, ...meta } = step;
+      steps[index] = { ...meta, ...text, ...output };
+    }
+  }
   const { steps: _steps, ...roundFields } = round;
-  return { patch: { ...roundFields, steps }, changed, next };
+  if (!changed && base) {
+    return { patch: { ...roundFields, steps }, changed: false, next: base };
+  }
+  const nextOrder: string[] = new Array(round.steps.length);
+  const nextSteps = new Map<string, { meta: string; text?: string; output?: string; ref?: SessionStep }>();
+  for (let i = 0; i < round.steps.length; i++) {
+    const step = round.steps[i];
+    nextOrder[i] = step.id;
+    nextSteps.set(step.id, {
+      meta: stepMetas[i],
+      ...(step.text !== undefined ? { text: step.text } : {}),
+      ...(step.output !== undefined ? { output: step.output } : {}),
+      ref: step,
+    });
+  }
+  return {
+    patch: { ...roundFields, steps },
+    changed,
+    next: { number: round.number, meta: nextMeta, stepOrder: nextOrder, steps: nextSteps },
+  };
 }

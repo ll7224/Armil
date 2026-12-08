@@ -204,9 +204,9 @@ export class SlashController {
   updateFromEditor(
     editor: HTMLElement,
     scope: 'new' | 'session',
-    options?: { forceAll?: boolean; allowTokenSpacing?: boolean },
-  ): void {
-    const skills = this.skillsForScope(scope);
+    options?: { forceAll?: boolean; allowTokenSpacing?: boolean; skills?: readonly SlashSkillItem[] },
+  ): { value: string; selection?: { start: number; end: number } } {
+    const skills = options?.skills ?? this.skillsForScope(scope);
     reconcileComposerTokens(editor, skills, {
       forceAll: options?.forceAll ?? false,
       allowTokenSpacing: options?.allowTokenSpacing,
@@ -216,18 +216,22 @@ export class SlashController {
 
     if (isComposerDisabled(editor) || !this.host.isOnline()) {
       this.close();
-      return;
+      return { value };
+    }
+    // 普通输入不含合法触发前缀（行首或空白后的 `/`）且浮层未开时跳过 Selection/Range DOM 遍历
+    if (!this.popover && (!value.includes('/') || !/(?:^|\s)\//.test(value))) {
+      return { value };
     }
     const sel = getComposerSelection(editor);
     const trigger = detectSlashTrigger(value, sel.end);
     if (!trigger) {
       this.close();
-      return;
+      return { value, selection: sel };
     }
     const caps = this.host.capabilities(scope);
     if (!caps.agentId) {
       this.close();
-      return;
+      return { value, selection: sel };
     }
     this.host.closeCompetingPopovers();
     this.prefetch(scope);
@@ -272,6 +276,7 @@ export class SlashController {
       pendingModelForEffort: sameQuery ? this.popover!.pendingModelForEffort : undefined,
     };
     this.renderPopover(editor);
+    return { value, selection: sel };
   }
 
   /** 兼容从隐藏镜像 <textarea> 直接派发 input 事件（如附件测试或外部表单写入） */
@@ -345,7 +350,25 @@ export class SlashController {
   private moveActive(delta: number): void {
     if (!this.popover || !this.popover.rows.length) return;
     const total = this.popover.rows.length;
-    this.popover.activeIndex = (this.popover.activeIndex + delta + total) % total;
+    const prevIdx = this.popover.activeIndex;
+    const nextIdx = (prevIdx + delta + total) % total;
+    this.popover.activeIndex = nextIdx;
+    const popoverEl = this.host.root.querySelector<HTMLElement>('[data-slash-popover]');
+    if (popoverEl && !popoverEl.hidden) {
+      const prevRow = popoverEl.querySelector<HTMLElement>(`.slash-row[data-slash-idx="${prevIdx}"]`)
+        ?? popoverEl.querySelector<HTMLElement>('.slash-row.is-active');
+      const nextRow = popoverEl.querySelector<HTMLElement>(`.slash-row[data-slash-idx="${nextIdx}"]`);
+      if (nextRow) {
+        if (prevRow && prevRow !== nextRow) {
+          prevRow.classList.remove('is-active');
+          prevRow.setAttribute('aria-selected', 'false');
+        }
+        nextRow.classList.add('is-active');
+        nextRow.setAttribute('aria-selected', 'true');
+        nextRow.scrollIntoView?.({ block: 'nearest' });
+        return;
+      }
+    }
     this.renderPopover();
   }
 

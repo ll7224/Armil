@@ -7,7 +7,7 @@
  * 3. 每次状态变更在同一事务内追加一条事件（events），提交后通知订阅者，供 SSE 推送与断线补发。
  */
 import { createHash, randomUUID } from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { isBlockedStage, isBlockedStatus, WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput } from './work-item-control.js';
 import { isOpenInstruction, type InstructionMode, type InstructionStatus, type NewInstruction, type WorkItemInstruction } from './work-item-instruction.js';
 import type { PolicyAction } from './policies.js';
@@ -869,9 +869,9 @@ export interface Snapshot {
 /** SQLite 返回的原始行 */
 type Row = Record<string, unknown>;
 
-/** 数据库行 → WorkItem；NULL 列转为缺省字段 */
+/** 数据库行 → WorkItem；NULL 列转为缺省字段（单对象直接赋值避免 27 次中间 spread 分配） */
 function toWorkItem(row: Row): WorkItem {
-  return {
+  const item: WorkItem = {
     id: row.id as string,
     projectId: row.project_id as string,
     template: row.template as WorkItemTemplate,
@@ -879,44 +879,45 @@ function toWorkItem(row: Row): WorkItem {
     controlVersion: (row.control_version as number) ?? 1,
     title: row.title as string,
     goal: row.goal as string,
-    ...(row.background != null ? { background: row.background as string } : {}),
     status: row.status as WorkItemStatus,
-    ...(row.classification != null ? { classification: JSON.parse(row.classification as string) as Classification } : {}),
-    ...(row.pull_request != null ? { pullRequest: JSON.parse(row.pull_request as string) as PullRequestRef } : {}),
     repairRounds: (row.repair_rounds as number | undefined) ?? 0,
-    ...(row.rework_feedback != null ? { reworkFeedback: row.rework_feedback as string } : {}),
-    ...(row.approved_plan_id != null ? { approvedPlanId: row.approved_plan_id as string } : {}),
-    ...(row.project_plan_id != null ? { projectPlanId: row.project_plan_id as string } : {}),
-    ...(row.dependencies != null ? { dependencies: JSON.parse(row.dependencies as string) as string[] } : {}),
-    ...(row.source != null ? { source: JSON.parse(row.source as string) as WorkItemSource } : {}),
-    ...(row.requested_agents != null ? { requestedAgents: JSON.parse(row.requested_agents as string) as Record<string, string> } : {}),
-    ...(row.permission_mode != null ? { permissionMode: row.permission_mode as CockpitPermissionMode } : {}),
-    ...(row.model != null ? { model: row.model as string } : {}),
-    ...(row.effort != null ? { effort: row.effort as string } : {}),
-    ...(row.session_source != null ? { sessionSource: JSON.parse(row.session_source as string) as SessionHandoffSource } : {}),
-    ...(row.attachments != null ? { attachments: JSON.parse(row.attachments as string) as AttachmentMeta[] } : {}),
-    ...(row.skills != null ? { skills: JSON.parse(row.skills as string) as Array<{ name: string; path: string; displayName?: string; scope?: string }> } : {}),
-    ...(row.workspace_mode != null ? { workspaceMode: row.workspace_mode as 'local' | 'worktree' } : {}),
-    ...(row.workspace_base_ref != null ? { workspaceBaseRef: row.workspace_base_ref as string } : {}),
-    ...(row.worktree_pinned ? { worktreePinned: true } : {}),
-    ...(row.account_id != null ? { accountId: row.account_id as string } : {}),
-    ...(row.account_pinned ? { accountPinned: true } : {}),
-    ...(row.goal_mode_json != null ? { goalMode: JSON.parse(row.goal_mode_json as string) as WorkItemGoalMode } : {}),
-    ...(row.collaboration_json != null ? { collaboration: normalizeCollaborationPolicy(JSON.parse(row.collaboration_json as string) as Partial<SessionCollaborationPolicy>) } : {}),
-    ...(row.parent_work_item_id != null ? { parentWorkItemId: row.parent_work_item_id as string } : {}),
-    ...(row.published_by != null ? { publishedBy: row.published_by as string } : {}),
-    ...(row.source_updated_at != null ? { sourceUpdatedAt: row.source_updated_at as string } : {}),
-    ...(row.ended_at != null ? { endedAt: row.ended_at as string } : {}),
-    ...(row.stopped_at != null ? { stoppedAt: row.stopped_at as string } : {}),
-    ...(row.stop_reason != null ? { stopReason: row.stop_reason as string } : {}),
-    ...(row.archived_at != null ? { archivedAt: row.archived_at as string } : {}),
-    ...(row.paused_by_instruction != null ? { pausedByInstruction: row.paused_by_instruction as string } : {}),
     correctionCount: (row.correction_count as number | undefined) ?? 0,
-    ...(row.corrects_work_item_id != null ? { correctsWorkItemId: row.corrects_work_item_id as string } : {}),
-    ...(row.machine_id != null ? { machineId: row.machine_id as string } : {}),
     createdAt: row.created_at as string,
     updatedAt: row.updated_at as string,
   };
+  if (row.background != null) item.background = row.background as string;
+  if (row.classification != null) item.classification = JSON.parse(row.classification as string) as Classification;
+  if (row.pull_request != null) item.pullRequest = JSON.parse(row.pull_request as string) as PullRequestRef;
+  if (row.rework_feedback != null) item.reworkFeedback = row.rework_feedback as string;
+  if (row.approved_plan_id != null) item.approvedPlanId = row.approved_plan_id as string;
+  if (row.project_plan_id != null) item.projectPlanId = row.project_plan_id as string;
+  if (row.dependencies != null) item.dependencies = JSON.parse(row.dependencies as string) as string[];
+  if (row.source != null) item.source = JSON.parse(row.source as string) as WorkItemSource;
+  if (row.requested_agents != null) item.requestedAgents = JSON.parse(row.requested_agents as string) as Record<string, string>;
+  if (row.permission_mode != null) item.permissionMode = row.permission_mode as CockpitPermissionMode;
+  if (row.model != null) item.model = row.model as string;
+  if (row.effort != null) item.effort = row.effort as string;
+  if (row.session_source != null) item.sessionSource = JSON.parse(row.session_source as string) as SessionHandoffSource;
+  if (row.attachments != null) item.attachments = JSON.parse(row.attachments as string) as AttachmentMeta[];
+  if (row.skills != null) item.skills = JSON.parse(row.skills as string) as Array<{ name: string; path: string; displayName?: string; scope?: string }>;
+  if (row.workspace_mode != null) item.workspaceMode = row.workspace_mode as 'local' | 'worktree';
+  if (row.workspace_base_ref != null) item.workspaceBaseRef = row.workspace_base_ref as string;
+  if (row.worktree_pinned) item.worktreePinned = true;
+  if (row.account_id != null) item.accountId = row.account_id as string;
+  if (row.account_pinned) item.accountPinned = true;
+  if (row.goal_mode_json != null) item.goalMode = JSON.parse(row.goal_mode_json as string) as WorkItemGoalMode;
+  if (row.collaboration_json != null) item.collaboration = normalizeCollaborationPolicy(JSON.parse(row.collaboration_json as string) as Partial<SessionCollaborationPolicy>);
+  if (row.parent_work_item_id != null) item.parentWorkItemId = row.parent_work_item_id as string;
+  if (row.published_by != null) item.publishedBy = row.published_by as string;
+  if (row.source_updated_at != null) item.sourceUpdatedAt = row.source_updated_at as string;
+  if (row.ended_at != null) item.endedAt = row.ended_at as string;
+  if (row.stopped_at != null) item.stoppedAt = row.stopped_at as string;
+  if (row.stop_reason != null) item.stopReason = row.stop_reason as string;
+  if (row.archived_at != null) item.archivedAt = row.archived_at as string;
+  if (row.paused_by_instruction != null) item.pausedByInstruction = row.paused_by_instruction as string;
+  if (row.corrects_work_item_id != null) item.correctsWorkItemId = row.corrects_work_item_id as string;
+  if (row.machine_id != null) item.machineId = row.machine_id as string;
+  return item;
 }
 
 function toIntervention(row: Row): Intervention {
@@ -1160,35 +1161,39 @@ function toCleanup(row: Row): CleanupTask {
   };
 }
 
-/** 数据库行 → StageTask；NULL 列转为缺省字段 */
+/** 数据库行 → StageTask；NULL 列转为缺省字段（单对象直接赋值避免高频 spread 分配） */
 function toStageTask(row: Row): StageTask {
-  return {
+  const stage: StageTask = {
     id: row.id as string,
     workItemId: row.work_item_id as string,
     seq: row.seq as number,
     stageKey: row.stage_key as string,
     capability: row.capability as string,
     status: row.status as StageTaskStatus,
-    ...(row.owner != null ? { owner: row.owner as string } : {}),
-    ...(row.lease_expires_at != null ? { leaseExpiresAt: row.lease_expires_at as number } : {}),
     attempts: row.attempts as number,
-    ...(row.input_revision != null ? { inputRevision: row.input_revision as number } : {}),
-    ...(row.control_version != null ? { controlVersion: row.control_version as number } : {}),
-    ...(row.retry_base ? { retryBase: row.retry_base as number } : {}),
-    ...(row.agent_id != null ? { agentId: row.agent_id as string } : {}),
-    ...(row.retry_agent_id != null ? { retryAgentId: row.retry_agent_id as string } : {}),
-    ...(row.waiting_reason != null ? { waitingReason: row.waiting_reason as string } : {}),
-    ...(row.result != null ? { result: row.result as string } : {}),
-    ...(row.error != null ? { error: row.error as string } : {}),
-    ...(row.attention_reason != null ? { attentionReason: row.attention_reason as string } : {}),
-    // 接管只对那次尝试有效：尝试结束（离开执行中）或开始了新尝试，接管自然失效
-    ...(row.takeover_by != null && row.status === 'claimed' && row.takeover_attempt === row.attempts
-      ? { takeover: { by: row.takeover_by as string, at: row.takeover_at as string } } : {}),
-    ...(row.resumed_from != null ? { resumedFrom: row.resumed_from as number } : {}),
-    ...(row.resume_request_attempt != null ? { resumeRequest: { attempt: row.resume_request_attempt as number, by: row.resume_request_by as string } } : {}),
     createdAt: row.created_at as string,
     updatedAt: row.updated_at as string,
   };
+  if (row.owner != null) stage.owner = row.owner as string;
+  if (row.lease_expires_at != null) stage.leaseExpiresAt = row.lease_expires_at as number;
+  if (row.input_revision != null) stage.inputRevision = row.input_revision as number;
+  if (row.control_version != null) stage.controlVersion = row.control_version as number;
+  if (row.retry_base) stage.retryBase = row.retry_base as number;
+  if (row.agent_id != null) stage.agentId = row.agent_id as string;
+  if (row.retry_agent_id != null) stage.retryAgentId = row.retry_agent_id as string;
+  if (row.waiting_reason != null) stage.waitingReason = row.waiting_reason as string;
+  if (row.result != null) stage.result = row.result as string;
+  if (row.error != null) stage.error = row.error as string;
+  if (row.attention_reason != null) stage.attentionReason = row.attention_reason as string;
+  // 接管只对那次尝试有效：尝试结束（离开执行中）或开始了新尝试，接管自然失效
+  if (row.takeover_by != null && row.status === 'claimed' && row.takeover_attempt === row.attempts) {
+    stage.takeover = { by: row.takeover_by as string, at: row.takeover_at as string };
+  }
+  if (row.resumed_from != null) stage.resumedFrom = row.resumed_from as number;
+  if (row.resume_request_attempt != null) {
+    stage.resumeRequest = { attempt: row.resume_request_attempt as number, by: row.resume_request_by as string };
+  }
+  return stage;
 }
 
 /** 可被 claimStage 认领的条件：就绪，或已认领但租约过期（需配合 :now 参数） */
@@ -1205,6 +1210,8 @@ export class TaskStore {
   private readonly listeners = new Set<() => void>();
   /** 当前事务是否追加过事件，决定提交后是否通知订阅者 */
   private appendedInTransaction = false;
+  /** 预处理语句缓存：避免高频查询每次重新解析 SQL 与生成 VDBE 字节码 */
+  private readonly stmtCache = new Map<string, StatementSync>();
 
   /**
    * @param db 已完成迁移的数据库连接
@@ -1214,6 +1221,19 @@ export class TaskStore {
     private readonly db: DatabaseSync,
     private readonly now: () => number = Date.now,
   ) {}
+
+  private stmt(sql: string): StatementSync {
+    let cached = this.stmtCache.get(sql);
+    if (!cached) {
+      if (this.stmtCache.size >= 512) {
+        const oldest = this.stmtCache.keys().next().value;
+        if (oldest !== undefined) this.stmtCache.delete(oldest);
+      }
+      cached = this.db.prepare(sql);
+      this.stmtCache.set(sql, cached);
+    }
+    return cached;
+  }
 
   /**
    * 创建工作项：指定了模板则直接生成模板阶段，否则只生成一个分类阶段（模板记为 triage）。
@@ -1229,12 +1249,12 @@ export class TaskStore {
   }
 
   sessionHandoffByRequest(requestId: string): WorkItem | undefined {
-    const row = this.db.prepare("SELECT * FROM work_items WHERE deleted_at IS NULL AND session_source IS NOT NULL AND json_extract(session_source, '$.requestId') = ?").get(requestId) as Row | undefined;
+    const row = this.stmt("SELECT * FROM work_items WHERE deleted_at IS NULL AND session_source IS NOT NULL AND json_extract(session_source, '$.requestId') = ?").get(requestId) as Row | undefined;
     return row ? toWorkItem(row) : undefined;
   }
 
   sessionHandoffRecordByRequest(requestId: string): { workItem: WorkItem; deleted: boolean } | undefined {
-    const row = this.db.prepare("SELECT * FROM work_items WHERE session_source IS NOT NULL AND json_extract(session_source, '$.requestId') = ?").get(requestId) as Row | undefined;
+    const row = this.stmt("SELECT * FROM work_items WHERE session_source IS NOT NULL AND json_extract(session_source, '$.requestId') = ?").get(requestId) as Row | undefined;
     if (!row) return undefined;
     return { workItem: toWorkItem(row), deleted: Boolean(row.deleted_at) };
   }
@@ -1366,7 +1386,7 @@ export class TaskStore {
         return;
       }
       const at = new Date(this.now()).toISOString();
-      this.db.prepare('UPDATE stage_tasks SET takeover_by = ?, takeover_at = ?, takeover_attempt = ?, updated_at = ? WHERE id = ?').run(actor, at, attempt, at, stageId);
+      this.stmt('UPDATE stage_tasks SET takeover_by = ?, takeover_at = ?, takeover_attempt = ?, updated_at = ? WHERE id = ?').run(actor, at, attempt, at, stageId);
       result = this.getStageTask(stageId)!;
       this.appendEvent('stage_task.updated', { stageTask: result }, at);
       this.appendEvent('stage_task.takeover', { workItemId: stage.workItemId, stageId, attempt, action: 'taken', actor }, at);
@@ -1384,7 +1404,7 @@ export class TaskStore {
       const stage = this.getStageTask(stageId);
       if (!stage) throw new WorkItemControlError(404, `阶段不存在: ${stageId}`);
       const at = new Date(this.now()).toISOString();
-      const { changes } = this.db.prepare(`UPDATE stage_tasks SET takeover_by = NULL, takeover_at = NULL, takeover_attempt = NULL, updated_at = ?
+      const { changes } = this.stmt(`UPDATE stage_tasks SET takeover_by = NULL, takeover_at = NULL, takeover_attempt = NULL, updated_at = ?
         WHERE id = ? AND attempts = ? AND takeover_attempt = ? AND takeover_by = ?`).run(at, stageId, attempt, attempt, actor);
       if (changes !== 1) throw new WorkItemControlError(409, '接管状态或执行尝试已变化，请刷新');
       result = this.getStageTask(stageId)!;
@@ -1424,13 +1444,13 @@ export class TaskStore {
     const item = this.getWorkItem(input.workItemId);
     if (!item || item.template !== 'session' || item.projectId !== input.projectId) return undefined;
     const at = input.createdAt ?? new Date(this.now()).toISOString();
-    const inserted = this.db.prepare(`INSERT OR IGNORE INTO interventions
+    const inserted = this.stmt(`INSERT OR IGNORE INTO interventions
       (source_key, project_id, work_item_id, stage_id, attempt, agent_id, category, subtype, permission_mode, actor, reason, supersedes_id, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(input.sourceKey, input.projectId, input.workItemId, input.stageId ?? null, input.attempt ?? null, input.agentId ?? null,
         input.category, input.subtype, input.permissionMode ?? null, input.actor, input.reason ?? null, input.supersedesId ?? null, at);
     if (!Number(inserted.changes)) return undefined;
-    const intervention = toIntervention(this.db.prepare('SELECT * FROM interventions WHERE source_key = ?').get(input.sourceKey) as Row);
+    const intervention = toIntervention(this.stmt('SELECT * FROM interventions WHERE source_key = ?').get(input.sourceKey) as Row);
     this.appendEvent('intervention.recorded', { intervention }, at);
     return intervention;
   }
@@ -1442,7 +1462,7 @@ export class TaskStore {
     if (filters.workItemId) { clauses.push('work_item_id = ?'); values.push(filters.workItemId); }
     if (filters.from) { clauses.push('created_at >= ?'); values.push(filters.from); }
     if (filters.to) { clauses.push('created_at < ?'); values.push(filters.to); }
-    const rows = this.db.prepare(`SELECT * FROM interventions${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY created_at, id`).all(...values) as Row[];
+    const rows = this.stmt(`SELECT * FROM interventions${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY created_at, id`).all(...values) as Row[];
     return rows.map(toIntervention);
   }
 
@@ -1452,8 +1472,8 @@ export class TaskStore {
    */
   private listEffectiveInterventions(filters: InterventionFilters & { projectIds?: readonly string[] } = {}): Intervention[] {
     const clauses: string[] = [
-      'id NOT IN (SELECT supersedes_id FROM interventions WHERE supersedes_id IS NOT NULL)',
-      'work_item_id IN (SELECT id FROM work_items WHERE deleted_at IS NULL)',
+      'NOT EXISTS (SELECT 1 FROM interventions s WHERE s.supersedes_id = interventions.id)',
+      'EXISTS (SELECT 1 FROM work_items w WHERE w.id = interventions.work_item_id AND w.deleted_at IS NULL)',
     ];
     const values: string[] = [];
     const scope = filters.projectIds ?? filters.projectId;
@@ -1465,19 +1485,19 @@ export class TaskStore {
     if (filters.workItemId) { clauses.push('work_item_id = ?'); values.push(filters.workItemId); }
     if (filters.from) { clauses.push('created_at >= ?'); values.push(filters.from); }
     if (filters.to) { clauses.push('created_at < ?'); values.push(filters.to); }
-    return (this.db.prepare(`SELECT * FROM interventions WHERE ${clauses.join(' AND ')} ORDER BY created_at, id`).all(...values) as Row[]).map(toIntervention);
+    return (this.stmt(`SELECT * FROM interventions WHERE ${clauses.join(' AND ')} ORDER BY created_at, id`).all(...values) as Row[]).map(toIntervention);
   }
 
   /** 更正一条当前有效的介入分类；原记录不变，统计切换到新记录。 */
   correctIntervention(id: number, category: InterventionCategory, subtype: string, actor: string, reason?: string): Intervention {
     let result!: Intervention;
     this.transaction(() => {
-      const original = this.db.prepare('SELECT * FROM interventions WHERE id = ?').get(id) as Row | undefined;
+      const original = this.stmt('SELECT * FROM interventions WHERE id = ?').get(id) as Row | undefined;
       if (!original) throw new WorkItemControlError(404, `介入记录不存在: ${id}`);
-      const replaced = this.db.prepare('SELECT 1 FROM interventions WHERE supersedes_id = ? LIMIT 1').get(id);
+      const replaced = this.stmt('SELECT 1 FROM interventions WHERE supersedes_id = ? LIMIT 1').get(id);
       if (replaced) throw new WorkItemControlError(409, '这条介入记录已经更正，请刷新后再操作');
       const sourceKey = `correction:${id}:${category}:${subtype}:${reason ?? ''}`;
-      const existing = this.db.prepare('SELECT * FROM interventions WHERE source_key = ?').get(sourceKey) as Row | undefined;
+      const existing = this.stmt('SELECT * FROM interventions WHERE source_key = ?').get(sourceKey) as Row | undefined;
       if (existing) { result = toIntervention(existing); return; }
       result = this.insertIntervention({
         sourceKey, projectId: original.project_id as string, workItemId: original.work_item_id as string,
@@ -1500,7 +1520,7 @@ export class TaskStore {
     const counts = emptyInterventionCounts();
     const scope = projectScopeClause(projects);
     if (!scope) return counts;
-    const rows = this.db.prepare(`SELECT category, COUNT(*) AS count FROM interventions WHERE id NOT IN (SELECT supersedes_id FROM interventions WHERE supersedes_id IS NOT NULL) AND work_item_id IN (SELECT id FROM work_items WHERE deleted_at IS NULL) AND ${scope.sql} AND created_at >= ? AND created_at < ? GROUP BY category`)
+    const rows = this.stmt(`SELECT category, COUNT(*) AS count FROM interventions WHERE ${scope.sql} AND created_at >= ? AND created_at < ? AND NOT EXISTS (SELECT 1 FROM interventions s WHERE s.supersedes_id = interventions.id) AND EXISTS (SELECT 1 FROM work_items w WHERE w.id = interventions.work_item_id AND w.deleted_at IS NULL) GROUP BY category`)
       .all(...scope.values, from, to) as Row[];
     for (const row of rows) addInterventionCount(counts, row.category as InterventionCategory, row.count as number);
     return counts;
@@ -1545,7 +1565,7 @@ export class TaskStore {
       addInterventionCount(perTask.get(intervention.workItemId)!.counts, intervention.category);
     }
     const scope = projectScopeClause(projectIds);
-    const taskRows = scope ? this.db.prepare(`SELECT id, project_id, title FROM work_items WHERE ${scope.sql} AND template = 'session' AND parent_work_item_id IS NULL AND deleted_at IS NULL
+    const taskRows = scope ? this.stmt(`SELECT id, project_id, title FROM work_items WHERE ${scope.sql} AND template = 'session' AND parent_work_item_id IS NULL AND deleted_at IS NULL
       ${filters.from ? 'AND created_at >= ?' : ''} ${filters.to ? 'AND created_at < ?' : ''} ORDER BY created_at, id`)
       .all(...scope.values, ...(filters.from ? [filters.from] : []), ...(filters.to ? [filters.to] : [])) as Row[] : [];
     for (const row of taskRows) if (!perTask.has(row.id as string)) perTask.set(row.id as string, { projectId: row.project_id as string, title: row.title as string, counts: emptyInterventionCounts() });
@@ -1606,17 +1626,17 @@ export class TaskStore {
   private coordinationActionIn(messageId: string, actor: string, register: { kind: string; input: string } | undefined, confirmed: boolean): string {
     let result = '';
     if (register) {
-      const old = this.db.prepare('SELECT status, input FROM coordination_actions WHERE message_id = ?').get(messageId) as Row | undefined;
+      const old = this.stmt('SELECT status, input FROM coordination_actions WHERE message_id = ?').get(messageId) as Row | undefined;
       if (old?.status === 'done' && old.input !== register.input) throw new DiscussionError(409, '本条消息已有不同动作，请发送新消息');
       // 未完成的旧记录从未生效（升级前遗留或执行中断），以本次输入为准
-      if (old && old.status !== 'done') this.db.prepare('UPDATE coordination_actions SET kind = ?, input = ? WHERE message_id = ?').run(register.kind, register.input, messageId);
-      if (!old) this.db.prepare('INSERT INTO coordination_actions(message_id, kind, input, created_at) VALUES(?, ?, ?, ?)')
+      if (old && old.status !== 'done') this.stmt('UPDATE coordination_actions SET kind = ?, input = ? WHERE message_id = ?').run(register.kind, register.input, messageId);
+      if (!old) this.stmt('INSERT INTO coordination_actions(message_id, kind, input, created_at) VALUES(?, ?, ?, ?)')
         .run(messageId, register.kind, register.input, new Date(this.now()).toISOString());
     }
-    const row = this.db.prepare('SELECT * FROM coordination_actions WHERE message_id = ?').get(messageId) as Row | undefined;
+    const row = this.stmt('SELECT * FROM coordination_actions WHERE message_id = ?').get(messageId) as Row | undefined;
     if (!row) throw new DiscussionError(404, '协调动作不存在');
     if (row.status === 'done') return row.result as string;
-    const message = this.db.prepare('SELECT * FROM coordination_messages WHERE id = ?').get(messageId) as Row;
+    const message = this.stmt('SELECT * FROM coordination_messages WHERE id = ?').get(messageId) as Row;
     if (message.actor !== actor || actor !== 'admin') throw new DiscussionError(403, '此动作缺少管理员授权');
     const input = JSON.parse(row.input as string);
     const at = new Date(this.now()).toISOString();
@@ -1640,16 +1660,16 @@ export class TaskStore {
     } else if (row.kind === 'relate') {
       if (!confirmed && message.intent !== 'delegate') throw new DiscussionError(403, '本条消息只允许讨论');
       // 两端都必须在对话授权的项目内（与协调服务的核对相同，这里在存储层再核对一次）
-      const conversation = this.db.prepare('SELECT project_ids FROM coordination_conversations WHERE id = ?').get(message.conversation_id as string) as Row;
+      const conversation = this.stmt('SELECT project_ids FROM coordination_conversations WHERE id = ?').get(message.conversation_id as string) as Row;
       const { relation } = this.createRelationIn({ kind: input.relationKind, sourceWorkItemId: input.sourceWorkItemId, targetWorkItemId: input.targetWorkItemId,
         reason: input.reason, evidence: input.evidence, affectsCommitments: input.affectsCommitments, clientKey: `coordination:${messageId}` },
         'coordination', actor, new Set(JSON.parse(conversation.project_ids as string) as string[]), at);
       result = JSON.stringify({ workItemId: input.targetWorkItemId, relationId: relation.id });
     } else throw new DiscussionError(400, '不支持的协调动作');
-    this.db.prepare("UPDATE coordination_actions SET status='done',result=? WHERE message_id=?").run(result, messageId);
+    this.stmt("UPDATE coordination_actions SET status='done',result=? WHERE message_id=?").run(result, messageId);
     // 介入标签（PC-05）：追加要求是故障介入、登记关系是背景转述；管理员已标注的不覆盖
     const label = row.kind === 'instruct' ? 'intervention' : row.kind === 'relate' ? 'context' : undefined;
-    if (label) this.db.prepare("UPDATE coordination_messages SET label = ?, label_source = 'auto' WHERE id = ? AND label IS NULL").run(label, messageId);
+    if (label) this.stmt("UPDATE coordination_messages SET label = ?, label_source = 'auto' WHERE id = ? AND label IS NULL").run(label, messageId);
     this.appendEvent('coordination.updated', { conversationId: message.conversation_id as string }, at);
     return result;
   }
@@ -1662,7 +1682,7 @@ export class TaskStore {
   confirmCoordinationProposal(id: string, actor: string, projectIds: Set<string>): Row {
     try {
       this.transaction(() => {
-        const proposal = this.db.prepare('SELECT * FROM coordination_proposals WHERE id = ?').get(id) as Row | undefined;
+        const proposal = this.stmt('SELECT * FROM coordination_proposals WHERE id = ?').get(id) as Row | undefined;
         if (!proposal) throw new DiscussionError(404, '提议不存在');
         if (proposal.status === 'confirmed') return;
         if (proposal.status !== 'proposed') throw new DiscussionError(409, proposal.status === 'declined' ? '这张提议已作废' : '这张提议执行失败，请让总管重新提议');
@@ -1672,7 +1692,7 @@ export class TaskStore {
         if (targets.some((p: string | undefined) => !p || !projectIds.has(p))) throw new DiscussionError(403, '提议的目标不在授权项目中');
         const at = new Date(this.now()).toISOString();
         const result = this.coordinationActionIn(proposal.message_id as string, actor, { kind: proposal.kind as string, input: proposal.input as string }, true);
-        this.db.prepare("UPDATE coordination_proposals SET status = 'confirmed', result = ?, error = NULL, decided_at = ?, decided_by = ? WHERE id = ?").run(result, at, actor, id);
+        this.stmt("UPDATE coordination_proposals SET status = 'confirmed', result = ?, error = NULL, decided_at = ?, decided_by = ? WHERE id = ?").run(result, at, actor, id);
         this.appendEvent('coordination.updated', { conversationId: proposal.conversation_id as string }, at);
       });
     } catch (error) {
@@ -1680,41 +1700,41 @@ export class TaskStore {
       // 业务上不能执行（4xx，除了「不存在」「已作废」这类提议本身的状态）：记下原因，卡片显示失败
       if (status && status >= 400 && status < 500 && status !== 404) {
         this.transaction(() => {
-          const changed = this.db.prepare("UPDATE coordination_proposals SET status = 'failed', error = ?, decided_at = ?, decided_by = ? WHERE id = ? AND status = 'proposed'")
+          const changed = this.stmt("UPDATE coordination_proposals SET status = 'failed', error = ?, decided_at = ?, decided_by = ? WHERE id = ? AND status = 'proposed'")
             .run((error as Error).message.slice(0, 500), new Date(this.now()).toISOString(), actor, id);
-          const row = this.db.prepare('SELECT conversation_id FROM coordination_proposals WHERE id = ?').get(id) as Row | undefined;
+          const row = this.stmt('SELECT conversation_id FROM coordination_proposals WHERE id = ?').get(id) as Row | undefined;
           if (changed.changes && row) this.appendEvent('coordination.updated', { conversationId: row.conversation_id as string }, new Date(this.now()).toISOString());
         });
       }
       throw error;
     }
-    return this.db.prepare('SELECT * FROM coordination_proposals WHERE id = ?').get(id) as Row;
+    return this.stmt('SELECT * FROM coordination_proposals WHERE id = ?').get(id) as Row;
   }
 
   /** 作废总管的提议（「先不」）；已执行的不能作废 */
   declineCoordinationProposal(id: string, actor: string): Row {
     this.transaction(() => {
-      const proposal = this.db.prepare('SELECT * FROM coordination_proposals WHERE id = ?').get(id) as Row | undefined;
+      const proposal = this.stmt('SELECT * FROM coordination_proposals WHERE id = ?').get(id) as Row | undefined;
       if (!proposal) throw new DiscussionError(404, '提议不存在');
       if (proposal.status === 'declined') return;
       if (proposal.status !== 'proposed') throw new DiscussionError(409, proposal.status === 'confirmed' ? '这张提议已经执行，不能作废' : '这张提议已失败');
       const at = new Date(this.now()).toISOString();
-      this.db.prepare("UPDATE coordination_proposals SET status = 'declined', decided_at = ?, decided_by = ? WHERE id = ?").run(at, actor, id);
+      this.stmt("UPDATE coordination_proposals SET status = 'declined', decided_at = ?, decided_by = ? WHERE id = ?").run(at, actor, id);
       this.appendEvent('coordination.updated', { conversationId: proposal.conversation_id as string }, at);
     });
-    return this.db.prepare('SELECT * FROM coordination_proposals WHERE id = ?').get(id) as Row;
+    return this.stmt('SELECT * FROM coordination_proposals WHERE id = ?').get(id) as Row;
   }
 
   /** 放弃从未生效的待执行动作（重放时业务校验不通过），重试改由模型重新判断；已完成的动作不受影响。 */
   discardPendingCoordinationAction(messageId: string): void {
-    this.db.prepare("DELETE FROM coordination_actions WHERE message_id = ? AND status <> 'done'").run(messageId);
+    this.stmt("DELETE FROM coordination_actions WHERE message_id = ? AND status <> 'done'").run(messageId);
   }
 
   /** createWorkItem 的事务内实现；返回新工作项 id */
   private insertWorkItem(input: NewWorkItem, at: string, sessionSource?: SessionHandoffSource): string {
     const id = randomUUID();
     const stages = input.template ? templateStages(input.template, { needsProduct: input.needsProduct }) : [CLASSIFY_STAGE];
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO work_items (id, project_id, template, title, goal, background, status, classification, source, requested_agents, published_by, machine_id, permission_mode, model, effort, session_source, attachments, skills, workspace_mode, workspace_base_ref, worktree_pinned, account_id, account_pinned, goal_mode_json, collaboration_json, parent_work_item_id, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(id, input.projectId, input.template ?? TRIAGE_TEMPLATE, input.title, input.goal, input.background ?? null,
@@ -1740,7 +1760,7 @@ export class TaskStore {
   }
 
   getWorkItem(id: string, options: { includeDeleted?: boolean } = {}): WorkItem | undefined {
-    const row = this.db.prepare(options.includeDeleted
+    const row = this.stmt(options.includeDeleted
       ? 'SELECT * FROM work_items WHERE id = ?'
       : 'SELECT * FROM work_items WHERE id = ? AND deleted_at IS NULL').get(id) as Row | undefined;
     return row ? toWorkItem(row) : undefined;
@@ -1754,8 +1774,8 @@ export class TaskStore {
       : Boolean(options?.includeChildren);
     const childClause = includeChildren ? '' : ' AND parent_work_item_id IS NULL';
     const rows = proj
-      ? this.db.prepare(`SELECT * FROM work_items WHERE project_id = ? AND deleted_at IS NULL${childClause} ORDER BY created_at, id`).all(proj)
-      : this.db.prepare(`SELECT * FROM work_items WHERE deleted_at IS NULL${childClause} ORDER BY created_at, id`).all();
+      ? this.stmt(`SELECT * FROM work_items WHERE project_id = ? AND deleted_at IS NULL${childClause} ORDER BY created_at, id`).all(proj)
+      : this.stmt(`SELECT * FROM work_items WHERE deleted_at IS NULL${childClause} ORDER BY created_at, id`).all();
     return (rows as Row[]).map(toWorkItem);
   }
 
@@ -1763,7 +1783,7 @@ export class TaskStore {
   listSessionWorkItems(projectIds: readonly string[]): WorkItem[] {
     const scope = projectScopeClause(projectIds);
     if (!scope) return [];
-    const rows = this.db.prepare(`SELECT * FROM work_items WHERE ${scope.sql} AND template = 'session' AND parent_work_item_id IS NULL AND deleted_at IS NULL ORDER BY created_at, id`).all(...scope.values);
+    const rows = this.stmt(`SELECT * FROM work_items WHERE ${scope.sql} AND template = 'session' AND parent_work_item_id IS NULL AND deleted_at IS NULL ORDER BY created_at, id`).all(...scope.values);
     return (rows as Row[]).map(toWorkItem);
   }
 
@@ -1781,12 +1801,12 @@ export class TaskStore {
     if (options.limit !== undefined) {
       const limit = Math.max(0, Math.floor(options.limit));
       const offset = Math.max(0, Math.floor(options.offset ?? 0));
-      const rows = this.db.prepare(
+      const rows = this.stmt(
         `SELECT * FROM work_items WHERE ${scope.sql} AND template = 'session' AND parent_work_item_id IS NULL AND deleted_at IS NULL AND ${archiveClause} ${orderClause} LIMIT ? OFFSET ?`,
       ).all(...scope.values, limit, offset);
       return (rows as Row[]).map(toWorkItem);
     }
-    const rows = this.db.prepare(
+    const rows = this.stmt(
       `SELECT * FROM work_items WHERE ${scope.sql} AND template = 'session' AND parent_work_item_id IS NULL AND deleted_at IS NULL AND ${archiveClause} ${orderClause}`,
     ).all(...scope.values);
     return (rows as Row[]).map(toWorkItem);
@@ -1796,7 +1816,7 @@ export class TaskStore {
   countArchivedSessionWorkItems(projectIds: readonly string[]): number {
     const scope = projectScopeClause(projectIds);
     if (!scope) return 0;
-    const row = this.db.prepare(
+    const row = this.stmt(
       `SELECT COUNT(*) AS cnt FROM work_items WHERE ${scope.sql} AND template = 'session' AND parent_work_item_id IS NULL AND deleted_at IS NULL AND archived_at IS NOT NULL`,
     ).get(...scope.values) as { cnt?: number } | undefined;
     return Number(row?.cnt ?? 0);
@@ -1804,18 +1824,35 @@ export class TaskStore {
 
   /** 列出指定父会话下未删除的协作子会话工作项 */
   listChildWorkItems(parentWorkItemId: string): WorkItem[] {
-    const rows = this.db.prepare(`SELECT * FROM work_items WHERE parent_work_item_id = ? AND deleted_at IS NULL ORDER BY created_at, id`).all(parentWorkItemId);
+    const rows = this.stmt(`SELECT * FROM work_items WHERE parent_work_item_id = ? AND deleted_at IS NULL ORDER BY created_at, id`).all(parentWorkItemId);
     return (rows as Row[]).map(toWorkItem);
   }
 
   /** 按 seq 顺序列出某工作项的全部阶段 */
   listStageTasks(workItemId: string): StageTask[] {
-    const rows = this.db.prepare('SELECT * FROM stage_tasks WHERE work_item_id = ? ORDER BY seq').all(workItemId);
+    const rows = this.stmt('SELECT * FROM stage_tasks WHERE work_item_id = ? ORDER BY seq').all(workItemId);
     return (rows as Row[]).map(toStageTask);
   }
 
+  /** 批量获取一组工作项的主阶段（seq 最小），消除驾驶舱首页 N+1 查询 */
+  listPrimaryStageTasksByWorkItemIds(workItemIds: readonly string[]): Map<string, StageTask> {
+    const result = new Map<string, StageTask>();
+    if (!workItemIds.length) return result;
+    const CHUNK = 400;
+    for (let i = 0; i < workItemIds.length; i += CHUNK) {
+      const slice = workItemIds.slice(i, i + CHUNK);
+      const placeholders = slice.map(() => '?').join(', ');
+      const rows = this.stmt(`SELECT * FROM stage_tasks WHERE work_item_id IN (${placeholders}) ORDER BY work_item_id, seq`).all(...slice) as Row[];
+      for (const row of rows) {
+        const wid = row.work_item_id as string;
+        if (!result.has(wid)) result.set(wid, toStageTask(row));
+      }
+    }
+    return result;
+  }
+
   getStageTask(id: string): StageTask | undefined {
-    const row = this.db.prepare('SELECT * FROM stage_tasks WHERE id = ?').get(id) as Row | undefined;
+    const row = this.stmt('SELECT * FROM stage_tasks WHERE id = ?').get(id) as Row | undefined;
     return row ? toStageTask(row) : undefined;
   }
 
@@ -1864,35 +1901,35 @@ export class TaskStore {
         const retryAgentId = resume
           ? stage.agentId!
           : input.agentId ?? (item.template === 'session' ? (stage.agentId ?? item.requestedAgents?.[stage.capability] ?? null) : null);
-        this.db.prepare(`UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, retry_base = attempts,
+        this.stmt(`UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, retry_base = attempts,
           attention_reason = NULL, waiting_reason = NULL, error = NULL, result = NULL, retry_agent_id = ?,
           resume_request_attempt = ?, resume_request_by = ?, updated_at = ? WHERE id = ?`)
           .run(retryAgentId, resume ? stage.attempts : null, resume ? actor : null, at, stage.id);
         // 撤销未到期的 worktree 删除，并丢弃旧 diff 摘要，任务再次结束时按新提交重新登记
-        this.db.prepare(`DELETE FROM cleanup_tasks WHERE work_item_id = ? AND kind = 'remove_worktrees' AND status = 'pending' AND due_at > ?`)
+        this.stmt(`DELETE FROM cleanup_tasks WHERE work_item_id = ? AND kind = 'remove_worktrees' AND status = 'pending' AND due_at > ?`)
           .run(workItemId, at);
-        this.db.prepare('DELETE FROM work_item_diffs WHERE work_item_id = ?').run(workItemId);
+        this.stmt('DELETE FROM work_item_diffs WHERE work_item_id = ?').run(workItemId);
         this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
         this.setWorkItemStatus(workItemId, 'running', at);
       } else {
         const reason = `管理员停止了任务${input.note ? `：${input.note}` : ''}`;
         for (const pending of this.listStageTasks(workItemId).filter(s => s.status !== 'completed')) {
-          this.db.prepare(`UPDATE stage_tasks SET status = 'failed', owner = NULL, lease_expires_at = NULL,
+          this.stmt(`UPDATE stage_tasks SET status = 'failed', owner = NULL, lease_expires_at = NULL,
             attention_reason = NULL, waiting_reason = NULL, error = ?, updated_at = ? WHERE id = ?`).run(reason, at, pending.id);
           this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(pending.id)! }, at);
         }
         for (const gate of this.listGates({ workItemId }).filter(g => g.status === 'pending' || g.status === 'approved')) {
-          this.db.prepare(`UPDATE gate_approvals SET status = 'superseded', decision_note = ?, decided_at = ? WHERE id = ?`)
+          this.stmt(`UPDATE gate_approvals SET status = 'superseded', decision_note = ?, decided_at = ? WHERE id = ?`)
             .run(reason, at, gate.id);
           this.appendEvent('gate.updated', { gate: this.getGate(gate.id)! }, at);
         }
         for (const escalation of this.listEscalations({ workItemId, status: 'pending' })) {
-          this.db.prepare(`UPDATE escalations SET status = 'rejected', decision_note = ?, decided_at = ? WHERE id = ?`)
+          this.stmt(`UPDATE escalations SET status = 'rejected', decision_note = ?, decided_at = ? WHERE id = ?`)
             .run(reason, at, escalation.id);
           this.appendEvent('escalation.updated', { escalation: this.getEscalation(escalation.id)! }, at);
         }
         for (const artifact of this.listArtifacts({ workItemId }).filter(a => a.status === 'pending')) {
-          this.db.prepare(`UPDATE product_artifacts SET status = 'superseded' WHERE id = ?`).run(artifact.id);
+          this.stmt(`UPDATE product_artifacts SET status = 'superseded' WHERE id = ?`).run(artifact.id);
           this.appendEvent('artifact.updated', { artifact: this.getArtifact(artifact.id)! }, at);
         }
         this.stopWorkItem(workItemId, reason, at);
@@ -1924,7 +1961,7 @@ export class TaskStore {
     (() => {
       const item = this.getWorkItem(workItemId);
       if (!item) throw new WorkItemControlError(404, '工作项不存在');
-      const existing = this.db.prepare('SELECT * FROM work_item_instructions WHERE work_item_id = ? AND client_key = ?').get(workItemId, input.clientKey) as Row | undefined;
+      const existing = this.stmt('SELECT * FROM work_item_instructions WHERE work_item_id = ? AND client_key = ?').get(workItemId, input.clientKey) as Row | undefined;
       if (existing) {
         if (existing.body !== input.body || existing.mode !== input.mode) throw new WorkItemControlError(409, '相同发送键对应了不同的要求');
         result = { instruction: toInstruction(existing), created: false };
@@ -1944,13 +1981,13 @@ export class TaskStore {
       if (item.status === 'completed' || stages.some(s => s.stageKey === 'merge' && s.status === 'completed')) {
         // 原任务继续走完（含发布），不改变它的控制版本，修正要求由新任务另行交付
         this.createCorrection(item, id, input, actor, at);
-        this.db.prepare('UPDATE work_items SET correction_count = correction_count + 1, updated_at = ? WHERE id = ?').run(at, workItemId);
+        this.stmt('UPDATE work_items SET correction_count = correction_count + 1, updated_at = ? WHERE id = ?').run(at, workItemId);
       } else {
         if (item.status === 'failed' && this.listCleanups({ workItemId }).some(c => !isRevocableCleanup(c, at)))
           throw new WorkItemControlError(409, '任务已进入清理流程，无法安全重新开始；请发布新任务');
         const claimed = stages.find(s => s.status === 'claimed');
         this.insertInstruction({ id, workItemId, input, actor, controlVersion: item.controlVersion + 1, status: 'pausing', target: workItemId, stopped: claimed }, at);
-        this.db.prepare('UPDATE work_items SET control_version = ?, paused_by_instruction = ?, updated_at = ? WHERE id = ?')
+        this.stmt('UPDATE work_items SET control_version = ?, paused_by_instruction = ?, updated_at = ? WHERE id = ?')
           .run(item.controlVersion + 1, id, at, workItemId);
       }
       this.appendEvent('work_item.updated', { workItem: this.getWorkItem(workItemId)! }, at);
@@ -1971,7 +2008,7 @@ export class TaskStore {
       goal: `${item.goal}\n\n修正要求：${input.body}`,
       background: `修正${item.status === 'completed' ? '已完成' : '已合并'}的任务 ${item.id}（${item.title}）。原任务不回退，本任务另行交付。${item.background ? `\n原背景：${item.background}` : ''}`,
     }, at);
-    this.db.prepare('UPDATE work_items SET corrects_work_item_id = ? WHERE id = ?').run(item.id, target);
+    this.stmt('UPDATE work_items SET corrects_work_item_id = ? WHERE id = ?').run(item.id, target);
     const status = input.mode === 'replan' ? 'awaiting_approval' : 'applied';
     const inputRevision = input.mode === 'replan' ? undefined : 1;
     if (this.getInstruction(id)) {
@@ -1979,23 +2016,23 @@ export class TaskStore {
     } else {
       this.insertInstruction({ id, workItemId: item.id, input, actor, controlVersion: item.controlVersion, status, inputRevision, target }, at);
     }
-    if (input.mode === 'replan') this.db.prepare('UPDATE work_items SET paused_by_instruction = ? WHERE id = ?').run(id, target);
+    if (input.mode === 'replan') this.stmt('UPDATE work_items SET paused_by_instruction = ? WHERE id = ?').run(id, target);
     this.appendEvent('work_item.updated', { workItem: this.getWorkItem(target)! }, at);
   }
 
   getInstruction(id: string): WorkItemInstruction | undefined {
-    const row = this.db.prepare('SELECT * FROM work_item_instructions WHERE id = ?').get(id) as Row | undefined;
+    const row = this.stmt('SELECT * FROM work_item_instructions WHERE id = ?').get(id) as Row | undefined;
     return row ? toInstruction(row) : undefined;
   }
 
   /** 工作项收到的追加要求，按收到的顺序 */
   listInstructions(workItemId: string): WorkItemInstruction[] {
-    return (this.db.prepare('SELECT * FROM work_item_instructions WHERE work_item_id = ? ORDER BY created_at, rowid').all(workItemId) as Row[]).map(toInstruction);
+    return (this.stmt('SELECT * FROM work_item_instructions WHERE work_item_id = ? ORDER BY created_at, rowid').all(workItemId) as Row[]).map(toInstruction);
   }
 
   /** 某状态的全部要求（例如「待我决定」读取待批准的改变方案），按收到的顺序 */
   listInstructionsByStatus(status: InstructionStatus): WorkItemInstruction[] {
-    return (this.db.prepare('SELECT * FROM work_item_instructions WHERE status = ? ORDER BY created_at, rowid').all(status) as Row[]).map(toInstruction);
+    return (this.stmt('SELECT * FROM work_item_instructions WHERE status = ? ORDER BY created_at, rowid').all(status) as Row[]).map(toInstruction);
   }
 
   // —— 任务关系（PC-03）——
@@ -2014,19 +2051,19 @@ export class TaskStore {
   }
 
   getRelation(id: string): WorkItemRelation | undefined {
-    const row = this.db.prepare('SELECT * FROM work_item_relations WHERE id = ?').get(id) as Row | undefined;
+    const row = this.stmt('SELECT * FROM work_item_relations WHERE id = ?').get(id) as Row | undefined;
     return row ? toRelation(row) : undefined;
   }
 
   /** 与某任务相关的全部关系（它是来源或目标），按登记顺序 */
   listRelations(workItemId: string): WorkItemRelation[] {
-    return (this.db.prepare('SELECT * FROM work_item_relations WHERE source_work_item_id = ? OR target_work_item_id = ? ORDER BY created_at, rowid')
+    return (this.stmt('SELECT * FROM work_item_relations WHERE source_work_item_id = ? OR target_work_item_id = ? ORDER BY created_at, rowid')
       .all(workItemId, workItemId) as Row[]).map(toRelation);
   }
 
   /** 某状态的全部关系（「待我决定」读取等批准的关系） */
   listRelationsByStatus(status: RelationStatus): WorkItemRelation[] {
-    return (this.db.prepare('SELECT * FROM work_item_relations WHERE status = ? ORDER BY created_at, rowid').all(status) as Row[]).map(toRelation);
+    return (this.stmt('SELECT * FROM work_item_relations WHERE status = ? ORDER BY created_at, rowid').all(status) as Row[]).map(toRelation);
   }
 
   /** 管理员批准或拒绝等决定的关系；批准后按生效时的状态处理（固定结论、已开始的目标走运行中纠正） */
@@ -2058,7 +2095,7 @@ export class TaskStore {
 
   private createRelationIn(input: NewRelation, origin: RelationOrigin, actor: string, projects: Set<string>, at: string): { relation: WorkItemRelation; created: boolean } {
     if (input.clientKey) {
-      const existing = this.db.prepare('SELECT * FROM work_item_relations WHERE client_key = ?').get(input.clientKey) as Row | undefined;
+      const existing = this.stmt('SELECT * FROM work_item_relations WHERE client_key = ?').get(input.clientKey) as Row | undefined;
       if (existing) {
         const relation = toRelation(existing);
         if (relation.kind !== input.kind || relation.sourceWorkItemId !== input.sourceWorkItemId || relation.targetWorkItemId !== input.targetWorkItemId)
@@ -2075,12 +2112,12 @@ export class TaskStore {
     if (origin === 'coordination' && !input.evidence?.trim()) throw new WorkItemControlError(400, '总协调识别的关系必须附依据');
     if (target.stoppedAt) throw new WorkItemControlError(409, '目标任务已停止，不能再建立关系');
     if (target.status === 'completed') throw new WorkItemControlError(409, '目标任务已完成，不能再建立关系；需要时给它追加要求或另建任务');
-    if (this.db.prepare(`SELECT 1 FROM work_item_relations WHERE kind = ? AND source_work_item_id = ? AND target_work_item_id = ? AND status IN ('awaiting_decision', 'active')`)
+    if (this.stmt(`SELECT 1 FROM work_item_relations WHERE kind = ? AND source_work_item_id = ? AND target_work_item_id = ? AND status IN ('awaiting_decision', 'active')`)
       .get(input.kind, source.id, target.id)) throw new WorkItemControlError(409, '已有相同的关系');
     if (input.kind === 'depends_on' && this.waitsFor(source.id, target.id))
       throw new WorkItemControlError(409, `会形成循环依赖：「${source.title}」已经（直接或间接）依赖「${target.title}」`);
     const id = randomUUID();
-    this.db.prepare(`INSERT INTO work_item_relations (id, kind, source_work_item_id, target_work_item_id, reason, origin, evidence, actor, client_key, status, created_at, updated_at)
+    this.stmt(`INSERT INTO work_item_relations (id, kind, source_work_item_id, target_work_item_id, reason, origin, evidence, actor, client_key, status, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, input.kind, source.id, target.id, input.reason, origin, input.evidence ?? null, actor,
       input.clientKey ?? null, input.affectsCommitments ? 'awaiting_decision' : 'active', at, at);
     const relation = this.getRelation(id)!;
@@ -2122,7 +2159,7 @@ export class TaskStore {
 
   /** 以该任务为目标、仍生效的关系；includePending 时连等批准的也算（成环检查用） */
   private activeRelations(targetId: string, kind: RelationKind, includePending = false): WorkItemRelation[] {
-    return (this.db.prepare(`SELECT * FROM work_item_relations WHERE target_work_item_id = ? AND kind = ? AND status IN (${includePending ? "'active', 'awaiting_decision'" : "'active'"}) ORDER BY created_at, rowid`)
+    return (this.stmt(`SELECT * FROM work_item_relations WHERE target_work_item_id = ? AND kind = ? AND status IN (${includePending ? "'active', 'awaiting_decision'" : "'active'"}) ORDER BY created_at, rowid`)
       .all(targetId, kind) as Row[]).map(toRelation);
   }
 
@@ -2137,7 +2174,7 @@ export class TaskStore {
     if (!final) return;
     const conclusion = sourceConclusion({ projectId: source.projectId, title: source.title, stage: { id: final.id, stageKey: final.stageKey, attempts: final.attempts, result: final.result! },
       ...(source.pullRequest ? { pullRequest: source.pullRequest } : {}) });
-    for (const row of this.db.prepare(`SELECT * FROM work_item_relations WHERE source_work_item_id = ? AND kind = 'context' AND status = 'active'`).all(sourceId) as Row[]) {
+    for (const row of this.stmt(`SELECT * FROM work_item_relations WHERE source_work_item_id = ? AND kind = 'context' AND status = 'active'`).all(sourceId) as Row[]) {
       const relation = toRelation(row);
       if (relation.pinned?.digest === conclusion.digest) continue;
       if (relation.delivered) {
@@ -2155,7 +2192,7 @@ export class TaskStore {
       this.updateRelation(relation.id, { delivered_stage_id: stage.id, delivered_attempt: stage.attempts, delivered_input_revision: inputRevision, delivered_digest: relation.pinned!.digest, delivered_at: at }, at);
     const manifest = { inputRevision, contexts: contexts.map(relation => ({ relationId: relation.id, sourceWorkItemId: relation.sourceWorkItemId,
       sourceStageId: relation.pinned!.stageId, sourceAttempt: relation.pinned!.attempt, digest: relation.pinned!.digest })) };
-    this.db.prepare('UPDATE stage_tasks SET input_manifest = ? WHERE id = ?').run(JSON.stringify(manifest), stage.id);
+    this.stmt('UPDATE stage_tasks SET input_manifest = ? WHERE id = ?').run(JSON.stringify(manifest), stage.id);
   }
 
   /** 阶段完成时：结果里声明 CONTEXT_USED 的、确实送达给这次尝试的资料记为已采用。必须在事务内调用 */
@@ -2173,14 +2210,14 @@ export class TaskStore {
 
   /** 某阶段最近一次尝试的输入清单 */
   inputManifest(stageId: string): { inputRevision: number; contexts: Array<{ relationId: string; sourceWorkItemId: string; sourceStageId: string; sourceAttempt: number; digest: string }> } | undefined {
-    const row = this.db.prepare('SELECT input_manifest FROM stage_tasks WHERE id = ?').get(stageId) as Row | undefined;
+    const row = this.stmt('SELECT input_manifest FROM stage_tasks WHERE id = ?').get(stageId) as Row | undefined;
     return row?.input_manifest ? JSON.parse(row.input_manifest as string) : undefined;
   }
 
   /** 更新关系的若干列并追加事件。必须在事务内调用 */
   private updateRelation(id: string, fields: Record<string, string | number | null>, at: string): void {
     const columns = Object.keys(fields);
-    this.db.prepare(`UPDATE work_item_relations SET ${columns.map(c => `${c} = ?`).join(', ')}, updated_at = ? WHERE id = ?`).run(...columns.map(c => fields[c]), at, id);
+    this.stmt(`UPDATE work_item_relations SET ${columns.map(c => `${c} = ?`).join(', ')}, updated_at = ? WHERE id = ?`).run(...columns.map(c => fields[c]), at, id);
     this.appendEvent('work_item.relation', { relation: this.getRelation(id)! }, at);
   }
 
@@ -2191,20 +2228,20 @@ export class TaskStore {
    * 守护进程在领取指派与心跳时收到它，确认容器停止后回执。
    */
   requestRemoteStop(input: Omit<RemoteStopRequest, 'requestedAt' | 'confirmedAt' | 'receipt'>): RemoteStopRequest {
-    this.db.prepare(`INSERT OR IGNORE INTO remote_stop_requests (attempt_key, machine_id, project_id, work_item_id, stage_id, attempt, control_version, reason, requested_at)
+    this.stmt(`INSERT OR IGNORE INTO remote_stop_requests (attempt_key, machine_id, project_id, work_item_id, stage_id, attempt, control_version, reason, requested_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(input.attemptKey, input.machineId, input.projectId, input.workItemId, input.stageId, input.attempt,
       input.controlVersion, input.reason, new Date(this.now()).toISOString());
     return this.getRemoteStop(input.attemptKey)!;
   }
 
   getRemoteStop(attemptKey: string): RemoteStopRequest | undefined {
-    const row = this.db.prepare('SELECT * FROM remote_stop_requests WHERE attempt_key = ?').get(attemptKey) as Row | undefined;
+    const row = this.stmt('SELECT * FROM remote_stop_requests WHERE attempt_key = ?').get(attemptKey) as Row | undefined;
     return row ? toRemoteStop(row) : undefined;
   }
 
   /** 某台机器还没回执的停止命令 */
   pendingRemoteStops(machineId: string): RemoteStopRequest[] {
-    return (this.db.prepare('SELECT * FROM remote_stop_requests WHERE machine_id = ? AND confirmed_at IS NULL ORDER BY requested_at, rowid').all(machineId) as Row[]).map(toRemoteStop);
+    return (this.stmt('SELECT * FROM remote_stop_requests WHERE machine_id = ? AND confirmed_at IS NULL ORDER BY requested_at, rowid').all(machineId) as Row[]).map(toRemoteStop);
   }
 
   /**
@@ -2220,7 +2257,7 @@ export class TaskStore {
       if (!request || request.machineId !== machine.id) { outcome = 'unknown'; return; }
       if (request.controlVersion !== receipt.controlVersion) { outcome = 'mismatch'; return; }
       if (request.confirmedAt) { outcome = 'duplicate'; return; }
-      this.db.prepare('UPDATE remote_stop_requests SET confirmed_at = ?, receipt = ? WHERE attempt_key = ?').run(at, JSON.stringify(receipt), attemptKey);
+      this.stmt('UPDATE remote_stop_requests SET confirmed_at = ?, receipt = ? WHERE attempt_key = ?').run(at, JSON.stringify(receipt), attemptKey);
       const location = receipt.recoveryPath
         ? `远端机器「${machine.name}」已停止旧执行；未提交的文件保留在那台机器的 ${receipt.recoveryPath}（不是核心副本，不会带入新尝试）`
         : `远端机器「${machine.name}」已停止旧执行；没有未提交的文件`;
@@ -2234,7 +2271,7 @@ export class TaskStore {
 
   /** 正在应用运行中纠正的工作项 */
   pausedWorkItemIds(): string[] {
-    return (this.db.prepare('SELECT id FROM work_items WHERE paused_by_instruction IS NOT NULL AND deleted_at IS NULL ORDER BY created_at, id').all() as Row[]).map(r => r.id as string);
+    return (this.stmt('SELECT id FROM work_items WHERE paused_by_instruction IS NOT NULL AND deleted_at IS NULL ORDER BY created_at, id').all() as Row[]).map(r => r.id as string);
   }
 
   /** 没能确认旧执行已退出（查询失败不等于已退出）：记下原因，任务保持暂停，调度器之后再试 */
@@ -2262,9 +2299,9 @@ export class TaskStore {
           this.createCorrection(item, instruction.id, { clientKey: instruction.clientKey, body: instruction.body, mode: instruction.mode, expectedControlVersion: item.controlVersion }, instruction.actor, at);
         }
         const merge = this.listStageTasks(workItemId).find(s => s.stageKey === 'merge')!;
-        this.db.prepare("UPDATE stage_tasks SET status = 'completed', result = ?, lease_expires_at = NULL, updated_at = ? WHERE id = ?").run(`已核对合并提交 ${item.pullRequest.mergedSha}`, at, merge.id);
+        this.stmt("UPDATE stage_tasks SET status = 'completed', result = ?, lease_expires_at = NULL, updated_at = ? WHERE id = ?").run(`已核对合并提交 ${item.pullRequest.mergedSha}`, at, merge.id);
         this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(merge.id)! }, at);
-        this.db.prepare('UPDATE work_items SET paused_by_instruction = NULL, correction_count = correction_count + 1 WHERE id = ?').run(workItemId);
+        this.stmt('UPDATE work_items SET paused_by_instruction = NULL, correction_count = correction_count + 1 WHERE id = ?').run(workItemId);
         this.unlockNext(merge, at);
         this.setWorkItemStatus(workItemId, this.listStageTasks(workItemId).every(s => s.status === 'completed') ? 'completed' : 'running', at);
         return;
@@ -2272,7 +2309,7 @@ export class TaskStore {
       const claimed = this.listStageTasks(workItemId).find(s => s.status === 'claimed');
       if (claimed) {
         // 这次尝试是被纠正中止的，不算故障中断：自动重试上限照常只统计故障
-        this.db.prepare(`UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, retry_base = retry_base + 1, updated_at = ? WHERE id = ?`)
+        this.stmt(`UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, retry_base = retry_base + 1, updated_at = ? WHERE id = ?`)
           .run(at, claimed.id);
         this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(claimed.id)! }, at);
       }
@@ -2281,7 +2318,7 @@ export class TaskStore {
         if (instruction.mode === 'constraint') this.updateInstruction(instruction.id, { status: 'applied', input_revision: ++revision, exit_error: null, exit_confirmed_at: at }, at);
         else this.updateInstruction(instruction.id, { status: 'awaiting_approval', exit_error: null, exit_confirmed_at: at }, at);
       }
-      if (revision !== item.inputRevision) this.db.prepare('UPDATE work_items SET input_revision = ?, updated_at = ? WHERE id = ?').run(revision, at, workItemId);
+      if (revision !== item.inputRevision) this.stmt('UPDATE work_items SET input_revision = ?, updated_at = ? WHERE id = ?').run(revision, at, workItemId);
       this.restartIfSettled(workItemId, at);
     });
   }
@@ -2296,10 +2333,10 @@ export class TaskStore {
       if (instruction.targetWorkItemId !== workItemId) {
         const target = instruction.targetWorkItemId;
         this.updateInstruction(instructionId, { decided_by: actor, decision_note: note ?? null, input_revision: decision === 'approved' ? 1 : null, status: decision === 'approved' ? 'applied' : 'rejected' }, at);
-        this.db.prepare('UPDATE work_items SET paused_by_instruction = NULL WHERE id = ?').run(target);
+        this.stmt('UPDATE work_items SET paused_by_instruction = NULL WHERE id = ?').run(target);
         if (decision === 'rejected') {
           for (const stage of this.listStageTasks(target)) {
-            this.db.prepare("UPDATE stage_tasks SET status = 'failed', error = ?, updated_at = ? WHERE id = ?").run(note ?? '修正方案被拒绝', at, stage.id);
+            this.stmt("UPDATE stage_tasks SET status = 'failed', error = ?, updated_at = ? WHERE id = ?").run(note ?? '修正方案被拒绝', at, stage.id);
             this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
           }
           this.stopWorkItem(target, note ?? '修正方案被拒绝', at);
@@ -2311,7 +2348,7 @@ export class TaskStore {
       if (decision === 'approved') {
         const revision = this.getWorkItem(workItemId)!.inputRevision + 1;
         this.updateInstruction(instructionId, { ...decided, status: 'applied', input_revision: revision }, at);
-        this.db.prepare('UPDATE work_items SET input_revision = ?, updated_at = ? WHERE id = ?').run(revision, at, workItemId);
+        this.stmt('UPDATE work_items SET input_revision = ?, updated_at = ? WHERE id = ?').run(revision, at, workItemId);
       } else this.updateInstruction(instructionId, { ...decided, status: 'rejected' }, at);
       this.restartIfSettled(workItemId, at);
     });
@@ -2336,7 +2373,7 @@ export class TaskStore {
     if (!current) return false;
     const item = this.getWorkItem(current.workItemId)!;
     const valid = typeof ref === 'string'
-      ? !this.db.prepare('SELECT 1 FROM work_item_instructions WHERE work_item_id = ? AND control_version > 1 LIMIT 1').get(item.id)
+      ? !this.stmt('SELECT 1 FROM work_item_instructions WHERE work_item_id = ? AND control_version > 1 LIMIT 1').get(item.id)
       : !this.controlStaleReason(ref);
     if (!valid) this.appendEvent('stage_task.stale_result', {
       workItemId: current.workItemId, stageId: current.id,
@@ -2375,29 +2412,29 @@ export class TaskStore {
       const develop = item.template === 'development' ? this.findDevelopStage(current) : undefined;
       const reset = develop ? stages.filter(s => s.seq >= develop.seq) : [current];
       for (const stage of reset) {
-        this.db.prepare(`UPDATE stage_tasks SET status = ?, owner = NULL, lease_expires_at = NULL, attention_reason = NULL,
+        this.stmt(`UPDATE stage_tasks SET status = ?, owner = NULL, lease_expires_at = NULL, attention_reason = NULL,
           waiting_reason = NULL, error = NULL, result = NULL, updated_at = ? WHERE id = ?`)
           .run(stage.id === (develop ?? current).id ? 'ready' : 'blocked', at, stage.id);
         this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
       }
       for (const gate of this.listGates({ workItemId }).filter(g => g.status === 'pending' || g.status === 'approved')) {
-        this.db.prepare(`UPDATE gate_approvals SET status = 'superseded', decision_note = ?, decided_at = ? WHERE id = ?`).run(note, at, gate.id);
+        this.stmt(`UPDATE gate_approvals SET status = 'superseded', decision_note = ?, decided_at = ? WHERE id = ?`).run(note, at, gate.id);
         this.appendEvent('gate.updated', { gate: this.getGate(gate.id)! }, at);
       }
       for (const escalation of this.listEscalations({ workItemId, status: 'pending' })) {
-        this.db.prepare(`UPDATE escalations SET status = 'dismissed', decision_note = ?, decided_at = ? WHERE id = ?`).run(note, at, escalation.id);
+        this.stmt(`UPDATE escalations SET status = 'dismissed', decision_note = ?, decided_at = ? WHERE id = ?`).run(note, at, escalation.id);
         this.appendEvent('escalation.updated', { escalation: this.getEscalation(escalation.id)! }, at);
       }
       for (const artifact of this.listArtifacts({ workItemId }).filter(a => a.status === 'pending')) {
-        this.db.prepare(`UPDATE product_artifacts SET status = 'superseded' WHERE id = ?`).run(artifact.id);
+        this.stmt(`UPDATE product_artifacts SET status = 'superseded' WHERE id = ?`).run(artifact.id);
         this.appendEvent('artifact.updated', { artifact: this.getArtifact(artifact.id)! }, at);
       }
       // 与手动重试相同：撤销未到期的 worktree 删除，丢弃旧 diff 摘要
-      this.db.prepare(`DELETE FROM cleanup_tasks WHERE work_item_id = ? AND kind = 'remove_worktrees' AND status = 'pending' AND due_at > ?`).run(workItemId, at);
-      this.db.prepare('DELETE FROM work_item_diffs WHERE work_item_id = ?').run(workItemId);
+      this.stmt(`DELETE FROM cleanup_tasks WHERE work_item_id = ? AND kind = 'remove_worktrees' AND status = 'pending' AND due_at > ?`).run(workItemId, at);
+      this.stmt('DELETE FROM work_item_diffs WHERE work_item_id = ?').run(workItemId);
     }
     const corrected = instructions.some(i => i.status === 'applied' && i.targetWorkItemId === workItemId);
-    this.db.prepare(`UPDATE work_items SET paused_by_instruction = NULL, correction_count = correction_count + ?, updated_at = ? WHERE id = ?`)
+    this.stmt(`UPDATE work_items SET paused_by_instruction = NULL, correction_count = correction_count + ?, updated_at = ? WHERE id = ?`)
       .run(corrected ? 1 : 0, at, workItemId);
     const status = !current ? item.status : stages.some(s => s.attempts > 0) ? 'running' : 'pending';
     this.setWorkItemStatus(workItemId, status, at);
@@ -2405,7 +2442,7 @@ export class TaskStore {
 
   /** 新尝试认领时：输入版本已覆盖的指令记为已载入。必须在事务内调用 */
   private markInstructionsLoaded(stage: StageTask, revision: number, at: string): void {
-    const rows = this.db.prepare(`SELECT id FROM work_item_instructions WHERE target_work_item_id = ? AND status = 'applied' AND input_revision <= ?`)
+    const rows = this.stmt(`SELECT id FROM work_item_instructions WHERE target_work_item_id = ? AND status = 'applied' AND input_revision <= ?`)
       .all(stage.workItemId, revision) as Row[];
     for (const { id } of rows) this.updateInstruction(id as string, { status: 'loaded', loaded_stage_id: stage.id, loaded_attempt: stage.attempts }, at);
   }
@@ -2419,7 +2456,7 @@ export class TaskStore {
     const passedTest = item.template === 'development' && stage.capability === 'test';
     if (!passedTest && item.status !== 'completed') return;
     const revision = stage.inputRevision ?? 1;
-    const rows = this.db.prepare(`SELECT id FROM work_item_instructions WHERE target_work_item_id = ? AND status = 'loaded' AND input_revision <= ?`)
+    const rows = this.stmt(`SELECT id FROM work_item_instructions WHERE target_work_item_id = ? AND status = 'loaded' AND input_revision <= ?`)
       .all(stage.workItemId, revision) as Row[];
     const note = passedTest ? `测试阶段第 ${stage.attempts} 次尝试通过（输入第 ${revision} 版）` : `任务完成（${stage.stageKey} 阶段第 ${stage.attempts} 次尝试，输入第 ${revision} 版）`;
     for (const { id } of rows) this.updateInstruction(id as string, { status: 'verified', verified_note: note }, at);
@@ -2427,7 +2464,7 @@ export class TaskStore {
 
   private insertInstruction(input: { id: string; workItemId: string; input: NewInstruction; actor: string; controlVersion: number; status: InstructionStatus;
     inputRevision?: number; target: string; stopped?: StageTask }, at: string): void {
-    this.db.prepare(`INSERT INTO work_item_instructions (id, work_item_id, client_key, body, mode, actor, control_version, input_revision, status,
+    this.stmt(`INSERT INTO work_item_instructions (id, work_item_id, client_key, body, mode, actor, control_version, input_revision, status,
       stopped_stage_id, stopped_attempt, target_work_item_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(input.id, input.workItemId, input.input.clientKey, input.input.body, input.input.mode, input.actor, input.controlVersion,
         input.inputRevision ?? null, input.status, input.stopped?.id ?? null, input.stopped?.attempts ?? null, input.target, at, at);
@@ -2436,7 +2473,7 @@ export class TaskStore {
   /** 更新指令的若干列并追加事件。必须在事务内调用 */
   private updateInstruction(id: string, fields: Record<string, string | number | null>, at: string): void {
     const columns = Object.keys(fields);
-    this.db.prepare(`UPDATE work_item_instructions SET ${columns.map(c => `${c} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
+    this.stmt(`UPDATE work_item_instructions SET ${columns.map(c => `${c} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
       .run(...columns.map(c => fields[c]), at, id);
     this.appendEvent('work_item.instruction', { instruction: this.getInstruction(id)! }, at);
   }
@@ -2455,7 +2492,7 @@ export class TaskStore {
       const item = this.getWorkItem(target.workItemId)!;
       // 正在应用运行中纠正：确认旧执行退出、载入新要求之前不开始新尝试
       if (item.pausedByInstruction) return;
-      const { changes } = this.db.prepare(`
+      const { changes } = this.stmt(`
         UPDATE stage_tasks
         SET status = 'claimed', owner = :owner, lease_expires_at = :expires, agent_id = :agent, retry_agent_id = NULL,
             waiting_reason = NULL, attempts = attempts + 1, input_revision = :revision, control_version = :control, updated_at = :at,
@@ -2477,7 +2514,7 @@ export class TaskStore {
       this.appendEvent('stage_task.updated', { stageTask: stage, ...(route ? { route } : {}) }, at);
       if (stage.takeover && (stage.resumedFrom || item.template === 'session'))
         this.appendEvent('stage_task.takeover', { workItemId: stage.workItemId, stageId, attempt: stage.attempts, action: 'taken', actor: stage.takeover.by, resumedFrom: stage.resumedFrom }, at);
-      const { changes: started } = this.db.prepare(`
+      const { changes: started } = this.stmt(`
         UPDATE work_items SET status = 'running', updated_at = ? WHERE id = ? AND status = 'pending'
       `).run(at, stage.workItemId);
       if (started === 1) this.appendEvent('work_item.updated', { workItem: this.getWorkItem(stage.workItemId)! }, at);
@@ -2490,7 +2527,7 @@ export class TaskStore {
    * 那些要经过 listInterruptedClaims，由执行器先核对上一次尝试留下了什么。
    */
   claimNext(owner: string, leaseMs: number, projectId?: string): StageTask | undefined {
-    const candidates = this.db.prepare(`
+    const candidates = this.stmt(`
       SELECT s.id FROM stage_tasks s JOIN work_items w ON w.id = s.work_item_id
       WHERE s.status = 'ready' AND (:project IS NULL OR w.project_id = :project) AND w.paused_by_instruction IS NULL AND w.deleted_at IS NULL
       ORDER BY s.created_at, s.seq
@@ -2504,7 +2541,7 @@ export class TaskStore {
 
   /** 某项目的就绪阶段，先发布的工作项优先 */
   listReadyStages(projectId: string, limit = -1): StageTask[] {
-    const rows = this.db.prepare(`
+    const rows = this.stmt(`
       SELECT s.* FROM stage_tasks s JOIN work_items w ON w.id = s.work_item_id
       WHERE s.status = 'ready' AND w.project_id = ? AND w.paused_by_instruction IS NULL AND w.deleted_at IS NULL
       ORDER BY s.created_at, s.seq LIMIT ?
@@ -2520,7 +2557,7 @@ export class TaskStore {
     const at = new Date(this.now()).toISOString();
     let changed = false;
     this.transaction(() => {
-      const { changes } = this.db.prepare(`
+      const { changes } = this.stmt(`
         UPDATE stage_tasks SET waiting_reason = ?, updated_at = ?
         WHERE id = ? AND status = 'ready' AND waiting_reason IS NOT ?
       `).run(reason ?? null, at, stageId, reason ?? null);
@@ -2535,7 +2572,7 @@ export class TaskStore {
    * 有核心锁保证单实例，因此「其他实例持有」一定是孤儿。
    */
   listInterruptedClaims(currentOwner: string): StageTask[] {
-    const rows = this.db.prepare(`
+    const rows = this.stmt(`
       SELECT * FROM stage_tasks
       WHERE status = 'claimed' AND (owner IS NOT ? OR lease_expires_at < ?)
         AND NOT EXISTS (SELECT 1 FROM work_items w WHERE w.id = stage_tasks.work_item_id AND (w.paused_by_instruction IS NOT NULL OR w.deleted_at IS NOT NULL))
@@ -2554,7 +2591,7 @@ export class TaskStore {
     let released = false;
     this.transaction(() => {
       if (!this.acceptAttempt(ref, expectedOwner, 'released')) return;
-      const { changes } = this.db.prepare(`
+      const { changes } = this.stmt(`
         UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, updated_at = ?
         WHERE id = ? AND owner = ? AND status = 'claimed' AND ${CURRENT_CONTROL}
       `).run(at, stageId, expectedOwner);
@@ -2575,7 +2612,7 @@ export class TaskStore {
     let marked = false;
     this.transaction(() => {
       if (!this.acceptAttempt(ref, expectedOwner, 'needs_attention')) return;
-      const { changes } = this.db.prepare(`
+      const { changes } = this.stmt(`
         UPDATE stage_tasks SET status = 'needs_attention', attention_reason = ?, lease_expires_at = NULL, updated_at = ?
         WHERE id = ? AND owner = ? AND status = 'claimed' AND ${CURRENT_CONTROL}
       `).run(reason, at, stageId, expectedOwner);
@@ -2601,7 +2638,7 @@ export class TaskStore {
     let switched = false;
     this.transaction(() => {
       if (!this.acceptAttempt(ref, expectedOwner, 'needs_attention')) return;
-      const { changes } = this.db.prepare(`
+      const { changes } = this.stmt(`
         UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, retry_base = attempts,
           attention_reason = NULL, waiting_reason = NULL, error = NULL, result = NULL, retry_agent_id = ?,
           resume_request_attempt = attempts, resume_request_by = ?, updated_at = ?
@@ -2610,10 +2647,10 @@ export class TaskStore {
       switched = changes === 1;
       if (!switched) { this.noteStaleResult(ref.id, expectedOwner, 'needs_attention', '本会话交接', at); return; }
       const stage = this.getStageTask(ref.id)!;
-      if (request.accountContinuation) this.db.prepare('UPDATE work_items SET account_id=? WHERE id=? AND account_pinned=0').run(request.accountContinuation, stage.workItemId);
+      if (request.accountContinuation) this.stmt('UPDATE work_items SET account_id=? WHERE id=? AND account_pinned=0').run(request.accountContinuation, stage.workItemId);
       const item = this.getWorkItem(stage.workItemId)!;
       // 会话的「当前 Agent」改为目标：驾驶舱的头像、模型与权限选项都跟着它
-      this.db.prepare('UPDATE work_items SET requested_agents = ? WHERE id = ?')
+      this.stmt('UPDATE work_items SET requested_agents = ? WHERE id = ?')
         .run(JSON.stringify({ ...(item.requestedAgents ?? {}), develop: request.agentId }), item.id);
       this.appendEvent('stage_task.updated', { stageTask: stage }, at);
       this.setWorkItemStatus(stage.workItemId, 'running', at);
@@ -2639,7 +2676,7 @@ export class TaskStore {
       if (!current || current.status !== 'needs_attention' || current.attempts !== attempt) return;
       const item = this.getWorkItem(current.workItemId);
       if (!item || item.template !== 'session' || item.stoppedAt || item.archivedAt || item.pausedByInstruction) return;
-      const { changes } = this.db.prepare(`
+      const { changes } = this.stmt(`
         UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, retry_base = attempts,
           attention_reason = NULL, waiting_reason = NULL, error = NULL, result = NULL, retry_agent_id = ?,
           resume_request_attempt = attempts, resume_request_by = ?, updated_at = ?
@@ -2648,7 +2685,7 @@ export class TaskStore {
       switched = changes === 1;
       if (!switched) return;
       const stage = this.getStageTask(stageId)!;
-      this.db.prepare('UPDATE work_items SET requested_agents = ? WHERE id = ?')
+      this.stmt('UPDATE work_items SET requested_agents = ? WHERE id = ?')
         .run(JSON.stringify({ ...(item.requestedAgents ?? {}), develop: request.agentId }), item.id);
       this.appendEvent('stage_task.updated', { stageTask: stage }, at);
       this.setWorkItemStatus(stage.workItemId, 'running', at);
@@ -2688,7 +2725,7 @@ export class TaskStore {
     const at = new Date(this.now()).toISOString();
     let result!: { escalation: Escalation; created: boolean };
     this.transaction(() => {
-      const existing = this.db.prepare(`
+      const existing = this.stmt(`
         SELECT * FROM escalations WHERE stage_id = ? AND attempt = ? AND kind = ? AND subject = ? AND status = 'pending'
       `).get(input.stageId, input.attempt, input.kind, input.subject) as Row | undefined;
       if (existing) {
@@ -2696,7 +2733,7 @@ export class TaskStore {
         return;
       }
       const id = randomUUID();
-      this.db.prepare(`
+      this.stmt(`
         INSERT INTO escalations (id, project_id, work_item_id, stage_id, attempt, kind, subject, detail, status, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
       `).run(id, input.projectId, input.workItemId, input.stageId, input.attempt, input.kind, input.subject, input.detail ?? null, at);
@@ -2708,13 +2745,13 @@ export class TaskStore {
   }
 
   getEscalation(id: string): Escalation | undefined {
-    const row = this.db.prepare('SELECT * FROM escalations WHERE id = ?').get(id) as Row | undefined;
+    const row = this.stmt('SELECT * FROM escalations WHERE id = ?').get(id) as Row | undefined;
     return row ? toEscalation(row) : undefined;
   }
 
   /** 按条件列出越界请求，先创建的在前 */
   listEscalations(filter: { status?: Escalation['status']; workItemId?: string; stageId?: string } = {}): Escalation[] {
-    const rows = this.db.prepare(`
+    const rows = this.stmt(`
       SELECT * FROM escalations
       WHERE (:status IS NULL OR status = :status) AND (:workItem IS NULL OR work_item_id = :workItem) AND (:stage IS NULL OR stage_id = :stage)
       ORDER BY created_at, rowid
@@ -2734,7 +2771,7 @@ export class TaskStore {
     const at = new Date(this.now()).toISOString();
     let decided: Escalation | undefined;
     this.transaction(() => {
-      const { changes } = this.db.prepare(`
+      const { changes } = this.stmt(`
         UPDATE escalations SET status = ?, decision_note = ?, decided_at = ?, decided_by = ? WHERE id = ? AND status = 'pending'
       `).run(decision, note ?? null, at, decidedBy, id);
       if (changes !== 1) return;
@@ -2743,14 +2780,14 @@ export class TaskStore {
       this.appendEvent('escalation.updated', { escalation: current }, at);
 
       if (decision === 'approved' && current.kind === 'network') {
-        this.db.prepare(`
+        this.stmt(`
           INSERT INTO network_grants (work_item_id, host, escalation_id, created_at) VALUES (?, ?, ?, ?)
           ON CONFLICT (work_item_id, host) DO NOTHING
         `).run(current.workItemId, current.subject, id, at);
       }
       if (decision === 'rejected') {
         for (const other of this.listEscalations({ stageId: current.stageId, status: 'pending' }).filter(e => e.attempt === current.attempt)) {
-          this.db.prepare(`UPDATE escalations SET status = 'rejected', decision_note = ?, decided_at = ? WHERE id = ?`)
+          this.stmt(`UPDATE escalations SET status = 'rejected', decision_note = ?, decided_at = ? WHERE id = ?`)
             .run(CASCADE_REJECT_NOTE, at, other.id);
           this.appendEvent('escalation.updated', { escalation: this.getEscalation(other.id)! }, at);
         }
@@ -2773,7 +2810,7 @@ export class TaskStore {
         || !['localhost', '127.0.0.1', '::1'].includes(current.subject.toLowerCase())) return;
       const stage = this.getStageTask(current.stageId);
       if (!stage || stage.status !== 'needs_attention' || stage.attempts !== current.attempt) return;
-      this.db.prepare("UPDATE escalations SET status = 'dismissed', decision_note = ?, decided_at = ? WHERE id = ? AND status = 'pending'")
+      this.stmt("UPDATE escalations SET status = 'dismissed', decision_note = ?, decided_at = ? WHERE id = ? AND status = 'pending'")
         .run(reason, at, id);
       dismissed = this.getEscalation(id)!;
       this.appendEvent('escalation.updated', { escalation: dismissed }, at);
@@ -2795,7 +2832,7 @@ export class TaskStore {
       ?? escalations.find(e => e.status === 'rejected');
     if (rejected) {
       const reason = `越界请求被拒绝：${rejected.subject}${rejected.decisionNote ? `（${rejected.decisionNote}）` : ''}`;
-      this.db.prepare(`
+      this.stmt(`
         UPDATE stage_tasks SET status = 'failed', error = ?, attention_reason = NULL, updated_at = ? WHERE id = ?
       `).run(reason, at, stage.id);
       this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
@@ -2805,12 +2842,12 @@ export class TaskStore {
     // 自动修复达上限后管理员批准继续：计数清零，退回研发再来一轮
     const repair = escalations.find(e => e.kind === 'repair' && e.status === 'approved');
     if (repair) {
-      this.db.prepare('UPDATE work_items SET repair_rounds = 0, updated_at = ? WHERE id = ?').run(at, stage.workItemId);
+      this.stmt('UPDATE work_items SET repair_rounds = 0, updated_at = ? WHERE id = ?').run(at, stage.workItemId);
       const feedback = this.getWorkItem(stage.workItemId)!.reworkFeedback ?? repair.detail ?? repair.subject;
       this.resetToDevelop(stage, `${feedback}${repair.decisionNote ? `\n管理员说明：${repair.decisionNote}` : ''}`, at, false);
       return;
     }
-    this.db.prepare(`
+    this.stmt(`
       UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, attention_reason = NULL, updated_at = ?
       WHERE id = ?
     `).run(at, stage.id);
@@ -2841,16 +2878,16 @@ export class TaskStore {
         return;
       }
       const workItem = this.getWorkItem(stage.workItemId)!;
-      this.db.prepare('UPDATE work_items SET rework_feedback = ?, updated_at = ? WHERE id = ?').run(reason, at, workItem.id);
+      this.stmt('UPDATE work_items SET rework_feedback = ?, updated_at = ? WHERE id = ?').run(reason, at, workItem.id);
       if (workItem.repairRounds >= maxRounds) {
-        this.db.prepare(`
+        this.stmt(`
           UPDATE stage_tasks SET status = 'needs_attention', error = ?, attention_reason = ?, lease_expires_at = NULL, updated_at = ?
           WHERE id = ?
         `).run(reason, `已自动修复 ${workItem.repairRounds} 轮仍未通过，需要人工决定是否继续`, at, stageId);
         this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stageId)! }, at);
         this.setWorkItemStatus(workItem.id, 'needs_attention', at);
         const id = randomUUID();
-        this.db.prepare(`
+        this.stmt(`
           INSERT INTO escalations (id, project_id, work_item_id, stage_id, attempt, kind, subject, detail, status, created_at)
           VALUES (?, ?, ?, ?, ?, 'repair', ?, ?, 'pending', ?)
         `).run(id, workItem.projectId, workItem.id, stageId, stage.attempts,
@@ -2859,7 +2896,7 @@ export class TaskStore {
         outcome = { kind: 'escalated' };
         return;
       }
-      this.db.prepare('UPDATE work_items SET repair_rounds = repair_rounds + 1, updated_at = ? WHERE id = ?').run(at, workItem.id);
+      this.stmt('UPDATE work_items SET repair_rounds = repair_rounds + 1, updated_at = ? WHERE id = ?').run(at, workItem.id);
       this.resetToDevelop(stage, reason, at, true);
       outcome = { kind: 'reworked', round: workItem.repairRounds + 1 };
     });
@@ -2879,17 +2916,17 @@ export class TaskStore {
    */
   private resetToDevelop(failedFrom: StageTask, reason: string, at: string, markFailedStage: boolean): void {
     const develop = this.findDevelopStage(failedFrom)!;
-    this.db.prepare(`
+    this.stmt(`
       UPDATE stage_tasks SET status = 'blocked', owner = NULL, lease_expires_at = NULL, attention_reason = NULL,
         waiting_reason = NULL, updated_at = ?
       WHERE work_item_id = ? AND seq > ?
     `).run(at, develop.workItemId, develop.seq);
-    if (markFailedStage) this.db.prepare('UPDATE stage_tasks SET error = ? WHERE id = ?').run(reason, failedFrom.id);
-    this.db.prepare(`
+    if (markFailedStage) this.stmt('UPDATE stage_tasks SET error = ? WHERE id = ?').run(reason, failedFrom.id);
+    this.stmt(`
       UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, waiting_reason = NULL, updated_at = ?
       WHERE id = ?
     `).run(at, develop.id);
-    this.db.prepare('UPDATE work_items SET rework_feedback = ?, updated_at = ? WHERE id = ?').run(reason, at, develop.workItemId);
+    this.stmt('UPDATE work_items SET rework_feedback = ?, updated_at = ? WHERE id = ?').run(reason, at, develop.workItemId);
     for (const changed of this.listStageTasks(develop.workItemId).filter(s => s.seq >= develop.seq)) {
       this.appendEvent('stage_task.updated', { stageTask: changed }, at);
     }
@@ -2902,7 +2939,7 @@ export class TaskStore {
    */
   recordCiResult(result: Omit<CiResult, 'recordedAt'>): CiResult {
     const at = new Date(this.now()).toISOString();
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO ci_results (work_item_id, sha, state, checks, preview_url, recorded_at) VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT (work_item_id, sha) DO NOTHING
     `).run(result.workItemId, result.sha, result.state, JSON.stringify(result.checks), result.previewUrl ?? null, at);
@@ -2911,7 +2948,7 @@ export class TaskStore {
 
   /** 平台重新查询得到的权威快照。推送的重复通知仍通过 recordCiResult 去重。 */
   refreshCiResult(result: Omit<CiResult, 'recordedAt'>): CiResult {
-    this.db.prepare(`INSERT INTO ci_results (work_item_id, sha, state, checks, preview_url, recorded_at) VALUES (?, ?, ?, ?, ?, ?)
+    this.stmt(`INSERT INTO ci_results (work_item_id, sha, state, checks, preview_url, recorded_at) VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT (work_item_id, sha) DO UPDATE SET state=excluded.state, checks=excluded.checks,
         preview_url=excluded.preview_url, recorded_at=excluded.recorded_at`).run(result.workItemId, result.sha, result.state,
           JSON.stringify(result.checks), result.previewUrl ?? null, new Date(this.now()).toISOString());
@@ -2919,7 +2956,7 @@ export class TaskStore {
   }
 
   getCiResult(workItemId: string, sha: string): CiResult | undefined {
-    const row = this.db.prepare('SELECT * FROM ci_results WHERE work_item_id = ? AND sha = ?').get(workItemId, sha) as Row | undefined;
+    const row = this.stmt('SELECT * FROM ci_results WHERE work_item_id = ? AND sha = ?').get(workItemId, sha) as Row | undefined;
     if (!row) return undefined;
     return {
       workItemId: row.work_item_id as string,
@@ -2948,13 +2985,13 @@ export class TaskStore {
   /** openGate 的事务内实现 */
   private openGateIn(input: NewGate, at: string): { gate: GateApproval; created: boolean } {
     this.supersedeGates(input.stageId, input.objectVersion, at);
-    const existing = this.db.prepare(`
+    const existing = this.stmt(`
       SELECT * FROM gate_approvals WHERE stage_id = ? AND object_version = ? AND status IN ('pending', 'approved')
       ORDER BY created_at DESC, rowid DESC LIMIT 1
     `).get(input.stageId, input.objectVersion) as Row | undefined;
     if (existing) return { gate: toGate(existing), created: false };
     const id = randomUUID();
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO gate_approvals (id, project_id, work_item_id, stage_id, gate, subject, object_version, evidence, status, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
     `).run(id, input.projectId, input.workItemId, input.stageId, input.gate, JSON.stringify(input.subject), input.objectVersion, JSON.stringify(input.evidence), at);
@@ -2965,12 +3002,12 @@ export class TaskStore {
 
   /** 作废某阶段中对象版本不是 currentVersion 的待定 / 已批准审批；必须在事务内调用 */
   private supersedeGates(stageId: string, currentVersion: string, at: string): void {
-    const stale = this.db.prepare(`
+    const stale = this.stmt(`
       SELECT * FROM gate_approvals WHERE stage_id = ? AND object_version != ? AND status IN ('pending', 'approved')
     `).all(stageId, currentVersion) as Row[];
     for (const row of stale) {
       const old = toGate(row);
-      this.db.prepare(`UPDATE gate_approvals SET status = 'superseded', decision_note = ?, decided_at = ? WHERE id = ?`)
+      this.stmt(`UPDATE gate_approvals SET status = 'superseded', decision_note = ?, decided_at = ? WHERE id = ?`)
         .run(`审批对象已变化（${old.objectVersion.slice(0, 8)} → ${currentVersion.slice(0, 8)}），旧${old.status === 'approved' ? '批准' : '审批'}作废`, at, old.id);
       this.appendEvent('gate.updated', { gate: this.getGate(old.id)! }, at);
     }
@@ -2983,7 +3020,7 @@ export class TaskStore {
   voidGate(id: string, reason: string): void {
     const at = new Date(this.now()).toISOString();
     this.transaction(() => {
-      const { changes } = this.db.prepare(`
+      const { changes } = this.stmt(`
         UPDATE gate_approvals SET status = 'superseded', decision_note = ?, decided_at = ? WHERE id = ? AND status IN ('approved','pending')
       `).run(reason, at, id);
       if (changes === 1) this.appendEvent('gate.updated', { gate: this.getGate(id)! }, at);
@@ -2996,13 +3033,13 @@ export class TaskStore {
   }
 
   getGate(id: string): GateApproval | undefined {
-    const row = this.db.prepare('SELECT * FROM gate_approvals WHERE id = ?').get(id) as Row | undefined;
+    const row = this.stmt('SELECT * FROM gate_approvals WHERE id = ?').get(id) as Row | undefined;
     return row ? toGate(row) : undefined;
   }
 
   /** 按条件列出门禁审批，按创建顺序 */
   listGates(filter: { status?: GateApproval['status']; workItemId?: string; stageId?: string } = {}): GateApproval[] {
-    const rows = this.db.prepare(`
+    const rows = this.stmt(`
       SELECT * FROM gate_approvals
       WHERE (:status IS NULL OR status = :status) AND (:workItem IS NULL OR work_item_id = :workItem) AND (:stage IS NULL OR stage_id = :stage)
       ORDER BY created_at, rowid
@@ -3018,7 +3055,7 @@ export class TaskStore {
     const at = new Date(this.now()).toISOString();
     let decided: GateApproval | undefined;
     this.transaction(() => {
-      const { changes } = this.db.prepare(`
+      const { changes } = this.stmt(`
         UPDATE gate_approvals SET status = ?, decided_by = ?, decision_note = ?, decided_at = ? WHERE id = ? AND status = 'pending'
       `).run(decision, decidedBy, note ?? null, at, id);
       if (changes !== 1) return;
@@ -3040,14 +3077,14 @@ export class TaskStore {
   private settleGatedStage(stage: StageTask, at: string): void {
     // 产品阶段的去向看它当前尝试的产物（方案或澄清），见 settleProductStage
     if (stage.stageKey === 'product') return this.settleProductStage(stage, at);
-    const latest = this.db.prepare(`
+    const latest = this.stmt(`
       SELECT * FROM gate_approvals WHERE stage_id = ? AND status != 'superseded' ORDER BY created_at DESC, rowid DESC LIMIT 1
     `).get(stage.id) as Row | undefined;
     if (!latest) return;
     const gate = toGate(latest);
     const note = gate.decisionNote ? `：${gate.decisionNote}` : '';
     if (gate.status === 'approved') {
-      this.db.prepare(`
+      this.stmt(`
         UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, attention_reason = NULL, updated_at = ? WHERE id = ?
       `).run(at, stage.id);
       this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
@@ -3056,7 +3093,7 @@ export class TaskStore {
       this.resetToDevelop(stage, `管理员要求修改${note}`, at, false);
     } else if (gate.status === 'rejected' || gate.status === 'stopped') {
       const reason = `${gate.status === 'rejected' ? `${GATE_NAMES[gate.gate]}被拒绝` : '管理员停止了任务'}${note}`;
-      this.db.prepare(`UPDATE stage_tasks SET status = 'failed', error = ?, attention_reason = NULL, updated_at = ? WHERE id = ?`).run(reason, at, stage.id);
+      this.stmt(`UPDATE stage_tasks SET status = 'failed', error = ?, attention_reason = NULL, updated_at = ? WHERE id = ?`).run(reason, at, stage.id);
       this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
       this.stopWorkItem(stage.workItemId, reason, at);
     }
@@ -3112,14 +3149,14 @@ export class TaskStore {
     at: string,
   ): ProductArtifact {
     for (const stale of this.listArtifacts({ stageId: input.stageId, kind: 'clarification', status: 'pending' })) {
-      this.db.prepare(`UPDATE product_artifacts SET status = 'superseded' WHERE id = ?`).run(stale.id);
+      this.stmt(`UPDATE product_artifacts SET status = 'superseded' WHERE id = ?`).run(stale.id);
       this.appendEvent('artifact.updated', { artifact: this.getArtifact(stale.id)! }, at);
     }
-    const { version } = this.db.prepare(`
+    const { version } = this.stmt(`
       SELECT COALESCE(MAX(version), 0) + 1 AS version FROM product_artifacts WHERE work_item_id = ? AND kind = ?
     `).get(input.workItemId, input.kind) as { version: number };
     const id = randomUUID();
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO product_artifacts (id, project_id, work_item_id, stage_id, attempt, kind, version, content, questions, question_options, status, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(id, input.projectId, input.workItemId, input.stageId, input.attempt, input.kind, version, input.content,
@@ -3131,13 +3168,13 @@ export class TaskStore {
   }
 
   getArtifact(id: string): ProductArtifact | undefined {
-    const row = this.db.prepare('SELECT * FROM product_artifacts WHERE id = ?').get(id) as Row | undefined;
+    const row = this.stmt('SELECT * FROM product_artifacts WHERE id = ?').get(id) as Row | undefined;
     return row ? toArtifact(row) : undefined;
   }
 
   /** 按条件列出产品产物，按创建顺序 */
   listArtifacts(filter: { workItemId?: string; stageId?: string; kind?: ProductArtifact['kind']; status?: ProductArtifact['status'] } = {}): ProductArtifact[] {
-    const rows = this.db.prepare(`
+    const rows = this.stmt(`
       SELECT * FROM product_artifacts
       WHERE (:workItem IS NULL OR work_item_id = :workItem) AND (:stage IS NULL OR stage_id = :stage)
         AND (:kind IS NULL OR kind = :kind) AND (:status IS NULL OR status = :status)
@@ -3162,7 +3199,7 @@ export class TaskStore {
       if (expectedVersion !== undefined && current.version !== expectedVersion) return;
       // 回答来源按内容判断：与推荐项相同为采纳推荐，与其他选项相同为选项，否则为自己填写
       const kinds = answers.map((answer, index) => answerKind(current.questionOptions?.[index], answer));
-      const { changes } = this.db.prepare(`
+      const { changes } = this.stmt(`
         UPDATE product_artifacts SET status = 'answered', answers = ?, answer_kinds = ?, answered_at = ?, answered_by = ? WHERE id = ? AND status = 'pending'
       `).run(JSON.stringify(answers), JSON.stringify(kinds), at, answeredBy ?? null, id);
       if (changes !== 1) return;
@@ -3176,23 +3213,23 @@ export class TaskStore {
 
   /** 工作项的讨论记录，按序号升序 */
   listDiscussion(workItemId: string): DiscussionMessage[] {
-    const rows = this.db.prepare('SELECT * FROM discussion_messages WHERE work_item_id = ? ORDER BY seq').all(workItemId) as Row[];
+    const rows = this.stmt('SELECT * FROM discussion_messages WHERE work_item_id = ? ORDER BY seq').all(workItemId) as Row[];
     return rows.map(toDiscussionMessage);
   }
 
   listProjectDiscussion(projectId: string): ProjectDiscussionMessage[] {
-    return (this.db.prepare('SELECT * FROM project_discussion_messages WHERE project_id = ? ORDER BY seq').all(projectId) as Row[]).map(toProjectDiscussionMessage);
+    return (this.stmt('SELECT * FROM project_discussion_messages WHERE project_id = ? ORDER BY seq').all(projectId) as Row[]).map(toProjectDiscussionMessage);
   }
 
   getProjectDiscussionMessage(id: string): ProjectDiscussionMessage | undefined {
-    const row = this.db.prepare('SELECT * FROM project_discussion_messages WHERE id = ?').get(id) as Row | undefined;
+    const row = this.stmt('SELECT * FROM project_discussion_messages WHERE id = ?').get(id) as Row | undefined;
     return row ? toProjectDiscussionMessage(row) : undefined;
   }
 
   private insertProjectDiscussion(input: Pick<ProjectDiscussionMessage, 'projectId' | 'role' | 'body'> & Partial<Pick<ProjectDiscussionMessage, 'agentId' | 'toolCalls' | 'replyStatus' | 'inspection'>>, at: string): ProjectDiscussionMessage {
-    const { seq } = this.db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM project_discussion_messages WHERE project_id = ?').get(input.projectId) as { seq: number };
+    const { seq } = this.stmt('SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM project_discussion_messages WHERE project_id = ?').get(input.projectId) as { seq: number };
     const id = randomUUID();
-    this.db.prepare(`INSERT INTO project_discussion_messages (id, project_id, seq, role, agent_id, body, tool_calls, reply_status, inspection, created_at, updated_at)
+    this.stmt(`INSERT INTO project_discussion_messages (id, project_id, seq, role, agent_id, body, tool_calls, reply_status, inspection, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, input.projectId, seq, input.role, input.agentId ?? null, input.body,
       input.toolCalls?.length ? JSON.stringify(input.toolCalls) : null, input.replyStatus ?? null, input.inspection?1:0,at, at);
     const message = this.getProjectDiscussionMessage(id)!;
@@ -3202,7 +3239,7 @@ export class TaskStore {
   private setProjectReplyStatus(id: string, status: NonNullable<ProjectDiscussionMessage['replyStatus']>, error: string | null, at: string): ProjectDiscussionMessage {
     const previous = this.getProjectDiscussionMessage(id)!;
     const updatedAt = new Date(Math.max(Date.parse(at), Date.parse(previous.updatedAt) + 1)).toISOString();
-    this.db.prepare('UPDATE project_discussion_messages SET reply_status = ?, reply_error = ?, updated_at = ? WHERE id = ?').run(status, error, updatedAt, id);
+    this.stmt('UPDATE project_discussion_messages SET reply_status = ?, reply_error = ?, updated_at = ? WHERE id = ?').run(status, error, updatedAt, id);
     const message = this.getProjectDiscussionMessage(id)!;
     this.appendEvent('project_discussion.updated', { message }, at); return message;
   }
@@ -3221,7 +3258,7 @@ export class TaskStore {
       const message = this.getProjectDiscussionMessage(id);
       if (!message?.inspection || message.replyStatus !== 'pending') throw new DiscussionError(409, '巡检不在回复中');
       if (message.inspectionCommit && message.inspectionCommit !== commit) throw new DiscussionError(409, '巡检提交已变化');
-      this.db.prepare('UPDATE project_discussion_messages SET inspection_commit = ? WHERE id = ?').run(commit, id);
+      this.stmt('UPDATE project_discussion_messages SET inspection_commit = ? WHERE id = ?').run(commit, id);
       this.appendEvent('project_discussion.updated', {message:this.getProjectDiscussionMessage(id)!}, new Date(this.now()).toISOString());
     });
   }
@@ -3249,7 +3286,7 @@ export class TaskStore {
         const parsed=InspectionSuggestionsSchema.safeParse({suggestions:reply.inspection.suggestions});
         if(!parsed.success||!reply.inspection.commit||reply.inspection.commit!==admin.inspectionCommit)throw new DiscussionError(400,'巡检建议或提交引用无效');
         for(const suggestion of parsed.data.suggestions) {
-          const id=randomUUID();this.db.prepare("INSERT INTO project_suggestions(id,project_id,message_id,commit_ref,title,goal,reason,acceptance,status,created_at) VALUES(?,?,?,?,?,?,?,?,'proposed',?)").run(id,admin.projectId,message.id,reply.inspection.commit,suggestion.title,suggestion.goal,suggestion.reason,suggestion.acceptance,at);
+          const id=randomUUID();this.stmt("INSERT INTO project_suggestions(id,project_id,message_id,commit_ref,title,goal,reason,acceptance,status,created_at) VALUES(?,?,?,?,?,?,?,?,'proposed',?)").run(id,admin.projectId,message.id,reply.inspection.commit,suggestion.title,suggestion.goal,suggestion.reason,suggestion.acceptance,at);
           this.appendEvent('project_suggestion.updated',{suggestion:this.getProjectSuggestion(id)!},at);
         }
       }
@@ -3259,11 +3296,11 @@ export class TaskStore {
   }
 
   listProjectPlans(projectId: string): ProjectPlan[] {
-    return (this.db.prepare('SELECT id FROM project_plans WHERE project_id = ? ORDER BY version').all(projectId) as Array<{id:string}>).map(row=>this.getProjectPlan(row.id)!);
+    return (this.stmt('SELECT id FROM project_plans WHERE project_id = ? ORDER BY version').all(projectId) as Array<{id:string}>).map(row=>this.getProjectPlan(row.id)!);
   }
 
   getProjectPlan(id: string): ProjectPlan | undefined {
-    const row = this.db.prepare('SELECT * FROM project_plans WHERE id = ?').get(id) as Row | undefined;
+    const row = this.stmt('SELECT * FROM project_plans WHERE id = ?').get(id) as Row | undefined;
     return row ? { id:row.id as string, projectId:row.project_id as string, messageId:row.message_id as string, version:row.version as number,
       content:row.content as string,tasks:JSON.parse(row.tasks as string),status:row.status as ProjectPlan['status'],workItems:JSON.parse(row.work_items as string),createdAt:row.created_at as string,
       ...(row.decided_at ? {decidedAt:row.decided_at as string,decidedBy:row.decided_by as string,decisionNote:row.decision_note as string} : {}) } : undefined;
@@ -3272,11 +3309,11 @@ export class TaskStore {
   private insertProjectPlan(projectId: string, messageId: string, input: ProjectPlanInput, at: string): ProjectPlan {
     const parsed=ProjectPlanInputSchema.safeParse(input); if(!parsed.success) throw new DiscussionError(400,parsed.error.issues.map(issue=>issue.message).join('；'));
     for(const old of this.listProjectPlans(projectId).filter(plan=>plan.status==='pending')) {
-      this.db.prepare("UPDATE project_plans SET status='superseded' WHERE id=?").run(old.id);
+      this.stmt("UPDATE project_plans SET status='superseded' WHERE id=?").run(old.id);
       this.appendEvent('project_plan.updated',{plan:this.getProjectPlan(old.id)!},at);
     }
     const version=(this.listProjectPlans(projectId).at(-1)?.version??0)+1,id=randomUUID();
-    this.db.prepare("INSERT INTO project_plans(id,project_id,message_id,version,content,tasks,status,created_at) VALUES(?,?,?,?,?,?,'pending',?)").run(id,projectId,messageId,version,parsed.data.content,JSON.stringify(parsed.data.tasks),at);
+    this.stmt("INSERT INTO project_plans(id,project_id,message_id,version,content,tasks,status,created_at) VALUES(?,?,?,?,?,?,'pending',?)").run(id,projectId,messageId,version,parsed.data.content,JSON.stringify(parsed.data.tasks),at);
     const plan=this.getProjectPlan(id)!;this.appendEvent('project_plan.updated',{plan},at);return plan;
   }
 
@@ -3293,11 +3330,11 @@ export class TaskStore {
         for(const task of plan.tasks) workItems[task.key]=this.insertWorkItem({projectId,title:task.title,goal:task.goal,template:task.template,
           background:`项目方案第 ${version} 版，任务 ${task.key}\n\n验收条件：\n${task.acceptance}`},at);
         for(const task of plan.tasks) {
-          this.db.prepare('UPDATE work_items SET project_plan_id=?, dependencies=? WHERE id=?').run(id,JSON.stringify([...new Set(task.dependsOn)].map(key=>workItems[key])),workItems[task.key]);
+          this.stmt('UPDATE work_items SET project_plan_id=?, dependencies=? WHERE id=?').run(id,JSON.stringify([...new Set(task.dependsOn)].map(key=>workItems[key])),workItems[task.key]);
           this.appendEvent('work_item.updated',{workItem:this.getWorkItem(workItems[task.key])!},at);
         }
       }
-      this.db.prepare('UPDATE project_plans SET status=?, work_items=?, decided_at=?, decided_by=?, decision_note=? WHERE id=?').run(decision,JSON.stringify(workItems),at,decidedBy,note??'',id);
+      this.stmt('UPDATE project_plans SET status=?, work_items=?, decided_at=?, decided_by=?, decision_note=? WHERE id=?').run(decision,JSON.stringify(workItems),at,decidedBy,note??'',id);
       this.appendEvent('project_plan.updated',{plan:this.getProjectPlan(id)!},at);
     });
     return this.getProjectPlan(id)!;
@@ -3336,11 +3373,11 @@ export class TaskStore {
           return source.status === 'failed' || Boolean(source.stoppedAt);
         });
         if (terminal) {
-          this.db.prepare("UPDATE stage_tasks SET status='needs_attention', attention_reason=?, waiting_reason=NULL, updated_at=? WHERE id=? AND status='ready'").run(reason!, at, stage.id);
+          this.stmt("UPDATE stage_tasks SET status='needs_attention', attention_reason=?, waiting_reason=NULL, updated_at=? WHERE id=? AND status='ready'").run(reason!, at, stage.id);
           this.appendEvent('stage_task.updated', {stageTask:this.getStageTask(stage.id)!}, at);
           this.setWorkItemStatus(item.id, 'needs_attention', at);
         } else {
-          const {changes} = this.db.prepare("UPDATE stage_tasks SET waiting_reason=?, updated_at=? WHERE id=? AND status='ready' AND waiting_reason IS NOT ?").run(reason??null,at,stage.id,reason??null);
+          const {changes} = this.stmt("UPDATE stage_tasks SET waiting_reason=?, updated_at=? WHERE id=? AND status='ready' AND waiting_reason IS NOT ?").run(reason??null,at,stage.id,reason??null);
           if (changes) this.appendEvent('stage_task.updated', {stageTask:this.getStageTask(stage.id)!}, at);
         }
       }
@@ -3348,12 +3385,12 @@ export class TaskStore {
   }
 
   getProjectSuggestion(id:string):ProjectSuggestion|undefined {
-    const row=this.db.prepare('SELECT * FROM project_suggestions WHERE id=?').get(id) as Row|undefined;
+    const row=this.stmt('SELECT * FROM project_suggestions WHERE id=?').get(id) as Row|undefined;
     return row?{id:row.id as string,projectId:row.project_id as string,messageId:row.message_id as string,commit:row.commit_ref as string,title:row.title as string,goal:row.goal as string,reason:row.reason as string,acceptance:row.acceptance as string,status:row.status as ProjectSuggestion['status'],createdAt:row.created_at as string,...(row.work_item_id?{workItemId:row.work_item_id as string}:{}),...(row.decided_at?{decidedAt:row.decided_at as string}:{})}:undefined;
   }
 
   listProjectSuggestions(projectId:string):ProjectSuggestion[] {
-    return (this.db.prepare('SELECT id FROM project_suggestions WHERE project_id=? ORDER BY created_at,rowid').all(projectId) as Array<{id:string}>).map(row=>this.getProjectSuggestion(row.id)!);
+    return (this.stmt('SELECT id FROM project_suggestions WHERE project_id=? ORDER BY created_at,rowid').all(projectId) as Array<{id:string}>).map(row=>this.getProjectSuggestion(row.id)!);
   }
 
   decideProjectSuggestions(projectId:string,ids:string[],decision:'accepted'|'rejected'):ProjectSuggestion[] {
@@ -3366,7 +3403,7 @@ export class TaskStore {
         if(suggestion.status!=='proposed')throw new DiscussionError(409,'建议已经处理，请刷新');
         const workItemId=decision==='accepted'?this.insertWorkItem({projectId,title:suggestion.title,goal:suggestion.goal,
           background:`巡检建议 ${id}\n查看的提交：${suggestion.commit}\n依据：${suggestion.reason}\n验收条件：${suggestion.acceptance}`},at):undefined;
-        this.db.prepare('UPDATE project_suggestions SET status=?,work_item_id=?,decided_at=? WHERE id=?').run(decision,workItemId??null,at,id);
+        this.stmt('UPDATE project_suggestions SET status=?,work_item_id=?,decided_at=? WHERE id=?').run(decision,workItemId??null,at,id);
         this.appendEvent('project_suggestion.updated',{suggestion:this.getProjectSuggestion(id)!},at);
       }
     });
@@ -3380,7 +3417,7 @@ export class TaskStore {
   }
 
   getDiscussionMessage(id: string): DiscussionMessage | undefined {
-    const row = this.db.prepare('SELECT * FROM discussion_messages WHERE id = ?').get(id) as Row | undefined;
+    const row = this.stmt('SELECT * FROM discussion_messages WHERE id = ?').get(id) as Row | undefined;
     return row ? toDiscussionMessage(row) : undefined;
   }
 
@@ -3389,9 +3426,9 @@ export class TaskStore {
     input: Pick<DiscussionMessage, 'projectId' | 'workItemId' | 'role' | 'body'> & Partial<Pick<DiscussionMessage, 'agentId' | 'toolCalls' | 'artifactId' | 'replyStatus'>>,
     at: string,
   ): DiscussionMessage {
-    const { seq } = this.db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM discussion_messages WHERE work_item_id = ?').get(input.workItemId) as { seq: number };
+    const { seq } = this.stmt('SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM discussion_messages WHERE work_item_id = ?').get(input.workItemId) as { seq: number };
     const id = randomUUID();
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO discussion_messages (id, project_id, work_item_id, seq, role, agent_id, body, tool_calls, artifact_id, reply_status, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(id, input.projectId, input.workItemId, seq, input.role, input.agentId ?? null, input.body,
@@ -3406,7 +3443,7 @@ export class TaskStore {
     // 即使多次状态变化发生在同一毫秒，客户端仍可按时间排序去重。
     const previous = this.getDiscussionMessage(id)!;
     const updatedAt = new Date(Math.max(Date.parse(at), Date.parse(previous.updatedAt) + 1)).toISOString();
-    this.db.prepare('UPDATE discussion_messages SET reply_status = ?, reply_error = ?, updated_at = ? WHERE id = ?').run(status, error, updatedAt, id);
+    this.stmt('UPDATE discussion_messages SET reply_status = ?, reply_error = ?, updated_at = ? WHERE id = ?').run(status, error, updatedAt, id);
     const message = this.getDiscussionMessage(id)!;
     this.appendEvent('discussion.updated', { message }, at);
     return message;
@@ -3462,7 +3499,7 @@ export class TaskStore {
         if (!stage) throw new DiscussionError(409, '产品阶段当前不在等待讨论，不能提交方案');
         const { artifact, gate } = this.submitPlanIn({ projectId: admin.projectId, workItemId: admin.workItemId, stageId: stage.id, attempt: stage.attempts, content: reply.plan }, at);
         artifactId = artifact.id;
-        this.db.prepare('UPDATE stage_tasks SET attention_reason = ?, updated_at = ? WHERE id = ?')
+        this.stmt('UPDATE stage_tasks SET attention_reason = ?, updated_at = ? WHERE id = ?')
           .run(`待方案审核：第 ${artifact.version} 版方案（审批 ${gate.id}）`, at, stage.id);
         this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
       }
@@ -3486,9 +3523,9 @@ export class TaskStore {
     const at = new Date(this.now()).toISOString();
     let count = 0;
     this.transaction(() => {
-      const rows = this.db.prepare(`SELECT id FROM discussion_messages WHERE reply_status = 'pending'`).all() as Array<{ id: string }>;
+      const rows = this.stmt(`SELECT id FROM discussion_messages WHERE reply_status = 'pending'`).all() as Array<{ id: string }>;
       for (const { id } of rows) this.setReplyStatus(id, 'failed', reason, at);
-      const projectRows = this.db.prepare(`SELECT id FROM project_discussion_messages WHERE reply_status = 'pending'`).all() as Array<{ id: string }>;
+      const projectRows = this.stmt(`SELECT id FROM project_discussion_messages WHERE reply_status = 'pending'`).all() as Array<{ id: string }>;
       for (const { id } of projectRows) this.setProjectReplyStatus(id, 'failed', reason, at);
       count = rows.length + projectRows.length;
     });
@@ -3525,11 +3562,11 @@ export class TaskStore {
       .filter(candidate => candidate.objectVersion === planObjectVersion(latest) && candidate.status !== 'superseded').at(-1);
     if (!gate || gate.status === 'pending') return;
     if (gate.status === 'approved') {
-      this.db.prepare(`
+      this.stmt(`
         UPDATE stage_tasks SET status = 'completed', result = ?, attention_reason = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ?
       `).run(latest.content, at, stage.id);
       this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
-      this.db.prepare('UPDATE work_items SET approved_plan_id = ?, status = ?, updated_at = ? WHERE id = ?')
+      this.stmt('UPDATE work_items SET approved_plan_id = ?, status = ?, updated_at = ? WHERE id = ?')
         .run(latest.id, 'running', at, stage.workItemId);
       this.appendEvent('work_item.updated', { workItem: this.getWorkItem(stage.workItemId)! }, at);
       this.unlockNext(stage, at);
@@ -3538,7 +3575,7 @@ export class TaskStore {
     } else {
       const note = gate.decisionNote ? `：${gate.decisionNote}` : '';
       const reason = `${gate.status === 'rejected' ? '方案审核被拒绝' : '管理员停止了任务'}${note}`;
-      this.db.prepare(`UPDATE stage_tasks SET status = 'failed', error = ?, attention_reason = NULL, updated_at = ? WHERE id = ?`).run(reason, at, stage.id);
+      this.stmt(`UPDATE stage_tasks SET status = 'failed', error = ?, attention_reason = NULL, updated_at = ? WHERE id = ?`).run(reason, at, stage.id);
       this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
       this.stopWorkItem(stage.workItemId, reason, at);
     }
@@ -3546,7 +3583,7 @@ export class TaskStore {
 
   /** 等待中的阶段回到就绪；同一工作项没有其他待人处理的阶段时，工作项回到执行中。必须在事务内调用 */
   private reopenStage(stage: StageTask, at: string): void {
-    this.db.prepare(`
+    this.stmt(`
       UPDATE stage_tasks SET status = 'ready', owner = NULL, lease_expires_at = NULL, attention_reason = NULL, updated_at = ? WHERE id = ?
     `).run(at, stage.id);
     this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
@@ -3566,14 +3603,14 @@ export class TaskStore {
     let result!: { candidate: IssueCandidate; change: 'created' | 'changed' | 'unchanged' };
     this.transaction(() => {
       this.assertIntakeOwner(input.platform, input.repoId, input.projectId);
-      const row = this.db.prepare('SELECT id, project_id FROM issue_candidates WHERE platform = ? AND repo_id = ? AND issue_number = ?')
+      const row = this.stmt('SELECT id, project_id FROM issue_candidates WHERE platform = ? AND repo_id = ? AND issue_number = ?')
         .get(input.platform, input.repoId, input.number) as { id: string; project_id: string } | undefined;
       if (row && row.project_id !== input.projectId) throw new Error('该仓库已有其他项目收录，不能更改候选的来源授权');
       const fields = [input.repo, input.url, input.title, input.body, JSON.stringify(input.labels), input.author, input.authorRole,
         input.sourceAuthorized ? 1 : 0, input.authorizationReason, input.issueState, input.sourceVersion, input.sourceUpdatedAt];
       if (!row) {
         const id = randomUUID();
-        this.db.prepare(`
+        this.stmt(`
           INSERT INTO issue_candidates (id, project_id, platform, repo_id, issue_number, repo, url, title, body, labels, author, author_role,
             source_authorized, authorization_reason, issue_state, source_version, source_updated_at, status, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -3593,14 +3630,14 @@ export class TaskStore {
       if (status === 'pending' || status === 'suggested' || status === 'closed') {
         status = input.issueState === 'closed' ? 'closed' : versionChanged || status === 'closed' ? 'pending' : status;
       }
-      this.db.prepare(`
+      this.stmt(`
         UPDATE issue_candidates SET repo = ?, url = ?, title = ?, body = ?, labels = ?, author = ?, author_role = ?, source_authorized = ?,
           authorization_reason = ?, issue_state = ?, source_version = ?, source_updated_at = ?, status = ?,
           reason = CASE WHEN ? = status THEN reason ELSE NULL END, updated_at = ?
         WHERE id = ?
       `).run(...fields, status, status, at, existing.id);
       if (versionChanged && existing.workItemId) {
-        this.db.prepare('UPDATE work_items SET source_updated_at = ?, updated_at = ? WHERE id = ?').run(at, at, existing.workItemId);
+        this.stmt('UPDATE work_items SET source_updated_at = ?, updated_at = ? WHERE id = ?').run(at, at, existing.workItemId);
         this.appendEvent('work_item.updated', { workItem: this.getWorkItem(existing.workItemId)! }, at);
       }
       const candidate = this.getCandidate(existing.id)!;
@@ -3611,19 +3648,19 @@ export class TaskStore {
   }
 
   assertIntakeOwner(platform: string, repoId: string, projectId: string): void {
-    const other = this.db.prepare('SELECT project_id FROM issue_candidates WHERE platform = ? AND repo_id = ? AND project_id <> ? LIMIT 1')
+    const other = this.stmt('SELECT project_id FROM issue_candidates WHERE platform = ? AND repo_id = ? AND project_id <> ? LIMIT 1')
       .get(platform, repoId, projectId);
     if (other) throw new Error(`该仓库已有项目 ${String(other.project_id)} 收录，不能更改其候选归属或来源授权`);
   }
 
   getCandidate(id: string): IssueCandidate | undefined {
-    const row = this.db.prepare('SELECT * FROM issue_candidates WHERE id = ?').get(id) as Row | undefined;
+    const row = this.stmt('SELECT * FROM issue_candidates WHERE id = ?').get(id) as Row | undefined;
     return row ? this.toCandidate(row) : undefined;
   }
 
   /** 按条件列出候选，先收录的在前 */
   listCandidates(filter: { projectId?: string; status?: CandidateStatus } = {}): IssueCandidate[] {
-    const rows = this.db.prepare(`
+    const rows = this.stmt(`
       SELECT * FROM issue_candidates WHERE (:project IS NULL OR project_id = :project) AND (:status IS NULL OR status = :status)
       ORDER BY created_at, rowid
     `).all({ project: filter.projectId ?? null, status: filter.status ?? null }) as Row[];
@@ -3632,7 +3669,7 @@ export class TaskStore {
 
   /** 数据库行 → IssueCandidate，附上最近一次评分 */
   private toCandidate(row: Row): IssueCandidate {
-    const scoreRow = this.db.prepare('SELECT * FROM candidate_scores WHERE candidate_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
+    const scoreRow = this.stmt('SELECT * FROM candidate_scores WHERE candidate_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
       .get(row.id as string) as Row | undefined;
     const latestScore = scoreRow ? toScore(scoreRow) : undefined;
     return {
@@ -3669,7 +3706,7 @@ export class TaskStore {
 
   /** 某候选某源版本某轮的评分 */
   getScore(candidateId: string, sourceVersion: string, round: number): CandidateScore | undefined {
-    const row = this.db.prepare('SELECT * FROM candidate_scores WHERE candidate_id = ? AND source_version = ? AND round = ?')
+    const row = this.stmt('SELECT * FROM candidate_scores WHERE candidate_id = ? AND source_version = ? AND round = ?')
       .get(candidateId, sourceVersion, round) as Row | undefined;
     return row ? toScore(row) : undefined;
   }
@@ -3681,7 +3718,7 @@ export class TaskStore {
   recordScore(input: Omit<CandidateScore, 'id' | 'createdAt' | 'score'>): CandidateScore {
     const at = new Date(this.now()).toISOString();
     this.transaction(() => {
-      const { changes } = this.db.prepare(`
+      const { changes } = this.stmt(`
         INSERT INTO candidate_scores (id, candidate_id, source_version, round, score, verdict, provider, model, prompt_version, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (candidate_id, source_version, round) DO NOTHING
       `).run(randomUUID(), input.candidateId, input.sourceVersion, input.round, input.verdict.score, JSON.stringify(input.verdict),
@@ -3695,7 +3732,7 @@ export class TaskStore {
   setCandidateReason(id: string, reason: string | undefined): void {
     const at = new Date(this.now()).toISOString();
     this.transaction(() => {
-      const { changes } = this.db.prepare(`UPDATE issue_candidates SET reason = ?, updated_at = ? WHERE id = ? AND reason IS NOT ?`)
+      const { changes } = this.stmt(`UPDATE issue_candidates SET reason = ?, updated_at = ? WHERE id = ? AND reason IS NOT ?`)
         .run(reason ?? null, at, id, reason ?? null);
       if (changes === 1) this.appendEvent('candidate.updated', { candidate: this.getCandidate(id)! }, at);
     });
@@ -3709,7 +3746,7 @@ export class TaskStore {
     const at = new Date(this.now()).toISOString();
     let moved = false;
     this.transaction(() => {
-      const { changes } = this.db.prepare(`
+      const { changes } = this.stmt(`
         UPDATE issue_candidates SET status = 'suggested', reason = ?, updated_at = ? WHERE id = ? AND status = 'pending' AND source_version = ?
       `).run(reason, at, id, expectedVersion);
       moved = changes === 1;
@@ -3734,7 +3771,7 @@ export class TaskStore {
       if (!candidate || candidate.workItemId || !input.from.includes(candidate.status)) return;
       if (input.expectedVersion && candidate.sourceVersion !== input.expectedVersion) return;
       workItemId = this.insertWorkItem(input.workItem, at);
-      this.db.prepare(`
+      this.stmt(`
         UPDATE issue_candidates SET status = 'admitted', work_item_id = ?, reason = NULL, decided_by = ?, decision_note = ?, decided_at = ?, updated_at = ?
         WHERE id = ?
       `).run(workItemId, input.decidedBy, input.note ?? null, at, at, id);
@@ -3752,11 +3789,11 @@ export class TaskStore {
     let decided: IssueCandidate | undefined;
     this.transaction(() => {
       const { changes } = decision === 'rejected'
-        ? this.db.prepare(`
+        ? this.stmt(`
             UPDATE issue_candidates SET status = 'rejected', reason = NULL, decided_by = ?, decision_note = ?, decided_at = ?, updated_at = ?
             WHERE id = ? AND status IN ('pending', 'suggested')
           `).run(decidedBy, note ?? null, at, at, id)
-        : this.db.prepare(`
+        : this.stmt(`
             UPDATE issue_candidates SET status = 'pending', reason = NULL, score_round = score_round + 1, decided_by = ?, decision_note = ?,
               decided_at = ?, updated_at = ?
             WHERE id = ? AND status IN ('suggested', 'rejected') AND issue_state = 'open'
@@ -3769,7 +3806,7 @@ export class TaskStore {
   }
 
   getIntakeState(projectId: string): IntakeState | undefined {
-    const row = this.db.prepare('SELECT * FROM intake_states WHERE project_id = ?').get(projectId) as Row | undefined;
+    const row = this.stmt('SELECT * FROM intake_states WHERE project_id = ?').get(projectId) as Row | undefined;
     if (!row) return undefined;
     return {
       projectId: row.project_id as string,
@@ -3792,7 +3829,7 @@ export class TaskStore {
     if (existing) return existing;
     const at = new Date(this.now()).toISOString();
     this.transaction(() => {
-      const { changes } = this.db.prepare(`
+      const { changes } = this.stmt(`
         INSERT INTO intake_states (project_id, mode, threshold, started_at, activated_at, activated_by, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (project_id) DO NOTHING
       `).run(projectId, initial.mode, initial.mode === 'active' ? initial.threshold : null, at,
@@ -3810,7 +3847,7 @@ export class TaskStore {
     const at = new Date(this.now()).toISOString();
     let updated: IntakeState | undefined;
     this.transaction(() => {
-      const { changes } = this.db.prepare(`
+      const { changes } = this.stmt(`
         UPDATE intake_states SET mode = 'active', threshold = ?, activated_at = ?, activated_by = ?, skipped = ?, updated_at = ? WHERE project_id = ?
       `).run(threshold, at, activatedBy, skipped ? 1 : 0, at, projectId);
       if (changes !== 1) return;
@@ -3822,7 +3859,7 @@ export class TaskStore {
 
   /** since 之后评过分的不同候选数（影子模式的进度） */
   countScoredCandidatesSince(projectId: string, since: string): number {
-    const row = this.db.prepare(`
+    const row = this.stmt(`
       SELECT COUNT(DISTINCT s.candidate_id) AS n FROM candidate_scores s JOIN issue_candidates c ON c.id = s.candidate_id
       WHERE c.project_id = ? AND s.created_at >= ?
     `).get(projectId, since) as { n: number };
@@ -3831,7 +3868,7 @@ export class TaskStore {
 
   /** 已结束（completed / failed）的顶级工作项，最早结束的在前（协作子会话随父会话生命周期治理） */
   listEndedWorkItems(): WorkItem[] {
-    const rows = this.db.prepare(`SELECT * FROM work_items WHERE status IN ('completed', 'failed') AND parent_work_item_id IS NULL AND deleted_at IS NULL ORDER BY ended_at, rowid`).all() as Row[];
+    const rows = this.stmt(`SELECT * FROM work_items WHERE status IN ('completed', 'failed') AND parent_work_item_id IS NULL AND deleted_at IS NULL ORDER BY ended_at, rowid`).all() as Row[];
     return rows.map(toWorkItem);
   }
 
@@ -3839,7 +3876,7 @@ export class TaskStore {
   scheduleCleanup(input: Pick<CleanupTask, 'workItemId' | 'kind' | 'dueAt'>): CleanupTask {
     const at = new Date(this.now()).toISOString();
     const key = `${input.kind}:${input.workItemId}`;
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO cleanup_tasks (key, work_item_id, kind, due_at, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', ?, ?)
       ON CONFLICT (key) DO NOTHING
     `).run(key, input.workItemId, input.kind, input.dueAt, at, at);
@@ -3848,18 +3885,18 @@ export class TaskStore {
 
   /** 提前执行一条尚未到期的清理（磁盘超限时） */
   advanceCleanup(key: string, dueAt: string): void {
-    this.db.prepare(`UPDATE cleanup_tasks SET due_at = ?, updated_at = ? WHERE key = ? AND status = 'pending' AND due_at > ?`)
+    this.stmt(`UPDATE cleanup_tasks SET due_at = ?, updated_at = ? WHERE key = ? AND status = 'pending' AND due_at > ?`)
       .run(dueAt, new Date(this.now()).toISOString(), key, dueAt);
   }
 
   getCleanup(key: string): CleanupTask | undefined {
-    const row = this.db.prepare('SELECT * FROM cleanup_tasks WHERE key = ?').get(key) as Row | undefined;
+    const row = this.stmt('SELECT * FROM cleanup_tasks WHERE key = ?').get(key) as Row | undefined;
     return row ? toCleanup(row) : undefined;
   }
 
   /** 列出清理操作：传 workItemId 只列该工作项；传 dueBefore 只列到期未完成的 */
   listCleanups(filter: { workItemId?: string; dueBefore?: string } = {}): CleanupTask[] {
-    const rows = this.db.prepare(`
+    const rows = this.stmt(`
       SELECT * FROM cleanup_tasks
       WHERE (:workItem IS NULL OR work_item_id = :workItem) AND (:due IS NULL OR (status = 'pending' AND due_at <= :due))
       ORDER BY due_at, rowid
@@ -3869,7 +3906,7 @@ export class TaskStore {
 
   /** 记录清理进度或结果；status 为 done 时标记完成 */
   updateCleanup(key: string, update: { status?: 'done'; result?: Record<string, unknown>; error?: string }): void {
-    this.db.prepare(`
+    this.stmt(`
       UPDATE cleanup_tasks SET status = COALESCE(?, status), result = COALESCE(?, result), last_error = ?,
         attempts = attempts + CASE WHEN ? IS NULL THEN 0 ELSE 1 END, updated_at = ?
       WHERE key = ?
@@ -3879,7 +3916,7 @@ export class TaskStore {
 
   /** 保存工作项的 diff 摘要；已有时保持原样（以第一次记录为准） */
   recordDiffSummary(summary: Omit<DiffSummary, 'recordedAt'>): void {
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO work_item_diffs (work_item_id, branch, base, head, commits, files, stat, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (work_item_id) DO NOTHING
     `).run(summary.workItemId, summary.branch, summary.base, summary.head, JSON.stringify(summary.commits), JSON.stringify(summary.files),
@@ -3887,7 +3924,7 @@ export class TaskStore {
   }
 
   getDiffSummary(workItemId: string): DiffSummary | undefined {
-    const row = this.db.prepare('SELECT * FROM work_item_diffs WHERE work_item_id = ?').get(workItemId) as Row | undefined;
+    const row = this.stmt('SELECT * FROM work_item_diffs WHERE work_item_id = ?').get(workItemId) as Row | undefined;
     if (!row) return undefined;
     return {
       workItemId: row.work_item_id as string,
@@ -3903,7 +3940,7 @@ export class TaskStore {
 
   /** 数据库完整快照（VACUUM INTO），不阻塞写入 */
   snapshotTo(path: string): void {
-    this.db.prepare('VACUUM INTO ?').run(path);
+    this.stmt('VACUUM INTO ?').run(path);
   }
 
   /**
@@ -3912,7 +3949,7 @@ export class TaskStore {
    */
   enqueueNotification(input: Pick<Notification, 'key' | 'kind' | 'projectId' | 'workItemId' | 'title' | 'body' | 'link'>): boolean {
     const at = new Date(this.now()).toISOString();
-    const { changes } = this.db.prepare(`
+    const { changes } = this.stmt(`
       INSERT INTO notifications (key, kind, project_id, work_item_id, title, body, link, status, next_attempt_at, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?) ON CONFLICT (key) DO NOTHING
     `).run(input.key, input.kind, input.projectId, input.workItemId ?? null, input.title, input.body, input.link ?? null, at, at);
@@ -3920,15 +3957,15 @@ export class TaskStore {
   }
 
   getNotification(key: string): Notification | undefined {
-    const row = this.db.prepare('SELECT * FROM notifications WHERE key = ?').get(key) as Row | undefined;
+    const row = this.stmt('SELECT * FROM notifications WHERE key = ?').get(key) as Row | undefined;
     return row ? toNotification(row) : undefined;
   }
 
   /** 列出通知；dueOnly 时只列到了重试时间的待发送通知 */
   listNotifications(filter: { dueOnly?: boolean } = {}): Notification[] {
     const rows = filter.dueOnly
-      ? this.db.prepare(`SELECT * FROM notifications WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY created_at, rowid`).all(new Date(this.now()).toISOString())
-      : this.db.prepare('SELECT * FROM notifications ORDER BY created_at, rowid').all();
+      ? this.stmt(`SELECT * FROM notifications WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY created_at, rowid`).all(new Date(this.now()).toISOString())
+      : this.stmt('SELECT * FROM notifications ORDER BY created_at, rowid').all();
     return (rows as Row[]).map(toNotification);
   }
 
@@ -3939,11 +3976,11 @@ export class TaskStore {
   recordNotificationAttempt(key: string, outcome: { ok: true; messageId?: string } | { ok: false; error: string; retryAt?: string }): void {
     const at = new Date(this.now()).toISOString();
     if (outcome.ok) {
-      this.db.prepare(`UPDATE notifications SET status = 'sent', attempts = attempts + 1, last_error = NULL, sent_at = ?, channel_message_id = ? WHERE key = ?`)
+      this.stmt(`UPDATE notifications SET status = 'sent', attempts = attempts + 1, last_error = NULL, sent_at = ?, channel_message_id = ? WHERE key = ?`)
         .run(at, outcome.messageId ?? null, key);
       return;
     }
-    this.db.prepare(`
+    this.stmt(`
       UPDATE notifications SET status = ?, attempts = attempts + 1, last_error = ?, next_attempt_at = COALESCE(?, next_attempt_at) WHERE key = ?
     `).run(outcome.retryAt ? 'pending' : 'failed', outcome.error, outcome.retryAt ?? null, key);
   }
@@ -3953,37 +3990,37 @@ export class TaskStore {
    * @returns 上次回应（JSON 文本）；没处理过返回 undefined
    */
   inboundEventResponse(eventId: string): string | undefined {
-    const row = this.db.prepare('SELECT response FROM inbound_events WHERE event_id = ?').get(eventId) as { response: string } | undefined;
+    const row = this.stmt('SELECT response FROM inbound_events WHERE event_id = ?').get(eventId) as { response: string } | undefined;
     return row?.response;
   }
 
   /** 登记一个入站事件及其回应；同一 event_id 已登记时保持原样 */
   recordInboundEvent(input: { eventId: string; kind: string; openId: string; response: string }): void {
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO inbound_events (event_id, kind, open_id, response, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (event_id) DO NOTHING
     `).run(input.eventId, input.kind, input.openId, input.response, new Date(this.now()).toISOString());
   }
 
   /** 通知器已处理到的事件序号；从未处理过时返回 undefined */
   notifierCursor(): number | undefined {
-    const row = this.db.prepare('SELECT seq FROM notifier_cursor WHERE id = 1').get() as { seq: number } | undefined;
+    const row = this.stmt('SELECT seq FROM notifier_cursor WHERE id = 1').get() as { seq: number } | undefined;
     return row?.seq;
   }
 
   setNotifierCursor(seq: number): void {
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO notifier_cursor (id, seq, updated_at) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET seq = excluded.seq, updated_at = excluded.updated_at
     `).run(seq, new Date(this.now()).toISOString());
   }
 
   /** 某项目的增量同步游标 */
   intakeCursor(projectId: string): string | undefined {
-    const row = this.db.prepare('SELECT since FROM intake_cursors WHERE project_id = ?').get(projectId) as { since: string } | undefined;
+    const row = this.stmt('SELECT since FROM intake_cursors WHERE project_id = ?').get(projectId) as { since: string } | undefined;
     return row?.since;
   }
 
   setIntakeCursor(projectId: string, since: string): void {
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO intake_cursors (project_id, since, updated_at) VALUES (?, ?, ?)
       ON CONFLICT (project_id) DO UPDATE SET since = excluded.since, updated_at = excluded.updated_at
     `).run(projectId, since, new Date(this.now()).toISOString());
@@ -3993,14 +4030,14 @@ export class TaskStore {
   setPullRequest(workItemId: string, pullRequest: PullRequestRef): void {
     const at = new Date(this.now()).toISOString();
     this.transaction(() => {
-      this.db.prepare('UPDATE work_items SET pull_request = ?, updated_at = ? WHERE id = ?')
+      this.stmt('UPDATE work_items SET pull_request = ?, updated_at = ? WHERE id = ?')
         .run(JSON.stringify(pullRequest), at, workItemId);
       this.appendEvent('work_item.updated', { workItem: this.getWorkItem(workItemId)! }, at);
     });
   }
 
   getOperation(key: string): ExternalOperation | undefined {
-    const row = this.db.prepare('SELECT * FROM external_operations WHERE key = ?').get(key) as Row | undefined;
+    const row = this.stmt('SELECT * FROM external_operations WHERE key = ?').get(key) as Row | undefined;
     if (!row) return undefined;
     return {
       key: row.key as string,
@@ -4015,7 +4052,7 @@ export class TaskStore {
 
   /** 某工作项某类外部操作的全部记录，按创建顺序 */
   listOperations(workItemId: string, kind: ExternalOperation['kind']): ExternalOperation[] {
-    const rows = this.db.prepare('SELECT key FROM external_operations WHERE work_item_id = ? AND kind = ? ORDER BY created_at, rowid')
+    const rows = this.stmt('SELECT key FROM external_operations WHERE work_item_id = ? AND kind = ? ORDER BY created_at, rowid')
       .all(workItemId, kind) as Array<{ key: string }>;
     return rows.map(row => this.getOperation(row.key)!);
   }
@@ -4023,7 +4060,7 @@ export class TaskStore {
   /** 单条 SQL 抢占一次派发。跨尝试、跨审批版本和旧记录都只能有一个实际派发者。 */
   beginRelease(key: string, workItemId: string, intent: Record<string, unknown>): boolean {
     const at = new Date(this.now()).toISOString();
-    return this.db.prepare(`
+    return this.stmt(`
       INSERT INTO external_operations (key, work_item_id, kind, status, result, created_at, updated_at)
       SELECT ?, ?, 'release', 'pending', ?, ?, ?
       WHERE NOT EXISTS (SELECT 1 FROM external_operations WHERE work_item_id = ? AND kind = 'release' AND json_extract(result, '$.dispatchRejected') IS NULL)
@@ -4057,22 +4094,22 @@ export class TaskStore {
         this.recordOperation({ ...current, status: 'done', result: { ...current.result, dispatchRejected: 'confirmed_not_dispatched', dispatchAbsentConfirmed } });
         const reason = `管理员确认原派发没有发生：${input.note}`;
         const gateId = current.result.gateId;
-        if (typeof gateId === 'string' && this.db.prepare(`UPDATE gate_approvals SET status = 'superseded', decision_note = ?, decided_at = ?
+        if (typeof gateId === 'string' && this.stmt(`UPDATE gate_approvals SET status = 'superseded', decision_note = ?, decided_at = ?
           WHERE id = ? AND status IN ('approved','pending')`).run(reason, at, gateId).changes === 1) {
           this.appendEvent('gate.updated', { gate: this.getGate(gateId)! }, at);
         }
-        this.db.prepare('UPDATE stage_tasks SET attention_reason = ?, updated_at = ? WHERE id = ?')
+        this.stmt('UPDATE stage_tasks SET attention_reason = ?, updated_at = ? WHERE id = ?')
           .run('已确认原发布意图没有对应的 Actions 运行。重试当前阶段会重新开出发布审批，批准后才会再次派发。', at, stage.id);
         this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
         return;
       }
-      if (this.db.prepare(`SELECT 1 FROM external_operations WHERE kind = 'release' AND key <> ?
+      if (this.stmt(`SELECT 1 FROM external_operations WHERE kind = 'release' AND key <> ?
         AND json_extract(result, '$.protocol') = 'github-dispatch-v2' AND json_extract(result, '$.runId') = ?`).get(current.key, input.runId)) {
         throw new WorkItemControlError(409, '该 Actions 运行已关联到另一条发布意图');
       }
       const receiptAttached = { actor, at, note: input.note, stageId: stage.id, attempt: input.attempt };
       this.recordOperation({ ...current, result: { ...current.result, runId: input.runId, receiptAttached } });
-      this.db.prepare('UPDATE stage_tasks SET attention_reason = ?, updated_at = ? WHERE id = ?')
+      this.stmt('UPDATE stage_tasks SET attention_reason = ?, updated_at = ? WHERE id = ?')
         .run(`已关联发布运行 #${input.runId}。重试当前阶段以核验部署。`, receiptAttached.at, stage.id);
       this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, receiptAttached.at);
     });
@@ -4081,7 +4118,7 @@ export class TaskStore {
   /** 写入或更新外部操作记录：开始时记 pending，确认完成后记 done 并附结果 */
   recordOperation(op: Pick<ExternalOperation, 'key' | 'workItemId' | 'kind' | 'status' | 'result'>): void {
     const at = new Date(this.now()).toISOString();
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO external_operations (key, work_item_id, kind, status, result, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (key) DO UPDATE SET status = excluded.status, result = excluded.result, updated_at = excluded.updated_at
     `).run(op.key, op.workItemId, op.kind, op.status, op.result ? JSON.stringify(op.result) : null, at, at);
@@ -4095,7 +4132,7 @@ export class TaskStore {
    * @returns 被取代的记录数
    */
   supersedeOperations(input: { workItemId: string; kind: ExternalOperation['kind']; keyPrefix: string; by: string }): number {
-    const { changes } = this.db.prepare(`
+    const { changes } = this.stmt(`
       UPDATE external_operations
       SET status = 'done', result = json_set(COALESCE(result, '{}'), '$.supersededBy', ?), updated_at = ?
       WHERE work_item_id = ? AND kind = ? AND status = 'pending' AND key <> ? AND substr(key, 1, length(?)) = ?
@@ -4106,7 +4143,7 @@ export class TaskStore {
   /** 记录依赖代理的一次拒绝（同一尝试同一目标累加次数） */
   recordNetworkDenial(stageId: string, attempt: number, host: string, port: number): void {
     const at = new Date(this.now()).toISOString();
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO network_denials (stage_id, attempt, host, port, count, first_at, last_at) VALUES (?, ?, ?, ?, 1, ?, ?)
       ON CONFLICT (stage_id, attempt, host, port) DO UPDATE SET count = count + 1, last_at = excluded.last_at
     `).run(stageId, attempt, host, port, at, at);
@@ -4114,7 +4151,7 @@ export class TaskStore {
 
   /** 某工作项全部阶段的网络拒绝记录 */
   listNetworkDenials(workItemId: string): NetworkDenial[] {
-    const rows = this.db.prepare(`
+    const rows = this.stmt(`
       SELECT d.* FROM network_denials d JOIN stage_tasks s ON s.id = d.stage_id
       WHERE s.work_item_id = ? ORDER BY d.first_at, d.host
     `).all(workItemId) as Row[];
@@ -4131,7 +4168,7 @@ export class TaskStore {
 
   /** 该工作项是否已获准访问某主机（批准过的网络越界请求） */
   hasNetworkGrant(workItemId: string, host: string): boolean {
-    return this.db.prepare('SELECT 1 FROM network_grants WHERE work_item_id = ? AND host = ?').get(workItemId, host) !== undefined;
+    return this.stmt('SELECT 1 FROM network_grants WHERE work_item_id = ? AND host = ?').get(workItemId, host) !== undefined;
   }
 
   /**
@@ -4145,7 +4182,7 @@ export class TaskStore {
     this.transaction(() => {
       const stage=this.getStageTask(stageId);
       if(!stage)return;
-      const { changes } = this.db.prepare(`
+      const { changes } = this.stmt(`
         UPDATE stage_tasks SET owner = ?, lease_expires_at = ?, updated_at = ?
         WHERE id = ? AND owner = ? AND status = 'claimed'
       `).run(toOwner, now + leaseMs, at, stageId, fromOwner);
@@ -4158,7 +4195,7 @@ export class TaskStore {
   /** 续租；返回 false 表示已失去认领，调用方应立刻中止执行。续租不产生事件，避免刷屏 */
   renewLease(stageId: string, owner: string, leaseMs: number): boolean {
     const now = this.now();
-    const { changes } = this.db.prepare(`
+    const { changes } = this.stmt(`
       UPDATE stage_tasks SET lease_expires_at = ?, updated_at = ?
       WHERE id = ? AND owner = ? AND status = 'claimed'
     `).run(now + leaseMs, new Date(now).toISOString(), stageId, owner);
@@ -4189,7 +4226,7 @@ export class TaskStore {
       if (!stage || stage.status !== 'needs_attention' || stage.attempts !== attempt) return;
       const item = this.getWorkItem(stage.workItemId);
       if (!item || item.template !== 'session' || item.stoppedAt || item.archivedAt || item.pausedByInstruction) return;
-      const { changes } = this.db.prepare(`
+      const { changes } = this.stmt(`
         UPDATE stage_tasks
         SET status = 'completed', result = ?, error = NULL, attention_reason = NULL, waiting_reason = NULL,
             owner = NULL, lease_expires_at = NULL, updated_at = ?
@@ -4216,7 +4253,7 @@ export class TaskStore {
     let finished = false;
     this.transaction(() => {
       if (!this.acceptAttempt(ref, owner, status)) return;
-      const { changes } = this.db.prepare(`
+      const { changes } = this.stmt(`
         UPDATE stage_tasks
         SET status = ?, result = ?, error = ?, lease_expires_at = NULL, updated_at = ?
         WHERE id = ? AND owner = ? AND status = 'claimed' AND ${CURRENT_CONTROL}
@@ -4240,14 +4277,14 @@ export class TaskStore {
 
   /** 阶段完成后解锁下一阶段；没有下一阶段时工作项完成。必须在事务内调用 */
   private unlockNext(stage: StageTask, at: string): void {
-    const next = this.db.prepare(`
+    const next = this.stmt(`
       SELECT id FROM stage_tasks WHERE work_item_id = ? AND seq = ? AND status = 'blocked'
     `).get(stage.workItemId, stage.seq + 1) as { id: string } | undefined;
     if (!next) {
       this.setWorkItemStatus(stage.workItemId, 'completed', at);
       return;
     }
-    this.db.prepare(`UPDATE stage_tasks SET status = 'ready', updated_at = ? WHERE id = ?`).run(at, next.id);
+    this.stmt(`UPDATE stage_tasks SET status = 'ready', updated_at = ? WHERE id = ?`).run(at, next.id);
     this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(next.id)! }, at);
   }
 
@@ -4256,7 +4293,16 @@ export class TaskStore {
     this.db.exec('BEGIN');
     try {
       const seq = this.latestEventSeq();
-      const workItems = this.listWorkItems().map(item => ({ ...item, stages: this.listStageTasks(item.id) }));
+      const rawItems = this.listWorkItems();
+      const stageRows = this.stmt('SELECT * FROM stage_tasks ORDER BY work_item_id, seq').all() as Row[];
+      const stagesByWorkItem = new Map<string, StageTask[]>();
+      for (const row of stageRows) {
+        const wid = row.work_item_id as string;
+        let list = stagesByWorkItem.get(wid);
+        if (!list) { list = []; stagesByWorkItem.set(wid, list); }
+        list.push(toStageTask(row));
+      }
+      const workItems = rawItems.map(item => ({ ...item, stages: stagesByWorkItem.get(item.id) ?? [] }));
       return { seq, workItems };
     } finally {
       this.db.exec('COMMIT');
@@ -4265,19 +4311,19 @@ export class TaskStore {
 
   /** 已分配过的最大事件序号（取自 AUTOINCREMENT 计数，清理旧事件后也不回退） */
   latestEventSeq(): number {
-    const row = this.db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'events'").get() as { seq: number } | undefined;
+    const row = this.stmt("SELECT seq FROM sqlite_sequence WHERE name = 'events'").get() as { seq: number } | undefined;
     return row?.seq ?? 0;
   }
 
   /** 仍保留的最小事件序号；没有事件时返回 undefined */
   oldestEventSeq(): number | undefined {
-    const row = this.db.prepare('SELECT MIN(seq) AS seq FROM events').get() as { seq: number | null };
+    const row = this.stmt('SELECT MIN(seq) AS seq FROM events').get() as { seq: number | null };
     return row.seq ?? undefined;
   }
 
   /** 读取 seq 之后的事件（不含 seq），一次最多 limit 条，供 SSE 分批补发 */
   listEventsAfter(seq: number, limit = 500): TaskEvent[] {
-    const rows = this.db.prepare('SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT ?').all(seq, limit) as Row[];
+    const rows = this.stmt('SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT ?').all(seq, limit) as Row[];
     return rows.map(row => ({
       seq: row.seq as number,
       type: row.type as TaskEventType,
@@ -4291,7 +4337,7 @@ export class TaskStore {
    * 事件内容里都带着所属工作项 id，按 JSON 字段筛选；事件表受保留数限制，最多上万行，整表扫描可以接受。
    */
   listWorkItemEvents(workItemId: string, limit = 2000): TaskEvent[] {
-    const rows = this.db.prepare(`
+    const rows = this.stmt(`
       SELECT * FROM events
       WHERE COALESCE(
         json_extract(payload, '$.workItem.id'),
@@ -4321,7 +4367,7 @@ export class TaskStore {
    */
   listProgressEvents(workItemId?: string): Map<string, TaskEvent[]> {
     const owner = `COALESCE(json_extract(payload, '$.workItem.id'), json_extract(payload, '$.stageTask.workItemId'))`;
-    const rows = this.db.prepare(`
+    const rows = this.stmt(`
       SELECT *, ${owner} AS owner FROM events
       WHERE type IN ('work_item.created', 'work_item.updated', 'stage_task.updated')${workItemId ? ` AND ${owner} = ?` : ''}
       ORDER BY seq
@@ -4338,13 +4384,13 @@ export class TaskStore {
   /** 若干工作项之间仍有效或等批准的关系 */
   listRelationsAmong(workItemIds: string[]): WorkItemRelation[] {
     const ids = new Set(workItemIds);
-    return (this.db.prepare(`SELECT * FROM work_item_relations WHERE status IN ('active', 'awaiting_decision') ORDER BY created_at, rowid`).all() as Row[])
+    return (this.stmt(`SELECT * FROM work_item_relations WHERE status IN ('active', 'awaiting_decision') ORDER BY created_at, rowid`).all() as Row[])
       .map(toRelation).filter(relation => ids.has(relation.sourceWorkItemId) && ids.has(relation.targetWorkItemId));
   }
 
   /** 只保留最新的 keep 条事件；返回删除条数 */
   pruneEvents(keep: number): number {
-    const { changes } = this.db.prepare('DELETE FROM events WHERE seq <= ?').run(this.latestEventSeq() - keep);
+    const { changes } = this.stmt('DELETE FROM events WHERE seq <= ?').run(this.latestEventSeq() - keep);
     return Number(changes);
   }
 
@@ -4359,7 +4405,7 @@ export class TaskStore {
 
   /** 在当前事务内插入阶段：从 startSeq 起编号，第一个阶段仅当 startSeq 为 0 时就绪（其余由前序完成后解锁） */
   private insertStages(workItemId: string, startSeq: number, stages: StageDefinition[], at: string): void {
-    const insert = this.db.prepare(`
+    const insert = this.stmt(`
       INSERT INTO stage_tasks (id, work_item_id, seq, stage_key, capability, status, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `);
@@ -4371,10 +4417,10 @@ export class TaskStore {
 
   /** 写入分类结论与模板，并把后续阶段追加在刚完成的阶段之后；必须在事务内调用 */
   private applyFollowUp(stage: StageTask, followUp: StageFollowUp, at: string): void {
-    const later = this.db.prepare('SELECT COUNT(*) AS n FROM stage_tasks WHERE work_item_id = ? AND seq > ?')
+    const later = this.stmt('SELECT COUNT(*) AS n FROM stage_tasks WHERE work_item_id = ? AND seq > ?')
       .get(stage.workItemId, stage.seq) as { n: number };
     if (later.n > 0) throw new Error(`工作项 ${stage.workItemId} 在阶段 ${stage.stageKey} 之后已有阶段，不能再追加`);
-    this.db.prepare('UPDATE work_items SET template = ?, classification = ?, updated_at = ? WHERE id = ?')
+    this.stmt('UPDATE work_items SET template = ?, classification = ?, updated_at = ? WHERE id = ?')
       .run(followUp.template, JSON.stringify(followUp.classification), at, stage.workItemId);
     this.insertStages(stage.workItemId, stage.seq + 1, followUp.stages, at);
     this.appendEvent('work_item.updated', { workItem: this.getWorkItem(stage.workItemId)! }, at);
@@ -4386,7 +4432,7 @@ export class TaskStore {
 
   /** 在当前事务内追加一条事件 */
   private appendEvent<T extends TaskEventType>(type: T, payload: Extract<TaskEvent, { type: T }>['payload'], at: string): void {
-    this.db.prepare('INSERT INTO events (type, payload, created_at) VALUES (?, ?, ?)').run(type, JSON.stringify(payload), at);
+    this.stmt('INSERT INTO events (type, payload, created_at) VALUES (?, ?, ?)').run(type, JSON.stringify(payload), at);
     this.appendedInTransaction = true;
   }
 
@@ -4396,7 +4442,7 @@ export class TaskStore {
    */
   private setWorkItemStatus(id: string, status: WorkItemStatus, at: string): void {
     const ended = status === 'completed' || status === 'failed' ? at : null;
-    this.db.prepare(`UPDATE work_items SET status = ?, ended_at = ?, updated_at = ?,
+    this.stmt(`UPDATE work_items SET status = ?, ended_at = ?, updated_at = ?,
       archived_at = CASE WHEN ? IS NULL THEN NULL ELSE archived_at END WHERE id = ?`).run(status, ended, at, ended, id);
     this.appendEvent('work_item.updated', { workItem: this.getWorkItem(id)! }, at);
     // 任务完成即有了可交给其他任务的结论（PC-03）
@@ -4405,7 +4451,7 @@ export class TaskStore {
 
   /** 管理员停止或拒绝导致的失败：记下停止时间与原因（清理据此关闭 PR、删除分支）。必须在事务内调用 */
   private stopWorkItem(id: string, reason: string, at: string): void {
-    this.db.prepare('UPDATE work_items SET stopped_at = ?, stop_reason = ?, paused_by_instruction = NULL WHERE id = ?').run(at, reason, id);
+    this.stmt('UPDATE work_items SET stopped_at = ?, stop_reason = ?, paused_by_instruction = NULL WHERE id = ?').run(at, reason, id);
     for (const instruction of this.listInstructions(id).filter(i => isOpenInstruction(i.status) || i.status === 'applied'))
       this.updateInstruction(instruction.id, { status: 'superseded', decision_note: reason }, at);
     this.setWorkItemStatus(id, 'failed', at);
@@ -4423,7 +4469,7 @@ export class TaskStore {
     const at = new Date(this.now()).toISOString();
     let recorded = false;
     this.transaction(() => {
-      const { changes } = this.db.prepare(`INSERT OR IGNORE INTO usage_alerts (stage_id, attempt, project_id, work_item_id, cost_micros, tokens, unpriced_calls, created_at)
+      const { changes } = this.stmt(`INSERT OR IGNORE INTO usage_alerts (stage_id, attempt, project_id, work_item_id, cost_micros, tokens, unpriced_calls, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(alert.stageId, alert.attempt, alert.projectId, alert.workItemId ?? null, usdToMicros(alert.costUsd), alert.tokens, alert.unpricedCalls, at);
       recorded = changes === 1;
       if (recorded) this.appendEvent('attempt.usage_alert', alert, at);
@@ -4466,7 +4512,7 @@ export class TaskStore {
       const current = this.getWorkItem(workItemId);
       if (!current) return;
       const nextPinned = pinned !== undefined ? (pinned ? 1 : 0) : (current.accountPinned ? 1 : 0);
-      this.db.prepare('UPDATE work_items SET account_id = ?, account_pinned = ?, updated_at = ? WHERE id = ?')
+      this.stmt('UPDATE work_items SET account_id = ?, account_pinned = ?, updated_at = ? WHERE id = ?')
         .run(accountId, nextPinned, at, workItemId);
       const updated = this.getWorkItem(workItemId);
       if (updated) this.appendEvent('work_item.updated', { workItem: updated, ...(actor ? { actor } : {}) }, at);
@@ -4489,7 +4535,7 @@ export class TaskStore {
         if (!item) { skipped.push({ id, reason: '任务不存在' }); continue; }
         if (item.status !== 'completed' && item.status !== 'failed') { skipped.push({ id, reason: '任务还没结束，不能归档' }); continue; }
         if (Boolean(item.archivedAt) === archived) { skipped.push({ id, reason: archived ? '已经归档' : '没有归档' }); continue; }
-        const { changes } = this.db.prepare(`UPDATE work_items SET archived_at = ?, updated_at = ?
+        const { changes } = this.stmt(`UPDATE work_items SET archived_at = ?, updated_at = ?
           WHERE id = ? AND status IN ('completed', 'failed') AND (archived_at IS NULL) = ?`).run(archived ? at : null, at, id, archived ? 1 : 0);
         if (changes !== 1) { skipped.push({ id, reason: '任务状态已变化，请刷新' }); continue; }
         const updated = this.getWorkItem(id)!;
@@ -4503,7 +4549,7 @@ export class TaskStore {
 
   /** 统计仍存活的、以该会话为来源的转交子会话数（用于删除前提示） */
   countSessionChildHandoffs(workItemId: string): number {
-    const row = this.db.prepare(`
+    const row = this.stmt(`
       SELECT COUNT(*) AS n FROM work_items
       WHERE deleted_at IS NULL AND session_source IS NOT NULL
         AND json_extract(session_source, '$.workItemId') = ?
@@ -4530,45 +4576,45 @@ export class TaskStore {
       if (archived) {
         for (const stage of stages) {
           if (stage.status === 'claimed' || stage.status === 'ready') {
-            this.db.prepare(`UPDATE stage_tasks SET status = 'needs_attention', owner = NULL, lease_expires_at = NULL,
+            this.stmt(`UPDATE stage_tasks SET status = 'needs_attention', owner = NULL, lease_expires_at = NULL,
               waiting_reason = NULL, attention_reason = ?, updated_at = ? WHERE id = ?`)
               .run('会话已归档，可取消归档后继续', at, stage.id);
             this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
           }
         }
         if (item.status === 'completed' || item.status === 'failed') {
-          this.db.prepare('UPDATE work_items SET archived_at = ?, updated_at = ? WHERE id = ?').run(at, at, workItemId);
+          this.stmt('UPDATE work_items SET archived_at = ?, updated_at = ? WHERE id = ?').run(at, at, workItemId);
         } else {
-          this.db.prepare(`UPDATE work_items SET status = 'needs_attention', ended_at = NULL, archived_at = ?, updated_at = ? WHERE id = ?`)
+          this.stmt(`UPDATE work_items SET status = 'needs_attention', ended_at = NULL, archived_at = ?, updated_at = ? WHERE id = ?`)
             .run(at, at, workItemId);
         }
       } else {
         let restoredToReady = false;
         for (const stage of stages) {
           if (stage.status === 'needs_attention' && stage.attempts === 0) {
-            this.db.prepare(`UPDATE stage_tasks SET status = 'ready', attention_reason = NULL, waiting_reason = NULL, updated_at = ? WHERE id = ?`)
+            this.stmt(`UPDATE stage_tasks SET status = 'ready', attention_reason = NULL, waiting_reason = NULL, updated_at = ? WHERE id = ?`)
               .run(at, stage.id);
             this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
             restoredToReady = true;
           } else if (stage.status === 'needs_attention' && stage.attentionReason === '会话已归档，可取消归档后继续') {
-            this.db.prepare(`UPDATE stage_tasks SET attention_reason = ?, updated_at = ? WHERE id = ?`)
+            this.stmt(`UPDATE stage_tasks SET attention_reason = ?, updated_at = ? WHERE id = ?`)
               .run('已取消归档，可点击「接着这次会话」继续', at, stage.id);
             this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
           }
         }
         if (restoredToReady) {
-          this.db.prepare(`UPDATE work_items SET status = 'pending', archived_at = NULL, updated_at = ? WHERE id = ?`).run(at, workItemId);
+          this.stmt(`UPDATE work_items SET status = 'pending', archived_at = NULL, updated_at = ? WHERE id = ?`).run(at, workItemId);
         } else {
-          this.db.prepare('UPDATE work_items SET archived_at = NULL, updated_at = ? WHERE id = ?').run(at, workItemId);
+          this.stmt('UPDATE work_items SET archived_at = NULL, updated_at = ? WHERE id = ?').run(at, workItemId);
         }
       }
       // 级联归档 / 取消归档协作子会话（Q16）
-      const childRows = this.db.prepare('SELECT id FROM work_items WHERE parent_work_item_id = ? AND deleted_at IS NULL').all(workItemId) as Array<{ id: string }>;
+      const childRows = this.stmt('SELECT id FROM work_items WHERE parent_work_item_id = ? AND deleted_at IS NULL').all(workItemId) as Array<{ id: string }>;
       for (const child of childRows) {
         if (archived) {
-          this.db.prepare('UPDATE work_items SET archived_at = COALESCE(archived_at, ?), updated_at = ? WHERE id = ?').run(at, at, child.id);
+          this.stmt('UPDATE work_items SET archived_at = COALESCE(archived_at, ?), updated_at = ? WHERE id = ?').run(at, at, child.id);
         } else {
-          this.db.prepare('UPDATE work_items SET archived_at = NULL, updated_at = ? WHERE id = ?').run(at, child.id);
+          this.stmt('UPDATE work_items SET archived_at = NULL, updated_at = ? WHERE id = ?').run(at, child.id);
         }
       }
       const updated = this.getWorkItem(workItemId)!;
@@ -4592,7 +4638,7 @@ export class TaskStore {
         result = { workItem: item, changed: false };
         return;
       }
-      this.db.prepare('UPDATE work_items SET worktree_pinned = ?, updated_at = ? WHERE id = ?')
+      this.stmt('UPDATE work_items SET worktree_pinned = ?, updated_at = ? WHERE id = ?')
         .run(pinned ? 1 : 0, at, workItemId);
       const updated = this.getWorkItem(workItemId)!;
       this.appendEvent('work_item.updated', { workItem: updated }, at);
@@ -4610,7 +4656,7 @@ export class TaskStore {
     deletedAt?: string;
     updatedAt: string;
   } | undefined {
-    const row = this.db.prepare('SELECT id, status, archived_at, ended_at, deleted_at, updated_at FROM work_items WHERE id = ?').get(id) as Row | undefined;
+    const row = this.stmt('SELECT id, status, archived_at, ended_at, deleted_at, updated_at FROM work_items WHERE id = ?').get(id) as Row | undefined;
     if (!row) return undefined;
     return {
       id: row.id as string,
@@ -4633,7 +4679,7 @@ export class TaskStore {
     deletedAt?: string;
     updatedAt: string;
   }> {
-    const rows = this.db.prepare(`
+    const rows = this.stmt(`
       SELECT id, session_source, status, archived_at, ended_at, deleted_at, updated_at
       FROM work_items
       WHERE session_source IS NOT NULL
@@ -4664,7 +4710,7 @@ export class TaskStore {
       let changed = false;
       for (const stage of this.listStageTasks(workItemId)) {
         if (stage.status === 'claimed' || stage.status === 'ready') {
-          this.db.prepare(`UPDATE stage_tasks SET status = 'needs_attention', owner = NULL, lease_expires_at = NULL,
+          this.stmt(`UPDATE stage_tasks SET status = 'needs_attention', owner = NULL, lease_expires_at = NULL,
             waiting_reason = NULL, attention_reason = ?, updated_at = ? WHERE id = ?`)
             .run(reason, at, stage.id);
           this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
@@ -4672,7 +4718,7 @@ export class TaskStore {
         }
       }
       if (changed && item.status !== 'completed' && item.status !== 'failed') {
-        this.db.prepare(`UPDATE work_items SET status = 'needs_attention', ended_at = NULL, updated_at = ? WHERE id = ?`).run(at, workItemId);
+        this.stmt(`UPDATE work_items SET status = 'needs_attention', ended_at = NULL, updated_at = ? WHERE id = ?`).run(at, workItemId);
         this.appendEvent('work_item.updated', { workItem: this.getWorkItem(workItemId)! }, at);
       }
     });
@@ -4689,26 +4735,26 @@ export class TaskStore {
       if (item.template !== 'session') throw new WorkItemControlError(409, '仅驾驶舱会话支持删除');
       for (const stage of this.listStageTasks(workItemId)) {
         if (stage.status !== 'completed' && stage.status !== 'failed') {
-          this.db.prepare(`UPDATE stage_tasks SET status = 'failed', owner = NULL, lease_expires_at = NULL,
+          this.stmt(`UPDATE stage_tasks SET status = 'failed', owner = NULL, lease_expires_at = NULL,
             waiting_reason = NULL, attention_reason = NULL, error = '会话已删除', updated_at = ? WHERE id = ?`)
             .run(at, stage.id);
         }
       }
-      this.db.prepare(`UPDATE work_items SET deleted_at = ?, updated_at = ?,
+      this.stmt(`UPDATE work_items SET deleted_at = ?, updated_at = ?,
         status = CASE WHEN status IN ('completed', 'failed') THEN status ELSE 'failed' END,
         ended_at = COALESCE(ended_at, ?) WHERE id = ?`).run(at, at, at, workItemId);
-      this.db.prepare(`DELETE FROM cleanup_tasks WHERE work_item_id = ? AND status = 'pending'`).run(workItemId);
+      this.stmt(`DELETE FROM cleanup_tasks WHERE work_item_id = ? AND status = 'pending'`).run(workItemId);
       // 级联软删除所有协作子会话（Q16）
-      const childIds = this.db.prepare('SELECT id FROM work_items WHERE parent_work_item_id = ? AND deleted_at IS NULL').all(workItemId) as Array<{ id: string }>;
+      const childIds = this.stmt('SELECT id FROM work_items WHERE parent_work_item_id = ? AND deleted_at IS NULL').all(workItemId) as Array<{ id: string }>;
       for (const child of childIds) {
         for (const cStage of this.listStageTasks(child.id)) {
           if (cStage.status !== 'completed' && cStage.status !== 'failed') {
-            this.db.prepare(`UPDATE stage_tasks SET status = 'failed', owner = NULL, lease_expires_at = NULL,
+            this.stmt(`UPDATE stage_tasks SET status = 'failed', owner = NULL, lease_expires_at = NULL,
               waiting_reason = NULL, attention_reason = NULL, error = '父会话已删除', updated_at = ? WHERE id = ?`)
               .run(at, cStage.id);
           }
         }
-        this.db.prepare(`UPDATE work_items SET deleted_at = ?, updated_at = ?,
+        this.stmt(`UPDATE work_items SET deleted_at = ?, updated_at = ?,
           status = CASE WHEN status IN ('completed', 'failed') THEN status ELSE 'failed' END,
           ended_at = COALESCE(ended_at, ?) WHERE id = ?`).run(at, at, at, child.id);
       }
@@ -4763,12 +4809,12 @@ export class TaskStore {
         ...(patch.longRunRemindMinutes !== undefined ? { longRunRemindMinutes: patch.longRunRemindMinutes } : {}),
         strategyActivatedAt: nextStrategyActivatedAt,
       });
-      this.db.prepare('UPDATE work_items SET collaboration_json = ? WHERE id = ?')
+      this.stmt('UPDATE work_items SET collaboration_json = ? WHERE id = ?')
         .run(JSON.stringify(normalized), workItemId);
-      const latestChain = this.db.prepare('SELECT chain_id, used_count, max_limit FROM session_collaboration_chains WHERE parent_work_item_id = ? ORDER BY created_at DESC LIMIT 1')
+      const latestChain = this.stmt('SELECT chain_id, used_count, max_limit FROM session_collaboration_chains WHERE parent_work_item_id = ? ORDER BY created_at DESC LIMIT 1')
         .get(workItemId) as { chain_id: string; used_count: number; max_limit: number } | undefined;
       if (latestChain && latestChain.max_limit !== normalized.maxDelegationsPerChain) {
-        this.db.prepare('UPDATE session_collaboration_chains SET max_limit = ?, updated_at = ? WHERE chain_id = ?')
+        this.stmt('UPDATE session_collaboration_chains SET max_limit = ?, updated_at = ? WHERE chain_id = ?')
           .run(Math.max(latestChain.used_count, normalized.maxDelegationsPerChain), at, latestChain.chain_id);
       }
       updated = this.getWorkItem(workItemId)!;
@@ -4788,13 +4834,13 @@ export class TaskStore {
         throw new WorkItemControlError(409, '仅本机驾驶舱主会话支持配置协作策略');
       }
       // 仅更新协作策略 JSON，不扰动 work_items.updated_at，避免会话列表跳序与 SSE 退化为全量快照
-      this.db.prepare('UPDATE work_items SET collaboration_json = ? WHERE id = ?')
+      this.stmt('UPDATE work_items SET collaboration_json = ? WHERE id = ?')
         .run(JSON.stringify(normalized), workItemId);
       // 同步调整活跃链上限（允许调高或调低，但不低于当前已用次数）
-      const latestChain = this.db.prepare('SELECT chain_id, used_count, max_limit FROM session_collaboration_chains WHERE parent_work_item_id = ? ORDER BY created_at DESC LIMIT 1')
+      const latestChain = this.stmt('SELECT chain_id, used_count, max_limit FROM session_collaboration_chains WHERE parent_work_item_id = ? ORDER BY created_at DESC LIMIT 1')
         .get(workItemId) as { chain_id: string; used_count: number; max_limit: number } | undefined;
       if (latestChain && latestChain.max_limit !== normalized.maxDelegationsPerChain) {
-        this.db.prepare('UPDATE session_collaboration_chains SET max_limit = ?, updated_at = ? WHERE chain_id = ?')
+        this.stmt('UPDATE session_collaboration_chains SET max_limit = ?, updated_at = ? WHERE chain_id = ?')
           .run(Math.max(latestChain.used_count, normalized.maxDelegationsPerChain), at, latestChain.chain_id);
       }
       updated = this.getWorkItem(workItemId)!;
@@ -4858,48 +4904,104 @@ export class TaskStore {
   }
 
   getDelegation(id: string): DelegationRecord | undefined {
-    const row = this.db.prepare('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.id = ?').get(id) as Row | undefined;
+    const row = this.stmt('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.id = ?').get(id) as Row | undefined;
     return row ? this.toDelegationRecord(row) : undefined;
   }
 
   getDelegationByChildStage(childStageId: string): DelegationRecord | undefined {
-    const row = this.db.prepare('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.child_stage_id = ?').get(childStageId) as Row | undefined;
+    const row = this.stmt('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.child_stage_id = ?').get(childStageId) as Row | undefined;
     return row ? this.toDelegationRecord(row) : undefined;
   }
 
   getDelegationByClientRequest(parentStageId: string, clientRequestId: string): DelegationRecord | undefined {
-    const row = this.db.prepare('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.parent_stage_id = ? AND d.client_request_id = ?')
+    const row = this.stmt('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.parent_stage_id = ? AND d.client_request_id = ?')
       .get(parentStageId, clientRequestId) as Row | undefined;
     return row ? this.toDelegationRecord(row) : undefined;
   }
 
   listDelegationsForParent(parentWorkItemId: string): DelegationRecord[] {
-    const rows = this.db.prepare('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.parent_work_item_id = ? ORDER BY d.parent_round_number ASC, COALESCE(d.started_at, d.finished_at, d.created_at) ASC, d.chain_seq ASC, d.id ASC')
+    const rows = this.stmt('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.parent_work_item_id = ? ORDER BY d.parent_round_number ASC, COALESCE(d.started_at, d.finished_at, d.created_at) ASC, d.chain_seq ASC, d.id ASC')
       .all(parentWorkItemId) as Row[];
     return rows.map(row => this.toDelegationRecord(row));
   }
 
+  /** 批量获取多个父会话的全部协作子任务，消除首页 N+1 查询 */
+  listDelegationsByParentIds(parentWorkItemIds: readonly string[]): Map<string, DelegationRecord[]> {
+    const result = new Map<string, DelegationRecord[]>();
+    if (!parentWorkItemIds.length) return result;
+    const CHUNK = 400;
+    for (let i = 0; i < parentWorkItemIds.length; i += CHUNK) {
+      const slice = parentWorkItemIds.slice(i, i + CHUNK);
+      const placeholders = slice.map(() => '?').join(', ');
+      const rows = this.stmt(`SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.parent_work_item_id IN (${placeholders}) ORDER BY d.parent_work_item_id ASC, d.parent_round_number ASC, COALESCE(d.started_at, d.finished_at, d.created_at) ASC, d.chain_seq ASC, d.id ASC`)
+        .all(...slice) as Row[];
+      for (const row of rows) {
+        const pid = row.parent_work_item_id as string;
+        let list = result.get(pid);
+        if (!list) { list = []; result.set(pid, list); }
+        list.push(this.toDelegationRecord(row));
+      }
+    }
+    return result;
+  }
+
+  /** 批量获取多个父会话最新的协作链 */
+  listLatestDelegationChainsByParentIds(parentWorkItemIds: readonly string[]): Map<string, DelegationChainState> {
+    const result = new Map<string, DelegationChainState>();
+    if (!parentWorkItemIds.length) return result;
+    const CHUNK = 400;
+    for (let i = 0; i < parentWorkItemIds.length; i += CHUNK) {
+      const slice = parentWorkItemIds.slice(i, i + CHUNK);
+      const placeholders = slice.map(() => '?').join(', ');
+      const rows = this.stmt(`SELECT * FROM session_collaboration_chains WHERE parent_work_item_id IN (${placeholders}) ORDER BY parent_work_item_id ASC, created_at DESC`)
+        .all(...slice) as Row[];
+      for (const row of rows) {
+        const pid = row.parent_work_item_id as string;
+        if (!result.has(pid)) result.set(pid, this.toDelegationChain(row));
+      }
+    }
+    return result;
+  }
+
+  /** 批量按 chainId 获取协作链状态 */
+  listDelegationChainsByIds(chainIds: readonly string[]): Map<string, DelegationChainState> {
+    const result = new Map<string, DelegationChainState>();
+    if (!chainIds.length) return result;
+    const unique = [...new Set(chainIds)];
+    const CHUNK = 400;
+    for (let i = 0; i < unique.length; i += CHUNK) {
+      const slice = unique.slice(i, i + CHUNK);
+      const placeholders = slice.map(() => '?').join(', ');
+      const rows = this.stmt(`SELECT * FROM session_collaboration_chains WHERE chain_id IN (${placeholders})`)
+        .all(...slice) as Row[];
+      for (const row of rows) {
+        result.set(row.chain_id as string, this.toDelegationChain(row));
+      }
+    }
+    return result;
+  }
+
   listActiveDelegations(parentWorkItemId?: string): DelegationRecord[] {
     const rows = parentWorkItemId
-      ? this.db.prepare(`SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.parent_work_item_id = ? AND d.status IN ('queued', 'running', 'waiting_approval', 'rate_limited', 'stop_unconfirmed') ORDER BY d.parent_round_number ASC, COALESCE(d.started_at, d.created_at) ASC, d.chain_seq ASC, d.id ASC`).all(parentWorkItemId) as Row[]
-      : this.db.prepare(`SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.status IN ('queued', 'running', 'waiting_approval', 'rate_limited', 'stop_unconfirmed') ORDER BY d.parent_round_number ASC, COALESCE(d.started_at, d.created_at) ASC, d.chain_seq ASC, d.id ASC`).all() as Row[];
+      ? this.stmt(`SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.parent_work_item_id = ? AND d.status IN ('queued', 'running', 'waiting_approval', 'rate_limited', 'stop_unconfirmed') ORDER BY d.parent_round_number ASC, COALESCE(d.started_at, d.created_at) ASC, d.chain_seq ASC, d.id ASC`).all(parentWorkItemId) as Row[]
+      : this.stmt(`SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.status IN ('queued', 'running', 'waiting_approval', 'rate_limited', 'stop_unconfirmed') ORDER BY d.parent_round_number ASC, COALESCE(d.started_at, d.created_at) ASC, d.chain_seq ASC, d.id ASC`).all() as Row[];
     return rows.map(row => this.toDelegationRecord(row));
   }
 
   listUndeliveredDelegations(parentWorkItemId?: string): DelegationRecord[] {
     const rows = parentWorkItemId
-      ? this.db.prepare('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.parent_work_item_id = ? AND d.delivered_to_parent = 0 ORDER BY d.parent_round_number ASC, COALESCE(d.started_at, d.finished_at, d.created_at) ASC, d.chain_seq ASC, d.id ASC').all(parentWorkItemId) as Row[]
-      : this.db.prepare('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.delivered_to_parent = 0 ORDER BY d.parent_round_number ASC, COALESCE(d.started_at, d.finished_at, d.created_at) ASC, d.chain_seq ASC, d.id ASC').all() as Row[];
+      ? this.stmt('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.parent_work_item_id = ? AND d.delivered_to_parent = 0 ORDER BY d.parent_round_number ASC, COALESCE(d.started_at, d.finished_at, d.created_at) ASC, d.chain_seq ASC, d.id ASC').all(parentWorkItemId) as Row[]
+      : this.stmt('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.delivered_to_parent = 0 ORDER BY d.parent_round_number ASC, COALESCE(d.started_at, d.finished_at, d.created_at) ASC, d.chain_seq ASC, d.id ASC').all() as Row[];
     return rows.map(row => this.toDelegationRecord(row));
   }
 
   getDelegationChain(chainId: string): DelegationChainState | undefined {
-    const row = this.db.prepare('SELECT * FROM session_collaboration_chains WHERE chain_id = ?').get(chainId) as Row | undefined;
+    const row = this.stmt('SELECT * FROM session_collaboration_chains WHERE chain_id = ?').get(chainId) as Row | undefined;
     return row ? this.toDelegationChain(row) : undefined;
   }
 
   getLatestDelegationChain(parentWorkItemId: string): DelegationChainState | undefined {
-    const row = this.db.prepare('SELECT * FROM session_collaboration_chains WHERE parent_work_item_id = ? ORDER BY created_at DESC LIMIT 1')
+    const row = this.stmt('SELECT * FROM session_collaboration_chains WHERE parent_work_item_id = ? ORDER BY created_at DESC LIMIT 1')
       .get(parentWorkItemId) as Row | undefined;
     return row ? this.toDelegationChain(row) : undefined;
   }
@@ -4910,7 +5012,7 @@ export class TaskStore {
     this.transaction(() => {
       const existing = this.getDelegationChain(chainId);
       if (existing) { chain = existing; return; }
-      this.db.prepare(`
+      this.stmt(`
         INSERT INTO session_collaboration_chains (chain_id, parent_work_item_id, used_count, max_limit, auto_resume_paused, created_at, updated_at)
         VALUES (?, ?, 0, ?, 0, ?, ?)
       `).run(chainId, parentWorkItemId, maxLimit, at, at);
@@ -4926,7 +5028,7 @@ export class TaskStore {
       const existing = this.getDelegationChain(chainId);
       if (!existing) throw new WorkItemControlError(404, '协作链不存在');
       const nextLimit = existing.maxLimit + Math.max(1, Math.min(50, Math.round(delta)));
-      this.db.prepare('UPDATE session_collaboration_chains SET max_limit = ?, updated_at = ? WHERE chain_id = ?')
+      this.stmt('UPDATE session_collaboration_chains SET max_limit = ?, updated_at = ? WHERE chain_id = ?')
         .run(nextLimit, at, chainId);
       updated = this.getDelegationChain(chainId)!;
     });
@@ -4939,7 +5041,7 @@ export class TaskStore {
     this.transaction(() => {
       const existing = this.getDelegationChain(chainId);
       if (!existing) throw new WorkItemControlError(404, '协作链不存在');
-      this.db.prepare(`
+      this.stmt(`
         UPDATE session_collaboration_chains
         SET auto_resume_paused = ?, updated_at = ?
         WHERE chain_id = ?
@@ -4998,7 +5100,7 @@ export class TaskStore {
       }
       let chain = this.getDelegationChain(input.chainId);
       if (!chain) {
-        this.db.prepare(`
+        this.stmt(`
           INSERT INTO session_collaboration_chains (chain_id, parent_work_item_id, used_count, max_limit, auto_resume_paused, created_at, updated_at)
           VALUES (?, ?, 0, ?, 0, ?, ?)
         `).run(input.chainId, input.parentWorkItemId, input.maxLimit, at, at);
@@ -5038,10 +5140,10 @@ export class TaskStore {
       if (!childStage) throw new WorkItemControlError(500, '未能创建协作子会话阶段');
 
       const nextUsed = chain.usedCount + 1;
-      this.db.prepare('UPDATE session_collaboration_chains SET used_count = ?, updated_at = ? WHERE chain_id = ?')
+      this.stmt('UPDATE session_collaboration_chains SET used_count = ?, updated_at = ? WHERE chain_id = ?')
         .run(nextUsed, at, chain.chainId);
 
-      this.db.prepare(`
+      this.stmt(`
         INSERT INTO session_delegations (
           id, parent_work_item_id, parent_stage_id, parent_attempt, parent_round_number,
           chain_id, chain_seq, depth, child_work_item_id, child_stage_id,
@@ -5126,7 +5228,7 @@ export class TaskStore {
       }
       let chain = this.getDelegationChain(input.chainId);
       if (!chain) {
-        this.db.prepare(`
+        this.stmt(`
           INSERT INTO session_collaboration_chains (chain_id, parent_work_item_id, used_count, max_limit, auto_resume_paused, created_at, updated_at)
           VALUES (?, ?, 0, ?, 0, ?, ?)
         `).run(input.chainId, input.parentWorkItemId, input.maxLimit, at, at);
@@ -5145,16 +5247,16 @@ export class TaskStore {
 
       const nextEffectivePerm = input.effectivePermissionMode ?? existing.effectivePermissionMode;
       if (nextEffectivePerm !== existing.effectivePermissionMode) {
-        this.db.prepare('UPDATE work_items SET permission_mode = ?, updated_at = ? WHERE id = ?')
+        this.stmt('UPDATE work_items SET permission_mode = ?, updated_at = ? WHERE id = ?')
           .run(nextEffectivePerm, at, existing.childWorkItemId);
       }
 
       const nextUsed = chain.usedCount + 1;
       const nextRun = existing.continuedFromRun + 1;
       const resetFailures = chain.chainId !== existing.chainId ? 0 : existing.consecutiveFailures;
-      this.db.prepare('UPDATE session_collaboration_chains SET used_count = ?, updated_at = ? WHERE chain_id = ?')
+      this.stmt('UPDATE session_collaboration_chains SET used_count = ?, updated_at = ? WHERE chain_id = ?')
         .run(nextUsed, at, chain.chainId);
-      this.db.prepare(`
+      this.stmt(`
         UPDATE session_delegations
         SET parent_attempt = ?, parent_round_number = ?, chain_id = ?, chain_seq = ?,
             effective_permission_mode = ?, instruction = ?, focus_files_json = ?, continued_from_run = ?,
@@ -5246,14 +5348,14 @@ export class TaskStore {
 
       let chain = this.getDelegationChain(prev.chainId);
       if (!chain) {
-        this.db.prepare(`
+        this.stmt(`
           INSERT INTO session_collaboration_chains (chain_id, parent_work_item_id, used_count, max_limit, auto_resume_paused, created_at, updated_at)
           VALUES (?, ?, 1, ?, 0, ?, ?)
         `).run(prev.chainId, input.parentWorkItemId, input.maxLimit, at, at);
         chain = this.getDelegationChain(prev.chainId)!;
       }
 
-      this.db.prepare(`
+      this.stmt(`
         UPDATE session_delegations
         SET status = 'cancelled', error = ?, finished_at = ?, delivered_to_parent = 1, delivered_at = ?
         WHERE id = ?
@@ -5274,7 +5376,7 @@ export class TaskStore {
       const childStage = this.listStageTasks(childWorkItemId)[0];
       if (!childStage) throw new WorkItemControlError(500, '未能创建协作子会话阶段');
 
-      this.db.prepare(`
+      this.stmt(`
         INSERT INTO session_delegations (
           id, parent_work_item_id, parent_stage_id, parent_attempt, parent_round_number,
           chain_id, chain_seq, depth, child_work_item_id, child_stage_id,
@@ -5331,22 +5433,22 @@ export class TaskStore {
         return;
       }
       for (const pending of this.listStageTasks(childWorkItemId).filter(s => s.status !== 'completed')) {
-        this.db.prepare(`UPDATE stage_tasks SET status = 'failed', owner = NULL, lease_expires_at = NULL,
+        this.stmt(`UPDATE stage_tasks SET status = 'failed', owner = NULL, lease_expires_at = NULL,
           attention_reason = NULL, waiting_reason = NULL, error = ?, updated_at = ? WHERE id = ?`).run(reason, at, pending.id);
         this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(pending.id)! }, at);
       }
       for (const gate of this.listGates({ workItemId: childWorkItemId }).filter(g => g.status === 'pending' || g.status === 'approved')) {
-        this.db.prepare(`UPDATE gate_approvals SET status = 'superseded', decision_note = ?, decided_at = ? WHERE id = ?`)
+        this.stmt(`UPDATE gate_approvals SET status = 'superseded', decision_note = ?, decided_at = ? WHERE id = ?`)
           .run(reason, at, gate.id);
         this.appendEvent('gate.updated', { gate: this.getGate(gate.id)! }, at);
       }
       for (const escalation of this.listEscalations({ workItemId: childWorkItemId, status: 'pending' })) {
-        this.db.prepare(`UPDATE escalations SET status = 'rejected', decision_note = ?, decided_at = ? WHERE id = ?`)
+        this.stmt(`UPDATE escalations SET status = 'rejected', decision_note = ?, decided_at = ? WHERE id = ?`)
           .run(reason, at, escalation.id);
         this.appendEvent('escalation.updated', { escalation: this.getEscalation(escalation.id)! }, at);
       }
       for (const artifact of this.listArtifacts({ workItemId: childWorkItemId }).filter(a => a.status === 'pending')) {
-        this.db.prepare(`UPDATE product_artifacts SET status = 'superseded' WHERE id = ?`).run(artifact.id);
+        this.stmt(`UPDATE product_artifacts SET status = 'superseded' WHERE id = ?`).run(artifact.id);
         this.appendEvent('artifact.updated', { artifact: this.getArtifact(artifact.id)! }, at);
       }
       this.stopWorkItem(childWorkItemId, reason, at);
@@ -5363,7 +5465,7 @@ export class TaskStore {
     const at = new Date(this.now()).toISOString();
     this.transaction(() => {
       const placeholders = delegationIds.map(() => '?').join(', ');
-      this.db.prepare(`
+      this.stmt(`
         UPDATE session_delegations
         SET delivered_to_parent = 0, delivered_at = NULL
         WHERE parent_work_item_id = ? AND id IN (${placeholders})
@@ -5413,7 +5515,7 @@ export class TaskStore {
     const at = new Date(this.now()).toISOString();
     let updated: DelegationRecord | undefined;
     this.transaction(() => {
-      this.db.prepare(`UPDATE session_delegations SET ${sets.join(', ')} WHERE id = ?`).run(...values, id);
+      this.stmt(`UPDATE session_delegations SET ${sets.join(', ')} WHERE id = ?`).run(...values, id);
       updated = this.getDelegation(id);
       if (updated) {
         const parent = this.getWorkItem(updated.parentWorkItemId);
@@ -5434,7 +5536,7 @@ export class TaskStore {
     const at = new Date(this.now()).toISOString();
     let targets: DelegationRecord[] = [];
     this.transaction(() => {
-      const rows = this.db.prepare(`
+      const rows = this.stmt(`
         SELECT * FROM session_delegations
         WHERE parent_work_item_id = ? AND status != 'cancelled'
         ORDER BY created_at ASC, chain_seq ASC
@@ -5450,13 +5552,13 @@ export class TaskStore {
       }
       if (changedDelegationIds.length > 0) {
         const dPlaceholders = changedDelegationIds.map(() => '?').join(', ');
-        this.db.prepare(`UPDATE session_delegations SET effective_permission_mode = ? WHERE id IN (${dPlaceholders})`)
+        this.stmt(`UPDATE session_delegations SET effective_permission_mode = ? WHERE id IN (${dPlaceholders})`)
           .run(permissionMode, ...changedDelegationIds);
       }
       const uniqueChildIds = [...new Set(childWorkItemIds)];
       if (uniqueChildIds.length > 0) {
         const wPlaceholders = uniqueChildIds.map(() => '?').join(', ');
-        this.db.prepare(`UPDATE work_items SET permission_mode = ?, updated_at = ? WHERE id IN (${wPlaceholders}) AND (permission_mode IS NULL OR permission_mode != ?)`)
+        this.stmt(`UPDATE work_items SET permission_mode = ?, updated_at = ? WHERE id IN (${wPlaceholders}) AND (permission_mode IS NULL OR permission_mode != ?)`)
           .run(permissionMode, at, ...uniqueChildIds, permissionMode);
       }
       targets = rows.map(row => this.getDelegation(row.id as string)!);
@@ -5477,7 +5579,7 @@ export class TaskStore {
     let claimed: DelegationRecord[] = [];
     this.transaction(() => {
       const placeholders = delegationIds.map(() => '?').join(', ');
-      const rows = this.db.prepare(`
+      const rows = this.stmt(`
         SELECT * FROM session_delegations
         WHERE parent_work_item_id = ? AND id IN (${placeholders})
           AND delivered_to_parent = 0
@@ -5487,7 +5589,7 @@ export class TaskStore {
       if (rows.length === 0) return;
       const ids = rows.map(r => r.id as string);
       const updPlaceholders = ids.map(() => '?').join(', ');
-      this.db.prepare(`UPDATE session_delegations SET delivered_to_parent = 1, delivered_at = ? WHERE id IN (${updPlaceholders})`)
+      this.stmt(`UPDATE session_delegations SET delivered_to_parent = 1, delivered_at = ? WHERE id IN (${updPlaceholders})`)
         .run(at, ...ids);
       claimed = ids.map(id => this.getDelegation(id)!);
       const parent = this.getWorkItem(parentWorkItemId);
@@ -5536,7 +5638,7 @@ export class TaskStore {
         return;
       }
       const placeholders = input.delegationIds.map(() => '?').join(', ');
-      const rows = this.db.prepare(`
+      const rows = this.stmt(`
         SELECT id, continued_from_run, finished_at FROM session_delegations
         WHERE parent_work_item_id = ? AND id IN (${placeholders})
           AND delivered_to_parent = 0
@@ -5553,12 +5655,12 @@ export class TaskStore {
         .digest('hex')
         .slice(0, 20);
       const batchKey = `dlg_batch_${digest}`;
-      this.db.prepare(`
+      this.stmt(`
         INSERT OR IGNORE INTO session_delegation_deliveries (
           batch_key, parent_work_item_id, parent_stage_id, delegation_ids_json, callback_message, status, created_at
         ) VALUES (?, ?, ?, ?, ?, 'pending', ?)
       `).run(batchKey, input.parentWorkItemId, input.parentStageId, JSON.stringify(ids), input.callbackMessage, at);
-      const row = this.db.prepare('SELECT * FROM session_delegation_deliveries WHERE batch_key = ?').get(batchKey) as Row | undefined;
+      const row = this.stmt('SELECT * FROM session_delegation_deliveries WHERE batch_key = ?').get(batchKey) as Row | undefined;
       if (row) {
         out = {
           batchKey: row.batch_key as string,
@@ -5587,12 +5689,12 @@ export class TaskStore {
     deliveredAt?: string;
   }> {
     const rows = parentWorkItemId
-      ? this.db.prepare(`
+      ? this.stmt(`
           SELECT * FROM session_delegation_deliveries
           WHERE parent_work_item_id = ? AND status = 'pending'
           ORDER BY created_at ASC, batch_key ASC
         `).all(parentWorkItemId) as Row[]
-      : this.db.prepare(`
+      : this.stmt(`
           SELECT * FROM session_delegation_deliveries
           WHERE status = 'pending'
           ORDER BY created_at ASC, batch_key ASC
@@ -5616,17 +5718,17 @@ export class TaskStore {
     const at = new Date(this.now()).toISOString();
     let confirmed: DelegationRecord[] = [];
     this.transaction(() => {
-      const row = this.db.prepare('SELECT * FROM session_delegation_deliveries WHERE batch_key = ?').get(batchKey) as Row | undefined;
+      const row = this.stmt('SELECT * FROM session_delegation_deliveries WHERE batch_key = ?').get(batchKey) as Row | undefined;
       if (!row) return;
       const parentWorkItemId = row.parent_work_item_id as string;
       const ids = JSON.parse(row.delegation_ids_json as string) as string[];
       if (row.status !== 'delivered') {
-        this.db.prepare(`UPDATE session_delegation_deliveries SET status = 'delivered', delivered_at = ? WHERE batch_key = ?`)
+        this.stmt(`UPDATE session_delegation_deliveries SET status = 'delivered', delivered_at = ? WHERE batch_key = ?`)
           .run(at, batchKey);
       }
       if (ids.length > 0) {
         const placeholders = ids.map(() => '?').join(', ');
-        this.db.prepare(`
+        this.stmt(`
           UPDATE session_delegations
           SET delivered_to_parent = 1, delivered_at = COALESCE(delivered_at, ?)
           WHERE parent_work_item_id = ? AND id IN (${placeholders}) AND delivered_to_parent = 0

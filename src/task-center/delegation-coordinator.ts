@@ -17,6 +17,7 @@ import {
   isTerminalDelegationStatus,
   normalizeCollaborationPolicy,
   type DelegationBlockedReason,
+  type DelegationChainState,
   type DelegationMode,
   type DelegationPendingApproval,
   type DelegationRecord,
@@ -1204,15 +1205,29 @@ export class DelegationCoordinator {
   }
 
   /** 构造挂入侧栏未选中会话的轻量协作摘要：只保留状态、计数、阻塞与待审批摘要，不读取子日志预览、不携带长正文 */
-  buildCollaborationSummary(parentWorkItemId: string): SessionCollaborationState {
-    const policy = this.effectivePolicy(parentWorkItemId);
-    const delegations = this.store.listDelegationsForParent(parentWorkItemId);
-    const latestChain = this.store.getLatestDelegationChain(parentWorkItemId);
+  buildCollaborationSummary(parentWorkItemId: string, preloaded?: {
+    workItem?: WorkItem;
+    delegations?: DelegationRecord[];
+    latestChain?: DelegationChainState;
+    chainsById?: ReadonlyMap<string, DelegationChainState>;
+  }): SessionCollaborationState {
+    const policy = preloaded?.workItem
+      ? normalizeCollaborationPolicy(preloaded.workItem.collaboration)
+      : this.effectivePolicy(parentWorkItemId);
+    const delegations = preloaded?.delegations ?? this.store.listDelegationsForParent(parentWorkItemId);
+    const latestChain = preloaded && 'latestChain' in preloaded
+      ? preloaded.latestChain
+      : this.store.getLatestDelegationChain(parentWorkItemId);
     const activeChainId = this.activeChains.get(parentWorkItemId) ?? latestChain?.chainId;
-    const chain = activeChainId ? this.store.getDelegationChain(activeChainId) : latestChain;
+    const lookupChain = (cid: string): DelegationChainState | undefined => {
+      if (latestChain && latestChain.chainId === cid) return latestChain;
+      if (preloaded?.chainsById?.has(cid)) return preloaded.chainsById.get(cid);
+      return this.store.getDelegationChain(cid);
+    };
+    const chain = activeChainId ? lookupChain(activeChainId) : latestChain;
     const activeDelegations = delegations.filter(d => isActiveDelegationStatus(d.status));
     const undeliveredTerminal = delegations.filter(d => !d.deliveredToParent && isTerminalDelegationStatus(d.status));
-    const anyUndeliveredPaused = undeliveredTerminal.some(d => this.store.getDelegationChain(d.chainId)?.autoResumePaused);
+    const anyUndeliveredPaused = undeliveredTerminal.some(d => lookupChain(d.chainId)?.autoResumePaused);
     const isPaused = Boolean(chain?.autoResumePaused || anyUndeliveredPaused);
     const waitingForDelegations = activeDelegations.length > 0 || (undeliveredTerminal.length > 0 && !isPaused);
 
@@ -1258,16 +1273,57 @@ export class DelegationCoordinator {
     };
   }
 
+  /** 批量构造首页侧栏的轻量协作摘要，将 N×4 SQL 查询压缩为固定 2~3 次批量查询 */
+  buildCollaborationSummariesBatch(workItems: readonly WorkItem[]): Map<string, SessionCollaborationState> {
+    const result = new Map<string, SessionCollaborationState>();
+    const topLevel = workItems.filter(w => !w.parentWorkItemId);
+    if (!topLevel.length) return result;
+    const ids = topLevel.map(w => w.id);
+    const delegationsByParent = this.store.listDelegationsByParentIds(ids);
+    const eligible = topLevel.filter(w => Boolean(w.collaboration) || (delegationsByParent.get(w.id)?.length ?? 0) > 0);
+    if (!eligible.length) return result;
+    const eligibleIds = eligible.map(w => w.id);
+    const latestChains = this.store.listLatestDelegationChainsByParentIds(eligibleIds);
+    const extraChainIds: string[] = [];
+    for (const w of eligible) {
+      const latest = latestChains.get(w.id);
+      const activeCid = this.activeChains.get(w.id);
+      if (activeCid && activeCid !== latest?.chainId) extraChainIds.push(activeCid);
+      const list = delegationsByParent.get(w.id) ?? [];
+      for (const d of list) {
+        if (!d.deliveredToParent && isTerminalDelegationStatus(d.status) && d.chainId !== latest?.chainId) {
+          extraChainIds.push(d.chainId);
+        }
+      }
+    }
+    const extraChains = extraChainIds.length ? this.store.listDelegationChainsByIds(extraChainIds) : undefined;
+    for (const w of eligible) {
+      result.set(w.id, this.buildCollaborationSummary(w.id, {
+        workItem: w,
+        delegations: delegationsByParent.get(w.id) ?? [],
+        latestChain: latestChains.get(w.id),
+        chainsById: extraChains,
+      }));
+    }
+    return result;
+  }
+
   /** 构造挂入 LocalCockpitSession.collaboration 的运行时聚合状态 */
-  buildCollaborationState(parentWorkItemId: string): SessionCollaborationState {
-    const policy = this.effectivePolicy(parentWorkItemId);
-    const delegations = this.store.listDelegationsForParent(parentWorkItemId);
+  buildCollaborationState(parentWorkItemId: string, preloaded?: { workItem?: WorkItem; delegations?: DelegationRecord[] }): SessionCollaborationState {
+    const policy = preloaded?.workItem
+      ? normalizeCollaborationPolicy(preloaded.workItem.collaboration)
+      : this.effectivePolicy(parentWorkItemId);
+    const delegations = preloaded?.delegations ?? this.store.listDelegationsForParent(parentWorkItemId);
     const latestChain = this.store.getLatestDelegationChain(parentWorkItemId);
     const activeChainId = this.activeChains.get(parentWorkItemId) ?? latestChain?.chainId;
-    const chain = activeChainId ? this.store.getDelegationChain(activeChainId) : latestChain;
+    const chain = activeChainId
+      ? (latestChain && latestChain.chainId === activeChainId ? latestChain : this.store.getDelegationChain(activeChainId))
+      : latestChain;
     const activeDelegations = delegations.filter(d => isActiveDelegationStatus(d.status));
     const undeliveredTerminal = delegations.filter(d => !d.deliveredToParent && isTerminalDelegationStatus(d.status));
-    const anyUndeliveredPaused = undeliveredTerminal.some(d => this.store.getDelegationChain(d.chainId)?.autoResumePaused);
+    const anyUndeliveredPaused = undeliveredTerminal.some(d =>
+      (chain && d.chainId === chain.chainId ? chain : this.store.getDelegationChain(d.chainId))?.autoResumePaused,
+    );
     const isPaused = Boolean(chain?.autoResumePaused || anyUndeliveredPaused);
     const waitingForDelegations = activeDelegations.length > 0 || (undeliveredTerminal.length > 0 && !isPaused);
 

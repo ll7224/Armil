@@ -1,7 +1,5 @@
 import { Marked } from 'marked';
 import DOMPurify from 'dompurify';
-import hljs from 'highlight.js/lib/core';
-import diffLanguage from 'highlight.js/lib/languages/diff';
 import { CoreClient } from '../api.js';
 import { formatMobileActor } from '../timeline.js';
 import { deleteToken, loadPreference, rememberTheme, savePreference, savedTheme } from '../credentials.js';
@@ -10,7 +8,7 @@ import { AuthError, StreamGoneError, StreamUnsupportedError, streamSessionEvents
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
 import { adaptEffortForModel, agentDisplayName, agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitEngineId, type CockpitProjectAccountPolicy, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatQuotaReset, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ProcessInventoryResponse, type ResolvedEffortMeta, type SessionAttachment, type SessionDeletePreview, type SessionEffortState, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionModelState, type SessionRound, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, type WorktreeTreeResponse, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
-import { EnginesAccountsController } from './engines-accounts-controller.js';
+import type { EnginesAccountsController } from './engines-accounts-controller.js';
 import { formatGoalElapsed, formatGoalTokenProgress, goalStatusLabel, mergeSessionRoundsByNumber, parseTokenBudgetInput, delegationStatusLabel, formatDelegationElapsed, isActiveDelegationStatus, isCollabCallbackText, normalizeCollaborationStrategyUi, parseCollabCallbackSummary, partitionSessionDelegations, partitionSystemEvents, resolveEffectiveReviewers, reviewerEffortOptions, type DelegationRecord, type SessionCollaborationState, type StageCollaborationPatch } from '../cockpit.js';
 import { formatBudgetForInput, goalDockBarHtml, type GoalEditDraft } from './goal-bar.js';
 import { composerAddControlHtml, composerGoalActiveChipHtml, type ComposerAddControlState, type ComposerAddScope } from './composer-add-menu.js';
@@ -35,10 +33,10 @@ import {
   roundCollaborationStepperHtml,
   sessionOverviewAnchorHtml,
 } from './delegation-ui.js';
-import { formatBucketCost, formatBucketTokensHtml } from './engines-accounts.js';
+import { formatBucketCost, formatBucketTokensHtml } from './usage-format.js';
 import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, WORKTREE_KIND_LABELS } from './worktrees-settings.js';
 import { processesDialogHtml, type ProcessPolicyDraft } from './processes-settings.js';
-import { MobileSettingsController } from './mobile-settings.js';
+import type { MobileSettingsController } from './mobile-settings.js';
 import type { CollaborationReviewerSpec, CollaborationStrategy, SessionCollaborationPolicy, SessionCollaborationPolicyInput, TaskEvent, WorkspaceMode } from '../types.js';
 import { questionCardHtml, readAllQuestionDrafts, readQuestionAnswers } from './question-card.js';
 import { callsign, esc, since } from './dom.js';
@@ -91,7 +89,7 @@ import {
   type WorkbenchNativeSubagentTab,
   type WorkbenchState,
 } from '../workbench.js';
-import { createCodeMirrorPatchDiffHost, defaultFileEditorHostFactory, isJsdomEnvironment, type FileEditorHostFactory, type FileEditorHostInstance, type PatchDiffHostInstance } from './file-editor-host.js';
+import { createLazyCodeMirrorPatchDiffHost, defaultFileEditorHostFactory, isJsdomEnvironment, type FileEditorHostFactory, type FileEditorHostInstance, type PatchDiffHostInstance } from './file-editor-loader.js';
 import { extractMatchedSkills, parseLeadingGoalCommand, parseLeadingNativeCommand, recordRecentModel } from '../slash.js';
 import {
   enforceComposerMaxLength,
@@ -111,7 +109,7 @@ import {
   syncMirrorTextarea,
 } from './composer-editor.js';
 import type { SkillsStatusFilter, SkillsViewTab } from './skills.js';
-import { SkillsController } from './skills-controller.js';
+import type { SkillsController } from './skills-controller.js';
 import { SlashController, type SlashCapabilities } from './slash-controller.js';
 
 const ENGINE_LAZY_REFRESH_MAX_AGE_MS = 5 * 60_000;
@@ -189,7 +187,34 @@ const PERMISSION_DETAILS = {
     icon: '<svg viewBox="0 0 20 20" width="20" height="20" fill="none" aria-hidden="true"><path d="m10 2.5 6.5 2.8v4.3c0 3.8-2.6 6.3-6.5 7.9-3.9-1.6-6.5-4.1-6.5-7.9V5.3L10 2.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M10 6.5v4.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="10" cy="13.4" r=".9" fill="currentColor"/></svg>',
   },
 };
-hljs.registerLanguage('diff', diffLanguage);
+/** 零依赖统一 Diff 语法着色：输出与 highlight.js diff 一致的 `.hljs-addition` / `.hljs-deletion` / `.hljs-meta` 标记并严格转义 */
+function highlightUnifiedDiff(patch: string): string {
+  if (!patch) return '';
+  const lines = patch.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (
+      line.startsWith('@@')
+      || line.startsWith('diff --git ')
+      || line.startsWith('index ')
+      || line.startsWith('--- ')
+      || line.startsWith('+++ ')
+      || line.startsWith('new file mode ')
+      || line.startsWith('deleted file mode ')
+      || line.startsWith('rename ')
+      || line.startsWith('similarity ')
+    ) {
+      lines[i] = `<span class="hljs-meta">${esc(line)}</span>`;
+    } else if (line.startsWith('+')) {
+      lines[i] = `<span class="hljs-addition">${esc(line)}</span>`;
+    } else if (line.startsWith('-')) {
+      lines[i] = `<span class="hljs-deletion">${esc(line)}</span>`;
+    } else {
+      lines[i] = esc(line);
+    }
+  }
+  return lines.join('\n');
+}
 
 /** 回复用的 Markdown 解析：Markdown 语法的图片带上标记，原样写进回复的 HTML <img> 不显示 */
 const replyMarkdown = new Marked({ renderer: {
@@ -259,14 +284,204 @@ const SESSION_MARKDOWN_CACHE_MAX_CHARS = 8_000_000;
 const sessionMarkdownCache = new Map<string, { html: string; chars: number }>();
 let sessionMarkdownCacheChars = 0;
 
+const MD_REF_DEF_RE = /^[ \t]{0,3}\[[^\]]+\]:[ \t]*/m;
+const MD_FENCE_OPEN_RE = /^[ \t]{0,3}(`{3,}|~{3,})/;
+const MD_LIST_LINE_RE = /^[ \t]{0,3}(?:[-*+]\s|\d+[.)]\s)/;
+const MD_HTML_BLOCK_START_RE = /^[ \t]{0,3}<(?:details|table|div|section|article|aside|nav|header|footer|pre|script|style|blockquote|ul|ol|dl|figure|svg|!--)\b/i;
+const MD_TAG_A_RE = /<a[\s>]/i;
+const MD_TAG_CODE_RE = /<code[\s>]/i;
+const MD_TAG_IMG_RE = /<img[\s>]/i;
+
 /**
- * Agent 回复的 Markdown：网页链接交给系统浏览器；相对 / 绝对路径的链接与像文件路径的行内代码变成文件链接；
- * 图片只显示 Markdown 语法写的：worktree 里的经核心读取后以 blob: 预览，内嵌的 data:image 原样显示，远程图片不加载、改成链接；
- * 回复里原样写的 HTML <img> 只留下替代文字。
- * `baseDir` 是 Markdown 文件自身所在目录（在文件查看框里渲染 .md 时），相对链接按它解析。
+ * 将长篇 Markdown 按安全顶层空行切分为独立块（严格避开围栏代码块、松散列表、缩进代码块、引用块、HTML 块与引用链接定义），
+ * 使流式输出期间已完成的稳定前序块命中 O(1) LRU 缓存，仅重解析末尾活跃块。
  */
-export function sessionMarkdown(text: string, baseDir?: string): string {
-  const cacheable = text.length <= SESSION_MARKDOWN_MAX_INPUT_CHARS;
+function splitMarkdownBlocks(text: string): string[] | null {
+  if (text.length < 256 || !text.includes('\n\n') || MD_REF_DEF_RE.test(text)) return null;
+  const lines = text.split('\n');
+  const blocks: string[] = [];
+  let startLine = 0;
+  let fenceChar = '';
+  let fenceLen = 0;
+  let blockHasList = false;
+  let lastNonEmptyLine = '';
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (fenceChar) {
+      const trimmed = line.trim();
+      if (trimmed.length >= fenceLen && trimmed[0] === fenceChar) {
+        let allFence = true;
+        for (let k = 0; k < trimmed.length; k++) {
+          if (trimmed[k] !== fenceChar) { allFence = false; break; }
+        }
+        if (allFence) { fenceChar = ''; fenceLen = 0; }
+      }
+      if (trimmed) lastNonEmptyLine = line;
+      continue;
+    }
+
+    const fenceMatch = MD_FENCE_OPEN_RE.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (marker[0] !== '`' || !line.slice(fenceMatch[0].length).includes('`')) {
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+        lastNonEmptyLine = line;
+        continue;
+      }
+    }
+
+    if (MD_HTML_BLOCK_START_RE.test(line)) return null;
+
+    if (line.trim() === '') {
+      // 跳过连续空行，窥视下一条非空行决定此处是否为安全的顶层块边界
+      let nextIdx = i + 1;
+      while (nextIdx < lines.length && lines[nextIdx].trim() === '') nextIdx++;
+      if (nextIdx >= lines.length) break;
+      const nextLine = lines[nextIdx];
+      const nextIndented = nextLine[0] === ' ' || nextLine[0] === '\t';
+      const nextIsList = MD_LIST_LINE_RE.test(nextLine);
+      const nextIsQuote = nextLine.trimStart().startsWith('>');
+      const prevWasQuote = lastNonEmptyLine.trimStart().startsWith('>');
+      const unsafeBoundary = nextIndented
+        || (blockHasList && nextIsList)
+        || (prevWasQuote && nextIsQuote);
+      if (!unsafeBoundary && i > startLine) {
+        blocks.push(lines.slice(startLine, nextIdx).join('\n'));
+        startLine = nextIdx;
+        blockHasList = false;
+        lastNonEmptyLine = '';
+      }
+      i = nextIdx - 1;
+      continue;
+    }
+
+    if (MD_LIST_LINE_RE.test(line)) blockHasList = true;
+    lastNonEmptyLine = line;
+  }
+
+  if (!blocks.length) return null;
+  if (startLine < lines.length) blocks.push(lines.slice(startLine).join('\n'));
+  return blocks.length > 1 ? blocks : null;
+}
+
+function putSessionMarkdownCache(cacheKey: string, html: string): void {
+  const chars = cacheKey.length + html.length;
+  if (chars > SESSION_MARKDOWN_CACHE_MAX_CHARS) return;
+  const prev = sessionMarkdownCache.get(cacheKey);
+  if (prev) {
+    sessionMarkdownCacheChars = Math.max(0, sessionMarkdownCacheChars - prev.chars);
+    sessionMarkdownCache.delete(cacheKey);
+  }
+  sessionMarkdownCache.set(cacheKey, { html, chars });
+  sessionMarkdownCacheChars += chars;
+  while (sessionMarkdownCache.size > SESSION_MARKDOWN_CACHE_MAX || sessionMarkdownCacheChars > SESSION_MARKDOWN_CACHE_MAX_CHARS) {
+    const oldestKey = sessionMarkdownCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = sessionMarkdownCache.get(oldestKey);
+    if (oldest) sessionMarkdownCacheChars = Math.max(0, sessionMarkdownCacheChars - oldest.chars);
+    sessionMarkdownCache.delete(oldestKey);
+  }
+}
+
+let cachedPurifierWin: Window | undefined;
+let cachedPurifier: typeof DOMPurify = DOMPurify;
+function activePurifier(): typeof DOMPurify {
+  const win = typeof window !== 'undefined' ? window : undefined;
+  if (win && win !== cachedPurifierWin) {
+    cachedPurifierWin = win;
+    // DOMPurify default export 既是单例又是工厂函数 createDOMPurify(window)：跨 JSDOM 实例时重绑当前 window，浏览器单窗口只执行一次
+    const factory = DOMPurify as unknown as ((w: Window) => typeof DOMPurify);
+    cachedPurifier = typeof factory === 'function' ? factory(win) : DOMPurify;
+  }
+  return cachedPurifier;
+}
+
+function renderSingleMarkdownBlockFragment(
+  text: string,
+  baseDir: string | undefined,
+): { fragment: DocumentFragment; hasImages: boolean } {
+  const rawHtml = replyMarkdown.parse(text, { async: false });
+  const doc = document;
+  const purifier = activePurifier();
+  const baseCfg = {
+    USE_PROFILES: { html: true },
+    FORBID_TAGS: ['video', 'audio', 'iframe', 'style', 'form', 'input', 'button'],
+    ALLOWED_URI_REGEXP: SESSION_MD_URI_REGEXP,
+  };
+  const sanitized = purifier.sanitize(rawHtml, {
+    ...baseCfg,
+    RETURN_DOM_FRAGMENT: true,
+  }) as unknown;
+  let fragment: DocumentFragment;
+  if (typeof sanitized === 'object' && sanitized !== null && 'nodeType' in sanitized && (sanitized as Node).ownerDocument === doc) {
+    fragment = sanitized as DocumentFragment;
+  } else {
+    const tpl = doc.createElement('template');
+    tpl.innerHTML = typeof sanitized === 'string' ? sanitized : String(purifier.sanitize(rawHtml, baseCfg));
+    fragment = tpl.content;
+  }
+  const resolve = (ref: FileRef): FileRef => baseDir ? { ...ref, path: resolveRelativePath(baseDir, ref.path) } : ref;
+  if (MD_TAG_A_RE.test(rawHtml)) {
+    for (const link of fragment.querySelectorAll('a')) {
+      const href = link.getAttribute('href') ?? '';
+      const target = classifyHref(href);
+      link.removeAttribute('target'); link.rel = 'noopener noreferrer';
+      if (target.kind === 'web') {
+        const linkText = link.textContent ?? '';
+        const [url, tail] = splitUrlTail(linkText);
+        const fixed = tail && /^https?:\/\//i.test(linkText) ? classifyHref(url) : target;
+        if (fixed.kind === 'web' && fixed !== target) { link.textContent = url; link.after(tail); }
+        const final = fixed.kind === 'web' ? fixed : target;
+        link.setAttribute('href', final.url); link.dataset.linkKind = 'web'; link.title = final.url;
+      }
+      else if (target.kind === 'file') markFileLink(link, resolve(target));
+      else if (!href.startsWith('#')) link.removeAttribute('href');
+    }
+  }
+  if (MD_TAG_CODE_RE.test(rawHtml)) {
+    for (const code of fragment.querySelectorAll('code')) {
+      const value = code.textContent ?? '';
+      if (code.closest('pre, a') || !looksLikeFilePath(value)) continue;
+      const link = document.createElement('a');
+      link.setAttribute('href', value.trim()); markFileLink(link, resolve(parseFileRef(value)!));
+      code.replaceWith(link); link.append(code);
+    }
+  }
+  let hasImages = false;
+  if (MD_TAG_IMG_RE.test(rawHtml)) {
+    for (const image of fragment.querySelectorAll('img')) {
+      const src = image.getAttribute('src') ?? '';
+      const alt = image.getAttribute('alt') ?? '';
+      image.removeAttribute('srcset');
+      if (!image.hasAttribute('data-md-image')) { image.replaceWith(document.createTextNode(alt)); continue; }
+      image.removeAttribute('data-md-image');
+      if (/^data:image\/(png|jpe?g|gif|webp|svg\+xml)[;,]/i.test(src)) continue;
+      const target = classifyHref(src);
+      const parent = image.closest('a');
+      if (target.kind === 'file') {
+        const ref = resolve(target);
+        image.removeAttribute('src'); image.dataset.fileImage = ref.path; image.loading = 'lazy';
+        hasImages = true;
+        if (!parent) {
+          const link = document.createElement('a');
+          link.setAttribute('href', src); markFileLink(link, ref, false); link.classList.add('session-file-image');
+          image.replaceWith(link); link.append(image);
+        }
+      } else if (target.kind === 'web' && !parent) {
+        const link = document.createElement('a');
+        link.setAttribute('href', target.url); link.dataset.linkKind = 'web'; link.title = target.url; link.className = 'session-remote-image';
+        link.textContent = `图片：${alt || new URL(target.url).host}`;
+        image.replaceWith(link);
+      } else image.replaceWith(document.createTextNode(alt));
+    }
+  }
+  return { fragment, hasImages };
+}
+
+function renderSingleMarkdownBlock(text: string, baseDir: string | undefined, shouldCache: boolean): string {
+  const cacheable = shouldCache && text.length <= SESSION_MARKDOWN_MAX_INPUT_CHARS;
   const cacheKey = cacheable ? `${baseDir ?? ''}\0${text}` : '';
   if (cacheable) {
     const hit = sessionMarkdownCache.get(cacheKey);
@@ -276,89 +491,163 @@ export function sessionMarkdown(text: string, baseDir?: string): string {
       return hit.html;
     }
   }
-  const template = document.createElement('template');
-  template.innerHTML = DOMPurify.sanitize(replyMarkdown.parse(text, { async: false }), {
-    USE_PROFILES: { html: true },
-    FORBID_TAGS: ['video', 'audio', 'iframe', 'style', 'form', 'input', 'button'],
-    ALLOWED_URI_REGEXP: SESSION_MD_URI_REGEXP,
-  });
-  const resolve = (ref: FileRef): FileRef => baseDir ? { ...ref, path: resolveRelativePath(baseDir, ref.path) } : ref;
-  for (const link of template.content.querySelectorAll('a')) {
-    const href = link.getAttribute('href') ?? '';
-    const target = classifyHref(href);
-    link.removeAttribute('target'); link.rel = 'noopener noreferrer';
-    if (target.kind === 'web') {
-      // GFM 自动链接会把紧跟在网址后的汉字、全角标点也算进去，拆出来放回正文
-      const text = link.textContent ?? '';
-      const [url, tail] = splitUrlTail(text);
-      const fixed = tail && /^https?:\/\//i.test(text) ? classifyHref(url) : target;
-      if (fixed.kind === 'web' && fixed !== target) { link.textContent = url; link.after(tail); }
-      const final = fixed.kind === 'web' ? fixed : target;
-      link.setAttribute('href', final.url); link.dataset.linkKind = 'web'; link.title = final.url;
-    }
-    else if (target.kind === 'file') markFileLink(link, resolve(target));
-    else if (!href.startsWith('#')) link.removeAttribute('href');
-  }
-  for (const code of template.content.querySelectorAll('code')) {
-    const value = code.textContent ?? '';
-    if (code.closest('pre, a') || !looksLikeFilePath(value)) continue;
-    const link = document.createElement('a');
-    link.setAttribute('href', value.trim()); markFileLink(link, resolve(parseFileRef(value)!));
-    code.replaceWith(link); link.append(code);
-  }
-  for (const image of template.content.querySelectorAll('img')) {
-    const src = image.getAttribute('src') ?? '';
-    const alt = image.getAttribute('alt') ?? '';
-    image.removeAttribute('srcset');
-    if (!image.hasAttribute('data-md-image')) { image.replaceWith(document.createTextNode(alt)); continue; }
-    image.removeAttribute('data-md-image');
-    if (/^data:image\/(png|jpe?g|gif|webp|svg\+xml)[;,]/i.test(src)) continue;
-    const target = classifyHref(src);
-    const parent = image.closest('a');
-    if (target.kind === 'file') {
-      const ref = resolve(target);
-      image.removeAttribute('src'); image.dataset.fileImage = ref.path; image.loading = 'lazy';
-      if (!parent) {
-        const link = document.createElement('a');
-        link.setAttribute('href', src); markFileLink(link, ref, false); link.classList.add('session-file-image');
-        image.replaceWith(link); link.append(image);
-      }
-    } else if (target.kind === 'web' && !parent) {
-      // 远程图片不在偃师里加载（CSP 也不允许），给出能在浏览器里打开的链接
-      const link = document.createElement('a');
-      link.setAttribute('href', target.url); link.dataset.linkKind = 'web'; link.title = target.url; link.className = 'session-remote-image';
-      link.textContent = `图片：${alt || new URL(target.url).host}`;
-      image.replaceWith(link);
-    } else image.replaceWith(document.createTextNode(alt));
-  }
-  const html = template.innerHTML;
-  if (cacheable) {
-    const chars = cacheKey.length + html.length;
-    if (chars <= SESSION_MARKDOWN_CACHE_MAX_CHARS) {
-      const prev = sessionMarkdownCache.get(cacheKey);
-      if (prev) {
-        sessionMarkdownCacheChars = Math.max(0, sessionMarkdownCacheChars - prev.chars);
-        sessionMarkdownCache.delete(cacheKey);
-      }
-      sessionMarkdownCache.set(cacheKey, { html, chars });
-      sessionMarkdownCacheChars += chars;
-      while (sessionMarkdownCache.size > SESSION_MARKDOWN_CACHE_MAX || sessionMarkdownCacheChars > SESSION_MARKDOWN_CACHE_MAX_CHARS) {
-        const oldestKey = sessionMarkdownCache.keys().next().value;
-        if (oldestKey === undefined) break;
-        const oldest = sessionMarkdownCache.get(oldestKey);
-        if (oldest) sessionMarkdownCacheChars = Math.max(0, sessionMarkdownCacheChars - oldest.chars);
-        sessionMarkdownCache.delete(oldestKey);
-      }
-    }
-  }
+  const { fragment } = renderSingleMarkdownBlockFragment(text, baseDir);
+  const container = document.createElement('div');
+  container.appendChild(fragment);
+  const html = container.innerHTML;
+  if (cacheable) putSessionMarkdownCache(cacheKey, html);
   return html;
+}
+
+interface StreamingMdState {
+  completedSigs: string[];
+  completedNodeCount: number;
+  tailNodes: Node[];
+}
+const streamingMdStates = new WeakMap<HTMLElement, StreamingMdState>();
+
+/**
+ * 块级 DOM 原地增量修补流式 Markdown：
+ * - 已完成的顶层前序块 DOM 节点零改动（保留文本选区、免除全量 HTML 重解析与销毁）；
+ * - 仅移除末尾活跃块节点，并直接挂载由 DOMPurify 返回的 DocumentFragment（零 innerHTML 往返）；
+ * - 返回是否引入了需要补拉的 worktree 图片，避免每次流式增量扫描整段树。
+ */
+function patchStreamingMarkdownDom(container: HTMLElement, text: string, streaming = true): boolean {
+  if (typeof document === 'undefined') {
+    container.innerHTML = `<p>${esc(text)}</p>`;
+    return false;
+  }
+  const blocks = splitMarkdownBlocks(text);
+  const prev = streamingMdStates.get(container);
+  if (blocks && blocks.length > 1) {
+    const lastIdx = blocks.length - 1;
+    const completedCount = lastIdx;
+    // 验证容器子节点数与缓存一致（防止外部直接覆写 innerHTML）
+    const totalExpected = prev ? prev.completedNodeCount + prev.tailNodes.length : -1;
+    const canIncrement = Boolean(
+      prev
+      && container.childNodes.length === totalExpected
+      && prev.completedSigs.length <= completedCount
+      && prev.completedSigs.every((sig, i) => sig === contentSignature(blocks[i])),
+    );
+    if (canIncrement && prev) {
+      for (let i = 0; i < prev.tailNodes.length; i++) {
+        const node = prev.tailNodes[i];
+        if (node.parentNode === container) container.removeChild(node);
+      }
+      let hasImages = false;
+      let nextCompletedNodeCount = prev.completedNodeCount;
+      const nextCompletedSigs = prev.completedSigs.slice();
+      const doc = container.ownerDocument;
+      for (let i = prev.completedSigs.length; i < completedCount; i++) {
+        const block = blocks[i];
+        const html = renderSingleMarkdownBlock(block, undefined, true);
+        if (html.includes('data-file-image')) hasImages = true;
+        const tpl = doc.createElement('template');
+        tpl.innerHTML = html;
+        const added = tpl.content.childNodes.length;
+        container.appendChild(tpl.content);
+        nextCompletedNodeCount += added;
+        nextCompletedSigs.push(contentSignature(block));
+      }
+      const tailRes = renderSingleMarkdownBlockFragment(blocks[lastIdx], undefined);
+      if (tailRes.hasImages) hasImages = true;
+      const tailNodes = [...tailRes.fragment.childNodes];
+      container.appendChild(tailRes.fragment);
+      streamingMdStates.set(container, {
+        completedSigs: nextCompletedSigs,
+        completedNodeCount: nextCompletedNodeCount,
+        tailNodes,
+      });
+      return hasImages;
+    }
+
+    // 首次进入多块流式或结构发生回退：构建并记录稳定前序块边界
+    const doc = container.ownerDocument;
+    const allFrag = doc.createDocumentFragment();
+    let completedNodeCount = 0;
+    const completedSigs: string[] = [];
+    let hasImages = false;
+    for (let i = 0; i < completedCount; i++) {
+      const block = blocks[i];
+      const html = renderSingleMarkdownBlock(block, undefined, true);
+      if (html.includes('data-file-image')) hasImages = true;
+      const tpl = doc.createElement('template');
+      tpl.innerHTML = html;
+      completedNodeCount += tpl.content.childNodes.length;
+      allFrag.appendChild(tpl.content);
+      completedSigs.push(contentSignature(block));
+    }
+    const tailRes = renderSingleMarkdownBlockFragment(blocks[lastIdx], undefined);
+    if (tailRes.hasImages) hasImages = true;
+    const tailNodes = [...tailRes.fragment.childNodes];
+    allFrag.appendChild(tailRes.fragment);
+    container.replaceChildren(allFrag);
+    streamingMdStates.set(container, { completedSigs, completedNodeCount, tailNodes });
+    return hasImages;
+  }
+
+  // 单块文档：直接以 DocumentFragment 替换，省去 innerHTML 序列化与二次解析
+  if (streaming) {
+    const res = renderSingleMarkdownBlockFragment(text, undefined);
+    const tailNodes = [...res.fragment.childNodes];
+    container.replaceChildren(res.fragment);
+    streamingMdStates.set(container, { completedSigs: [], completedNodeCount: 0, tailNodes });
+    return res.hasImages;
+  }
+  streamingMdStates.delete(container);
+  const html = sessionMarkdown(text);
+  container.innerHTML = html;
+  return html.includes('data-file-image');
+}
+
+/**
+ * Agent 回复的 Markdown：网页链接交给系统浏览器；相对 / 绝对路径的链接与像文件路径的行内代码变成文件链接；
+ * 图片只显示 Markdown 语法写的：worktree 里的经核心读取后以 blob: 预览，内嵌的 data:image 原样显示，远程图片不加载、改成链接；
+ * 回复里原样写的 HTML <img> 只留下替代文字。
+ * `baseDir` 是 Markdown 文件自身所在目录（在文件查看框里渲染 .md 时），相对链接按它解析。
+ */
+export function sessionMarkdown(text: string, baseDir?: string, opts?: { cache?: boolean }): string {
+  const allowFullCache = opts?.cache !== false;
+  const cacheable = allowFullCache && text.length <= SESSION_MARKDOWN_MAX_INPUT_CHARS;
+  const cacheKey = cacheable ? `${baseDir ?? ''}\0${text}` : '';
+  if (cacheable) {
+    const hit = sessionMarkdownCache.get(cacheKey);
+    if (hit !== undefined) {
+      sessionMarkdownCache.delete(cacheKey);
+      sessionMarkdownCache.set(cacheKey, hit);
+      return hit.html;
+    }
+  }
+  const blocks = splitMarkdownBlocks(text);
+  if (blocks) {
+    const parts: string[] = new Array(blocks.length);
+    const lastIdx = blocks.length - 1;
+    for (let i = 0; i < lastIdx; i++) {
+      parts[i] = renderSingleMarkdownBlock(blocks[i], baseDir, true);
+    }
+    parts[lastIdx] = renderSingleMarkdownBlock(blocks[lastIdx], baseDir, allowFullCache);
+    const html = parts.join('');
+    if (cacheable) putSessionMarkdownCache(cacheKey, html);
+    return html;
+  }
+  return renderSingleMarkdownBlock(text, baseDir, allowFullCache);
 }
 
 export const TOOL_OUTPUT_PREVIEW_LENGTH = 12_000;
 export const SESSION_ROUNDS_PER_PAGE = 10;
 const DIFF_PREVIEW_LENGTH = 120_000;
 
+const FAST_HASH_CACHE_MAX = 1024;
+const FAST_HASH_CACHE_MAX_LEN = 512_000;
+const fastStringHashCache = new Map<string, string>();
+
 function fastStringHash(value: string): string {
+  const cacheable = value.length > 64 && value.length <= FAST_HASH_CACHE_MAX_LEN;
+  if (cacheable) {
+    const hit = fastStringHashCache.get(value);
+    if (hit !== undefined) return hit;
+  }
   let h1 = 0x811c9dc5;
   let h2 = 5381;
   for (let i = 0; i < value.length; i++) {
@@ -367,7 +656,15 @@ function fastStringHash(value: string): string {
     h1 = Math.imul(h1, 0x01000193);
     h2 = (Math.imul(h2, 33) ^ ch) >>> 0;
   }
-  return `${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`;
+  const digest = `${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`;
+  if (cacheable) {
+    if (fastStringHashCache.size >= FAST_HASH_CACHE_MAX) {
+      const oldest = fastStringHashCache.keys().next().value;
+      if (oldest !== undefined) fastStringHashCache.delete(oldest);
+    }
+    fastStringHashCache.set(value, digest);
+  }
+  return digest;
 }
 
 function contentSignature(value: string | undefined): string {
@@ -378,6 +675,7 @@ function contentSignature(value: string | undefined): string {
 
 function structuredSignature(value: unknown, depth = 0): string {
   if (typeof value === 'string') return `string:${contentSignature(value)}`;
+  if (value === undefined) return 'object:0{}';
   if (value === null) return 'null';
   if (typeof value !== 'object') return `${typeof value}:${String(value)}`;
   if (depth >= 5) return Array.isArray(value) ? `array:${value.length}` : `object:${Object.keys(value).length}`;
@@ -408,7 +706,7 @@ export function sessionLogKey(
     round.number, round.state, round.durationMs, round.outputTokens, round.outputDurationMs, round.lastRequestOutputTokens, round.lastRequestDurationMs, round.thinkingTokens, round.source, round.goalContinuation, round.goalContinuationIndex,
     round.inputs.map(input => [input.seq, input.at, input.delivered, contentSignature(input.text), input.attachments?.map(item => item.id), input.skills?.map(item => item.name)]),
     round.steps.map(step => [step.kind, step.id, step.name, step.status,
-      contentSignature(step.text), structuredSignature(step.input ?? {}), contentSignature(step.output)]),
+      contentSignature(step.text), structuredSignature(step.input), contentSignature(step.output)]),
     contentSignature(round.conclusion),
     round.diff ? [round.diff.attempt, round.diff.index, round.diff.files, round.diff.additions, round.diff.deletions, round.diff.error, round.diff.fileList?.length ?? 0] : undefined,
     round.intervention && [round.intervention.id, round.intervention.category, round.intervention.subtype, contentSignature(round.intervention.reason)],
@@ -500,13 +798,13 @@ function singleStepVerb(step: SessionStep): string {
   return compactLine(step.name, 48);
 }
 
-function renderProcessMarkdown(text: string): string {
-  return typeof document === 'undefined' ? `<p>${esc(text)}</p>` : sessionMarkdown(text);
+function renderProcessMarkdown(text: string, streaming = false): string {
+  return typeof document === 'undefined' ? `<p>${esc(text)}</p>` : sessionMarkdown(text, undefined, streaming ? { cache: false } : undefined);
 }
 
 function stepContentKey(step: SessionStep, expandedOutputs: ReadonlySet<string>, worktree?: string): string {
   return JSON.stringify([
-    structuredSignature(step.input ?? {}),
+    structuredSignature(step.input),
     contentSignature(step.output),
     expandedOutputs.has(step.id),
     worktree ?? '',
@@ -522,7 +820,7 @@ function stepRenderKey(step: SessionStep, expandedOutputs: ReadonlySet<string>, 
   return JSON.stringify([
     step.id, step.kind, step.name, step.status, child, runningTail,
     contentSignature(step.text),
-    structuredSignature(step.input ?? {}),
+    structuredSignature(step.input),
     contentSignature(step.output),
     expandedOutputs.has(step.id),
     worktree ?? '',
@@ -1013,7 +1311,7 @@ function roundRenderKey(
     round.steps.map(step => [
       step.kind, step.id, step.name, step.status,
       contentSignature(step.text),
-      structuredSignature(step.input ?? {}),
+      structuredSignature(step.input),
       contentSignature(step.output),
       expandedOutputs.has(step.id),
     ]),
@@ -1186,6 +1484,7 @@ interface CockpitShellRefs {
 interface CockpitSessionRefs {
   content: HTMLElement;
   workItemId: string;
+  workspace: HTMLElement | null;
   head: HTMLElement;
   banners: HTMLElement | null;
   log: HTMLElement;
@@ -1197,6 +1496,7 @@ interface CockpitSessionRefs {
   goalBar: HTMLElement | null;
   switchStrip: HTMLElement;
   attachmentsSlot: HTMLElement | null;
+  attachInput: HTMLInputElement | null;
   replyEditor: HTMLElement | null;
   input: HTMLTextAreaElement;
   composerAddWrap: HTMLElement;
@@ -1212,6 +1512,14 @@ interface CockpitSessionRefs {
   hints: HTMLElement;
   feedback: HTMLElement | null;
   diff: HTMLElement | null;
+  workbenchHandle: HTMLElement | null;
+  workbenchPane: HTMLElement | null;
+  wbTabs: HTMLElement | null;
+  wbMaxBtn: HTMLButtonElement | null;
+  wbFileDrawer: HTMLElement | null;
+  wbDelegationDrawer: HTMLElement | null;
+  wbTreePane: HTMLElement | null;
+  wbTreeToggleBtn: HTMLButtonElement | null;
 }
 
 /** 左侧会话列表宽度（可拖拽调整并持久化） */
@@ -1298,6 +1606,19 @@ export class CockpitApp {
   private shellRefs?: CockpitShellRefs;
   private sessionRefs?: CockpitSessionRefs;
   private lastProjectMenuHighlight = '';
+  private lastNavSelectedId?: string;
+  private lastFlashProjectId = '';
+  private streamFastPatchWorkItemId?: string;
+  private delegationRenderRaf?: number;
+  private delegationRoundsCache?: { key: string; html: string };
+  private hoverPrefetchTimer?: ReturnType<typeof setTimeout>;
+  private hoverPrefetchTarget?: string;
+  private readonly prefetchInFlight = new Set<string>();
+  private scrollRaf?: number;
+  private pendingScrollLog?: HTMLElement;
+  private resizeRaf?: number;
+  /** 最近访问会话的离屏日志 DOM Fragment LRU（上限 6），切回会话零 HTML/Markdown 重解析瞬开 */
+  private readonly sessionLogDomCache = new Map<string, { attempt: number; logKey: string; scrollTop: number; diffLinksDisabled: string; fragment: DocumentFragment }>();
   private sessionStreamAbort?: AbortController;
   private sessionStreamStageId?: string;
   private sessionStreamLive = false;
@@ -1373,6 +1694,7 @@ export class CockpitApp {
     initialActive: string;
     rafId: number;
     pendingClientX: number;
+    cleanup: () => void;
   } | null = null;
   private suppressNextClick = false;
   /** 模型与推理强度共用单调请求序号，以及按 stageId:attempt 隔离的在途乐观锁（防旧 SSE/轮询倒灌覆盖） */
@@ -1478,6 +1800,7 @@ export class CockpitApp {
         proceed?: () => void;
       } = null;
   private mobileSettingsCtrl?: MobileSettingsController;
+  private mobileSettingsLoadSeq = 0;
   private mobileDeviceNames?: Map<string, string>;
   private mobileDeviceNamesPending = false;
   private confirmDialogKey = '';
@@ -1494,9 +1817,14 @@ export class CockpitApp {
   private engineSelectInteracting = false;
   private currentTheme: 'system' | 'light' | 'dark' = savedTheme();
   private enginePopoverKey = '';
-  private readonly skillsCtrl: SkillsController;
-  private readonly enginesCtrl: EnginesAccountsController;
+  private skillsCtrl?: SkillsController;
+  private skillsCtrlLoading?: Promise<SkillsController>;
+  private enginesCtrl?: EnginesAccountsController;
+  private enginesCtrlLoading?: Promise<EnginesAccountsController>;
   private readonly slashCtrl: SlashController;
+  /** 构造阶段带入的 initial 快照新鲜期，避免启动时重复 GET /api/v1/cockpit 形成瀑布请求 */
+  private initialFreshUntil = 0;
+  private skippedInitialLiveBoard = false;
   /** 最近一次轮询带回的技能目录版本键（旧核心不报告时为 undefined） */
   private skillCatalogKey?: string;
   private readonly notificationTracker: CockpitNotificationTracker;
@@ -1595,6 +1923,7 @@ export class CockpitApp {
     private readonly opener: NativeOpener = desktopOpener(),
     private readonly editorHostFactory: FileEditorHostFactory = defaultFileEditorHostFactory()) {
     this.data = initial;
+    if (initial) this.initialFreshUntil = Date.now() + 2500;
     this.workbenchWidthPct = loadWorkbenchWidthPct();
     this.navWidthPx = loadNavWidthPx();
     this.wbAutoSave = loadWorkbenchAutoSave();
@@ -1604,32 +1933,6 @@ export class CockpitApp {
     this.attachments = new ComposerAttachments((file, name) => this.client.uploadAttachment(file, name), scope => this.renderComposerAttachments(scope));
     this.notificationTracker = notificationTracker ?? new CockpitNotificationTracker(client.baseUrl);
     if (initial) this.notificationTracker.seed(initial);
-    this.skillsCtrl = new SkillsController({
-      root: this.root,
-      client: this.client,
-      opener: this.opener,
-      signal: this.lifetime.signal,
-      refreshIcon: RAIL_ICONS.refresh,
-      isOnline: () => this.online,
-      isActiveView: () => this.activeView === 'skills',
-      defaultProjectId: () => this.current?.workItem.projectId ?? this.newProject()?.id ?? this.data?.project?.id,
-      renderMarkdown: md => sessionMarkdown(md),
-      onInvalidateSlash: () => this.slashCtrl.clearCache(),
-      onStateChanged: () => this.renderRailState(),
-    });
-    this.enginesCtrl = new EnginesAccountsController({
-      host: () => this.getShellRefs()?.enginesHost ?? this.root.querySelector<HTMLElement>('[data-cockpit-engines-host]'),
-      client: this.client,
-      opener: this.opener,
-      isOnline: () => this.online,
-      onClose: () => {
-        this.activeView = 'sessions';
-        this.render();
-      },
-      onMutated: () => {
-        void this.refresh();
-      },
-    });
     this.slashCtrl = new SlashController({
       root: this.root,
       client: this.client,
@@ -1642,8 +1945,10 @@ export class CockpitApp {
           this.newGoal = value;
           this.syncNewGoalControl();
         } else if (this.selected) {
+          const prevArmed = this.current ? this.isSessionGoalArmed(this.current) : false;
           this.setSessionDraft(this.selected, value);
-          if (this.current) this.syncSessionComposerAddAndGoal(this.current);
+          const nextArmed = this.current ? this.isSessionGoalArmed(this.current) : false;
+          if (this.current && prevArmed !== nextArmed) this.syncSessionComposerAddAndGoal(this.current);
         }
       },
       closeCompetingPopovers: () => this.closeCompetingPopovers(),
@@ -1674,6 +1979,61 @@ export class CockpitApp {
     this.syncSkillCatalog(initial?.engines);
   }
 
+  private ensureSkillsCtrl(): Promise<SkillsController> {
+    if (this.skillsCtrl) return Promise.resolve(this.skillsCtrl);
+    if (!this.skillsCtrlLoading) {
+      this.skillsCtrlLoading = import('./skills-controller.js').then(({ SkillsController }) => {
+        if (this.skillsCtrl) return this.skillsCtrl;
+        const ctrl = new SkillsController({
+          root: this.root,
+          client: this.client,
+          opener: this.opener,
+          signal: this.lifetime.signal,
+          refreshIcon: RAIL_ICONS.refresh,
+          isOnline: () => this.online,
+          isActiveView: () => this.activeView === 'skills',
+          defaultProjectId: () => this.current?.workItem.projectId ?? this.newProject()?.id ?? this.data?.project?.id,
+          renderMarkdown: md => sessionMarkdown(md),
+          onInvalidateSlash: () => this.slashCtrl.clearCache(),
+          onStateChanged: () => this.renderRailState(),
+        });
+        if (this.skillCatalogKey !== undefined) ctrl.syncCatalogVersion(this.skillCatalogKey);
+        this.skillsCtrl = ctrl;
+        return ctrl;
+      }).finally(() => {
+        this.skillsCtrlLoading = undefined;
+      });
+    }
+    return this.skillsCtrlLoading;
+  }
+
+  private ensureEnginesCtrl(): Promise<EnginesAccountsController> {
+    if (this.enginesCtrl) return Promise.resolve(this.enginesCtrl);
+    if (!this.enginesCtrlLoading) {
+      this.enginesCtrlLoading = import('./engines-accounts-controller.js').then(({ EnginesAccountsController }) => {
+        if (this.enginesCtrl) return this.enginesCtrl;
+        const ctrl = new EnginesAccountsController({
+          host: () => this.getShellRefs()?.enginesHost ?? this.root.querySelector<HTMLElement>('[data-cockpit-engines-host]'),
+          client: this.client,
+          opener: this.opener,
+          isOnline: () => this.online,
+          onClose: () => {
+            this.activeView = 'sessions';
+            this.render();
+          },
+          onMutated: () => {
+            void this.refresh();
+          },
+        });
+        this.enginesCtrl = ctrl;
+        return ctrl;
+      }).finally(() => {
+        this.enginesCtrlLoading = undefined;
+      });
+    }
+    return this.enginesCtrlLoading;
+  }
+
   /**
    * 轮询带回的技能目录版本变了：`/` 浮层目录标记过期（保留旧目录直到新目录取回），
    * 技能页开着就静默重拉、没开着等下次打开。旧核心不报告版本时什么都不做，保持原有行为。
@@ -1684,7 +2044,7 @@ export class CockpitApp {
     const previous = this.skillCatalogKey;
     this.skillCatalogKey = key;
     if (previous !== undefined && key !== undefined) this.slashCtrl.markStale();
-    this.skillsCtrl.syncCatalogVersion(key);
+    this.skillsCtrl?.syncCatalogVersion(key);
   }
 
   async start(): Promise<void> {
@@ -1751,11 +2111,23 @@ export class CockpitApp {
     this.root.querySelector<HTMLSelectElement>('[data-cockpit-theme]')!.value = this.currentTheme;
     this.bind(); this.render();
     let lastLiveEvent: TaskEvent | undefined;
+    let resolveInitialLive: (() => void) | undefined;
+    const initialLiveSettled = this.data
+      ? new Promise<void>(resolve => {
+          resolveInitialLive = resolve;
+          this.lifetime.signal.addEventListener('abort', () => resolve(), { once: true });
+        })
+      : undefined;
     this.live = new LiveBoard(this.client, {
       onEvent: event => { lastLiveEvent = event; },
       onBoard: () => {
         const ev = lastLiveEvent;
         lastLiveEvent = undefined;
+        // 首次连接 LiveBoard 拉取 /snapshot 后会触发一次无事件的 onBoard；若构造时已有新鲜 initial 快照或 start() 正在拉首帧则跳过这次重复的 /api/v1/cockpit 拉取
+        if (!ev && !this.skippedInitialLiveBoard && ((this.data && Date.now() < this.initialFreshUntil) || this.reading)) {
+          this.skippedInitialLiveBoard = true;
+          return;
+        }
         // 激活会话已由 SSE 增量流实时推送：本会话自己的 input / intervention 事件不必再触发整份 /api/v1/cockpit 拉取
         if (ev && this.sessionStreamLive && this.sessionStreamStageId) {
           if (
@@ -1810,13 +2182,18 @@ export class CockpitApp {
           }
         }
         if (ev && (ev.type === 'cockpit.engines.updated' || ev.type === 'cockpit.accounts.updated') && this.activeView === 'engines') {
-          void this.enginesCtrl.load();
+          void this.enginesCtrl?.load();
         }
         void this.refresh();
       },
       onState: state => {
         const prevKind = this.state.kind;
         this.state = state;
+        if (state.kind !== 'connecting' && resolveInitialLive) {
+          const done = resolveInitialLive;
+          resolveInitialLive = undefined;
+          done();
+        }
         if ((prevKind === 'live') !== (state.kind === 'live')) this.schedulePoll();
         this.render();
         if (state.kind === 'unauthorized') this.onSignOut(state.reason);
@@ -1826,7 +2203,19 @@ export class CockpitApp {
     });
     void this.live.start();
     this.schedulePoll();
-    await this.refresh();
+    if (this.data) {
+      if (initialLiveSettled && this.state.kind === 'connecting') {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          initialLiveSettled,
+          new Promise<void>(resolve => { timer = setTimeout(resolve, 150); }),
+        ]);
+        if (timer !== undefined) clearTimeout(timer);
+      }
+      this.syncSessionStream();
+    } else {
+      await this.refresh();
+    }
   }
   stop(): void {
     this.cancelActiveEffortDrag();
@@ -1837,9 +2226,20 @@ export class CockpitApp {
     this.destroyDiffHost();
     this.stopRunningClockTimer();
     this.cancelStreamRender();
+    this.cancelDelegationWorkbenchRender();
+    clearTimeout(this.hoverPrefetchTimer);
+    this.hoverPrefetchTimer = undefined;
+    this.hoverPrefetchTarget = undefined;
+    this.prefetchInFlight.clear();
+    if (this.scrollRaf !== undefined && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.scrollRaf);
+    this.scrollRaf = undefined;
+    this.pendingScrollLog = undefined;
+    if (this.resizeRaf !== undefined && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.resizeRaf);
+    this.resizeRaf = undefined;
     this.stopSessionStream();
     this.stopChildDelegationStream();
-    this.enginesCtrl.destroy();
+    this.enginesCtrl?.destroy();
+    this.mobileSettingsLoadSeq++;
     this.mobileSettingsCtrl?.destroy();
     this.mobileSettingsCtrl = undefined;
     this.lifetime.abort(); this.live?.stop(); clearTimeout(this.pollTimer);
@@ -1858,6 +2258,7 @@ export class CockpitApp {
     this.fileImages.clear();
     this.failedFileImages.clear();
     this.sessionLru.clear();
+    this.sessionLogDomCache.clear();
   }
   private stopRunningClockTimer(): void {
     if (this.runningClockTimer !== undefined) {
@@ -1932,6 +2333,7 @@ export class CockpitApp {
     const workspace = findDirectChild(content, el => el.hasAttribute('data-session-workspace'));
     const chatPane = (workspace ? findDirectChild(workspace, el => el.hasAttribute('data-session-chat-pane')) : undefined) ?? content;
     const workbench = workspace ? findDirectChild(workspace, el => el.hasAttribute('data-session-workbench')) : undefined;
+    const workbenchHandle = workspace ? findDirectChild(workspace, el => el.hasAttribute('data-workbench-resize')) ?? null : null;
     const head = findDirectChild(chatPane, el => el.hasAttribute('data-session-head'));
     const banners = findDirectChild(chatPane, el => el.hasAttribute('data-session-banners')) ?? null;
     const logShell = findDirectChild(chatPane, el => el.classList.contains('session-log-shell'));
@@ -1958,6 +2360,7 @@ export class CockpitApp {
     return {
       content,
       workItemId,
+      workspace: workspace ?? null,
       head,
       banners,
       log,
@@ -1969,6 +2372,7 @@ export class CockpitApp {
       goalBar: composeWrap.querySelector<HTMLElement>('[data-session-goal-bar]'),
       switchStrip,
       attachmentsSlot: composeWrap.querySelector<HTMLElement>('[data-composer-attachments]'),
+      attachInput: composeWrap.querySelector<HTMLInputElement>('[data-attach-input]'),
       replyEditor: composeWrap.querySelector<HTMLElement>('[data-composer-editor="session"]'),
       input,
       composerAddWrap,
@@ -1984,6 +2388,14 @@ export class CockpitApp {
       hints,
       feedback: composeWrap.querySelector<HTMLElement>('[data-cockpit-feedback]'),
       diff,
+      workbenchHandle,
+      workbenchPane: workbench ?? null,
+      wbTabs: workbench?.querySelector<HTMLElement>('[data-wb-tabs]') ?? null,
+      wbMaxBtn: workbench?.querySelector<HTMLButtonElement>('[data-wb-maximize]') ?? null,
+      wbFileDrawer: workbench?.querySelector<HTMLElement>('[data-session-file]') ?? null,
+      wbDelegationDrawer: workbench?.querySelector<HTMLElement>('[data-session-delegation]') ?? null,
+      wbTreePane: workbench?.querySelector<HTMLElement>('[data-wb-tree-pane]') ?? null,
+      wbTreeToggleBtn: workbench?.querySelector<HTMLButtonElement>('[data-wb-toggle-tree]') ?? null,
     };
   }
 
@@ -2034,15 +2446,23 @@ export class CockpitApp {
   }
   private scheduleStreamRender(): void {
     if (this.lifetime.signal.aborted) return;
-    if (typeof requestAnimationFrame !== 'function') {
+    const flush = () => {
+      this.streamRenderRaf = undefined;
+      if (this.lifetime.signal.aborted) return;
+      const fastId = this.streamFastPatchWorkItemId;
+      this.streamFastPatchWorkItemId = undefined;
+      if (fastId && fastId === this.selected && this.activeView === 'sessions' && this.current && this.getSessionRefs(fastId)) {
+        this.renderSession(this.current);
+        return;
+      }
       this.render();
+    };
+    if (typeof requestAnimationFrame !== 'function') {
+      flush();
       return;
     }
     if (this.streamRenderRaf !== undefined) return;
-    this.streamRenderRaf = requestAnimationFrame(() => {
-      this.streamRenderRaf = undefined;
-      if (!this.lifetime.signal.aborted) this.render();
-    });
+    this.streamRenderRaf = requestAnimationFrame(flush);
   }
   private pruneOptimisticInputs(item: CockpitItem): void {
     const list = this.optimisticInputs?.get(item.workItem.id);
@@ -2247,14 +2667,47 @@ export class CockpitApp {
     };
   }
 
+  private isSidebarSummaryEqual(prev: CockpitItem, next: CockpitItem): boolean {
+    if (
+      prev.workItem.title !== next.workItem.title
+      || prev.workItem.archivedAt !== next.workItem.archivedAt
+      || prev.stage.status !== next.stage.status
+      || prev.stage.agentId !== next.stage.agentId
+      || prev.session.state !== next.session.state
+      || prev.session.goal?.status !== next.session.goal?.status
+      || effectiveSessionWorkspaceMode(prev) !== effectiveSessionWorkspaceMode(next)
+      || isWorktreePinned(prev) !== isWorktreePinned(next)
+      || sessionStatusDot(prev) !== sessionStatusDot(next)
+      || sessionLabel(prev) !== sessionLabel(next)
+    ) return false;
+    const prevDlgs = prev.session.collaboration?.delegations;
+    const nextDlgs = next.session.collaboration?.delegations;
+    if ((prevDlgs?.length ?? 0) !== (nextDlgs?.length ?? 0)) return false;
+    if (prevDlgs && nextDlgs) {
+      for (let i = 0; i < prevDlgs.length; i++) {
+        const a = prevDlgs[i];
+        const b = nextDlgs[i];
+        if (
+          a.id !== b.id
+          || a.status !== b.status
+          || a.title !== b.title
+          || a.targetAgentId !== b.targetAgentId
+          || (a.readonlyBreachFiles?.length ?? 0) !== (b.readonlyBreachFiles?.length ?? 0)
+        ) return false;
+      }
+    }
+    return true;
+  }
+
   private replaceSessionItem(updated: CockpitItem, options: { deferRender?: boolean } = {}): void {
     if (!this.data) return;
     const idx = this.data.items.findIndex(candidate => candidate.workItem.id === updated.workItem.id);
     if (idx < 0) return;
+    const prevItem = this.data.items[idx];
     const guarded = this.applyPendingConfigLock(updated);
-    const prevCollabPolicyJson = JSON.stringify(this.data.items[idx].session.collaboration?.policy ?? null);
-    const nextCollabPolicyJson = JSON.stringify(guarded.session.collaboration?.policy ?? null);
-    if (prevCollabPolicyJson !== nextCollabPolicyJson) {
+    const prevPolicy = prevItem.session.collaboration?.policy;
+    const nextPolicy = guarded.session.collaboration?.policy;
+    if (prevPolicy !== nextPolicy && JSON.stringify(prevPolicy ?? null) !== JSON.stringify(nextPolicy ?? null)) {
       this.collabStageVersion.set(guarded.stage.id, (this.collabStageVersion.get(guarded.stage.id) ?? 0) + 1);
     }
     this.sessionStreamSeq++;
@@ -2264,9 +2717,24 @@ export class CockpitApp {
       items: [...this.data.items.slice(0, idx), guarded, ...this.data.items.slice(idx + 1)],
     };
     this.sessionLru?.set(guarded);
-    this.notifyWaiting(this.data);
-    if (options.deferRender) this.scheduleStreamRender();
-    else this.render();
+    const pureRunningDelta = prevItem.session.state === 'running'
+      && guarded.session.state === 'running'
+      && prevItem.session.approvals.length === 0
+      && guarded.session.approvals.length === 0
+      && !(guarded.session.collaboration?.pendingApprovals?.length);
+    if (!pureRunningDelta) this.notifyWaiting(this.data);
+    if (options.deferRender) {
+      const canFastPatch = guarded.workItem.id === this.selected
+        && this.activeView === 'sessions'
+        && Boolean(this.getSessionRefs(guarded.workItem.id))
+        && this.isSidebarSummaryEqual(prevItem, guarded)
+        && (this.streamRenderRaf === undefined || this.streamFastPatchWorkItemId === guarded.workItem.id);
+      this.streamFastPatchWorkItemId = canFastPatch ? guarded.workItem.id : undefined;
+      this.scheduleStreamRender();
+    } else {
+      this.streamFastPatchWorkItemId = undefined;
+      this.render();
+    }
   }
   private syncSessionStream(): void {
     if (this.lifetime.signal.aborted || !this.data?.sessionStream || this.sessionStreamUnsupported) {
@@ -2420,9 +2888,19 @@ export class CockpitApp {
   private select(id?: string): void {
     this.activeView = 'sessions';
     this.slashCtrl.close();
-    for (const openDialog of this.root.querySelectorAll<HTMLDialogElement>('dialog[open]')) {
-      openDialog.close?.();
-      openDialog.removeAttribute('open');
+    const shellMain = this.getShellRefs()?.main;
+    if (shellMain) {
+      for (const child of shellMain.children) {
+        if (child.tagName === 'DIALOG' && (child.hasAttribute('open') || (child as HTMLDialogElement).open)) {
+          (child as HTMLDialogElement).close?.();
+          child.removeAttribute('open');
+        }
+      }
+    } else {
+      for (const openDialog of this.root.querySelectorAll<HTMLDialogElement>('dialog[open]')) {
+        openDialog.close?.();
+        openDialog.removeAttribute('open');
+      }
     }
     this.closeContextMenu();
     this.closeProjectMenu();
@@ -2443,8 +2921,9 @@ export class CockpitApp {
     if (!id && this.current && cockpitProjects(this.data).some(project => project.id === this.current!.workItem.projectId)) {
       this.newProjectId = this.current.workItem.projectId;
     }
-    // 切离旧会话时释放旧会话的已加载历史页，避免未选中会话在桌面囤积正文
+    // 切离旧会话时释放旧会话的已加载历史页，避免未选中会话在桌面囤积正文；未裁剪时把日志 DOM 离屏缓存在 LRU
     const prevSelected = this.selected;
+    let prevTrimmed = false;
     if (prevSelected && prevSelected !== id) {
       const prevPrefix = `${prevSelected}:`;
       for (const key of [...this.loadedOlderRounds.keys()]) {
@@ -2461,6 +2940,7 @@ export class CockpitApp {
         if (prevIdx >= 0) {
           const prevItem = this.data.items[prevIdx];
           if (prevItem.session.history && prevItem.session.rounds.length > SESSION_ROUNDS_PER_PAGE) {
+            prevTrimmed = true;
             const trimmedRounds = prevItem.session.rounds.slice(-SESSION_ROUNDS_PER_PAGE);
             const firstNum = trimmedRounds[0]?.number;
             const trimmedItem: CockpitItem = {
@@ -2520,6 +3000,9 @@ export class CockpitApp {
         this.collapsedProjects.delete(pid);
       }
     }
+    if (prevSelected && prevSelected !== id && !prevTrimmed) {
+      this.stashCurrentSessionLogDom();
+    }
     this.logKey = ''; this.formKey = ''; this.sessionTokenSyncKey = ''; this.focusedQuestion = ''; this.error = '';
     this.headerCustomModel = { workItemId: id ?? '', open: false, draft: '' };
     this.modelEffortPopover = null;
@@ -2534,7 +3017,10 @@ export class CockpitApp {
     this.cancelActiveEffortDrag();
     this.render();
     this.syncSessionStream();
-    const field = this.root.querySelector<HTMLElement>('.cockpit-content [data-composer-editor]')
+    const activeRefs = id ? this.getSessionRefs(id) : undefined;
+    const field = activeRefs?.replyEditor
+      ?? activeRefs?.input
+      ?? this.root.querySelector<HTMLElement>('.cockpit-content [data-composer-editor]')
       ?? this.root.querySelector<HTMLElement>('.cockpit-content textarea');
     field?.focus();
     if (field?.hasAttribute('data-composer-editor')) {
@@ -2672,8 +3158,10 @@ export class CockpitApp {
       for (const key of this.summaryRounds.keys()) {
         if (!historyKeys.has(key) || !selectedPrefix || !key.startsWith(selectedPrefix)) this.summaryRounds.delete(key);
       }
-      for (const key of this.visibleRoundCounts.keys()) {
-        if (!historyKeys.has(key)) this.visibleRoundCounts.delete(key);
+      if (this.visibleRoundCounts) {
+        for (const key of this.visibleRoundCounts.keys()) {
+          if (!historyKeys.has(key)) this.visibleRoundCounts.delete(key);
+        }
       }
       for (const map of [this.expandedGoalContRounds, this.goalExpanded, this.goalEditing, this.goalBudgetDrafts, this.goalNotices, this.sessionDraftRev] as const) {
         for (const key of map.keys()) if (!validWorkItemIds.has(key)) map.delete(key);
@@ -2698,6 +3186,11 @@ export class CockpitApp {
         if (!validStageIds.has(sid) && !this.collabPatchInFlight.has(sid)) this.collabNeedsReconcile.delete(sid);
       }
       this.sessionLru?.prune(validWorkItemIds);
+      if (this.sessionLogDomCache) {
+        for (const key of this.sessionLogDomCache.keys()) {
+          if (!validWorkItemIds.has(key)) this.sessionLogDomCache.delete(key);
+        }
+      }
       // 刚拖好的顺序还没保存完：轮询带回的旧顺序先按本地顺序排，避免侧栏来回跳
       if (this.pendingProjectOrder && data.projects?.length) {
         const order = this.pendingProjectOrder;
@@ -2742,6 +3235,7 @@ export class CockpitApp {
 
   private render(): void {
     if (this.lifetime.signal.aborted) return;
+    this.streamFastPatchWorkItemId = undefined;
     this.cancelStreamRender();
     if (this.permissionPopover && (!this.online || this.busy
       || (this.permissionPopover === 'session' && (!this.current || !this.canEditSessionControls(this.current))))) this.permissionPopover = null;
@@ -2796,7 +3290,6 @@ export class CockpitApp {
         ];
       };
       const navKey = JSON.stringify([
-        this.selected ?? '',
         this.online,
         this.busy,
         this.addingProjects,
@@ -2806,9 +3299,6 @@ export class CockpitApp {
         this.loadingMoreArchived,
         this.data?.archivedPagination?.total ?? -1,
         this.data?.archivedPagination?.hasMore ?? false,
-        this.contextMenu?.workItemId ?? '',
-        this.projectMenu?.projectId ?? '',
-        this.flashProjectId ?? '',
         this.projectNotice ? `${this.projectNotice.tone}:${this.projectNotice.text}` : '',
         [...this.collapsedProjects].sort(),
         projectList.length,
@@ -2899,7 +3389,9 @@ export class CockpitApp {
         const archiveHtml = `<details class="cockpit-group is-ended cockpit-archive" data-ended-drawer${endedOpen ? ' open' : ''}><summary class="cockpit-archive-toggle"><svg class="cockpit-archive-chevron" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5L8 6L4 9.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>已归档</span><span class="n">${archivedTotal}</span></summary><div class="cockpit-archive-body"><label class="cockpit-ended-search"><span class="sr">搜索已归档会话</span><input data-ended-search type="search" value="${esc(this.endedQuery)}" placeholder="${projectList.length > 1 ? '搜索标题、Agent 或项目…' : '搜索已归档会话…'}" aria-label="搜索已归档会话"></label>${endedItems.map(item => renderSessionButton(item, true)).join('') || `<p class="cockpit-group-empty">${this.endedQuery ? '没有匹配的会话' : '归档或验收后的会话留在这里'}</p>`}${loadMoreArchivedHtml}</div></details>`;
         const navHead = `<div class="cockpit-nav-head"><button class="cockpit-nav-new${!this.selected ? ' is-selected' : ''}" type="button" data-new-session><svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><path d="M7 2.5v9M2.5 7h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg><span>新建会话</span><kbd>⌘N</kbd></button><button class="cockpit-nav-jump" type="button" data-jump aria-label="跳转会话" title="跳转会话 (⌘K)"><svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><circle cx="6" cy="6" r="4" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M9.2 9.2L12.2 12.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button></div>`;
         nav.innerHTML = `${navHead}<div class="cockpit-nav-active">${activeHtml}</div>${archiveHtml}`;
+        this.lastNavSelectedId = this.selected;
         this.lastProjectMenuHighlight = this.projectMenu?.projectId ?? '';
+        this.lastFlashProjectId = this.flashProjectId ?? '';
         const activeBox = nav.querySelector<HTMLElement>('.cockpit-nav-active');
         if (activeBox) activeBox.scrollTop = activeScrollTop;
         const archiveBox = nav.querySelector<HTMLElement>('.cockpit-archive-body');
@@ -2909,6 +3401,8 @@ export class CockpitApp {
           input?.focus({ preventScroll: true });
           input?.setSelectionRange(searchSelection, searchSelection);
         }
+      } else {
+        this.syncNavTransientState(nav);
       }
     }
     if (!this.selected) { this.stopRunningClockTimer(); this.renderNew(); }
@@ -2921,11 +3415,43 @@ export class CockpitApp {
     const sessionRefs = this.getSessionRefs();
     const feedback = sessionRefs ? sessionRefs.feedback : this.root.querySelector<HTMLElement>('[data-cockpit-feedback]');
     if (feedback) { feedback.textContent = this.error || this.loadError; feedback.hidden = !(this.error || this.loadError); }
-    if (this.activeView === 'skills') { this.stopRunningClockTimer(); this.skillsCtrl.render(); }
-    else if (this.activeView === 'engines') { this.stopRunningClockTimer(); this.enginesCtrl.render(); }
+    if (this.activeView === 'skills') { this.stopRunningClockTimer(); this.skillsCtrl?.render(); }
+    else if (this.activeView === 'engines') { this.stopRunningClockTimer(); this.enginesCtrl?.render(); }
     this.renderContextMenu();
     this.renderProjectMenu();
     this.renderConfirmDialog();
+  }
+
+  /** O(1) 原地切换侧栏选中态、右键高亮、项目菜单展开态与闪烁态，切会话绝不整树重建 nav.innerHTML */
+  private syncNavTransientState(nav: HTMLElement): void {
+    const nextSelected = this.selected;
+    if (this.lastNavSelectedId !== nextSelected) {
+      const prevSelected = this.lastNavSelectedId;
+      this.lastNavSelectedId = nextSelected;
+      const newBtn = nav.querySelector<HTMLElement>('[data-new-session]');
+      if (newBtn) newBtn.classList.toggle('is-selected', !nextSelected);
+      for (const btn of nav.querySelectorAll<HTMLElement>('[data-session]')) {
+        const sid = btn.dataset.session;
+        if (sid === prevSelected || (sid !== nextSelected && btn.classList.contains('is-selected'))) {
+          btn.classList.remove('is-selected');
+          btn.setAttribute('aria-current', 'false');
+        }
+        if (nextSelected && sid === nextSelected) {
+          btn.classList.add('is-selected');
+          btn.setAttribute('aria-current', 'true');
+        }
+      }
+    }
+    const nextFlash = this.flashProjectId ?? '';
+    if (this.lastFlashProjectId !== nextFlash) {
+      this.lastFlashProjectId = nextFlash;
+      for (const group of nav.querySelectorAll<HTMLElement>('[data-project-group]')) {
+        const row = group.firstElementChild as HTMLElement | null;
+        if (row) row.classList.toggle('is-flash', Boolean(nextFlash && group.dataset.projectGroup === nextFlash));
+      }
+    }
+    this.syncContextTargetHighlight();
+    this.syncProjectMenuToggleHighlight();
   }
 
   private applyTheme(value: 'system' | 'light' | 'dark'): void {
@@ -3092,7 +3618,7 @@ export class CockpitApp {
     const engines = this.data?.engines ?? [];
     const totalSkills = engines.reduce((sum, item) => sum + (item.skillCount ?? 0), 0);
     const totalSkillErrors = engines.reduce((sum, item) => sum + (item.skillErrorCount ?? 0), 0)
-      || this.skillsCtrl.diagnosticCount();
+      || (this.skillsCtrl?.diagnosticCount() ?? 0);
     const skillsBtn = shell ? shell.skillsBtn : this.root.querySelector<HTMLButtonElement>('[data-rail-skills]');
     if (skillsBtn) {
       skillsBtn.classList.toggle('is-active', inSkills);
@@ -4391,8 +4917,8 @@ export class CockpitApp {
     const open = !disabled && this.composerAddPopover === 'session';
     const goalDisabledReason = switchArmed ? '交接中不可用' : undefined;
 
-    const attachInput = content?.querySelector<HTMLInputElement>('[data-session-compose] [data-attach-input]');
-    if (attachInput) attachInput.disabled = disabled;
+    const attachInput = refs ? refs.attachInput : content?.querySelector<HTMLInputElement>('[data-session-compose] [data-attach-input]');
+    if (attachInput && attachInput.disabled !== disabled) attachInput.disabled = disabled;
 
     if (addWrap) {
       const addKey = JSON.stringify([open, disabled, goalArmed, existingGoal?.status ?? '', existingGoal?.objective ?? '', goalDisabledReason ?? '']);
@@ -4665,7 +5191,30 @@ export class CockpitApp {
     }
   }
 
+  private stashCurrentSessionLogDom(): void {
+    const prevRefs = this.getSessionRefs();
+    if (!prevRefs || !this.logKey || !prevRefs.log.childNodes.length) return;
+    const prevItem = this.data?.items.find(c => c.workItem.id === prevRefs.workItemId);
+    if (!prevItem) return;
+    const frag = prevRefs.log.ownerDocument.createDocumentFragment();
+    while (prevRefs.log.firstChild) frag.appendChild(prevRefs.log.firstChild);
+    this.sessionLogDomCache.delete(prevRefs.workItemId);
+    this.sessionLogDomCache.set(prevRefs.workItemId, {
+      attempt: prevItem.stage.attempts,
+      logKey: this.logKey,
+      scrollTop: prevRefs.log.scrollTop,
+      diffLinksDisabled: prevRefs.log.dataset.diffLinksDisabled ?? '',
+      fragment: frag,
+    });
+    while (this.sessionLogDomCache.size > 6) {
+      const oldest = this.sessionLogDomCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.sessionLogDomCache.delete(oldest);
+    }
+  }
+
   private renderNew(): void {
+    this.stashCurrentSessionLogDom();
     this.sessionRefs = undefined;
     const content = (this.getShellRefs()?.content ?? this.root.querySelector<HTMLElement>('[data-cockpit-content]'))!;
     delete content.dataset.session;
@@ -4779,18 +5328,76 @@ export class CockpitApp {
     const content = (this.getShellRefs()?.content ?? this.root.querySelector<HTMLElement>('[data-cockpit-content]'))!;
     let refs = this.getSessionRefs(item.workItem.id);
     if (!refs || refs.content !== content) {
-      if (content.dataset.session !== item.workItem.id || !content.querySelector('[data-session-log]')) {
+      const reusableRefs = this.getSessionRefs();
+      if (reusableRefs && reusableRefs.content === content && reusableRefs.workItemId !== item.workItem.id) {
+        // 复用已挂载的会话外壳 DOM，并将上一会话的日志 DOM 离屏缓存在 LRU，切会话免去整壳重解析
+        this.stashCurrentSessionLogDom();
+        this.destroyEditorHost();
+        this.destroyDiffHost();
+        content.dataset.session = item.workItem.id;
+        reusableRefs.workItemId = item.workItem.id;
+        if (reusableRefs.attachmentsSlot) {
+          reusableRefs.attachmentsSlot.dataset.composerAttachments = item.workItem.id;
+          reusableRefs.attachmentsSlot.innerHTML = '';
+        }
+        delete reusableRefs.head.dataset.headerKey;
+        delete reusableRefs.composeControls.dataset.controlsKey;
+        delete reusableRefs.approvals.dataset.renderKey;
+        delete reusableRefs.threshold.dataset.thresholdKey;
+        delete reusableRefs.switchSlot.dataset.switchKey;
+        delete reusableRefs.switchStrip.dataset.stripKey;
+        delete reusableRefs.contextSlot.dataset.contextKey;
+        delete reusableRefs.composerAddWrap.dataset.addKey;
+        if (reusableRefs.collabBar) { delete reusableRefs.collabBar.dataset.collabBarKey; delete reusableRefs.collabBar.dataset.collabNudge; }
+        if (reusableRefs.goalBar) delete reusableRefs.goalBar.dataset.goalBarKey;
+        if (reusableRefs.collabSlot) delete reusableRefs.collabSlot.dataset.collabKey;
+        if (reusableRefs.sessionGoalChip) delete reusableRefs.sessionGoalChip.dataset.goalControlKey;
+        if (reusableRefs.wbTabs) delete reusableRefs.wbTabs.dataset.tabsKey;
+        const cachedDom = this.sessionLogDomCache.get(item.workItem.id);
+        if (cachedDom && cachedDom.attempt === item.stage.attempts) {
+          this.sessionLogDomCache.delete(item.workItem.id);
+          reusableRefs.log.replaceChildren(cachedDom.fragment);
+          reusableRefs.log.scrollTop = cachedDom.scrollTop;
+          reusableRefs.log.dataset.diffLinksDisabled = cachedDom.diffLinksDisabled;
+          this.logKey = cachedDom.logKey;
+          this.syncScrollBottomButton(reusableRefs.log);
+        } else {
+          this.sessionLogDomCache.delete(item.workItem.id);
+          reusableRefs.log.textContent = '';
+          delete reusableRefs.log.dataset.diffLinksDisabled;
+          this.logKey = '';
+        }
+        const draft = this.drafts.get(item.workItem.id) ?? '';
+        const replyEditor = reusableRefs.replyEditor;
+        if (replyEditor) {
+          setComposerValue(replyEditor, draft, this.slashCtrl.skillsForScope('session'), { forceAll: true });
+          resetComposerUndo(replyEditor, draft);
+        }
+        this.sessionTokenSyncKey = '';
+        refs = reusableRefs;
+      } else if (content.dataset.session !== item.workItem.id || !content.querySelector('[data-session-log]')) {
         this.destroyEditorHost();
         this.destroyDiffHost();
         content.dataset.session = item.workItem.id;
         content.innerHTML = `<div class="session-workspace" data-session-workspace><div class="session-chat-pane" data-session-chat-pane><header class="session-head" data-session-head></header><div class="session-banners" data-session-banners hidden></div><div class="session-log-shell"><div class="session-log" data-session-log tabindex="0" aria-label="按轮会话"></div><button type="button" class="session-scroll-bottom" data-session-scroll-bottom aria-label="回到底部" title="回到底部" hidden>${FLOW_ICONS.arrowDown}</button></div><div class="session-compose-wrap"><div data-session-threshold></div><div data-session-approvals></div><div class="collab-dock-slot" data-session-collab-bar hidden></div><div class="goal-dock-slot" data-session-goal-bar hidden></div><form data-session-compose><div class="cockpit-composer cockpit-composer-reply"><div class="composer-switch-strip" data-session-switch-strip hidden></div><div class="composer-attachments-slot" data-composer-attachments="${esc(item.workItem.id)}"></div><div class="composer-editor-wrap"><div id="session-input-editor" class="composer-editor" data-composer-editor="session" data-placeholder="" data-empty="true" data-maxlength="8000" role="textbox" aria-multiline="true" aria-label="给 Agent 的消息" contenteditable="true"></div><textarea id="session-input" class="composer-value-mirror" name="input" rows="2" maxlength="8000" tabindex="-1" aria-hidden="true"></textarea></div><div class="cockpit-composer-bar session-compose-actions"><div class="cockpit-composer-controls"><span class="cockpit-picker-anchor composer-add-anchor" data-composer-add-wrap="session"></span><input type="file" multiple hidden data-attach-input aria-hidden="true" tabindex="-1"><div class="session-switch-slot" data-session-switch></div><div class="session-collab-slot" data-session-collab></div><span class="cockpit-goal-session-wrap" data-session-goal-chip hidden></span></div><div class="session-actions cockpit-composer-submit"><span class="cockpit-speed-readout n" data-session-speed hidden></span><div data-session-context></div><span class="cockpit-me-control cockpit-session-compose-controls" data-session-compose-controls></span><button class="composer-round-btn" type="submit" data-session-primary data-mode="idle" aria-label="发送">${ROUND_BUTTON_ICONS.idle}</button></div></div></div><div class="session-compose-foot"><span class="setup-note" data-input-note></span><span class="session-compose-hints" data-session-compose-hints hidden></span></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form></div></div><div class="session-split-handle" data-workbench-resize role="separator" aria-orientation="vertical" aria-label="调整对话与工作台宽度" tabindex="0" title="拖动调整宽度，双击恢复默认宽度" hidden></div><section class="session-workbench-pane" data-session-workbench aria-label="文件与改动工作台" hidden><div class="wb-header" data-wb-header><div class="wb-tabs-bar" data-wb-tabs role="tablist" aria-label="已打开的文件与改动"></div><div class="wb-header-actions"><button type="button" class="wb-icon-btn" data-wb-toggle-tree aria-label="切换文件树" title="切换文件树" aria-pressed="false">${WB_ICONS.tree}</button><button type="button" class="wb-icon-btn" data-wb-maximize aria-label="展开工作台" title="展开工作台" aria-pressed="false">${WB_ICONS.expand}</button><button type="button" class="wb-icon-btn" data-wb-close aria-label="关闭工作台" title="关闭工作台（Esc）">${WB_ICONS.close}</button></div></div><div class="wb-body" data-wb-body><div class="wb-main" data-wb-main><aside class="wb-view session-diff" data-session-diff hidden role="tabpanel" tabindex="-1" aria-label="只读改动视图"></aside><aside class="wb-view session-diff session-file" data-session-file hidden role="tabpanel" tabindex="-1" aria-label="查看文件"></aside><aside class="wb-view wb-delegation" data-session-delegation hidden role="tabpanel" tabindex="-1" aria-label="子会话透视"></aside></div><aside class="wb-tree-pane" data-wb-tree-pane aria-label="工作区文件树" hidden></aside></div></section></div>`;
         refs = this.captureSessionRefs(content, item.workItem.id);
         this.sessionRefs = refs;
+        const cachedDom = this.sessionLogDomCache.get(item.workItem.id);
+        if (refs && cachedDom && cachedDom.attempt === item.stage.attempts) {
+          this.sessionLogDomCache.delete(item.workItem.id);
+          refs.log.replaceChildren(cachedDom.fragment);
+          refs.log.scrollTop = cachedDom.scrollTop;
+          refs.log.dataset.diffLinksDisabled = cachedDom.diffLinksDisabled;
+          this.logKey = cachedDom.logKey;
+          this.syncScrollBottomButton(refs.log);
+        } else {
+          this.sessionLogDomCache.delete(item.workItem.id);
+          this.logKey = '';
+        }
         const draft = this.drafts.get(item.workItem.id) ?? '';
         const replyEditor = (refs?.replyEditor ?? content.querySelector<HTMLElement>('[data-composer-editor="session"]'))!;
         setComposerValue(replyEditor, draft, this.slashCtrl.skillsForScope('session'), { forceAll: true });
         resetComposerUndo(replyEditor, draft);
-        this.logKey = '';
         this.sessionTokenSyncKey = '';
       } else {
         refs = this.captureSessionRefs(content, item.workItem.id);
@@ -5041,7 +5648,7 @@ export class CockpitApp {
         latestMissedDismissed,
         item.stage.agentId ?? item.workItem.requestedAgents?.develop ?? '',
         activeWbTab?.kind === 'delegation' ? activeWbTab.delegationId : '',
-        session.collaboration.delegations.map(d => [d.id, d.parentAttempt, d.parentRoundNumber, d.chainId, d.chainSeq, d.status, d.title, d.mode, d.targetAgentId, d.targetModel ?? '', d.targetEffort ?? '', d.continuedFromRun, d.changedFilesCount, d.readonlyBreachFiles?.join(',') ?? '', d.livePreview ?? '', d.conclusion ?? '', d.error ?? '', d.startedAt ?? '', d.finishedAt ?? '']),
+        session.collaboration.delegations.map(d => [d.id, d.parentAttempt, d.parentRoundNumber, d.chainId, d.chainSeq, d.status, d.title, d.mode, d.targetAgentId, d.targetModel ?? '', d.targetEffort ?? '', d.continuedFromRun, d.changedFilesCount, d.readonlyBreachFiles?.join(',') ?? '', contentSignature(d.livePreview), contentSignature(d.conclusion), contentSignature(d.error), d.startedAt ?? '', d.finishedAt ?? '']),
       ])
       : '';
     const faultLogKey = JSON.stringify([
@@ -5332,7 +5939,24 @@ export class CockpitApp {
     const draft = this.drafts.get(item.workItem.id) ?? '';
     const showSkillNudge = /\/collab-(?:verify|dual-review)\b/i.test(draft) && !collab?.policy.enabled && !item.workItem.archivedAt && item.session.state !== 'accepted';
     const busy = !this.online || this.busy;
-    const key = JSON.stringify([collab ?? null, guard?.actionLabel ?? '', guard?.activeDelegations.length ?? 0, showSkillNudge, busy]);
+    const collabKey = collab
+      ? [
+        collab.policy.enabled,
+        collab.policy.strategy ?? 'auto',
+        collab.policy.maxDelegationsPerChain,
+        collab.activeChainUsed,
+        collab.activeChainLimit,
+        collab.waitingForDelegations,
+        collab.autoResumePaused,
+        collab.blockedReason ?? '',
+        collab.blockedDetail ?? '',
+        collab.pendingRestartNotice ?? '',
+        collab.pendingApprovals?.map(a => [a.delegationId, a.approvalId, a.tool, contentSignature(a.detail), a.kind ?? '', a.questions?.length ?? 0]) ?? [],
+        collab.delegations.map(d => [d.id, d.status, d.title, d.targetAgentId, d.mode, d.changedFilesCount, d.readonlyBreachFiles?.length ?? 0, contentSignature(d.livePreview), contentSignature(d.error), d.finishedAt ?? '']),
+      ]
+      : null;
+    const key = JSON.stringify([collabKey, guard?.actionLabel ?? '', guard?.activeDelegations.length ?? 0, showSkillNudge, busy]);
+    slot.dataset.collabNudge = showSkillNudge ? '1' : '';
     if (slot.dataset.collabBarKey === key) return;
     slot.dataset.collabBarKey = key;
     const dockHtml = collaborationDockBarHtml(collab, this.data?.agents ?? [], { busy });
@@ -6057,8 +6681,8 @@ export class CockpitApp {
       const dKey = JSON.stringify([
         activeDlgId ?? '',
         !this.online || this.busy,
-        stepperHtml,
-        list.map(d => [d.id, d.status, d.title, d.targetAgentId, d.targetModel, d.targetEffort, d.mode, d.continuedFromRun, d.changedFilesCount, d.readonlyBreachFiles, d.livePreview, d.conclusion, d.error, d.finishedAt, this.expandedDelegationConclusions.has(d.id)]),
+        contentSignature(stepperHtml),
+        list.map(d => [d.id, d.status, d.title, d.targetAgentId, d.targetModel, d.targetEffort, d.mode, d.continuedFromRun, d.changedFilesCount, d.readonlyBreachFiles, contentSignature(d.livePreview), contentSignature(d.conclusion), contentSignature(d.error), d.finishedAt, this.expandedDelegationConclusions.has(d.id)]),
       ]);
       const prev = existingDelegationSlots.get(slotKey);
       if (prev && prev.dataset.delegationsKey === dKey) {
@@ -6264,8 +6888,13 @@ export class CockpitApp {
 
     if (syncOrderedChildren(log, desired)) mutated = true;
     if (mutated) {
-      log.scrollTop = atBottom ? log.scrollHeight : scrollTop;
-      this.syncScrollBottomButton(log);
+      if (atBottom) {
+        log.scrollTop = log.scrollHeight;
+        this.syncScrollBottomButton(log, true);
+      } else {
+        log.scrollTop = scrollTop;
+        this.syncScrollBottomButton(log);
+      }
     }
     return diffCardChanged;
   }
@@ -6479,9 +7108,9 @@ export class CockpitApp {
             if (prev && prev.dataset.blockVal === valKey) {
               desiredBodyNodes.push(prev);
             } else if (prev) {
-              prev.innerHTML = renderProcessMarkdown(block.text);
+              const hasImages = patchStreamingMarkdownDom(prev, block.text, true);
               prev.dataset.blockVal = valKey;
-              this.hydrateFileImages(prev);
+              if (hasImages) this.hydrateFileImages(prev);
               desiredBodyNodes.push(prev);
               mutated = true;
             } else {
@@ -6521,8 +7150,8 @@ export class CockpitApp {
                 prev.dataset.textSig = textSig;
                 const rBody = findDirectChild(prev, c => c.classList.contains('session-reasoning-body'));
                 if (rBody) {
-                  rBody.innerHTML = renderProcessMarkdown(block.text);
-                  this.hydrateFileImages(rBody);
+                  const hasImages = patchStreamingMarkdownDom(rBody, block.text, isRunning);
+                  if (hasImages) this.hydrateFileImages(rBody);
                 }
               }
               if (isRunning && !(prev as HTMLDetailsElement).open) {
@@ -6604,14 +7233,32 @@ export class CockpitApp {
       desiredChildren.push(existingProcess);
     }
 
-    // 3. 结论（运行中通常为空）
+    // 3. 结论（运行中通常为空；若流式追加则原地更新 .session-markdown，避免销毁外层容器）
     if (round.conclusion) {
-      const answerKey = JSON.stringify([opts.showSpeaker, opts.roundSpeaker, contentSignature(round.conclusion), round.intervention]);
+      const answerMetaKey = JSON.stringify([opts.showSpeaker, opts.roundSpeaker, round.state === 'question' || round.state === 'waiting', round.intervention ?? null]);
+      const answerKey = `${answerMetaKey}\0${contentSignature(round.conclusion)}`;
       if (existingAnswer && existingAnswer.dataset.answerKey === answerKey) {
         desiredChildren.push(existingAnswer);
+      } else if (existingAnswer && existingAnswer.dataset.answerMetaKey === answerMetaKey) {
+        const mdEl = findDirectChild(existingAnswer, c => c.classList.contains('session-markdown'));
+        if (mdEl) {
+          const hasImages = patchStreamingMarkdownDom(mdEl, round.conclusion, true);
+          existingAnswer.dataset.answerKey = answerKey;
+          if (hasImages) this.hydrateFileImages(mdEl);
+          desiredChildren.push(existingAnswer);
+          mutated = true;
+        } else {
+          const answerEl = htmlToElement(doc, roundAnswerHtml(round, opts.showSpeaker, opts.roundSpeaker));
+          answerEl.dataset.answerKey = answerKey;
+          answerEl.dataset.answerMetaKey = answerMetaKey;
+          this.hydrateFileImages(answerEl);
+          desiredChildren.push(answerEl);
+          mutated = true;
+        }
       } else {
         const answerEl = htmlToElement(doc, roundAnswerHtml(round, opts.showSpeaker, opts.roundSpeaker));
         answerEl.dataset.answerKey = answerKey;
+        answerEl.dataset.answerMetaKey = answerMetaKey;
         this.hydrateFileImages(answerEl);
         desiredChildren.push(answerEl);
         mutated = true;
@@ -7073,11 +7720,32 @@ export class CockpitApp {
     body.classList.add('is-nav-resizing');
     handle.setPointerCapture?.(event.pointerId);
 
+    let rafId: number | undefined;
+    let pendingClientX = event.clientX;
+    const applyWidth = (clientX: number, persist: boolean) => {
+      const nextWidth = clientX - rect.left;
+      const clamped = persist
+        ? saveNavWidthPx(nextWidth, rect.width)
+        : clampNavWidthPx(nextWidth, rect.width);
+      this.navWidthPx = clamped;
+      body.style.setProperty('--nav-w', `${clamped}px`);
+    };
     const onMove = (moveEvent: PointerEvent) => {
-      const nextWidth = moveEvent.clientX - rect.left;
-      this.updateNavWidth(nextWidth, false, rect.width);
+      pendingClientX = moveEvent.clientX;
+      if (typeof requestAnimationFrame === 'function') {
+        if (rafId === undefined) {
+          rafId = requestAnimationFrame(() => {
+            rafId = undefined;
+            applyWidth(pendingClientX, false);
+          });
+        }
+      } else {
+        applyWidth(pendingClientX, false);
+      }
     };
     const cleanup = () => {
+      if (rafId !== undefined && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+      rafId = undefined;
       body.classList.remove('is-nav-resizing');
       handle.releasePointerCapture?.(event.pointerId);
       window.removeEventListener('pointermove', onMove);
@@ -7086,7 +7754,7 @@ export class CockpitApp {
       this.navResizeCleanup = undefined;
     };
     const onUp = () => {
-      this.updateNavWidth(this.navWidthPx, true, rect.width);
+      applyWidth(pendingClientX, true);
       cleanup();
     };
     this.navResizeCleanup = cleanup;
@@ -7142,6 +7810,8 @@ export class CockpitApp {
   private resetWorkbench(): void {
     const wasOpen = this.workbench.open;
     this.cancelWorkbenchResize();
+    this.cancelDelegationWorkbenchRender();
+    this.delegationRoundsCache = undefined;
     this.clearWorkbenchTimers();
     this.wbSavingPromises.clear();
     this.destroyEditorHost();
@@ -7183,15 +7853,34 @@ export class CockpitApp {
   }
 
   private renderWorkbench(): void {
-    const workspace = this.root.querySelector<HTMLElement>('[data-session-workspace]');
-    const pane = this.root.querySelector<HTMLElement>('[data-session-workbench]');
-    const handle = this.root.querySelector<HTMLElement>('[data-workbench-resize]');
-    const tabsEl = this.root.querySelector<HTMLElement>('[data-wb-tabs]');
-    const maxBtn = this.root.querySelector<HTMLButtonElement>('[data-wb-maximize]');
-    const diffDrawer = this.root.querySelector<HTMLElement>('[data-session-diff]');
-    const fileDrawer = this.root.querySelector<HTMLElement>('[data-session-file]');
-    const delegationDrawer = this.root.querySelector<HTMLElement>('[data-session-delegation]');
+    const refs = this.getSessionRefs();
+    const workspace = refs ? refs.workspace : this.root.querySelector<HTMLElement>('[data-session-workspace]');
+    const pane = refs ? refs.workbenchPane : this.root.querySelector<HTMLElement>('[data-session-workbench]');
+    const handle = refs ? refs.workbenchHandle : this.root.querySelector<HTMLElement>('[data-workbench-resize]');
+    const tabsEl = refs ? refs.wbTabs : this.root.querySelector<HTMLElement>('[data-wb-tabs]');
+    const maxBtn = refs ? refs.wbMaxBtn : this.root.querySelector<HTMLButtonElement>('[data-wb-maximize]');
+    const diffDrawer = refs ? refs.diff : this.root.querySelector<HTMLElement>('[data-session-diff]');
+    const fileDrawer = refs ? refs.wbFileDrawer : this.root.querySelector<HTMLElement>('[data-session-file]');
+    const delegationDrawer = refs ? refs.wbDelegationDrawer : this.root.querySelector<HTMLElement>('[data-session-delegation]');
     if (!workspace || !pane || !diffDrawer || !fileDrawer) return;
+
+    const active = activeWorkbenchTab(this.workbench);
+    const isOpen = Boolean(this.workbench.open && active);
+    // 工作台关闭且已处于干净收起态时的零开销快路径：避免每帧流式推流重复操作工作台 DOM 与树
+    if (
+      !isOpen
+      && pane.hidden
+      && !workspace.classList.contains('is-wb-open')
+      && !this.editorHost
+      && !this.diffHost
+      && !this.childDelegationStreamAbort
+      && diffDrawer.hidden
+      && fileDrawer.hidden
+      && (!delegationDrawer || delegationDrawer.hidden)
+      && (!refs?.wbTreePane || refs.wbTreePane.hidden)
+    ) {
+      return;
+    }
 
     // 同步父会话协作状态到已打开的 WorkbenchDelegationTab 元数据
     const parentDelegations = this.current?.session.collaboration?.delegations;
@@ -7212,8 +7901,7 @@ export class CockpitApp {
       if (changed) this.workbench = { ...this.workbench, tabs: syncedTabs };
     }
 
-    const active = activeWorkbenchTab(this.workbench);
-    const isOpen = Boolean(this.workbench.open && active);
+    const activeAfterSync = activeWorkbenchTab(this.workbench);
     workspace.classList.toggle('is-wb-open', isOpen);
     workspace.classList.toggle('is-wb-maximized', isOpen && this.workbench.maximized);
     workspace.style.setProperty('--workbench-w', `${this.workbenchWidthPct}%`);
@@ -7274,7 +7962,7 @@ export class CockpitApp {
 
     this.renderWorkbenchTree();
 
-    if (!isOpen || !active) {
+    if (!isOpen || !activeAfterSync) {
       this.destroyEditorHost();
       this.destroyDiffHost();
       this.stopChildDelegationStream();
@@ -7290,19 +7978,20 @@ export class CockpitApp {
       return;
     }
 
-    if (active.kind === 'diff') {
+    const activeTab = activeAfterSync;
+    if (activeTab.kind === 'diff') {
       this.destroyEditorHost();
       this.stopChildDelegationStream();
-      this.diff = active.response;
-      this.diffRound = active.round;
-      this.diffExpanded = active.expanded;
+      this.diff = activeTab.response;
+      this.diffRound = activeTab.round;
+      this.diffExpanded = activeTab.expanded;
       this.file = undefined;
       this.wbOpenMenuOpen = false;
       fileDrawer.hidden = true;
       if (delegationDrawer) delegationDrawer.hidden = true;
       diffDrawer.hidden = false;
-      this.renderDiff(diffDrawer, active);
-    } else if (active.kind === 'delegation') {
+      this.renderDiff(diffDrawer, activeTab);
+    } else if (activeTab.kind === 'delegation') {
       this.destroyEditorHost();
       this.destroyDiffHost();
       this.file = undefined;
@@ -7311,10 +8000,10 @@ export class CockpitApp {
       fileDrawer.hidden = true;
       if (delegationDrawer) {
         delegationDrawer.hidden = false;
-        this.renderDelegationWorkbench(delegationDrawer, active);
+        this.renderDelegationWorkbench(delegationDrawer, activeTab);
       }
       this.syncChildDelegationStream();
-    } else if (active.kind === 'collab_timeline') {
+    } else if (activeTab.kind === 'collab_timeline') {
       this.destroyEditorHost();
       this.destroyDiffHost();
       this.stopChildDelegationStream();
@@ -7326,7 +8015,7 @@ export class CockpitApp {
         delegationDrawer.hidden = false;
         this.renderCollabTimelineWorkbench(delegationDrawer);
       }
-    } else if (active.kind === 'native_subagent') {
+    } else if (activeTab.kind === 'native_subagent') {
       this.destroyEditorHost();
       this.destroyDiffHost();
       this.stopChildDelegationStream();
@@ -7336,12 +8025,12 @@ export class CockpitApp {
       fileDrawer.hidden = true;
       if (delegationDrawer) {
         delegationDrawer.hidden = false;
-        this.renderNativeSubagentWorkbench(delegationDrawer, active);
+        this.renderNativeSubagentWorkbench(delegationDrawer, activeTab);
       }
     } else {
       this.destroyDiffHost();
       this.stopChildDelegationStream();
-      this.file = active;
+      this.file = activeTab;
       diffDrawer.hidden = true;
       if (delegationDrawer) delegationDrawer.hidden = true;
       fileDrawer.hidden = false;
@@ -7401,8 +8090,9 @@ export class CockpitApp {
   }
 
   private renderWorkbenchTree(): void {
-    const pane = this.root.querySelector<HTMLElement>('[data-wb-tree-pane]');
-    const toggleBtn = this.root.querySelector<HTMLButtonElement>('[data-wb-toggle-tree]');
+    const refs = this.getSessionRefs();
+    const pane = refs ? refs.wbTreePane : this.root.querySelector<HTMLElement>('[data-wb-tree-pane]');
+    const toggleBtn = refs ? refs.wbTreeToggleBtn : this.root.querySelector<HTMLButtonElement>('[data-wb-toggle-tree]');
     const active = activeWorkbenchTab(this.workbench);
     const isOpen = Boolean(this.workbench.open && active);
     const isDelegationTab = active?.kind === 'delegation';
@@ -7742,12 +8432,31 @@ export class CockpitApp {
     workspace.classList.add('is-wb-resizing');
     handle.setPointerCapture?.(event.pointerId);
 
-    const onMove = (moveEvent: PointerEvent) => {
-      const rightWidth = rect.right - moveEvent.clientX;
+    let rafId: number | undefined;
+    let pendingClientX = event.clientX;
+    const applyPct = (clientX: number, persist: boolean) => {
+      const rightWidth = rect.right - clientX;
       const pct = (rightWidth / rect.width) * 100;
-      this.updateWorkbenchWidth(pct, false);
+      const clamped = persist ? saveWorkbenchWidthPct(pct) : clampWorkbenchWidthPct(pct);
+      this.workbenchWidthPct = clamped;
+      workspace.style.setProperty('--workbench-w', `${clamped}%`);
+    };
+    const onMove = (moveEvent: PointerEvent) => {
+      pendingClientX = moveEvent.clientX;
+      if (typeof requestAnimationFrame === 'function') {
+        if (rafId === undefined) {
+          rafId = requestAnimationFrame(() => {
+            rafId = undefined;
+            applyPct(pendingClientX, false);
+          });
+        }
+      } else {
+        applyPct(pendingClientX, false);
+      }
     };
     const cleanup = () => {
+      if (rafId !== undefined && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+      rafId = undefined;
       workspace.classList.remove('is-wb-resizing');
       handle.releasePointerCapture?.(event.pointerId);
       window.removeEventListener('pointermove', onMove);
@@ -7756,7 +8465,7 @@ export class CockpitApp {
       this.wbResizeCleanup = undefined;
     };
     const onUp = () => {
-      this.updateWorkbenchWidth(this.workbenchWidthPct, true);
+      applyPct(pendingClientX, true);
       cleanup();
     };
     this.wbResizeCleanup = cleanup;
@@ -7845,7 +8554,7 @@ export class CockpitApp {
       : '';
     const highlighted = useCmDiff
       ? ''
-      : DOMPurify.sanitize(hljs.highlight(patch, { language: 'diff' }).value, { ALLOWED_TAGS: ['span'], ALLOWED_ATTR: ['class'] });
+      : highlightUnifiedDiff(patch);
     const expandBtnHtml = !this.diffExpanded && current.patch.length > DIFF_PREVIEW_LENGTH
       ? '<div class="session-diff-expand-wrap"><button class="btn-line wb-tool-btn" type="button" data-session-diff-expand>显示完整 diff</button></div>'
       : '';
@@ -7856,7 +8565,7 @@ export class CockpitApp {
       const hostEl = target.querySelector<HTMLElement>('[data-wb-diff-host]');
       if (hostEl) {
         this.diffHostKey = `${current.selectedFile ?? ''}:${viewMode}:${patch.length}`;
-        this.diffHost = createCodeMirrorPatchDiffHost(hostEl, {
+        this.diffHost = createLazyCodeMirrorPatchDiffHost(hostEl, {
           path: current.selectedFile ?? '',
           parsed,
           viewMode,
@@ -7904,7 +8613,36 @@ export class CockpitApp {
     this.childDelegationStreamStageId = undefined;
   }
 
-  private updateDelegationTab(delegationId: string, updater: (tab: WorkbenchDelegationTab) => WorkbenchDelegationTab): void {
+  private cancelDelegationWorkbenchRender(): void {
+    if (this.delegationRenderRaf !== undefined && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.delegationRenderRaf);
+    }
+    this.delegationRenderRaf = undefined;
+  }
+
+  private scheduleDelegationWorkbenchRender(): void {
+    if (this.lifetime.signal.aborted) return;
+    const flush = () => {
+      this.delegationRenderRaf = undefined;
+      if (this.lifetime.signal.aborted) return;
+      const active = activeWorkbenchTab(this.workbench);
+      if (active?.kind !== 'delegation') return;
+      const drawer = this.root.querySelector<HTMLElement>('[data-session-delegation]');
+      if (drawer && !drawer.hidden) this.renderDelegationWorkbench(drawer, active);
+    };
+    if (typeof requestAnimationFrame !== 'function') {
+      flush();
+      return;
+    }
+    if (this.delegationRenderRaf !== undefined) return;
+    this.delegationRenderRaf = requestAnimationFrame(flush);
+  }
+
+  private updateDelegationTab(
+    delegationId: string,
+    updater: (tab: WorkbenchDelegationTab) => WorkbenchDelegationTab,
+    options: { deferRender?: boolean } = {},
+  ): void {
     const id = delegationTabId(delegationId);
     const idx = this.workbench.tabs.findIndex(t => t.kind === 'delegation' && t.id === id);
     if (idx < 0) return;
@@ -7916,8 +8654,13 @@ export class CockpitApp {
     };
     const active = activeWorkbenchTab(this.workbench);
     if (active?.kind === 'delegation' && active.id === id) {
-      const drawer = this.root.querySelector<HTMLElement>('[data-session-delegation]');
-      if (drawer && !drawer.hidden) this.renderDelegationWorkbench(drawer, nextTab);
+      if (options.deferRender) {
+        this.scheduleDelegationWorkbenchRender();
+      } else {
+        this.cancelDelegationWorkbenchRender();
+        const drawer = this.root.querySelector<HTMLElement>('[data-session-delegation]');
+        if (drawer && !drawer.hidden) this.renderDelegationWorkbench(drawer, nextTab);
+      }
     }
   }
 
@@ -7986,7 +8729,7 @@ export class CockpitApp {
                     return tab;
                   }
                   return { ...tab, item: updated, loading: false };
-                });
+                }, { deferRender: true });
                 if (needsResync) {
                   void this.client.delegationDetail(delegationId).then(detail => {
                     if (abort.signal.aborted) return;
@@ -8600,22 +9343,37 @@ export class CockpitApp {
         : [],
     );
 
-    const roundsHtml = rounds.map((round, idx) => roundArticleHtml(round, {
-      isLatestRound: idx === rounds.length - 1,
-      showSpeaker: false,
-      roundSpeaker: speaker,
-      processOpen: round.state === 'running' || idx === rounds.length - 1,
-      expandedOutputs: this.expandedOutputs,
-      openSteps: this.childOpenSteps,
-      openGroups: this.childOpenGroups,
-      closedImageGroups: new Set(),
-      expandedUserMsgs: new Set(),
-      expandedDiffCards: new Set(),
-      showAllDiffCards: new Set(),
-      worktree,
-      // 只读子任务共用父工作区，绝不把父会话的未提交改动误显示为“子任务已编辑 N 个文件”
-      hideRoundDiff: tab.mode === 'readonly',
-    })).join('');
+    const childRoundsCacheKey = JSON.stringify([
+      tab.delegationId,
+      tab.mode,
+      speaker,
+      worktree ?? '',
+      [...this.childOpenSteps].sort(),
+      [...this.childOpenGroups].sort(),
+      sessionLogKey(rounds, [], this.expandedOutputs),
+    ]);
+    let roundsHtml: string;
+    if (this.delegationRoundsCache?.key === childRoundsCacheKey) {
+      roundsHtml = this.delegationRoundsCache.html;
+    } else {
+      roundsHtml = rounds.map((round, idx) => roundArticleHtml(round, {
+        isLatestRound: idx === rounds.length - 1,
+        showSpeaker: false,
+        roundSpeaker: speaker,
+        processOpen: round.state === 'running' || idx === rounds.length - 1,
+        expandedOutputs: this.expandedOutputs,
+        openSteps: this.childOpenSteps,
+        openGroups: this.childOpenGroups,
+        closedImageGroups: new Set(),
+        expandedUserMsgs: new Set(),
+        expandedDiffCards: new Set(),
+        showAllDiffCards: new Set(),
+        worktree,
+        // 只读子任务共用父工作区，绝不把父会话的未提交改动误显示为“子任务已编辑 N 个文件”
+        hideRoundDiff: tab.mode === 'readonly',
+      })).join('');
+      this.delegationRoundsCache = { key: childRoundsCacheKey, html: roundsHtml };
+    }
 
     const renderApprovalCard = (approval: import('../types.js').StageApproval, stageId: string, attempt: number): string => {
       const baseAttrs = `data-approval-id="${esc(approval.id)}" data-child-stage-id="${esc(stageId)}" data-child-attempt="${attempt}"`;
@@ -8663,7 +9421,9 @@ export class CockpitApp {
     const parts = buildDelegationWorkbenchParts(renderOpts);
     const pendingApprovals = tab.item?.session.approvals.filter(a => a.status === 'pending') ?? [];
     const approvalsKey = JSON.stringify([pendingApprovals, busy]);
-    const composeKey = parts.footerHtml;
+    const composeKey = contentSignature(parts.footerHtml);
+    const outlineKey = contentSignature(parts.outlineHtml);
+    const scrollKey = contentSignature(parts.scrollBodyHtml);
     const headKey = JSON.stringify([
       tab.delegationId,
       tab.title,
@@ -8680,10 +9440,10 @@ export class CockpitApp {
       tab.delegation?.afterTree ?? '',
       tab.delegation?.startedAt ?? '',
       tab.delegation?.finishedAt ?? '',
-      tab.delegation?.instruction ?? '',
+      contentSignature(tab.delegation?.instruction),
       parentPermissionMode ?? '',
       tab.item?.session.permissionMode ?? '',
-      rounds.map(r => [r.number, r.state, r.conclusion?.slice(0, 60) ?? '']),
+      rounds.map(r => [r.number, r.state, contentSignature(r.conclusion?.slice(0, 60))]),
       busy,
       this.wbDlgOutlineOpen,
       agents.map(a => [a.id, a.name]),
@@ -8700,9 +9460,9 @@ export class CockpitApp {
       if (headSlotMounted) headSlotMounted.dataset.headKey = headKey;
       if (approvalsSlot) approvalsSlot.dataset.approvalsKey = approvalsKey;
       if (composeSlot) composeSlot.dataset.composeKey = composeKey;
-      if (outlineSlot) outlineSlot.dataset.outlineKey = parts.outlineHtml;
+      if (outlineSlot) outlineSlot.dataset.outlineKey = outlineKey;
       if (scrollSlot) {
-        scrollSlot.dataset.scrollKey = parts.scrollBodyHtml;
+        scrollSlot.dataset.scrollKey = scrollKey;
         hydrateChildToolsAndImages(scrollSlot);
         scrollSlot.scrollTop = scrollSlot.scrollHeight;
       }
@@ -8719,18 +9479,18 @@ export class CockpitApp {
     const outlineSlot = prevShell.querySelector<HTMLElement>('[data-wb-dlg-outline-slot]');
     if (outlineSlot) {
       outlineSlot.hidden = !parts.outlineHtml;
-      if (outlineSlot.dataset.outlineKey !== parts.outlineHtml) {
+      if (outlineSlot.dataset.outlineKey !== outlineKey) {
         outlineSlot.innerHTML = parts.outlineHtml;
-        outlineSlot.dataset.outlineKey = parts.outlineHtml;
+        outlineSlot.dataset.outlineKey = outlineKey;
       }
     }
 
     const scrollSlot = prevShell.querySelector<HTMLElement>('[data-wb-dlg-scroll]');
-    if (scrollSlot && scrollSlot.dataset.scrollKey !== parts.scrollBodyHtml) {
+    if (scrollSlot && scrollSlot.dataset.scrollKey !== scrollKey) {
       const wasAtBottom = scrollSlot.scrollHeight - scrollSlot.scrollTop - scrollSlot.clientHeight < 36;
       const prevTop = scrollSlot.scrollTop;
       scrollSlot.innerHTML = parts.scrollBodyHtml;
-      scrollSlot.dataset.scrollKey = parts.scrollBodyHtml;
+      scrollSlot.dataset.scrollKey = scrollKey;
       hydrateChildToolsAndImages(scrollSlot);
       scrollSlot.scrollTop = wasAtBottom ? scrollSlot.scrollHeight : prevTop;
     }
@@ -9134,9 +9894,11 @@ export class CockpitApp {
 
   private cancelActiveEffortDrag(): void {
     if (!this.effortDrag) return;
-    if (this.effortDrag.rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.effortDrag.rafId);
-    this.effortDrag.track.classList.remove('is-dragging');
+    const drag = this.effortDrag;
     this.effortDrag = null;
+    drag.cleanup();
+    if (drag.rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(drag.rafId);
+    drag.track.classList.remove('is-dragging');
   }
 
   private effortDragProgress(rect: DOMRect, clientX: number): number {
@@ -9160,9 +9922,21 @@ export class CockpitApp {
     const snapIdx = Math.round(p * (levels.length - 1));
     track.classList.add('is-dragging');
     try { track.setPointerCapture?.(event.pointerId); } catch {}
+    const onMove = (ev: PointerEvent) => { this.moveEffortDrag(ev); };
+    const onUp = (ev: PointerEvent) => { this.endEffortDrag(ev, false); };
+    const onCancel = (ev: PointerEvent) => { this.endEffortDrag(ev, true); };
+    const cleanup = () => {
+      document.removeEventListener('pointermove', onMove);
+      document.removeEventListener('pointerup', onUp);
+      document.removeEventListener('pointercancel', onCancel);
+    };
+    document.addEventListener('pointermove', onMove);
+    document.addEventListener('pointerup', onUp);
+    document.addEventListener('pointercancel', onCancel);
     this.effortDrag = {
       scope, track, levels, pointerId: event.pointerId, rect,
       startIdx, activeIdx: snapIdx, initialActive, rafId: 0, pendingClientX: event.clientX,
+      cleanup,
     };
     this.applyEffortVisual(track, levels, p, snapIdx);
   }
@@ -9190,6 +9964,8 @@ export class CockpitApp {
   private endEffortDrag(event: PointerEvent, cancelled: boolean): void {
     const drag = this.effortDrag;
     if (!drag || event.pointerId !== drag.pointerId) return;
+    this.effortDrag = null;
+    drag.cleanup();
     if (drag.rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(drag.rafId);
     const { scope, track, levels, rect, startIdx, initialActive } = drag;
     try { track.releasePointerCapture?.(event.pointerId); } catch {}
@@ -9198,7 +9974,6 @@ export class CockpitApp {
       ? startIdx
       : Math.round(this.effortDragProgress(rect, event.clientX) * (levels.length - 1));
     const snapP = levels.length > 1 ? finalIdx / (levels.length - 1) : 1;
-    this.effortDrag = null;
     this.suppressNextClick = true;
     setTimeout(() => { this.suppressNextClick = false; }, 0);
     this.applyEffortVisual(track, levels, snapP, finalIdx);
@@ -9586,23 +10361,23 @@ export class CockpitApp {
         return;
       }
       if (target.dataset.skillsTab) {
-        this.skillsCtrl.setTab(target.dataset.skillsTab as SkillsViewTab);
+        this.skillsCtrl?.setTab(target.dataset.skillsTab as SkillsViewTab);
         return;
       }
       if (target.hasAttribute('data-skills-refresh')) {
-        void this.skillsCtrl.loadSnapshot(true);
+        void this.skillsCtrl?.loadSnapshot(true);
         return;
       }
       if (target.dataset.skillSelect) {
-        void this.skillsCtrl.selectSkill(target.dataset.skillSelect);
+        void this.skillsCtrl?.selectSkill(target.dataset.skillSelect);
         return;
       }
       if (target.dataset.skillFile !== undefined) {
-        void this.skillsCtrl.selectFile(target.dataset.skillFile);
+        void this.skillsCtrl?.selectFile(target.dataset.skillFile);
         return;
       }
       if (target.dataset.skillToggle && target.dataset.skillToggleEngine) {
-        void this.skillsCtrl.toggle(
+        void this.skillsCtrl?.toggle(
           target.dataset.skillToggle,
           target.dataset.skillToggleEngine as SkillEngine,
           target.dataset.skillToggleNext === 'true',
@@ -9610,11 +10385,11 @@ export class CockpitApp {
         return;
       }
       if (target.dataset.skillReveal) {
-        void this.skillsCtrl.reveal(target.dataset.skillReveal);
+        void this.skillsCtrl?.reveal(target.dataset.skillReveal);
         return;
       }
       if (target.dataset.skillCopyPath) {
-        void this.skillsCtrl.copyPath(target.dataset.skillCopyPath);
+        void this.skillsCtrl?.copyPath(target.dataset.skillCopyPath);
         return;
       }
       if (target.dataset.composerAddToggle) {
@@ -10659,19 +11434,38 @@ export class CockpitApp {
           const val = readComposerValue(editor);
           syncMirrorTextarea(editor, val);
           if (scope === 'new') this.newGoal = val;
-          else if (this.selected) this.setSessionDraft(this.selected, val);
+          else if (this.selected) {
+            this.setSessionDraft(this.selected, val);
+            this.syncPrimaryButton();
+          }
           return;
         }
-        enforceComposerMaxLength(editor, skills);
         const allowTokenSpacing = !inputEvent.inputType || inputEvent.inputType.startsWith('insert');
-        this.slashCtrl.updateFromEditor(editor, scope, { allowTokenSpacing });
-        const val = readComposerValue(editor);
-        const sel = getComposerSelection(editor);
-        recordComposerUndo(editor, val, sel.start, sel.end, true);
-        if (scope === 'new') this.syncNewCollabControl();
-        else if (this.current) {
-          const slot = this.getSessionRefs(this.current.workItem.id)?.collabBar ?? this.root.querySelector<HTMLElement>('[data-session-collab-bar]');
-          if (slot) this.renderCollaborationBar(this.current, slot);
+        const updated = this.slashCtrl.updateFromEditor(editor, scope, { allowTokenSpacing, skills });
+        let val = updated.value;
+        let sel = updated.selection;
+        if (enforceComposerMaxLength(editor, skills, val)) {
+          const clamped = this.slashCtrl.updateFromEditor(editor, scope, { allowTokenSpacing: false, skills });
+          val = clamped.value;
+          sel = clamped.selection;
+        }
+        const finalSel = sel ?? getComposerSelection(editor);
+        recordComposerUndo(editor, val, finalSel.start, finalSel.end, true);
+        if (scope === 'new') {
+          this.syncNewCollabControl();
+        } else if (this.current) {
+          const refs = this.getSessionRefs(this.current.workItem.id);
+          const slot = refs?.collabBar ?? this.root.querySelector<HTMLElement>('[data-session-collab-bar]');
+          if (slot) {
+            const wantNudge = /\/collab-(?:verify|dual-review)\b/i.test(val)
+              && !this.current.session.collaboration?.policy.enabled
+              && !this.current.workItem.archivedAt
+              && this.current.session.state !== 'accepted';
+            if ((slot.dataset.collabNudge === '1') !== wantNudge) {
+              this.renderCollaborationBar(this.current, slot);
+            }
+          }
+          this.syncPrimaryButton();
         }
         return;
       }
@@ -10719,7 +11513,7 @@ export class CockpitApp {
         if (form) this.syncProcessDialogDraft(form);
         return;
       }
-      if (input.hasAttribute('data-skills-search')) { this.skillsCtrl.setQuery(input.value); return; }
+      if (input.hasAttribute('data-skills-search')) { this.skillsCtrl?.setQuery(input.value); return; }
       if (input.hasAttribute('data-goal-edit-objective') && this.current) {
         const scope = this.current.workItem.id;
         const cur = this.goalEditing.get(scope) ?? { objective: '', tokenBudget: '' };
@@ -10752,8 +11546,11 @@ export class CockpitApp {
       }
       if (input.closest('[data-session-palette]')) this.paletteResults(input.value);
     }, { signal });
-    // 排在上面的监听之后：输入框的值已同步，圆形按钮再随内容在「打断 / 追加」「没内容 / 发送」之间切换
-    this.root.addEventListener('input', event => { if ((event.target as Element).closest?.('[data-session-compose]')) this.syncPrimaryButton(); }, { signal });
+    // 排在上面的监听之后：仅针对镜像 textarea 等非富文本编辑器输入更新圆形主按钮（[data-composer-editor] 已在上面单趟同步）
+    this.root.addEventListener('input', event => {
+      const el = event.target as Element;
+      if (!el.closest?.('[data-composer-editor]') && el.closest?.('[data-session-compose]')) this.syncPrimaryButton();
+    }, { signal });
     this.root.addEventListener('compositionstart', event => {
       const el = event.target as HTMLElement | null;
       if (el?.closest?.('[data-composer-editor]')) this.composerComposing = true;
@@ -10809,19 +11606,92 @@ export class CockpitApp {
       if (this.projectMenu && !el.closest?.('[data-project-menu]')) {
         this.closeProjectMenu();
       }
-      if (!el.matches?.('[data-session-log]')) return;
-      this.syncScrollBottomButton(el);
-      if (el.scrollTop > 12 || !this.current) return;
-      this.loadOlderRounds(this.current, el);
+      const isLog = Boolean(el.matches?.('[data-session-log]'));
+      if (isLog) {
+        this.pendingScrollLog = el;
+        if (el.scrollTop <= 12 && this.current) this.loadOlderRounds(this.current, el);
+      }
+      const needsPopoverSync = Boolean(
+        this.permissionPopover
+        || this.agentPopoverOpen
+        || (this.collabPopoverScope && !(event.target instanceof Element && event.target.closest?.('[data-collab-popover]')))
+        || this.slashCtrl.isOpen,
+      );
+      if (!isLog && !needsPopoverSync) return;
+      const flushScroll = () => {
+        this.scrollRaf = undefined;
+        if (this.lifetime.signal.aborted) return;
+        const scrollLog = this.pendingScrollLog;
+        this.pendingScrollLog = undefined;
+        if (scrollLog && scrollLog.isConnected) this.syncScrollBottomButton(scrollLog);
+        if (this.permissionPopover) this.positionPermissionPopover(this.permissionPopover);
+        if (this.agentPopoverOpen) this.positionAgentPopover();
+        if (this.collabPopoverScope) this.positionCollabPopover(this.collabPopoverScope);
+        if (this.slashCtrl.isOpen) this.slashCtrl.positionPopover();
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        if (this.scrollRaf === undefined) this.scrollRaf = requestAnimationFrame(flushScroll);
+      } else {
+        flushScroll();
+      }
     }, { signal, passive: true, capture: true });
     window.addEventListener('resize', () => {
       if (this.contextMenu) this.closeContextMenu();
       if (this.projectMenu) this.closeProjectMenu();
-      if (this.modelEffortPopover) this.positionModelEffortPopover(this.modelEffortPopover);
-      if (this.composerAddPopover) this.positionComposerAddPopover(this.composerAddPopover);
-      const switchMenu = this.root.querySelector<HTMLDetailsElement>('details.session-switch[open]');
-      if (switchMenu) this.fitSwitchMenu(switchMenu);
+      const flushResize = () => {
+        this.resizeRaf = undefined;
+        if (this.lifetime.signal.aborted) return;
+        if (this.modelEffortPopover) this.positionModelEffortPopover(this.modelEffortPopover);
+        if (this.composerAddPopover) this.positionComposerAddPopover(this.composerAddPopover);
+        if (this.permissionPopover) this.positionPermissionPopover(this.permissionPopover);
+        if (this.agentPopoverOpen) this.positionAgentPopover();
+        if (this.collabPopoverScope) this.positionCollabPopover(this.collabPopoverScope);
+        if (this.slashCtrl.isOpen) this.slashCtrl.positionPopover();
+        const switchMenu = this.root.querySelector<HTMLDetailsElement>('details.session-switch[open]');
+        if (switchMenu) this.fitSwitchMenu(switchMenu);
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        if (this.resizeRaf === undefined) this.resizeRaf = requestAnimationFrame(flushResize);
+      } else {
+        flushResize();
+      }
     }, { signal });
+    // 悬停预取 summaryOnly 会话详情至 LRU，点击切会话实现零等待直出
+    this.root.addEventListener('pointerover', event => {
+      const btn = (event.target as Element | null)?.closest?.<HTMLElement>('[data-cockpit-nav] [data-session]');
+      const sid = btn?.dataset.session;
+      if (!sid || sid === this.selected || sid === this.hoverPrefetchTarget) return;
+      clearTimeout(this.hoverPrefetchTimer);
+      this.hoverPrefetchTarget = sid;
+      if (!this.online || typeof this.client.cockpitSession !== 'function' || this.sessionLru.get(sid) || this.prefetchInFlight.has(sid)) return;
+      const candidate = this.data?.items.find(item => item.workItem.id === sid);
+      if (!candidate?.session.summaryOnly) return;
+      this.hoverPrefetchTimer = setTimeout(() => {
+        this.hoverPrefetchTimer = undefined;
+        if (this.lifetime.signal.aborted || this.hoverPrefetchTarget !== sid || sid === this.selected) return;
+        if (this.sessionLru.get(sid) || this.prefetchInFlight.has(sid)) return;
+        this.prefetchInFlight.add(sid);
+        void this.client.cockpitSession(candidate.stage.id, this.lifetime.signal, {
+          history: 'summary',
+          limit: SESSION_ROUNDS_PER_PAGE,
+        }).then(detail => {
+          if (!this.lifetime.signal.aborted && !detail.session.summaryOnly) {
+            this.sessionLru.set(detail);
+          }
+        }).catch(() => undefined).finally(() => {
+          this.prefetchInFlight.delete(sid);
+        });
+      }, 90);
+    }, { signal, passive: true });
+    this.root.addEventListener('pointerout', event => {
+      const btn = (event.target as Element | null)?.closest?.<HTMLElement>('[data-cockpit-nav] [data-session]');
+      if (!btn || btn.dataset.session !== this.hoverPrefetchTarget) return;
+      const related = event.relatedTarget as Node | null;
+      if (related && btn.contains(related)) return;
+      clearTimeout(this.hoverPrefetchTimer);
+      this.hoverPrefetchTimer = undefined;
+      this.hoverPrefetchTarget = undefined;
+    }, { signal, passive: true });
     window.addEventListener('beforeunload', event => {
       if (dirtyFileTabs(this.workbench).length > 0) {
         event.preventDefault();
@@ -11068,11 +11938,11 @@ export class CockpitApp {
       }
       if (input.hasAttribute('data-cockpit-theme')) { this.applyTheme(input.value as 'system' | 'light' | 'dark'); this.renderRailState(); }
       if (input.hasAttribute('data-skills-project')) {
-        this.skillsCtrl.setProject(input.value);
+        this.skillsCtrl?.setProject(input.value);
         return;
       }
       if (input.hasAttribute('data-skills-filter')) {
-        this.skillsCtrl.setFilter(input.value as SkillsStatusFilter);
+        this.skillsCtrl?.setFilter(input.value as SkillsStatusFilter);
         return;
       }
       if (input.hasAttribute('data-new-base-ref')) {
@@ -11197,23 +12067,6 @@ export class CockpitApp {
       if (!track) return;
       this.startEffortDrag(track, event);
     }, { signal });
-    document.addEventListener('pointermove', event => { this.moveEffortDrag(event); }, { signal });
-    document.addEventListener('pointerup', event => { this.endEffortDrag(event, false); }, { signal });
-    document.addEventListener('pointercancel', event => { this.endEffortDrag(event, true); }, { signal });
-    window.addEventListener('resize', () => {
-      if (this.permissionPopover) this.positionPermissionPopover(this.permissionPopover);
-      if (this.agentPopoverOpen) this.positionAgentPopover();
-      if (this.collabPopoverScope) this.positionCollabPopover(this.collabPopoverScope);
-      if (this.slashCtrl.isOpen) this.slashCtrl.positionPopover();
-    }, { signal });
-    this.root.addEventListener('scroll', event => {
-      if (this.permissionPopover) this.positionPermissionPopover(this.permissionPopover);
-      if (this.agentPopoverOpen) this.positionAgentPopover();
-      if (this.collabPopoverScope && !(event.target instanceof Element && event.target.closest?.('[data-collab-popover]'))) {
-        this.positionCollabPopover(this.collabPopoverScope);
-      }
-      if (this.slashCtrl.isOpen) this.slashCtrl.positionPopover();
-    }, { signal, capture: true, passive: true });
     this.root.addEventListener('submit', event => {
       event.preventDefault();
       this.slashCtrl.close();
@@ -11895,7 +12748,7 @@ export class CockpitApp {
     }
     if (target.kind !== 'file') return;
     if (anchor.closest('[data-cockpit-skills-host]')) {
-      this.skillsCtrl.openRelativeSkillFile(target.path);
+      this.skillsCtrl?.openRelativeSkillFile(target.path);
       return;
     }
     if (anchor.classList.contains('session-file-image')) { this.openFileImage(target.path); return; }
@@ -12754,12 +13607,16 @@ export class CockpitApp {
     this.logKey = '';
     this.render();
   }
-  private syncScrollBottomButton(log: HTMLElement): void {
+  private syncScrollBottomButton(log: HTMLElement, knownAtBottom?: boolean): void {
     const refs = this.getSessionRefs();
     const btn = (refs?.log === log ? refs.scrollBottomBtn : null)
       ?? (log.nextElementSibling?.hasAttribute('data-session-scroll-bottom') ? log.nextElementSibling as HTMLButtonElement : null)
       ?? this.root.querySelector<HTMLButtonElement>('[data-session-scroll-bottom]');
     if (!btn) return;
+    if (knownAtBottom === true) {
+      btn.hidden = true;
+      return;
+    }
     const distance = log.scrollHeight - log.clientHeight - log.scrollTop;
     btn.hidden = distance < 140;
   }
@@ -13806,6 +14663,7 @@ export class CockpitApp {
     this.projectCleanupSeq++;
     this.projectInspectSeq++;
     clearTimeout(this.projectInspectTimer);
+    this.mobileSettingsLoadSeq++;
     this.mobileSettingsCtrl?.destroy();
     this.mobileSettingsCtrl = undefined;
     this.confirmDialog = null;
@@ -13982,20 +14840,33 @@ export class CockpitApp {
     dialog.classList.toggle('is-wide', this.confirmDialog.kind === 'project-cleanup' || this.confirmDialog.kind === 'process-governance' || this.confirmDialog.kind === 'mobile-pairing');
 
     if (this.confirmDialog.kind !== 'mobile-pairing' && this.mobileSettingsCtrl) {
+      this.mobileSettingsLoadSeq++;
       this.mobileSettingsCtrl.destroy();
       this.mobileSettingsCtrl = undefined;
     }
 
     if (this.confirmDialog.kind === 'mobile-pairing') {
       this.mobileSettingsCtrl?.destroy();
-      dialog.innerHTML = '<div data-mob-dialog-host></div>';
+      this.mobileSettingsCtrl = undefined;
+      const loadSeq = ++this.mobileSettingsLoadSeq;
+      dialog.innerHTML = '<div data-mob-dialog-host><p class="setup-note">正在加载手机配对…</p></div>';
       const host = dialog.querySelector<HTMLElement>('[data-mob-dialog-host]');
       if (host) {
-        this.mobileSettingsCtrl = new MobileSettingsController({
-          container: host,
-          client: this.client,
-          mode: 'dialog',
-          onClose: () => this.closeConfirmDialog(),
+        void import('./mobile-settings.js').then(({ MobileSettingsController }) => {
+          if (this.lifetime.signal.aborted || loadSeq !== this.mobileSettingsLoadSeq || this.confirmDialog?.kind !== 'mobile-pairing' || !host.isConnected) {
+            return;
+          }
+          host.innerHTML = '';
+          this.mobileSettingsCtrl = new MobileSettingsController({
+            container: host,
+            client: this.client,
+            mode: 'dialog',
+            onClose: () => this.closeConfirmDialog(),
+          });
+        }).catch(() => {
+          if (loadSeq === this.mobileSettingsLoadSeq && host.isConnected) {
+            host.innerHTML = '<p class="setup-note">加载手机配对失败，请重试。</p>';
+          }
         });
       }
     } else if (this.confirmDialog.kind === 'process-governance') {
@@ -14533,6 +15404,7 @@ export class CockpitApp {
   private async deleteSession(workItemId: string, removeWorktree: boolean): Promise<void> {
     await this.runGuardedLifecycleAction(workItemId, '删除会话', async stop => {
       await this.client.deleteCockpitSession(workItemId, removeWorktree, stop ? { stopActiveDelegations: true } : undefined);
+      this.sessionLogDomCache.delete(workItemId);
       this.drafts.delete(workItemId);
       this.switchTargets.delete(workItemId);
       this.attachments.clear(workItemId);
@@ -14583,7 +15455,17 @@ export class CockpitApp {
     this.closeProjectMenu();
     this.slashCtrl.close();
     this.renderRailState();
-    this.skillsCtrl.open(tab, focusSkillName, focusSkillId);
+    if (this.skillsCtrl) {
+      this.skillsCtrl.open(tab, focusSkillName, focusSkillId);
+    } else {
+      const host = this.getShellRefs()?.skillsHost ?? this.root.querySelector<HTMLElement>('[data-cockpit-skills-host]');
+      if (host && !host.innerHTML) host.innerHTML = '<div class="cockpit-new"><p class="setup-note">正在加载技能管理…</p></div>';
+      void this.ensureSkillsCtrl().then(ctrl => {
+        if (!this.lifetime.signal.aborted && this.activeView === 'skills') {
+          ctrl.open(tab, focusSkillName, focusSkillId);
+        }
+      });
+    }
   }
 
   private openEnginesView(engine?: CockpitEngineId): void {
@@ -14596,7 +15478,17 @@ export class CockpitApp {
     this.closeProjectMenu();
     this.slashCtrl.close();
     this.renderRailState();
-    void this.enginesCtrl.open(engine);
+    if (this.enginesCtrl) {
+      void this.enginesCtrl.open(engine);
+    } else {
+      const host = this.getShellRefs()?.enginesHost ?? this.root.querySelector<HTMLElement>('[data-cockpit-engines-host]');
+      if (host && !host.innerHTML) host.innerHTML = '<div class="cockpit-new"><p class="setup-note">正在加载引擎与账号管理…</p></div>';
+      void this.ensureEnginesCtrl().then(ctrl => {
+        if (!this.lifetime.signal.aborted && this.activeView === 'engines') {
+          void ctrl.open(engine);
+        }
+      });
+    }
   }
 
   private async quickSwitchEngineAccount(engine: CockpitEngineId, accountId: string): Promise<void> {
