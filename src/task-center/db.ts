@@ -1638,6 +1638,40 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
         WHERE status = 'pending';
     `,
   },
+  // v63：移动端伴侣多设备令牌、一次性配对码与家机移动端设置表（M-CORE-01/02/04）
+  {
+    version: 63,
+    sql: `
+      CREATE TABLE device_tokens (
+        id TEXT PRIMARY KEY,
+        device_name TEXT NOT NULL,
+        platform TEXT NOT NULL CHECK (platform IN ('ios', 'android', 'other')),
+        app_version TEXT NOT NULL DEFAULT '',
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        last_seen_at TEXT,
+        revoked_at TEXT
+      );
+      CREATE INDEX idx_device_tokens_active ON device_tokens(revoked_at, created_at);
+
+      CREATE TABLE pairing_challenges (
+        id TEXT PRIMARY KEY,
+        code_hash TEXT NOT NULL UNIQUE,
+        endpoint_hint TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        consumed_at TEXT,
+        consumed_device_id TEXT
+      );
+      CREATE INDEX idx_pairing_challenges_expires ON pairing_challenges(expires_at);
+
+      CREATE TABLE mobile_host_settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

@@ -25,7 +25,7 @@ fn resume_command(engine: &str, worktree: &Path, session_id: &str) -> Result<Str
         return Err("会话标识无效，请刷新驾驶舱后重试".into());
     }
     if !worktree.is_absolute() || !worktree.is_dir() {
-        return Err("本机找不到会话的 worktree，请确认核心与偃师在同一台电脑上".into());
+        return Err("本机找不到会话的 worktree，请确认核心与 Armil 在同一台电脑上".into());
     }
     let directory = worktree.canonicalize().map_err(|e| format!("无法读取会话目录：{e}"))?;
     let directory = directory.to_str().ok_or("会话目录不是有效的 UTF-8 路径")?;
@@ -56,9 +56,9 @@ fn run_terminal_command(command: &str, with_resume_hint: bool) -> Result<(), Str
         let error = String::from_utf8_lossy(&output.stderr);
         if error.contains("-1743") {
             return Err(if with_resume_hint {
-                "macOS 未允许偃师控制终端；请在系统设置 → 隐私与安全性 → 自动化中允许后重试，也可复制续接命令。".into()
+                "macOS 未允许 Armil 控制终端；请在系统设置 → 隐私与安全性 → 自动化中允许后重试，也可复制续接命令。".into()
             } else {
-                "macOS 未允许偃师控制终端；请在系统设置 → 隐私与安全性 → 自动化中允许后重试。".into()
+                "macOS 未允许 Armil 控制终端；请在系统设置 → 隐私与安全性 → 自动化中允许后重试。".into()
             });
         }
         Err(if with_resume_hint {

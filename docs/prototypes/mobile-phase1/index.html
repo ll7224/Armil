@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Armil" />
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
+  <title>Armil · Focus Stack Mobile Cockpit Prototype</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="studio-bar">
+    <div class="studio-bar-top">
+      <div class="studio-title-group">
+        <span class="studio-brand-preview" id="headerBrandMark" aria-hidden="true"></span>
+        <h1 class="studio-heading" id="studioHeading">Armil · Remote Mac Cockpit</h1>
+      </div>
+
+      <div class="studio-controls" role="toolbar" aria-label="Studio Toolbar">
+        <div class="seg-group" role="tablist" aria-label="Studio View">
+          <button type="button" class="seg-btn" data-studio-tab="prototype" id="tabPrototype">交互原型</button>
+          <button type="button" class="seg-btn" data-studio-tab="brand" id="tabBrand">品牌与图标</button>
+        </div>
+
+        <div class="seg-group" id="layoutModeGroup" aria-label="Layout Mode">
+          <button type="button" class="seg-btn" data-layout="interactive">单机交互</button>
+          <button type="button" class="seg-btn" data-layout="flow">四屏总览</button>
+        </div>
+
+        <div class="seg-group" id="themeGroup" aria-label="Appearance">
+          <button type="button" class="seg-btn" data-appearance="light">浅色</button>
+          <button type="button" class="seg-btn" data-appearance="dark">深色</button>
+        </div>
+
+        <div class="seg-group" id="langGroup" aria-label="Language">
+          <button type="button" class="seg-btn" data-lang="zh">中文</button>
+          <button type="button" class="seg-btn" data-lang="en">EN</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="studio-bar-sub" id="prototypeSubBar">
+      <div class="sub-group">
+        <span class="sub-label" id="labelScenario">场景：</span>
+        <div class="pill-row" id="scenarioSwitcher">
+          <button type="button" class="pill-btn" data-scene="launch">0 冷启动</button>
+          <button type="button" class="pill-btn" data-scene="onboarding">0b 配对</button>
+          <button type="button" class="pill-btn" data-scene="queue">1 待办</button>
+          <button type="button" class="pill-btn" data-scene="question">2 提问</button>
+          <button type="button" class="pill-btn" data-scene="chat">3 对话</button>
+          <button type="button" class="pill-btn" data-scene="model">4 切模型</button>
+          <button type="button" class="pill-btn" data-scene="diff">5 Diff 验收</button>
+          <button type="button" class="pill-btn" data-scene="new">6 新建</button>
+          <button type="button" class="pill-btn" data-scene="host">7 家机</button>
+          <button type="button" class="pill-btn" data-scene="wake">8 通知</button>
+        </div>
+      </div>
+
+      <div class="sub-group">
+        <div class="pill-row" id="linkStateGroup" aria-label="Simulated Host State">
+          <button type="button" class="pill-btn" data-link="online">在线</button>
+          <button type="button" class="pill-btn" data-link="offline">休眠/断线</button>
+          <button type="button" class="pill-btn" data-link="conflict">409 冲突</button>
+        </div>
+        <label class="toggle-chip">
+          <input type="checkbox" id="expiryToggle" />
+          <span id="labelExpiryToggle">7天续签</span>
+        </label>
+        <label class="toggle-chip">
+          <input type="checkbox" id="reduceMotionToggle" />
+          <span id="labelReduceMotion">减少动态</span>
+        </label>
+      </div>
+    </div>
+  </header>
+
+  <main class="studio-main">
+    <section id="prototypeStage" class="prototype-stage" aria-label="Focus Stack Mobile Cockpit"></section>
+    <section id="brandStage" class="brand-stage is-hidden" aria-label="Brand Naming and Keystone Icon System"></section>
+  </main>
+
+  <script src="./app.js"></script>
+</body>
+</html>

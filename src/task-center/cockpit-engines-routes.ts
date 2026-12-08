@@ -47,6 +47,8 @@ export interface CockpitEnginesRouteContext {
   withStageLock?: <T>(stageId: string, fn: () => Promise<T>) => Promise<T>;
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   send: (res: ServerResponse, status: number, body: unknown) => void;
+  /** 本次请求的操作主体标识（admin 或 mobile:<deviceId>） */
+  actor?: string;
 }
 
 export interface CockpitAccountView extends LocalAccountRecord {
@@ -635,7 +637,7 @@ export async function handleCockpitEnginesRoute(
         if (workItem.archivedAt || !engine || engine !== acct.engine) throw new EngineAccountError(409, '会话已归档或目标账号与当前引擎不匹配');
         const eligible = ctx.accountPool.pickAccount({ engine, projectId: workItem.projectId, sessionAccountId: acct.id, sessionAccountPinned: true });
         if (eligible.kind === 'none') throw new EngineAccountError(409, eligible.reason);
-        ctx.store.updateWorkItemAccount(workItem.id, acct.id, pinToSession);
+        ctx.store.updateWorkItemAccount(workItem.id, acct.id, pinToSession, ctx.actor);
         const retiredActive = ctx.executor.retireSessionForAccountSwitch(stage, acct.id, acct.label, pinToSession);
         ctx.send(res, 200, {
           switched: true,

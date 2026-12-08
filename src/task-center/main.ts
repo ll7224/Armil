@@ -24,7 +24,9 @@ import { MergeGateExecutor } from './merge-gate.js';
 import { ReleaseGateExecutor } from './release-gate.js';
 import { DockerStageExecutor, readStageLog } from './docker-executor.js';
 import { LocalStageExecutor } from './local-executor.js';
-import { LocalModelCatalog, isSessionModelEngine } from './session-model.js';
+import { LocalModelCatalog, isSessionModelEngine, normalizeRequestedEffort, normalizeRequestedModel } from './session-model.js';
+import { HostKeepAwakeService } from './host-keep-awake.js';
+import { extractCockpitPushCandidate, PushRelayService } from './push-relay.js';
 import { LocalSkillCatalog } from './session-skills.js';
 import { EngineAccountRegistry, extractLocalCommandsFromConfig } from './engine-account-registry.js';
 import { CliScanner } from './cli-scanner.js';
@@ -351,6 +353,72 @@ const notifier = 'route' in channel ? new Notifier({
 }) : undefined;
 const setup = new SetupService(configPath, config, codeHost, process.env, configAtStart, projectId => projectHasHistory(store, projectId), projectRegistry);
 const connectionDiagnostics = new ConnectionDiagnostics({ setup, ledger, config });
+const hostKeepAwake = new HostKeepAwakeService({ db });
+hostKeepAwake.restore();
+const buildLivePushCandidate = (stageId: string) => {
+  if (!(localCli instanceof LocalStageExecutor && nativeLocal)) return undefined;
+  const stage = store.getStageTask(stageId);
+  if (!stage) return undefined;
+  const item = store.getWorkItem(stage.workItemId);
+  if (!item || item.template !== 'session' || item.archivedAt) return undefined;
+  const cockpitAgents = engineAccounts ? engineAccounts.cockpitAgents() : config.agents;
+  const agent = cockpitAgents.find(candidate => candidate.id === (stage.agentId ?? item.requestedAgents?.develop));
+  const session = localCli.session(
+    stage,
+    item.permissionMode ?? agent?.permissionMode ?? 'auto',
+    normalizeRequestedModel(item.model ?? agent?.model),
+    normalizeRequestedEffort(item.effort),
+  );
+  const pendingApp = session.approvals.find(req => req.status === 'pending' && !req.questions?.length);
+  const pendingQ = session.approvals.find(req => req.status === 'pending' && Boolean(req.questions?.length));
+  const activeDelegations = !item.parentWorkItemId ? store.listActiveDelegations(item.id) : [];
+  const waitingForDelegations = activeDelegations.some(d => !store.getDelegationChain(d.chainId)?.autoResumePaused);
+  return extractCockpitPushCandidate({
+    workItemId: item.parentWorkItemId ?? item.id,
+    stageId: stage.id,
+    archived: Boolean(item.archivedAt),
+    attempt: stage.attempts,
+    sessionState: session.state,
+    waitingForDelegations,
+    ...(pendingApp && !item.parentWorkItemId ? { pendingApproval: { id: pendingApp.id, tool: pendingApp.tool, detail: pendingApp.detail } } : {}),
+    ...(pendingApp && item.parentWorkItemId ? {
+      pendingDelegationApproval: {
+        delegationId: item.id,
+        approvalId: pendingApp.id,
+        title: item.title,
+        tool: pendingApp.tool,
+        detail: pendingApp.detail,
+      },
+    } : {}),
+    ...(pendingQ ? { pendingQuestion: { id: pendingQ.id, prompt: pendingQ.questions?.[0]?.question ?? pendingQ.detail } } : {}),
+    ...(session.goal ? {
+      goal: {
+        status: session.goal.status,
+        objective: session.goal.objective,
+        statusDetail: session.goal.statusDetail,
+        updatedAt: session.goal.updatedAt,
+      },
+    } : {}),
+    roundNumber: session.rounds.at(-1)?.number,
+  });
+};
+const pushRelay = new PushRelayService({
+  db,
+  isStillActionable: event => {
+    const targetStageId = event.stageId ?? store.listStageTasks(event.workItemId)[0]?.id;
+    if (!targetStageId) return false;
+    const latest = buildLivePushCandidate(targetStageId);
+    return Boolean(latest && latest.key === event.key);
+  },
+});
+const stopPushSubscription = localCli instanceof LocalStageExecutor && nativeLocal
+  ? localCli.subscribeAnySession(stageId => {
+    const candidate = buildLivePushCandidate(stageId);
+    if (candidate) {
+      void pushRelay.dispatchEvent(candidate).catch(() => {});
+    }
+  })
+  : undefined;
 const server = createTaskCenterServer({
   store, tokens, projects: config.projects, projectRegistry, ledger,
   setup,
@@ -358,6 +426,7 @@ const server = createTaskCenterServer({
   controls: scheduler,
   releaseRecovery: coreSteps.release,
   discussion, coordination, policies,
+  mobile: { keepAwake: hostKeepAwake, pushRelay, listenPort: config.listen.port },
   syncIssues: projectId => intake.syncProject(projectId),
   corsOrigins: config.listen.corsOrigins,
   readLog: (stage, attempt) => readStageLog(config.dataDir, stage, attempt),
@@ -521,6 +590,9 @@ async function shutdown(signal: string): Promise<void> {
   skillCatalog?.stop();
   await retention.stop();
   notifier?.stop();
+  stopPushSubscription?.();
+  pushRelay.stop();
+  hostKeepAwake.stop();
   gitlabTokenAlerts.stop();
   stopInbound?.();
   server.close();

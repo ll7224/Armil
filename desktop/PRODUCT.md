@@ -58,6 +58,7 @@ macOS 接回前会检查按 session id 命名的 agy conversation SQLite DB；`l
 - 本地优先的多项目（LP-01～LP-05，设计见 `docs/superpowers/specs/2026-11-30-cockpit-local-projects-design.md`）：项目就是本机文件夹，不需要填线上仓库、令牌或目标分支；Git 分支与远端由核心只读探测、只作展示，非 Git 文件夹同样可加（锁定本地模式）。侧栏 Projects 旁常驻「+」/ `⇧⌘O`：同机核心直接弹 macOS 文件夹选择器（可多选），远端核心或浏览器调试弹路径输入框并实时预览；核心免重启热生效，0 项目也能启动（侧栏与主区只给「选择本地文件夹」）。空项目只占一行，同名文件夹按父目录区分，可拖拽或 `⌥⇧↑/↓` 排序。项目 `⋯` 菜单自闭环：新建会话、重新定位文件夹（目录被移走时置顶）、在 Finder / 终端中打开（仅同机）、重命名、项目设置（只读路径与 Git 概要，热改 Worktree 准备 / 清理命令）、清理 Worktree、从列表移除（有没结束的会话或外部终端占用时阻断，有未合入改动的 Worktree 时选「冻结快照释放」或「保留目录」；不删磁盘文件，重新加回同一文件夹恢复历史）。本机 Agent 对所有本地项目可用。工厂「设置 → 项目」里这些项目显示为「本机项目 · 远端或路径」，需要 PR / CI / Issue 自动化时再补仓库。打包 App 真机核验待 HITL（`docs/acceptance/2026-11-30-cockpit-local-projects.md`）。
 - 三引擎原生目标模式（Goal Mode，GM-01～GM-05，设计见 `docs/superpowers/specs/2026-12-03-cockpit-goal-mode-design.md`）：覆盖本机驾驶舱（`executor: local`）全部三家引擎，底层只走公开稳定协议——Codex 走 `thread/goal/set|get|clear` JSON-RPC（原生支持暂停/恢复、目标编辑、Token 预算与 `budgetLimited` 提额恢复，自主续跑轮单列并默认折叠历史轮）；Claude Code 走无头 `/goal` 与原生 `Stop hook feedback` 评估循环（不支持暂停/恢复，运行中清除温和排队至本轮结束，检查点归入轮内步骤）；Antigravity（`agy`）走 ACP `/goal` 与 `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->` 标记推断（不支持暂停/恢复，运行中清除在界面内联二次确认后打断并补发取消指令，正文自动剥离标记）。界面在 `.cockpit-composer` 正上方紧贴呈现 Codex 同款内缩停靠条（Goal Dock Bar，未设目标零占位，支持单行收起 / 原地向上展开 / 1s 实时跳秒 / `default` 权限模式非阻断轻提示）；新建会话保留单输入框并增加 `◎ 目标` 开关（Codex 额外露出可选 Token 预算）与行首 `/goal` 双向联动；侧栏显示活跃目标单色靶心角标。目标活跃期间自动豁免空闲休眠、撞 `429` / `usageLimited` 阻断自动跨号轮换、Claude / agy 超长时运行（默认 60 分钟，可在进程治理设置热改）触发温和提醒与系统通知，交接带入目标摘要但不自动延续，验收前自动清理残留非活跃目标。全量自动化、三家真实 CLI 隔离探针与亮/暗/窄窗浏览器渲染已通过，打包签名 `偃师.app` 真机三账号闭环待 HITL（`docs/acceptance/2026-12-03-cockpit-goal-mode.md`）。Computer Use 能力按共识暂缓。
 - 三引擎自主协作与主从子会话编排（CD-01～CD-06，设计见 `docs/superpowers/specs/2026-12-04-cockpit-agent-delegation-design.md`）：覆盖本机驾驶舱（`executor: local`）全部三家引擎（Claude Code / Codex / `agy`）全对称协作（含同引擎跨模型/干净上下文互检）。父会话按需打开 `⇄ 协作` 开关后，通过零网络依赖的 File-Box 轻 CLI `yanshi-collab`（Codex 经 `writableRoots` 放行、Claude 经 `--allowedTools "Bash(yanshi-collab *)"`、`agy` 经严格单命令窄白名单自动放行，零污染用户配置目录）非阻塞委派子任务；默认 `readonly`（同轮最多 3 个并发，Codex 走 OS 级 `readOnly` 沙箱、Claude 禁写工具、`agy` 经事后 `beforeTree`/`afterTree` 快照抓越权），支持串行互斥 `write` 与 `--continue <delegationId>` 原生会话续接复检。机械强制嵌套深度 = 1、子权限 ≤ 父权限封顶、单链默认上限 6 次（可一键追加）、同目标连败 2 次与 429 限流（支持一键改派）自动进「等我」、子任务 30 分钟长时提醒（进程治理热改）、安全审批主区/右侧双向冒泡、文本提问交父 Agent 自治、单调唤醒屏障与核心重启幂等恢复，单列 `auto_delegation` 记账不污染北极星人工介入指标；内置 `/collab-verify` 与 `/collab-dual-review` 模板。界面复用右侧分屏工作台 `WorkbenchDelegationTab` 实时 SSE 并排透视子会话（不新增第 4 栏），主区呈现单卡/并发分组卡片与 Collaboration Dock Bar，侧栏保持父子收拢并在需人工介入时将主会话顶入「等我」。全量自动化测试、三引擎隔离探针与亮/暗/宽中窄视口浏览器渲染均已通过；打包签名 `偃师.app` 真实三账号闭环待 HITL（验收记录见 `docs/acceptance/2026-12-04-cockpit-agent-delegation.md`）。
+- 移动端伴侣接入与桌面端管理（`M-CORE-01 ~ M-CORE-05`、`M-DESK-01 ~ M-DESK-05`，设计见 `docs/superpowers/specs/2026-12-08-mobile-companion-core-api-design.md` 与 `docs/superpowers/specs/2026-12-08-desktop-mobile-pairing-design.md`）：Core 升级为双主体令牌模型（桌面管理员 `aos_*` 与每设备独立令牌 `aos_dev_*`，默认 `center:token rotate` 不踢掉已配对手机，`--all` 全量吊销），移动端所有动作审计记录为 `mobile:<deviceId>` 且在 HTTP 层机械拦截工厂门禁与密钥配置（`403 DESKTOP_ONLY`）。桌面端在驾驶舱顶栏菜单「配对手机…」与工厂「设置 → 移动端」共用同一视图，支持纯本地内联 SVG 2 分钟一次性二维码 + 文字码出码、Tailscale Serve 探测与配置命令、已配对设备盘点与行内二次确认单台吊销、`caffeinate -i -s -w <pid>` 零孤儿防休眠与 AC 电源展示、Push Relay（`ntfy / Bark / Webhook`，默认脱敏、关闭脱敏强制行内二次确认）以及窗口聚焦 15 秒活跃心跳（驱动 60 秒桌面活跃手机静默）；支持 `armil://session/<id>` 与 `agent-os://task/<id>` 双协议深链接。
 - 左栏按等待时长组织等我与运行中，已验收会话单独保留。右侧按轮阅读，过程可展开、结论以本地 Markdown 完整显示，工具输入输出可展开，连续只读操作合组。
 - 长会话首屏只从核心请求最近 10 轮，向上滚动时按轮次游标加载更早页；核心会话解析按日志与控制文件版本缓存，未变化的轮询不重复重放完整日志。旧核心返回完整历史时桌面端保留兼容路径。
 - 运行中可追加要求，提问后可回答，声明完成后可验收；缺少状态行时按等你处理。输入草稿和展开的阅读分组在刷新时保留，断线时停用输入。
@@ -94,7 +95,7 @@ macOS 接回前会检查按 session id 命名的 agy conversation SQLite DB；`l
 - 直接接管／交还执行会话属于下一阶段（PC-07）。操作说明见 `docs/personal-coordination.md`。
 
 **约束**
-- 门禁审批只能在桌面端操作；飞书只做出站通知。
+- 门禁审批只能在桌面端操作；飞书只做出站通知。已配对移动端仅允许操作本机驾驶舱（`executor: local`）的会话对话、模型/权限控制、工具审批/提问与验收，Core 在 HTTP 层对工厂门禁与接入配置返回 `403`。
 - 界面语言为中文（是否支持中英双语未定）。
 - 管理员令牌不得进入 localStorage 或文件。
 - 核心与桌面端是两个独立进程，界面必须如实呈现「核心未连接 / 重连中」等状态。
@@ -105,10 +106,9 @@ macOS 接回前会检查按 session id 命名的 agy conversation SQLite DB；`l
 
 ## Brand Commitments
 
-- 名称：**偃师**，副标题 **Agent OS**（可组合为「偃师 · Agent OS」）。旧名「Agent OS 指挥台」改为偃师。
-- 名字取自《列子·汤问》偃师造倡者的故事。
-- 应用图标「瞬目」：倡者的脸，取「瞬其目而招王之左右侍妾」，只有三笔——点了睛的青眼、眨着的眼、额上一点红钿，不画嘴；源文件在 `desktop/src-tauri/icons/source/`。
-- 除图标外，目前没有 Logo、配色或字体上的既定要求。
+- 名称：纯 **`Armil`**（与开源 iOS 伴侣端保持品牌统一；底层 Bundle ID `local.agent-os.desktop`、内部包名及 `yanshi-collab` CLI 保持兼容不变）。
+- 应用图标：**四级几何心榫（Keystone Joint）**——桌面应用图标采用 Ⅲ 轴测·枢（`desktop/src-tauri/icons/source/{icon.svg,icon-dark.svg}`），侧栏与 favicon 采用 Ⅱ 平面·芯。
+- 除图标与 `desktop/DESIGN.md` 规范外，保持克制中性秩序。
 
 ## Evidence on Hand
 

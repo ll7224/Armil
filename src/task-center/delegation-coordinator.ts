@@ -387,7 +387,9 @@ export class DelegationCoordinator {
           incrementalFiles,
           prevTree: prevAfterTree,
         });
-        await this.runtime.syncChildPermissionMode?.(continuedRes.delegation, effectivePermissionMode);
+        try {
+          await this.runtime.syncChildPermissionMode?.(continuedRes.delegation, effectivePermissionMode);
+        } catch { /* best-effort permission sync before launch */ }
         await this.launchChild(continuedRes.delegation, ctx.worktree, prompt, true);
       }
       this.runtime.notifyParentChanged(parent.id, ctx.parentStageId);
@@ -526,8 +528,13 @@ export class DelegationCoordinator {
     const delegation = this.store.getDelegationByChildStage(childStageId);
     if (!delegation || delegation.status === 'cancelled') return;
     if (isTerminalDelegationStatus(delegation.status)) {
+      const parentCtx = this.runtime.getParentContext(delegation.parentWorkItemId);
+      const freshBeforeTree = parentCtx ? this.runtime.captureWorktreeTree(parentCtx.worktree) : undefined;
       this.store.updateDelegation(delegation.id, {
         status: 'running',
+        ...(freshBeforeTree ? { beforeTree: freshBeforeTree } : {}),
+        afterTree: null,
+        readonlyBreachFiles: null,
         error: null,
         finishedAt: null,
       });
@@ -619,11 +626,14 @@ export class DelegationCoordinator {
     let consecutiveFailures = 0;
     if (outcome.sessionState === 'failed') {
       status = 'failed';
-      // 统计本链内同一目标或连续失败次数（Q14：连败 2 次进等我）
+      // 统计本链内同一目标的连续失败次数（Q14：连败 2 次进等我；按 chainSeq 排序避免 --continue 保留旧 createdAt 导致的错序）
       const prevInChain = this.store.listDelegationsForParent(delegation.parentWorkItemId)
-        .filter(d => d.chainId === delegation.chainId && d.id !== delegation.id && d.targetAgentId === delegation.targetAgentId);
+        .filter(d => d.chainId === delegation.chainId && d.id !== delegation.id && d.targetAgentId === delegation.targetAgentId && isTerminalDelegationStatus(d.status))
+        .sort((a, b) => a.chainSeq - b.chainSeq || a.id.localeCompare(b.id));
       const lastSameTarget = prevInChain.at(-1);
-      const prevStreak = lastSameTarget?.status === 'failed' ? lastSameTarget.consecutiveFailures : delegation.consecutiveFailures;
+      const prevStreak = lastSameTarget
+        ? (lastSameTarget.status === 'failed' ? lastSameTarget.consecutiveFailures : 0)
+        : delegation.consecutiveFailures;
       consecutiveFailures = prevStreak + 1;
     } else if (outcome.sessionState === 'interrupted') {
       status = 'cancelled';
@@ -884,6 +894,7 @@ export class DelegationCoordinator {
       parentWorkItemId: parent.id,
       parentStageId: ctx.parentStageId,
       parentAttempt: ctx.parentAttempt,
+      parentRoundNumber: Math.max(prev.parentRoundNumber, ctx.parentRoundNumber),
       maxLimit: policy.maxDelegationsPerChain,
       maxParallelReadonly: policy.maxParallelReadonly,
       targetAgentId: target.id,

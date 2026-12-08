@@ -549,7 +549,7 @@ export function renderEnginesAccountsModal(modal: EnginesViewModalState, engines
           <h3>开启限额自动轮换前请确认</h3>
           <button type="button" class="btn-ghost ea-btn-icon" data-ea-modal-close aria-label="关闭">${EA_ICONS.close}</button>
         </div>
-        <p class="ea-modal-desc">偃师坚持 BYOS 本机自用原则，只调用未修改的官方 CLI，绝不抽取 OAuth 令牌做外部代理或多人共享。</p>
+        <p class="ea-modal-desc">Armil 坚持 BYOS 本机自用原则，只调用未修改的官方 CLI，绝不抽取 OAuth 令牌做外部代理或多人共享。</p>
         <p class="ea-modal-desc">Google Antigravity、Anthropic 与 OpenAI 均对消费级订阅账号的多号高频轮换有各自使用条款限制。开启后默认采用「顺位粘性 + 撞限额故障转移」，仅在触发限额/429 或达到预切阈值时切至下一可用账号（或末尾中转兜底），相关合规责任由本机账号持有者自行评估。</p>
         ${modal.error ? `<p class="ea-error" role="alert">${esc(modal.error)}</p>` : ''}
         <div class="ea-modal-actions">

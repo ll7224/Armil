@@ -22,7 +22,7 @@
       },
       {
         "rule": "overused-font",
-        "value": "Geist",
+        "value": "geist",
         "files": [
           "desktop/src/styles.css"
         ],
@@ -31,12 +31,39 @@
       },
       {
         "rule": "overused-font",
-        "value": "Geist Mono",
+        "value": "geist mono",
         "files": [
           "desktop/src/styles.css"
         ],
         "createdAt": "2026-11-29T15:39:00.000Z",
         "reason": "user confirmed: desktop/DESIGN.md pairs Geist Mono with global Geist font"
+      },
+      {
+        "rule": "overused-font",
+        "value": "geist",
+        "files": [
+          "docs/prototypes/mobile-phase1/styles.css"
+        ],
+        "createdAt": "2026-12-07T10:42:59.429Z",
+        "reason": "user confirmed: desktop/DESIGN.md mandates Geist font and Q22 confirmed inheriting DESIGN.md typography"
+      },
+      {
+        "rule": "overused-font",
+        "value": "geist mono",
+        "files": [
+          "docs/prototypes/mobile-phase1/styles.css"
+        ],
+        "createdAt": "2026-12-07T10:43:33.542Z",
+        "reason": "user confirmed: desktop/DESIGN.md mandates Geist Mono for code and Q22 confirmed inheriting DESIGN.md typography"
+      },
+      {
+        "rule": "overused-font",
+        "value": "geist",
+        "files": [
+          "docs/prototypes/mobile-phase1/index.html"
+        ],
+        "createdAt": "2026-12-07T10:43:50.930Z",
+        "reason": "user confirmed: desktop/DESIGN.md mandates Geist font and Q22 confirmed inheriting DESIGN.md typography"
       }
     ]
   }

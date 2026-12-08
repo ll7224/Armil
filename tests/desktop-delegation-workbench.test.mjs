@@ -362,7 +362,7 @@ test('CD-04: delegationWorkbenchHtml renders breach banner, reassign buttons, ch
   });
 
   assert.match(html, /data-wb-delegation="d_test_1"/);
-  assert.match(html, /第 2 次复检/);
+  assert.match(html, /第 1 次复检/);
   assert.match(html, /data-wb-dlg-breach/);
   assert.match(html, /src\/login\.ts/);
   assert.match(html, /data-dlg-diff="d_test_1"/);

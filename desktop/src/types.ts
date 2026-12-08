@@ -319,7 +319,7 @@ export interface Snapshot {
 export type TaskEvent =
   | { seq:number;type:'coordination.updated';createdAt:string;payload:{conversationId:string} }
   | { seq: number; type: 'work_item.created'; payload: { workItem: WorkItem; stages: StageTask[] } }
-  | { seq: number; type: 'work_item.updated'; payload: { workItem: WorkItem; collaborationOnly?: boolean } }
+  | { seq: number; type: 'work_item.updated'; payload: { workItem: WorkItem; collaborationOnly?: boolean; actor?: string } }
   | { seq: number; type: 'stage_task.updated'; payload: { stageTask: StageTask } }
   | { seq: number; type: 'discussion.updated'; payload: { message: DiscussionMessage } }
   | { seq: number; type: 'project_discussion.updated'; payload: { message: ProjectDiscussionMessage } }

@@ -15,6 +15,7 @@ import { CoreClient, type PendingDecisions } from '../api.js';
 import { defaultPermissionModeForEngine, permissionGroupForEngine, type ProcessInventoryResponse, type WorktreeCleanupTarget, type WorktreeInventoryResponse } from '../cockpit.js';
 import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, worktreesInventoryHtml, worktreesSettingsHtml, type WorktreePolicyDraft } from './worktrees-settings.js';
 import { processesSettingsHtml, type ProcessPolicyDraft } from './processes-settings.js';
+import { MobileSettingsController } from './mobile-settings.js';
 import { invoke } from '@tauri-apps/api/core';
 import type { Board } from '../board.js';
 import { decisionWorkItem, toDecisions, type Decision } from '../decisions.js';
@@ -22,7 +23,7 @@ import { deleteToken, inTauri, rememberLastSeen, rememberTheme, savedLastSeen, s
 import { AWAY_MIN_MS, awaySummary, batchId, lanes, mergeInOrder, orderGroups, startOfToday, topCounts, waitingCount, withAdviceOrder, withPlanApproval, type OrderGroup, type OrderKey } from '../lobby.js';
 import type { CoordinationAdvice } from '../coordination.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
-import { buildTimeline, type TimelineEntry } from '../timeline.js';
+import { buildTimeline, hasMobileActor, type TimelineEntry } from '../timeline.js';
 import type { BoardItem, Conversation, GateAction, LocalCli, TaskEvent, ModelProvider, Policies, StageActivity, ProgressSnapshot, ProjectSummary, ProjectUsage, PublishAgentOptions, UsageOverview, SetupAgent, SetupChange, SetupSnapshot, WorkItemDetail, JoinCode, Machines } from '../types.js';
 import { buildGraph, mergeProgress } from '../progress.js';
 import { progressGraph } from './progress-graph.js';
@@ -170,6 +171,8 @@ export class App {
   private joinCode?: JoinCode;
   private machineFeedback?: { message: string; error?: boolean };
   private machinesTimer?: ReturnType<typeof setInterval>;
+  /** 移动端设备名缓存：时间线里出现 `mobile:<deviceId>` 时按需拉取映射设备名 */
+  private mobileDeviceNames?: Map<string, string>;
   /** 「Worktrees」设置分页（WT-06）：跨项目策略、四类盘点与批量安全清理 */
   private worktreesData?: WorktreeInventoryResponse;
   private worktreesError?: string;
@@ -182,6 +185,7 @@ export class App {
   private processesParkingId?: string;
   private processesNotice?: { message: string; error?: boolean };
   private processesPolicyDraft?: ProcessPolicyDraft;
+  private mobileSettingsCtrl?: MobileSettingsController;
   private processesLoadSeq = 0;
   private worktreesLoadSeq = 0;
   private worktreesBusy = false;
@@ -255,6 +259,8 @@ export class App {
     for (const timer of this.timers.values()) clearTimeout(timer);
     clearInterval(this.clockTimer);
     clearInterval(this.watchTimer);
+    this.mobileSettingsCtrl?.destroy();
+    this.mobileSettingsCtrl = undefined;
     this.leaveMachines();
   }
 
@@ -610,7 +616,13 @@ export class App {
       const usage = await this.client.usage(detail.projectId).catch(() => undefined);
       // 绑定了机器的任务显示机器名与状态：还没读过机器列表时读一次，取不到就显示 id
       if (detail.machineId && !this.machinesData) this.machinesData = await this.client.machines().catch(() => undefined);
-      this.details.set(id, { detail, timeline: { entries: buildTimeline(history.events), truncated: history.truncated }, ...(usage ? { usage } : {}) });
+      if (hasMobileActor(history.events) && !this.mobileDeviceNames) {
+        const mobileRes = await this.client.mobileDevices().catch(() => undefined);
+        if (mobileRes) {
+          this.mobileDeviceNames = new Map(mobileRes.devices.map(d => [d.deviceId, d.deviceName]));
+        }
+      }
+      this.details.set(id, { detail, timeline: { entries: buildTimeline(history.events, { deviceNames: this.mobileDeviceNames }), truncated: history.truncated }, ...(usage ? { usage } : {}) });
     } catch (error) {
       if (!this.details.has(id)) return this.renderPaneMessage('打不开这个任务', (error as Error).message);
     }
@@ -1152,6 +1164,26 @@ export class App {
           }
         }
       }
+      if (this.settingsTab === 'mobile') {
+        const existingHost = desk.querySelector<HTMLElement>('[data-mob-tab-host]');
+        if (existingHost && this.mobileSettingsCtrl) return;
+        this.mobileSettingsCtrl?.destroy();
+        this.mobileSettingsCtrl = undefined;
+        desk.innerHTML = settingsHtml(this.settingsTab, '<div data-mob-tab-host></div>', Boolean(this.setupData?.restartRequired));
+        const host = desk.querySelector<HTMLElement>('[data-mob-tab-host]');
+        if (host) {
+          this.mobileSettingsCtrl = new MobileSettingsController({
+            container: host,
+            client: this.client,
+            mode: 'tab',
+          });
+        }
+        return;
+      }
+      if (this.mobileSettingsCtrl) {
+        this.mobileSettingsCtrl.destroy();
+        this.mobileSettingsCtrl = undefined;
+      }
       desk.innerHTML = settingsHtml(this.settingsTab, this.settingsContent(), Boolean(this.setupData?.restartRequired));
       if (wtFocusedName) {
         const restored = [...desk.querySelectorAll<HTMLInputElement>('[data-wt-settings-form] [name]')]
@@ -1164,6 +1196,10 @@ export class App {
         }
       }
       return;
+    }
+    if (this.mobileSettingsCtrl) {
+      this.mobileSettingsCtrl.destroy();
+      this.mobileSettingsCtrl = undefined;
     }
     const now = Date.now();
     const running = [...this.board.items.values()].filter(item => item.status === 'running' && (!this.project || item.projectId === this.project)).length;
@@ -1199,6 +1235,9 @@ export class App {
     }
     if (this.settingsTab === 'processes') {
       return processesSettingsHtml(this.processesViewState());
+    }
+    if (this.settingsTab === 'mobile') {
+      return '<div data-mob-tab-host></div>';
     }
     if (this.settingsTab === 'machines') return machineList(this.machinesData, this.projects, this.machinesError);
     if (this.settingsTab === 'rules') return rulesHtml(this.policies, this.projects, id => callsign(id), Date.now(), this.policyBusy, this.policiesError);
@@ -2196,7 +2235,7 @@ export class App {
 
   private async detectLocalCli(): Promise<void> {
     if (!inTauri()) {
-      this.setupError = '请在偃师桌面应用中检测本机 CLI；浏览器不读取本机程序。';
+      this.setupError = '请在 Armil 桌面应用中检测本机 CLI；浏览器不读取本机程序。';
       this.localCli = undefined;
       this.renderDesk();
       return;

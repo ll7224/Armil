@@ -333,9 +333,9 @@ test('a notification listener failure does not discard a cold-start task link', 
   assert.deepEqual(routed, ['cold-start-1']);
 });
 
-test('the desktop app registers the agent-os scheme and only reads deep links', () => {
+test('the desktop app registers the agent-os and armil schemes and only reads deep links', () => {
   const conf = JSON.parse(readFileSync('desktop/src-tauri/tauri.conf.json', 'utf8'));
-  assert.deepEqual(conf.plugins['deep-link'].desktop.schemes, ['agent-os']);
+  assert.deepEqual(conf.plugins['deep-link'].desktop.schemes, ['agent-os', 'armil']);
   const capability = JSON.parse(readFileSync('desktop/src-tauri/capabilities/default.json', 'utf8'));
   // deep-link:default 只允许读取冷启动链接（事件监听来自 core:default），不能在运行时注册 / 注销协议
   assert.deepEqual(capability.permissions, ['core:default', 'deep-link:default', 'notification:default']);

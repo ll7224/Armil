@@ -17,6 +17,9 @@ export const ICONS = {
   collab: icon('<path d="M3 5.5h9.5m0 0-2.5-2.3m2.5 2.3-2.5 2.3M13 10.5H3.5m0 0 2.5-2.3m-2.5 2.3 2.5 2.3"/>'),
 } as const;
 
+/** Armil Ⅱ 平面·芯小字形徽标（自适应亮/暗主题，供侧栏顶角与品牌位使用） */
+export const ARMIL_PLAN_CORE_ICON = '<svg class="armil-core-mark" viewBox="0 0 1024 1024" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M448 192H576V416H448ZM448 608H576V832H448ZM192 448H416V576H192ZM608 448H832V576H608Z"/><path fill="var(--accent)" d="M448 448H576V576H448Z"/></svg>';
+
 const goalIcon = (paths: string, size = 16) =>
   `<svg class="icon" viewBox="0 0 18 18" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
 

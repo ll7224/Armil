@@ -1,13 +1,14 @@
 /**
- * 偃师桌面端入口
+ * Armil 桌面端入口
  *
  * 有保存的令牌就进入驾驶舱（旧核心保留大厅），否则显示连接画面；令牌失效或用户断开后回到连接画面。
- * 从飞书通知的 agent-os://task/<id> 打开时，主界面就绪后定位到该任务；还没连上核心时，连上后再定位。
+ * 从通知的 armil://session/<id> 或 agent-os://task/<id> 打开时，主界面就绪后定位到该任务；还没连上核心时，连上后再定位。
  * 关闭窗口只是退出桌面端，核心是独立进程，不受影响。
  */
 import { CoreClient } from './api.js';
 import { loadToken, savedCoreUrl } from './credentials.js';
 import { listenTaskLinks } from './deep-link.js';
+import { DesktopActivityHeartbeat } from './desktop-activity.js';
 import { App } from './ui/app.js';
 import { CockpitApp } from './ui/cockpit.js';
 import { renderConnect } from './ui/connect.js';
@@ -22,11 +23,21 @@ installExternalLinks(document);
 /** 深链接要打开的工作项：主界面还没就绪时先记下 */
 let pendingTask: { id: string; delegationId?: string } | undefined;
 let app: App | CockpitApp | undefined;
+let activityHeartbeat: DesktopActivityHeartbeat | undefined;
 let openGeneration = 0;
 
 function openApp(client: CoreClient): void {
   const generation = ++openGeneration;
   const notificationTracker = new CockpitNotificationTracker(client.baseUrl);
+  activityHeartbeat?.stop();
+  activityHeartbeat = undefined;
+  void client.healthInfo().then(info => {
+    if (openGeneration !== generation) return;
+    if (info?.capabilities?.pushRelay) {
+      activityHeartbeat = new DesktopActivityHeartbeat({ client });
+      activityHeartbeat.start();
+    }
+  }).catch(() => undefined);
   app?.stop();
   app = undefined;
   const mount = document.createElement('div');
@@ -36,6 +47,8 @@ function openApp(client: CoreClient): void {
   let hasCockpit = true;
   const signOut = (message?: string) => {
     if (openGeneration !== generation) return;
+    activityHeartbeat?.stop();
+    activityHeartbeat = undefined;
     app?.stop();
     app = undefined;
     openGeneration++;

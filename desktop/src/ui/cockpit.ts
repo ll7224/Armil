@@ -3,6 +3,7 @@ import DOMPurify from 'dompurify';
 import hljs from 'highlight.js/lib/core';
 import diffLanguage from 'highlight.js/lib/languages/diff';
 import { CoreClient } from '../api.js';
+import { formatMobileActor } from '../timeline.js';
 import { deleteToken, loadPreference, rememberTheme, savePreference, savedTheme } from '../credentials.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { AuthError, StreamGoneError, StreamUnsupportedError, streamSessionEvents } from '../sse.js';
@@ -10,7 +11,7 @@ import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCock
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
 import { adaptEffortForModel, agentDisplayName, agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitEngineId, type CockpitProjectAccountPolicy, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatQuotaReset, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ProcessInventoryResponse, type ResolvedEffortMeta, type SessionAttachment, type SessionDeletePreview, type SessionEffortState, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionModelState, type SessionRound, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, type WorktreeTreeResponse, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
 import { EnginesAccountsController } from './engines-accounts-controller.js';
-import { formatGoalElapsed, formatGoalTokenProgress, goalStatusLabel, parseTokenBudgetInput, delegationStatusLabel, formatDelegationElapsed, isActiveDelegationStatus, isCollabCallbackText, normalizeCollaborationStrategyUi, parseCollabCallbackSummary, resolveEffectiveReviewers, reviewerEffortOptions, type DelegationRecord, type SessionCollaborationState, type StageCollaborationPatch } from '../cockpit.js';
+import { formatGoalElapsed, formatGoalTokenProgress, goalStatusLabel, mergeSessionRoundsByNumber, parseTokenBudgetInput, delegationStatusLabel, formatDelegationElapsed, isActiveDelegationStatus, isCollabCallbackText, normalizeCollaborationStrategyUi, parseCollabCallbackSummary, partitionSessionDelegations, partitionSystemEvents, resolveEffectiveReviewers, reviewerEffortOptions, type DelegationRecord, type SessionCollaborationState, type StageCollaborationPatch } from '../cockpit.js';
 import { formatBudgetForInput, goalDockBarHtml, type GoalEditDraft } from './goal-bar.js';
 import { composerAddControlHtml, composerGoalActiveChipHtml, type ComposerAddControlState, type ComposerAddScope } from './composer-add-menu.js';
 import {
@@ -37,10 +38,11 @@ import {
 import { formatBucketCost, formatBucketTokensHtml } from './engines-accounts.js';
 import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, WORKTREE_KIND_LABELS } from './worktrees-settings.js';
 import { processesDialogHtml, type ProcessPolicyDraft } from './processes-settings.js';
+import { MobileSettingsController } from './mobile-settings.js';
 import type { CollaborationReviewerSpec, CollaborationStrategy, SessionCollaborationPolicy, SessionCollaborationPolicyInput, TaskEvent, WorkspaceMode } from '../types.js';
 import { questionCardHtml, readAllQuestionDrafts, readQuestionAnswers } from './question-card.js';
 import { callsign, esc, since } from './dom.js';
-import { agentEngineClass, agentEngineIcon, GOAL_ICONS, ICONS } from './icons.js';
+import { agentEngineClass, agentEngineIcon, ARMIL_PLAN_CORE_ICON, GOAL_ICONS, ICONS } from './icons.js';
 import { composerButton, handoffDividerText, switchMenu, type ComposerButtonMode } from '../session-switch.js';
 import { ComposerAttachments, composerAttachmentsHtml, inputAttachmentsHtml, transferFiles, type ComposerAttachment } from '../attachments.js';
 import { classifyHref, fileSizeLabel, isImagePath, linkifyText, looksLikeFilePath, parseFileRef, pathCrumbs, resolveRelativePath, splitUrlTail, stepFilePaths, type FileRef } from '../links.js';
@@ -238,7 +240,7 @@ function markFileLink(link: HTMLAnchorElement, ref: FileRef, withIcon = true): v
   if (ref.line) link.dataset.fileLine = String(ref.line);
   if (ref.endLine) link.dataset.fileEnd = String(ref.endLine);
   link.classList.add('session-file-link');
-  link.title = `在偃师里查看 ${ref.path}${ref.line ? `:${ref.line}${ref.endLine ? `-${ref.endLine}` : ''}` : ''}`;
+  link.title = `在 Armil 里查看 ${ref.path}${ref.line ? `:${ref.line}${ref.endLine ? `-${ref.endLine}` : ''}` : ''}`;
   if (withIcon && !link.querySelector('.session-file-link-icon')) {
     const iconSpan = document.createElement('span');
     iconSpan.className = 'session-file-link-icon';
@@ -446,7 +448,7 @@ function sessionToolContentHtml(step: SessionStep, expandedOutputs: ReadonlySet<
   const outputText = output === undefined ? '' : outputExpanded ? output : output.slice(0, TOOL_OUTPUT_PREVIEW_LENGTH);
   const outputHtml = output === undefined ? '<p class="setup-note">等待工具结果…</p>' : `<h3>输出</h3><div data-session-output="${esc(step.id)}"><pre><code>${esc(outputText)}</code></pre>${outputIsLong && !outputExpanded ? `<button class="btn-line session-output-expand" type="button" data-session-output-expand="${esc(step.id)}">显示全部</button>` : ''}</div>`;
   const files = stepFilePaths(step.input);
-  const filesHtml = files.length ? `<div class="session-tool-files">${files.map(path => `<a href="${esc(path)}" class="session-file-link" data-link-kind="file" data-file-path="${esc(path)}" title="在偃师里查看">${esc(stripWorktreePrefix(path, worktree))}</a>`).join('')}</div>` : '';
+  const filesHtml = files.length ? `<div class="session-tool-files">${files.map(path => `<a href="${esc(path)}" class="session-file-link" data-link-kind="file" data-file-path="${esc(path)}" title="在 Armil 里查看">${esc(stripWorktreePrefix(path, worktree))}</a>`).join('')}</div>` : '';
   return `${filesHtml}<h3>输入</h3><pre><code>${esc(JSON.stringify(step.input ?? {}, null, 2))}</code></pre>${outputHtml}`;
 }
 
@@ -733,6 +735,11 @@ function goalContinuationLabel(round: SessionRound): string {
   return `目标续跑 #${idx}`;
 }
 
+function mobileInputSourceTag(actor: string | undefined, deviceNames?: ReadonlyMap<string, string>): string {
+  if (!actor || !actor.startsWith('mobile:')) return '';
+  return `<span class="session-user-source" data-mobile-actor="${esc(actor)}">${esc(formatMobileActor(actor, deviceNames))}</span>`;
+}
+
 const SVG_FAULT_ALERT = '<svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="6.5"/><path d="M9 5.8v3.8M9 12.4h.01"/></svg>';
 
 interface RoundFaultRenderContext {
@@ -794,7 +801,7 @@ function roundFaultHtml(round: SessionRound, ctx?: RoundFaultRenderContext): str
   </div>`;
 }
 
-function roundInputsHtml(round: SessionRound, expandedUserMsgs: ReadonlySet<string>, faultCtx?: RoundFaultRenderContext): string {
+function roundInputsHtml(round: SessionRound, expandedUserMsgs: ReadonlySet<string>, mobileDeviceNames?: ReadonlyMap<string, string>, faultCtx?: RoundFaultRenderContext): string {
   if (round.goalContinuation && !round.inputs.length) {
     return `<div class="session-goal-cont-head" data-goal-continuation="${round.goalContinuationIndex ?? round.number}"><span class="session-goal-cont-pill"><span class="session-goal-cont-icon" aria-hidden="true">${GOAL_ICONS.goalSmall}</span><span>${esc(goalContinuationLabel(round))}</span></span></div>`;
   }
@@ -818,12 +825,15 @@ function roundInputsHtml(round: SessionRound, expandedUserMsgs: ReadonlySet<stri
     }
     const isLong = isLongUserMessage(input.text);
     const isExpanded = expandedUserMsgs.has(msgKey);
+    const sourceBadge = round.source === 'terminal'
+      ? '<span class="session-user-source">终端</span>'
+      : mobileInputSourceTag(input.actor, mobileDeviceNames);
     const alertBtn = showBubbleAlert && idx === round.inputs.length - 1
       ? (faultCtx?.canAct && round.error?.retryable && round.error.retrySource
         ? `<button type="button" class="session-user-fault-dot is-${esc(round.error.kind)}" ${roundFaultAttrs(round.error.retrySource, 'retry')} aria-label="${esc(`${round.error.summary}，点击重试`)}" title="${esc(`${round.error.summary} · 点击重试`)}">${SVG_FAULT_ALERT}</button>`
         : `<span class="session-user-fault-dot is-${esc(round.error!.kind)}" aria-label="${esc(round.error!.summary)}" title="${esc(round.error!.summary)}">${SVG_FAULT_ALERT}</span>`)
       : '';
-    return `<div class="session-user-row${alertBtn ? ' has-fault' : ''}" data-user-row="${esc(msgKey)}">${alertBtn}<div class="session-user${isLong && !isExpanded ? ' is-clamped' : ''}${alertBtn ? ' is-fault' : ''}" data-user-msg="${esc(msgKey)}">${round.source === 'terminal' ? '<span class="session-user-source">终端</span>' : ''}${input.text ? `<div class="session-user-body">${renderUserMessageHtml(input.text, input.skills)}</div>` : ''}${isLong ? `<button type="button" class="session-user-toggle" data-user-msg-toggle="${esc(msgKey)}" aria-expanded="${isExpanded ? 'true' : 'false'}">${isExpanded ? `收起 ${FLOW_ICONS.chevUp}` : `展开全部 ${FLOW_ICONS.chevDown}`}</button>` : ''}${inputAttachmentsHtml(input.attachments)}</div></div>`;
+    return `<div class="session-user-row${alertBtn ? ' has-fault' : ''}" data-user-row="${esc(msgKey)}">${alertBtn}<div class="session-user${isLong && !isExpanded ? ' is-clamped' : ''}${alertBtn ? ' is-fault' : ''}" data-user-msg="${esc(msgKey)}">${sourceBadge}${input.text ? `<div class="session-user-body">${renderUserMessageHtml(input.text, input.skills)}</div>` : ''}${isLong ? `<button type="button" class="session-user-toggle" data-user-msg-toggle="${esc(msgKey)}" aria-expanded="${isExpanded ? 'true' : 'false'}">${isExpanded ? `收起 ${FLOW_ICONS.chevUp}` : `展开全部 ${FLOW_ICONS.chevDown}`}</button>` : ''}${inputAttachmentsHtml(input.attachments)}</div></div>`;
   }).join('');
 }
 
@@ -885,6 +895,7 @@ function roundArticleHtml(
     worktree?: string;
     runningStartMs?: number;
     hideRoundDiff?: boolean;
+    mobileDeviceNames?: ReadonlyMap<string, string>;
     faultCtx?: RoundFaultRenderContext;
   },
 ): string {
@@ -911,7 +922,7 @@ function roundArticleHtml(
     : '';
   const inputsHtml = round.goalContinuation && !round.inputs.length
     ? `<div class="session-goal-cont-head" data-goal-continuation="${round.goalContinuationIndex ?? round.number}"><span class="session-goal-cont-pill"><span class="session-goal-cont-icon" aria-hidden="true">${GOAL_ICONS.goalSmall}</span><span>${esc(goalContinuationLabel(round))}</span></span>${collapseBtn}</div>`
-    : roundInputsHtml(round, opts.expandedUserMsgs, opts.faultCtx);
+    : roundInputsHtml(round, opts.expandedUserMsgs, opts.mobileDeviceNames, opts.faultCtx);
   const processHtml = roundProcessHtml(round, opts.processOpen, opts.expandedOutputs, opts.openSteps, opts.openGroups, opts.closedImageGroups, opts.worktree, opts.runningStartMs);
   const answerHtml = roundAnswerHtml(round, opts.showSpeaker, opts.roundSpeaker);
   const faultHtml = roundFaultHtml(round, opts.faultCtx);
@@ -960,11 +971,12 @@ function syncOrderedChildren(parent: HTMLElement, desired: HTMLElement[]): boole
   return mutated;
 }
 
-function roundInputsRenderKey(round: SessionRound, expandedUserMsgs: ReadonlySet<string>): string {
+function roundInputsRenderKey(round: SessionRound, expandedUserMsgs: ReadonlySet<string>, mobileDeviceNames?: ReadonlyMap<string, string>): string {
   return JSON.stringify([
     round.number, round.source, round.goalContinuation, round.goalContinuationIndex,
     round.inputs.map(input => [
       input.seq, input.at, input.delivered,
+      input.actor ? formatMobileActor(input.actor, mobileDeviceNames) : '',
       contentSignature(input.text),
       input.attachments?.map(item => item.id),
       input.skills?.map(item => item.name),
@@ -984,6 +996,7 @@ function roundRenderKey(
   showAllDiffCards: ReadonlySet<number>,
   worktree?: string,
   expandedGoalContRounds?: ReadonlySet<number>,
+  mobileDeviceNames?: ReadonlyMap<string, string>,
   faultCtxKey?: string,
 ): string {
   return JSON.stringify([
@@ -991,6 +1004,7 @@ function roundRenderKey(
     isLatestRound, showSpeaker, roundSpeaker, worktree ?? '', Boolean(expandedGoalContRounds?.has(round.number)), faultCtxKey ?? '',
     round.inputs.map(input => [
       input.seq, input.at, input.delivered,
+      input.actor ? formatMobileActor(input.actor, mobileDeviceNames) : '',
       contentSignature(input.text),
       input.attachments?.map(item => item.id),
       input.skills?.map(item => item.name),
@@ -1093,18 +1107,8 @@ export function sessionRoundsHtml(
 ): string {
   const lastRoundNumber = rounds.at(-1)?.number ?? 0;
   const normalizedEvents = normalizeSystemEvents(systemEvents, lastRoundNumber, options.dismissedSystemEvents);
-  const byAfterRound = new Map<number, DisplaySystemEvent[]>();
-  const trailingEvents: DisplaySystemEvent[] = [];
-  const roundNumbers = new Set(rounds.map(r => r.number));
-  for (const ev of normalizedEvents) {
-    if (ev.afterRound === 0 || roundNumbers.has(ev.afterRound)) {
-      const bucket = byAfterRound.get(ev.afterRound) ?? [];
-      bucket.push(ev);
-      byAfterRound.set(ev.afterRound, bucket);
-    } else {
-      trailingEvents.push(ev);
-    }
-  }
+  const hasOlder = (rounds[0]?.number ?? 1) > 1;
+  const { byAfterRound, trailing: trailingEvents } = partitionSystemEvents(normalizedEvents, rounds, hasOlder);
   const distinctAgents = new Set(rounds.map(r => r.agent?.id).filter(Boolean));
   const showSpeaker = rounds.some(r => Boolean(r.handoff)) || distinctAgents.size > 1;
   const openGroups = options.openGroups ?? new Set<string>();
@@ -1284,16 +1288,6 @@ function estimateClientRoundBytes(round: SessionRound): number {
   return total;
 }
 
-/** 按轮号线性合并：newer（服务端最新版本）覆盖同轮号旧值，整体 O(R log R) 无嵌套 findIndex */
-function mergeRoundsLinear(older: readonly SessionRound[], newer: readonly SessionRound[]): SessionRound[] {
-  if (!older.length) return [...newer];
-  if (!newer.length) return [...older];
-  const byNumber = new Map<number, SessionRound>();
-  for (const round of older) byNumber.set(round.number, round);
-  for (const round of newer) byNumber.set(round.number, round);
-  return [...byNumber.values()].sort((a, b) => a.number - b.number);
-}
-
 export class CockpitApp {
   private data?: CockpitSnapshot;
   private selected?: string;
@@ -1470,6 +1464,7 @@ export class CockpitApp {
     | { kind: 'project-settings'; projectId: string; setupCommand: string; cleanupCommand: string; accountPolicies: Record<CockpitEngineId, { mode: 'inherit' | 'pin' | 'allowlist'; allowedAccountIds: string[]; blockRelays: boolean }>; dirtyEngines: CockpitEngineId[]; error?: string }
     | { kind: 'project-remove'; projectId: string; projectName: string; loading: boolean; preview?: CockpitProjectRemoveResponse; choice: 'unload' | 'keep'; error?: string }
     | { kind: 'process-governance'; loading: boolean; busy: boolean; parkingId?: string; data?: ProcessInventoryResponse; error?: string; notice?: { message: string; error?: boolean }; policyDraft?: ProcessPolicyDraft }
+    | { kind: 'mobile-pairing' }
     | {
         kind: 'workbench-unsaved';
         action: 'close-tab' | 'close-workbench' | 'leave-session';
@@ -1482,6 +1477,9 @@ export class CockpitApp {
         discardChanges?: boolean;
         proceed?: () => void;
       } = null;
+  private mobileSettingsCtrl?: MobileSettingsController;
+  private mobileDeviceNames?: Map<string, string>;
+  private mobileDeviceNamesPending = false;
   private confirmDialogKey = '';
   private confirmBackdropDown = false;
   private worktreeNotice?: { workItemId: string; text: string; global?: boolean };
@@ -1695,7 +1693,7 @@ export class CockpitApp {
     const coreHost = this.client.baseUrl.replace(/^https?:\/\//, '');
     this.root.innerHTML = `<main class="cockpit">
       <aside class="cockpit-rail" aria-label="全局工具栏">
-        <div class="cockpit-rail-brand" title="偃师 · 驾驶舱">偃</div>
+        <div class="cockpit-rail-brand" title="Armil">${ARMIL_PLAN_CORE_ICON}</div>
         <div class="cockpit-rail-group">
           <div class="cockpit-rail-item">
             <button type="button" class="cockpit-rail-btn is-active" data-rail-toggle-nav aria-label="驾驶舱会话（点击可收起或展开列表）" aria-pressed="true">${RAIL_ICONS.chat}<span class="cockpit-rail-tip" data-rail-nav-tip>驾驶舱会话 · 收起列表</span></button>
@@ -1734,6 +1732,7 @@ export class CockpitApp {
                 <span class="cockpit-notification-note" data-cockpit-notification role="status" hidden></span>
               </div>
               <div class="cockpit-popover-actions">
+                <button type="button" class="cockpit-menu-row" data-open-mobile-pairing>配对手机…</button>
                 <button type="button" class="cockpit-menu-row" data-open-process-governance>本机进程治理…</button>
                 <button type="button" class="cockpit-menu-row" data-switch-core>切换核心</button>
                 <button type="button" class="cockpit-menu-row is-danger" data-cockpit-disconnect>断开</button>
@@ -1841,6 +1840,8 @@ export class CockpitApp {
     this.stopSessionStream();
     this.stopChildDelegationStream();
     this.enginesCtrl.destroy();
+    this.mobileSettingsCtrl?.destroy();
+    this.mobileSettingsCtrl = undefined;
     this.lifetime.abort(); this.live?.stop(); clearTimeout(this.pollTimer);
     this.collabPatchInFlight.clear();
     this.collabPatchQueued.clear();
@@ -2195,14 +2196,23 @@ export class CockpitApp {
     if (item.session.history && existingOlder?.length && previousSummary?.length && latest.length && latest[0].number > previousSummary[0].number) {
       const displaced = previousSummary.filter(round => round.number < latest[0].number);
       if (displaced.length) {
-        this.setLoadedOlderRounds(key, mergeRoundsLinear(existingOlder, displaced));
+        this.setLoadedOlderRounds(key, mergeSessionRoundsByNumber(existingOlder, displaced));
       }
     }
     if (item.session.history) this.summaryRounds.set(key, latest);
     const older = this.loadedOlderRounds.get(key);
     if (!older?.length) return item;
-    const rounds = mergeRoundsLinear(older, latest);
-    return { ...item, session: { ...item.session, rounds } };
+    // 冲突时永远以较新的 latest 为准，不让陈旧缓存覆盖实时轮次
+    const rounds = mergeSessionRoundsByNumber(older, latest);
+    const oldestNum = rounds[0]?.number ?? 1;
+    const history = item.session.history
+      ? {
+        totalRounds: Math.max(item.session.history.totalRounds, rounds.at(-1)?.number ?? rounds.length),
+        hasEarlier: oldestNum > 1,
+        ...(oldestNum > 1 ? { nextBeforeRound: oldestNum } : {}),
+      }
+      : undefined;
+    return { ...item, session: { ...item.session, rounds, ...(history ? { history } : {}) } };
   }
   private applyPendingConfigLock(item: CockpitItem): CockpitItem {
     const key = `${item.stage.id}:${item.stage.attempts}`;
@@ -2427,6 +2437,8 @@ export class CockpitApp {
       this.worktreeNotice = undefined;
     }
     this.resetWorkbench();
+    this.childOpenSteps.clear();
+    this.childOpenGroups.clear();
     // 从某个会话回到新建页：新会话默认开在同一个项目
     if (!id && this.current && cockpitProjects(this.data).some(project => project.id === this.current!.workItem.projectId)) {
       this.newProjectId = this.current.workItem.projectId;
@@ -2476,12 +2488,21 @@ export class CockpitApp {
       if (target) {
         const cached = this.sessionLru?.get(id);
         if (cached && cached.stage.attempts === target.stage.attempts && (!cached.session.summaryOnly) && (target.session.summaryOnly || cached.session.rounds.length > target.session.rounds.length)) {
+          // 冲突轮次必须以服务端刚拉回的 target 为准，避免切走再切回时旧 LRU 覆盖最新完成轮
           const mergedRounds = target.session.summaryOnly
             ? cached.session.rounds
-            : mergeRoundsLinear(cached.session.rounds, target.session.rounds);
+            : mergeSessionRoundsByNumber(cached.session.rounds, target.session.rounds);
+          const oldestNum = mergedRounds[0]?.number ?? 1;
+          const history = target.session.history
+            ? {
+              totalRounds: Math.max(target.session.history.totalRounds, mergedRounds.at(-1)?.number ?? mergedRounds.length),
+              hasEarlier: oldestNum > 1,
+              ...(oldestNum > 1 ? { nextBeforeRound: oldestNum } : {}),
+            }
+            : undefined;
           const hydrated = target.session.summaryOnly
             ? { ...target, session: { ...cached.session } }
-            : { ...target, session: { ...target.session, rounds: mergedRounds } };
+            : { ...target, session: { ...target.session, rounds: mergedRounds, ...(history ? { history } : {}) } };
           this.data!.items[targetIdx] = hydrated;
           this.sessionLru.set(hydrated);
         } else if (!target.session.summaryOnly) {
@@ -2651,6 +2672,9 @@ export class CockpitApp {
       for (const key of this.summaryRounds.keys()) {
         if (!historyKeys.has(key) || !selectedPrefix || !key.startsWith(selectedPrefix)) this.summaryRounds.delete(key);
       }
+      for (const key of this.visibleRoundCounts.keys()) {
+        if (!historyKeys.has(key)) this.visibleRoundCounts.delete(key);
+      }
       for (const map of [this.expandedGoalContRounds, this.goalExpanded, this.goalEditing, this.goalBudgetDrafts, this.goalNotices, this.sessionDraftRev] as const) {
         for (const key of map.keys()) if (!validWorkItemIds.has(key)) map.delete(key);
       }
@@ -2705,7 +2729,7 @@ export class CockpitApp {
     for (const candidate of this.notificationTracker.newCandidates(snapshot)) {
       if (shouldSuppressCockpitNotification(foreground && document.hasFocus(), this.selected, candidate)) continue;
       void sendCockpitNotification(candidate).then(result => {
-        if (result === 'denied') this.notificationNotice = '系统通知未获授权，可在 macOS 系统设置中为偃师开启。';
+        if (result === 'denied') this.notificationNotice = '系统通知未获授权，可在 macOS 系统设置中为 Armil 开启。';
         else if (result === 'failed') {
           this.notificationTracker.release(candidate);
           this.notificationNotice = '系统通知发送失败，将在稍后重试。';
@@ -4828,7 +4852,7 @@ export class CockpitApp {
         session.collaboration.activeChainLimit,
         session.collaboration.blockedReason ?? '',
         session.collaboration.pendingApprovals?.length ?? 0,
-        session.collaboration.delegations.map(d => [d.id, d.status, d.title, d.targetAgentId, d.continuedFromRun, d.readonlyBreachFiles?.length ?? 0, contentSignature(d.conclusion)]),
+        session.collaboration.delegations.map(d => [d.id, d.parentRoundNumber, d.status, d.title, d.targetAgentId, d.targetEngine, d.continuedFromRun, d.deliveredToParent, d.readonlyBreachFiles?.join(',') ?? '', d.startedAt ?? '', d.finishedAt ?? '', contentSignature(d.conclusion)]),
       ]
       : null;
     const nativeSubHeaderSig = session.nativeSubagents?.length
@@ -5014,8 +5038,9 @@ export class CockpitApp {
         session.collaboration.policy.reviewers ?? [],
         session.collaboration.envReady ?? null,
         latestMissedDismissed,
+        item.stage.agentId ?? item.workItem.requestedAgents?.develop ?? '',
         activeWbTab?.kind === 'delegation' ? activeWbTab.delegationId : '',
-        session.collaboration.delegations.map(d => [d.id, d.status, d.targetAgentId, d.targetModel ?? '', d.targetEffort ?? '', d.continuedFromRun, d.changedFilesCount, d.readonlyBreachFiles?.length ?? 0, d.livePreview ?? '', d.conclusion ?? '', d.error ?? '', d.finishedAt ?? '']),
+        session.collaboration.delegations.map(d => [d.id, d.parentAttempt, d.parentRoundNumber, d.chainId, d.chainSeq, d.status, d.title, d.mode, d.targetAgentId, d.targetModel ?? '', d.targetEffort ?? '', d.continuedFromRun, d.changedFilesCount, d.readonlyBreachFiles?.join(',') ?? '', d.livePreview ?? '', d.conclusion ?? '', d.error ?? '', d.startedAt ?? '', d.finishedAt ?? '']),
       ])
       : '';
     const faultLogKey = JSON.stringify([
@@ -5989,18 +6014,7 @@ export class CockpitApp {
 
     const lastRoundNumber = visibleRounds.at(-1)?.number ?? 0;
     const normalizedEvents = normalizeSystemEvents(systemEvents, lastRoundNumber, opts.dismissedSystemEvents);
-    const byAfterRound = new Map<number, DisplaySystemEvent[]>();
-    const trailingEvents: DisplaySystemEvent[] = [];
-    const roundNumbers = new Set(visibleRounds.map(r => r.number));
-    for (const ev of normalizedEvents) {
-      if (ev.afterRound === 0 || roundNumbers.has(ev.afterRound)) {
-        const bucket = byAfterRound.get(ev.afterRound) ?? [];
-        bucket.push(ev);
-        byAfterRound.set(ev.afterRound, bucket);
-      } else {
-        trailingEvents.push(ev);
-      }
-    }
+    const { byAfterRound, trailing: trailingEvents } = partitionSystemEvents(normalizedEvents, visibleRounds, opts.hasOlder);
     const distinctAgents = new Set(visibleRounds.map(r => r.agent?.id).filter(Boolean));
     const showSpeaker = visibleRounds.some(r => Boolean(r.handoff)) || distinctAgents.size > 1;
     const speaker = engineLabel(engine);
@@ -6009,17 +6023,12 @@ export class CockpitApp {
     let mutated = false;
     let diffCardChanged = false;
 
-    const delegationsByRound = new Map<number, DelegationRecord[]>();
-    const trailingDelegations: DelegationRecord[] = [];
-    for (const d of session.collaboration?.delegations ?? []) {
-      if (roundNumbers.has(d.parentRoundNumber)) {
-        const list = delegationsByRound.get(d.parentRoundNumber) ?? [];
-        list.push(d);
-        delegationsByRound.set(d.parentRoundNumber, list);
-      } else {
-        trailingDelegations.push(d);
-      }
-    }
+    const partitionedDelegations = partitionSessionDelegations(
+      session.collaboration?.delegations ?? [],
+      visibleRounds,
+      opts.hasOlder,
+    );
+    const delegationsByRound = partitionedDelegations.byRound;
     const activeWorkbench = activeWorkbenchTab(this.workbench);
     const activeDlgId = activeWorkbench?.kind === 'delegation' ? activeWorkbench.delegationId : undefined;
     const projectAgents = agentsForProject(this.data?.agents ?? [], item.workItem.projectId);
@@ -6099,6 +6108,24 @@ export class CockpitApp {
     }
 
     reconcileSystemStrip('0', byAfterRound.get(0) ?? []);
+    for (const group of partitionedDelegations.leadingGroups) {
+      reconcileDelegationSlot(`leading:${group[0].parentRoundNumber}`, group);
+    }
+
+    const hasMobileInputs = visibleRounds.some(r => r.inputs.some(inp => inp.actor?.startsWith('mobile:')))
+      || pendingInputs.some(inp => inp.actor?.startsWith('mobile:'));
+    if (hasMobileInputs && !this.mobileDeviceNames && !this.mobileDeviceNamesPending) {
+      this.mobileDeviceNamesPending = true;
+      void this.client.mobileDevices().then(res => {
+        this.mobileDeviceNames = new Map(res.devices.map(d => [d.deviceId, d.deviceName]));
+        if (!this.lifetime.signal.aborted) {
+          this.logKey = '';
+          this.render();
+        }
+      }).catch(() => undefined).finally(() => {
+        this.mobileDeviceNamesPending = false;
+      });
+    }
 
     for (let roundIdx = 0; roundIdx < visibleRounds.length; roundIdx++) {
       const round = visibleRounds[roundIdx];
@@ -6126,7 +6153,7 @@ export class CockpitApp {
         : undefined;
       const faultCtx: RoundFaultRenderContext = { engine, canAct: faultCanAct, ...(altAccount ? { altAccount } : {}) };
       const faultCtxKey = (round.state === 'interrupted' || Boolean(round.error)) ? `${engine}:${faultCanAct ? 1 : 0}:${altAccount?.id ?? ''}` : '';
-      const rKey = roundRenderKey(round, isLatestRound, showSpeaker, roundSpeaker, this.expandedOutputs, opts.expandedUserMsgs, opts.expandedDiffCards, opts.showAllDiffCards, session.worktree, opts.expandedGoalContRounds, faultCtxKey);
+      const rKey = roundRenderKey(round, isLatestRound, showSpeaker, roundSpeaker, this.expandedOutputs, opts.expandedUserMsgs, opts.expandedDiffCards, opts.showAllDiffCards, session.worktree, opts.expandedGoalContRounds, this.mobileDeviceNames, faultCtxKey);
       const prevArticle = existingRounds.get(numStr);
       if (prevArticle && prevArticle.dataset.renderKey === rKey) {
         desired.push(prevArticle);
@@ -6161,11 +6188,12 @@ export class CockpitApp {
           showAllDiffCards: opts.showAllDiffCards,
           expandedGoalContRounds: opts.expandedGoalContRounds,
           worktree: session.worktree,
+          mobileDeviceNames: this.mobileDeviceNames,
           faultCtx,
           ...(round.state === 'running' ? { runningStartMs: this.resolveRunningRoundStartMs(item, round) } : {}),
         }));
         article.dataset.renderKey = rKey;
-        article.dataset.inputsKey = roundInputsRenderKey(round, opts.expandedUserMsgs);
+        article.dataset.inputsKey = roundInputsRenderKey(round, opts.expandedUserMsgs, this.mobileDeviceNames);
         if (round.state === 'running') this.stampRunningRoundKeys(article, round, session.worktree);
         this.hydrateAttachmentPreviews(article);
         this.hydrateFileImages(article);
@@ -6179,7 +6207,9 @@ export class CockpitApp {
     }
 
     reconcileSystemStrip('trailing', trailingEvents);
-    reconcileDelegationSlot('trailing', trailingDelegations);
+    for (const group of partitionedDelegations.trailingGroups) {
+      reconcileDelegationSlot(`trailing:${group[0].parentRoundNumber}`, group);
+    }
 
     if (pendingInputs.length) {
       const tagFor = (input: SessionInput): string => input.delivered
@@ -6189,17 +6219,18 @@ export class CockpitApp {
           : '正在送达';
       const queuedKey = JSON.stringify(pendingInputs.map(input => {
         const ext = input as SessionInput & { localId?: string; failedError?: string };
-        return [input.seq, input.delivered, tagFor(input), contentSignature(input.text), input.attachments?.map(att => att.id ?? att.name), ext.localId ?? '', ext.failedError ?? '', this.online];
+        return [input.seq, input.delivered, tagFor(input), input.actor ? formatMobileActor(input.actor, this.mobileDeviceNames) : '', contentSignature(input.text), input.attachments?.map(att => att.id ?? att.name), ext.localId ?? '', ext.failedError ?? '', this.online];
       }));
       if (existingQueued && existingQueued.dataset.queuedKey === queuedKey) {
         desired.push(existingQueued);
       } else {
         const queuedHtml = pendingInputs.map(input => {
           const ext = input as SessionInput & { localId?: string; failedError?: string };
+          const sourceTag = mobileInputSourceTag(input.actor, this.mobileDeviceNames);
           if (ext.failedError && ext.localId) {
             return `<div class="session-user-row has-fault" data-local-failed="${esc(ext.localId)}">
               <button type="button" class="session-user-fault-dot is-network" data-local-retry="${esc(ext.localId)}" aria-label="发送失败，点击重试" title="${esc(`${ext.failedError} · 点击重试`)}"${this.online ? '' : ' disabled'}>${SVG_FAULT_ALERT}</button>
-              <div class="session-user is-fault">${input.text ? `<div class="session-user-body">${esc(input.text)}</div>` : ''}${input.attachments?.length ? `<div class="session-queued-meta">附件 ${esc(input.attachments.map(att => att.name).join('、'))}</div>` : ''}</div>
+              <div class="session-user is-fault">${sourceTag}${input.text ? `<div class="session-user-body">${esc(input.text)}</div>` : ''}${input.attachments?.length ? `<div class="session-queued-meta">附件 ${esc(input.attachments.map(att => att.name).join('、'))}</div>` : ''}</div>
             </div>
             <div class="session-round-fault is-network" data-local-fault-bar="${esc(ext.localId)}" role="status">
               <div class="session-round-fault-main">
@@ -6212,7 +6243,7 @@ export class CockpitApp {
               </div>
             </div>`;
           }
-          return `<div class="session-user-row"><div class="session-user is-pending">${input.text ? `<div class="session-user-body">${esc(input.text)}</div>` : ''}${input.attachments?.length ? `<div class="session-queued-meta">附件 ${esc(input.attachments.map(att => att.name).join('、'))}</div>` : ''}<span class="session-queued-tag">${tagFor(input)}</span></div></div>`;
+          return `<div class="session-user-row"><div class="session-user is-pending">${sourceTag}${input.text ? `<div class="session-user-body">${esc(input.text)}</div>` : ''}${input.attachments?.length ? `<div class="session-queued-meta">附件 ${esc(input.attachments.map(att => att.name).join('、'))}</div>` : ''}<span class="session-queued-tag">${tagFor(input)}</span></div></div>`;
         }).join('');
         const queuedEl = htmlToElement(doc, `<div class="session-queued" data-session-queued>${queuedHtml}</div>`);
         queuedEl.dataset.queuedKey = queuedKey;
@@ -6323,12 +6354,12 @@ export class CockpitApp {
     const desiredChildren: HTMLElement[] = [];
 
     // 1. 用户消息气泡：仅在 inputsKey 变更时更新
-    const nextInputsKey = roundInputsRenderKey(round, opts.expandedUserMsgs);
+    const nextInputsKey = roundInputsRenderKey(round, opts.expandedUserMsgs, this.mobileDeviceNames);
     const expectedRowCount = round.goalContinuation && !round.inputs.length ? 1 : round.inputs.length;
     if (article.dataset.inputsKey === nextInputsKey && existingInputRows.length === expectedRowCount) {
       desiredChildren.push(...existingInputRows);
     } else {
-      const rows = htmlToElements(doc, roundInputsHtml(round, opts.expandedUserMsgs));
+      const rows = htmlToElements(doc, roundInputsHtml(round, opts.expandedUserMsgs, this.mobileDeviceNames));
       for (const row of rows) this.hydrateAttachmentPreviews(row);
       article.dataset.inputsKey = nextInputsKey;
       desiredChildren.push(...rows);
@@ -7925,7 +7956,20 @@ export class CockpitApp {
               onOpen: () => { delay = min; },
               onSnapshot: ({ item: incoming }) => {
                 if (abort.signal.aborted) return;
-                this.updateDelegationTab(delegationId, tab => ({ ...tab, item: incoming, loading: false, error: undefined }));
+                this.updateDelegationTab(delegationId, tab => {
+                  // 子会话透视没有分页按钮：SSE 快照只带最近 N 轮时保留早先已加载的历史轮次，避免截断复检历史
+                  const prevItem = tab.item;
+                  const mergedItem = prevItem && prevItem.stage.attempts === incoming.stage.attempts && prevItem.session.rounds.length > incoming.session.rounds.length
+                    ? {
+                      ...incoming,
+                      session: {
+                        ...incoming.session,
+                        rounds: mergeSessionRoundsByNumber(prevItem.session.rounds, incoming.session.rounds),
+                      },
+                    }
+                    : incoming;
+                  return { ...tab, item: mergedItem, loading: false, error: undefined };
+                });
               },
               onPatch: (patch: SessionStreamPatch) => {
                 if (abort.signal.aborted) return;
@@ -8034,17 +8078,34 @@ export class CockpitApp {
     const item = this.current;
     if (!item) return;
     const agents = agentsForProject(this.data?.agents ?? [], item.workItem.projectId);
+    const effectiveAgents = agents.length ? agents : (this.data?.agents ?? []);
     const parentAgentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop;
-    const html = collaborationTimelineWorkbenchHtml({
-      collab: item.session.collaboration,
-      agents: agents.length ? agents : (this.data?.agents ?? []),
-      parentAgentId,
-      parentRoundsCount: item.session.rounds.length,
-      busy: this.busy || !this.online,
-    });
-    if (!drawer.querySelector('[data-wb-collab-timeline]') || drawer.dataset.collabTimelineHtml !== html) {
-      drawer.dataset.collabTimelineHtml = html;
+    const collab = item.session.collaboration;
+    const structuralKey = JSON.stringify([
+      item.workItem.id,
+      parentAgentId ?? '',
+      this.busy || !this.online,
+      collab?.policy,
+      collab?.envReady ?? null,
+      collab?.pendingRestartNotice ?? '',
+      collab?.activeChainUsed ?? 0,
+      collab?.activeChainLimit ?? 0,
+      effectiveAgents.map(a => [a.id, a.name, a.engine]),
+      (collab?.delegations ?? []).map(d => [d.id, d.parentAttempt, d.parentRoundNumber, d.chainId, d.chainSeq, d.status, d.title, d.targetAgentId, d.targetModel ?? '', d.targetEffort ?? '', d.mode, d.continuedFromRun, d.changedFilesCount, d.readonlyBreachFiles?.join(',') ?? '', d.livePreview ?? '', d.conclusion ?? '', d.error ?? '', d.startedAt ?? '', d.finishedAt ?? '']),
+    ]);
+    if (!drawer.querySelector('[data-wb-collab-timeline]') || drawer.dataset.collabTimelineKey !== structuralKey) {
+      const prevScrollTop = drawer.querySelector<HTMLElement>('.wb-tl-scroll')?.scrollTop ?? 0;
+      const html = collaborationTimelineWorkbenchHtml({
+        collab,
+        agents: effectiveAgents,
+        parentAgentId,
+        parentRoundsCount: item.session.history?.totalRounds ?? item.session.rounds.length,
+        busy: this.busy || !this.online,
+      });
+      drawer.dataset.collabTimelineKey = structuralKey;
       drawer.innerHTML = html;
+      const nextScroll = drawer.querySelector<HTMLElement>('.wb-tl-scroll');
+      if (nextScroll && prevScrollTop > 0) nextScroll.scrollTop = prevScrollTop;
     }
   }
 
@@ -8451,12 +8512,16 @@ export class CockpitApp {
       const stillOpen = this.workbench.tabs.find(t => t.kind === 'delegation' && t.id === id) as WorkbenchDelegationTab | undefined;
       if (!stillOpen) return;
       const existingItem = stillOpen.item;
+      const existingLastRound = existingItem?.session.rounds.at(-1);
+      const detailLastRound = detail.session.rounds.at(-1);
       const preferStreamedItem = Boolean(
         existingItem
         && (existingItem.stage.attempts > detail.stage.attempts
           || (existingItem.stage.attempts === detail.stage.attempts
-            && (existingItem.session.rounds.length > detail.session.rounds.length
-              || ((existingItem.session.rounds.at(-1)?.steps.length ?? 0) > (detail.session.rounds.at(-1)?.steps.length ?? 0))))),
+            && ((existingLastRound?.number ?? 0) > (detailLastRound?.number ?? 0)
+              || ((existingLastRound?.number ?? 0) === (detailLastRound?.number ?? 0)
+                && existingItem.session.rounds.length >= detail.session.rounds.length
+                && (existingLastRound?.steps.length ?? 0) > (detailLastRound?.steps.length ?? 0))))),
       );
       const loadedTab: WorkbenchDelegationTab = {
         kind: 'delegation',
@@ -8598,14 +8663,40 @@ export class CockpitApp {
     const pendingApprovals = tab.item?.session.approvals.filter(a => a.status === 'pending') ?? [];
     const approvalsKey = JSON.stringify([pendingApprovals, busy]);
     const composeKey = parts.footerHtml;
+    const headKey = JSON.stringify([
+      tab.delegationId,
+      tab.title,
+      tab.mode,
+      tab.targetAgentId,
+      tab.targetEngine,
+      tab.delegation?.status ?? 'running',
+      tab.delegation?.targetModel ?? '',
+      tab.delegation?.targetEffort ?? '',
+      tab.delegation?.continuedFromRun ?? 0,
+      tab.delegation?.changedFilesCount ?? 0,
+      tab.delegation?.readonlyBreachFiles?.join(',') ?? '',
+      tab.delegation?.beforeTree ?? '',
+      tab.delegation?.afterTree ?? '',
+      tab.delegation?.startedAt ?? '',
+      tab.delegation?.finishedAt ?? '',
+      tab.delegation?.instruction ?? '',
+      parentPermissionMode ?? '',
+      tab.item?.session.permissionMode ?? '',
+      rounds.map(r => [r.number, r.state, r.conclusion?.slice(0, 60) ?? '']),
+      busy,
+      this.wbDlgOutlineOpen,
+      agents.map(a => [a.id, a.name]),
+    ]);
 
     if (!sameDelegation || !prevShell) {
       drawer.innerHTML = delegationWorkbenchHtml(renderOpts);
       const mountedShell = drawer.querySelector<HTMLElement>('[data-wb-delegation]');
+      const headSlotMounted = mountedShell?.querySelector<HTMLElement>('[data-wb-dlg-head-slot]');
       const approvalsSlot = mountedShell?.querySelector<HTMLElement>('[data-wb-dlg-approvals-slot]');
       const composeSlot = mountedShell?.querySelector<HTMLElement>('[data-wb-dlg-compose-slot]');
       const scrollSlot = mountedShell?.querySelector<HTMLElement>('[data-wb-dlg-scroll]');
       const outlineSlot = mountedShell?.querySelector<HTMLElement>('[data-wb-dlg-outline-slot]');
+      if (headSlotMounted) headSlotMounted.dataset.headKey = headKey;
       if (approvalsSlot) approvalsSlot.dataset.approvalsKey = approvalsKey;
       if (composeSlot) composeSlot.dataset.composeKey = composeKey;
       if (outlineSlot) outlineSlot.dataset.outlineKey = parts.outlineHtml;
@@ -8619,8 +8710,9 @@ export class CockpitApp {
 
     prevShell.classList.toggle('has-outline', Boolean(parts.outlineHtml));
     const headSlot = prevShell.querySelector<HTMLElement>('[data-wb-dlg-head-slot]');
-    if (headSlot && headSlot.innerHTML !== parts.headHtml) {
+    if (headSlot && headSlot.dataset.headKey !== headKey) {
       headSlot.innerHTML = parts.headHtml;
+      headSlot.dataset.headKey = headKey;
     }
 
     const outlineSlot = prevShell.querySelector<HTMLElement>('[data-wb-dlg-outline-slot]');
@@ -8744,18 +8836,18 @@ export class CockpitApp {
       void this.client.sessionHistory(item.stage.id, item.stage.attempts, beforeRound, SESSION_ROUNDS_PER_PAGE).then(page => {
         if (this.current?.stage.id !== item.stage.id || this.current.stage.attempts !== item.stage.attempts) return;
         const existing = this.loadedOlderRounds.get(roundKey) ?? [];
-        const merged = mergeRoundsLinear(existing, page.rounds);
+        const merged = mergeSessionRoundsByNumber(page.rounds, existing);
         this.setLoadedOlderRounds(roundKey, merged);
         const retainedOlder = this.loadedOlderRounds.get(roundKey) ?? [];
         const currentItem = this.data?.items.find(candidate => candidate.stage.id === item.stage.id && candidate.stage.attempts === item.stage.attempts);
         if (currentItem) {
-          const combinedRounds = mergeRoundsLinear(retainedOlder, currentItem.session.rounds);
+          const combinedRounds = mergeSessionRoundsByNumber(retainedOlder, currentItem.session.rounds);
           const earliest = combinedRounds[0]?.number;
           currentItem.session = {
             ...currentItem.session,
             rounds: combinedRounds,
             history: {
-              totalRounds: page.totalRounds,
+              totalRounds: Math.max(page.totalRounds, combinedRounds.at(-1)?.number ?? combinedRounds.length),
               hasEarlier: Boolean(page.hasEarlier || (earliest && earliest > 1)),
               ...(earliest && earliest > 1 ? { nextBeforeRound: earliest } : page.nextBeforeRound ? { nextBeforeRound: page.nextBeforeRound } : {}),
             },
@@ -8765,10 +8857,16 @@ export class CockpitApp {
         const currentCount = this.visibleRoundCounts.get(roundKey) ?? SESSION_ROUNDS_PER_PAGE;
         this.visibleRoundCounts.set(roundKey, currentCount + SESSION_ROUNDS_PER_PAGE);
         this.error = '';
-      }).catch(error => { this.error = (error as Error).message; }).finally(() => {
-        this.historyLoading.delete(roundKey); this.logKey = ''; this.render();
+      }).catch(error => {
+        if (this.current?.stage.id === item.stage.id && this.current.stage.attempts === item.stage.attempts) {
+          this.error = (error as Error).message;
+        }
+      }).finally(() => {
+        this.historyLoading.delete(roundKey);
+        if (this.current?.stage.id !== item.stage.id || this.current.stage.attempts !== item.stage.attempts) return;
+        this.logKey = ''; this.render();
         const updatedLog = this.root.querySelector<HTMLElement>('[data-session-log]');
-        if (log && updatedLog) updatedLog.scrollTop = previousTop + updatedLog.scrollHeight - previousHeight;
+        if (log && updatedLog && updatedLog === log) updatedLog.scrollTop = previousTop + updatedLog.scrollHeight - previousHeight;
       });
       return;
     }
@@ -9287,7 +9385,8 @@ export class CockpitApp {
         if (wasCollapsed === details.open) this.saveCollapsedProjects();
         return;
       }
-      if (details.matches?.('details.session-process[data-turn]') && this.current) {
+      const inDelegationWb = Boolean(details.closest('[data-session-delegation]'));
+      if (!inDelegationWb && details.matches?.('details.session-process[data-turn]') && this.current) {
         const wasOpen = details.dataset.renderedOpen === 'true';
         if (details.open === wasOpen) return;
         details.dataset.renderedOpen = details.open ? 'true' : 'false';
@@ -9301,7 +9400,15 @@ export class CockpitApp {
         }
         return;
       }
-      if (this.current && details.matches?.('details[data-activity-group], details[data-step], details[data-image-group]')) {
+      if (inDelegationWb) {
+        if (details.dataset.activityGroup) {
+          if (details.open) this.childOpenGroups.add(details.dataset.activityGroup);
+          else this.childOpenGroups.delete(details.dataset.activityGroup);
+        } else if (details.dataset.reasoningStep) {
+          if (details.open) this.childOpenGroups.add(details.dataset.reasoningStep);
+          else this.childOpenGroups.delete(details.dataset.reasoningStep);
+        }
+      } else if (this.current && details.matches?.('details[data-activity-group], details[data-step], details[data-image-group]')) {
         const wasOpen = details.dataset.renderedOpen === 'true';
         if (details.open !== wasOpen) {
           details.dataset.renderedOpen = details.open ? 'true' : 'false';
@@ -9316,7 +9423,6 @@ export class CockpitApp {
         }
       }
       if (!details.matches?.('details.session-tool[data-step]')) return;
-      const inDelegationWb = Boolean(details.closest('[data-session-delegation]'));
       if (inDelegationWb && details.dataset.step) {
         if (details.open) this.childOpenSteps.add(details.dataset.step);
         else this.childOpenSteps.delete(details.dataset.step);
@@ -9725,7 +9831,8 @@ export class CockpitApp {
         return;
       }
       if (target.hasAttribute('data-cockpit-engines-refresh')) { void this.refreshEngines(); return; }
-      if (target.hasAttribute('data-open-process-governance')) { this.railPopover = null; this.renderRailState(); this.openProcessGovernanceDialog(); return; }
+      if (target.hasAttribute('data-open-mobile-pairing')) { this.railPopover = null; this.renderRailState(); this.confirmDialog = { kind: 'mobile-pairing' }; this.renderConfirmDialog(); return; }
+    if (target.hasAttribute('data-open-process-governance')) { this.railPopover = null; this.renderRailState(); this.openProcessGovernanceDialog(); return; }
       if (target.hasAttribute('data-proc-refresh') && this.confirmDialog?.kind === 'process-governance') { this.openProcessGovernanceDialog(this.confirmDialog.notice); return; }
       if (target.hasAttribute('data-proc-park-idle') && this.confirmDialog?.kind === 'process-governance') { void this.runParkAllIdleFromDialog(); return; }
       if (target.dataset.procPark && this.confirmDialog?.kind === 'process-governance') { void this.runParkOneFromDialog(target.dataset.procPark); return; }
@@ -12099,7 +12206,7 @@ export class CockpitApp {
       item.workItem.id,
       item.stage.attempts,
       item.session.state,
-      item.session.rounds.length,
+      item.session.history?.totalRounds ?? item.session.rounds.at(-1)?.number ?? item.session.rounds.length,
       item.session.rounds.at(-1)?.state ?? '',
       item.session.rounds.at(-1)?.diff?.index ?? 0,
       item.session.changes?.files ?? 0,
@@ -12415,7 +12522,7 @@ export class CockpitApp {
     } else if (result.kind === 'image') {
       body = `<div class="session-file-image-view"><button class="btn-ghost" type="button" data-file-image-zoom="${esc(result.path)}" aria-label="放大查看"><img data-file-image="${esc(result.path)}" alt="${esc(result.path)}"></button></div>`;
     } else if (result.kind === 'binary') {
-      body = `<p class="setup-note wb-static-note">二进制文件，偃师里不能预览${canOpenNative ? '；可在 Finder 中显示或用默认应用打开' : ''}。</p>`;
+      body = `<p class="setup-note wb-static-note">二进制文件，Armil 里不能预览${canOpenNative ? '；可在 Finder 中显示或用默认应用打开' : ''}。</p>`;
     } else {
       body = `<div class="session-markdown session-file-markdown">${sessionMarkdown(result.content, result.path.includes('/') ? result.path.slice(0, result.path.lastIndexOf('/')) : '.')}</div>`;
     }
@@ -12574,7 +12681,8 @@ export class CockpitApp {
   private hydrateFileImages(root: ParentNode): void {
     const item = this.current;
     if (!item) return;
-    const epoch = `${item.stage.id}:${item.stage.attempts}:${item.session.rounds.length}:${item.session.rounds.at(-1)?.state ?? ''}`;
+    const latestNum = item.session.history?.totalRounds ?? item.session.rounds.at(-1)?.number ?? item.session.rounds.length;
+    const epoch = `${item.stage.id}:${item.stage.attempts}:${latestNum}:${item.session.rounds.at(-1)?.state ?? ''}`;
     if (epoch !== this.fileImageEpoch) {
       for (const preview of this.fileImages.values()) void preview.then(url => URL.revokeObjectURL(url), () => undefined);
       this.fileImages.clear(); this.failedFileImages.clear(); this.fileImageEpoch = epoch;
@@ -12587,7 +12695,7 @@ export class CockpitApp {
       fallback.setAttribute('href', '#');
       fallback.dataset.linkKind = 'file';
       fallback.dataset.filePath = filePath;
-      fallback.title = `在偃师里查看 ${filePath}`;
+      fallback.title = `在 Armil 里查看 ${filePath}`;
       fallback.innerHTML = `<span class="session-flow-icon" aria-hidden="true">${FLOW_ICONS.read}</span><span>${esc(filePath)}</span>`;
       (thumb ?? image).replaceWith(fallback);
     };
@@ -13697,6 +13805,8 @@ export class CockpitApp {
     this.projectCleanupSeq++;
     this.projectInspectSeq++;
     clearTimeout(this.projectInspectTimer);
+    this.mobileSettingsCtrl?.destroy();
+    this.mobileSettingsCtrl = undefined;
     this.confirmDialog = null;
     this.confirmDialogKey = '';
     this.confirmBackdropDown = false;
@@ -13776,6 +13886,8 @@ export class CockpitApp {
           this.online,
           this.busy,
         ]);
+      case 'mobile-pairing':
+        return JSON.stringify([dlg.kind]);
       case 'process-governance':
         return JSON.stringify([
           dlg.kind,
@@ -13866,9 +13978,26 @@ export class CockpitApp {
       return;
     }
     this.confirmDialogKey = key;
-    dialog.classList.toggle('is-wide', this.confirmDialog.kind === 'project-cleanup' || this.confirmDialog.kind === 'process-governance');
+    dialog.classList.toggle('is-wide', this.confirmDialog.kind === 'project-cleanup' || this.confirmDialog.kind === 'process-governance' || this.confirmDialog.kind === 'mobile-pairing');
 
-    if (this.confirmDialog.kind === 'process-governance') {
+    if (this.confirmDialog.kind !== 'mobile-pairing' && this.mobileSettingsCtrl) {
+      this.mobileSettingsCtrl.destroy();
+      this.mobileSettingsCtrl = undefined;
+    }
+
+    if (this.confirmDialog.kind === 'mobile-pairing') {
+      this.mobileSettingsCtrl?.destroy();
+      dialog.innerHTML = '<div data-mob-dialog-host></div>';
+      const host = dialog.querySelector<HTMLElement>('[data-mob-dialog-host]');
+      if (host) {
+        this.mobileSettingsCtrl = new MobileSettingsController({
+          container: host,
+          client: this.client,
+          mode: 'dialog',
+          onClose: () => this.closeConfirmDialog(),
+        });
+      }
+    } else if (this.confirmDialog.kind === 'process-governance') {
       dialog.innerHTML = processesDialogHtml({
         data: this.confirmDialog.data,
         loading: this.confirmDialog.loading,

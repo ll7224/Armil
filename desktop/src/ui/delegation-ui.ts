@@ -10,6 +10,7 @@
  */
 import {
   collaborationStrategyLabel,
+  compareDelegationsByLatestActivity,
   delegationModeLabel,
   delegationStatusLabel,
   engineLabel,
@@ -321,7 +322,7 @@ export function buildDelegationWorkbenchParts(opts: DelegationWorkbenchRenderOpt
   if (effortText) metaParts.push(effortText);
   metaParts.push(modeText);
   if (permNote) metaParts.push(permNote);
-  if (del && del.continuedFromRun > 0) metaParts.push(`第 ${del.continuedFromRun + 1} 次复检`);
+  if (del && del.continuedFromRun > 0) metaParts.push(`第 ${del.continuedFromRun} 次复检`);
 
   const runPillsHtml = childRounds.length > 1
     ? `<div class="wb-dlg-run-pills n" role="navigation" aria-label="复检轮次跳转">${childRounds.map((r, idx) => {
@@ -461,7 +462,9 @@ export function buildDelegationWorkbenchParts(opts: DelegationWorkbenchRenderOpt
         </button>`).join('')
       : '<p class="wb-dlg-outline-empty">本子任务暂未涉及具体文件</p>';
 
-    const siblings = siblingDelegations.filter(s => s.id !== tab.delegationId);
+    const siblings = siblingDelegations
+      .filter(s => s.id !== tab.delegationId)
+      .sort(compareDelegationsByLatestActivity);
     const siblingsHtml = siblings.slice(0, 5).map(s => {
       const sInfo = agentDisplay(agents, s.targetAgentId, s.targetEngine);
       return `<button type="button" class="wb-dlg-outline-sibling" data-dlg-open="${esc(s.id)}">
@@ -568,12 +571,25 @@ export function collaborationTimelineWorkbenchHtml(opts: {
       </div>`
     : '';
 
-  // 按父轮次分组构建时间线
+  // 按父轮次分组构建时间线（每轮内按链路序号/创建时间稳定升序）
   const byRound = new Map<number, DelegationRecord[]>();
   for (const d of delegations) {
     const bucket = byRound.get(d.parentRoundNumber) ?? [];
     bucket.push(d);
     byRound.set(d.parentRoundNumber, bucket);
+  }
+  for (const bucket of byRound.values()) {
+    bucket.sort((a, b) => {
+      if (a.chainId === b.chainId && a.chainSeq !== b.chainSeq) return a.chainSeq - b.chainSeq;
+      const aRunTs = Date.parse(a.startedAt ?? a.finishedAt ?? a.createdAt);
+      const bRunTs = Date.parse(b.startedAt ?? b.finishedAt ?? b.createdAt);
+      if (Number.isFinite(aRunTs) && Number.isFinite(bRunTs) && aRunTs !== bRunTs) return aRunTs - bRunTs;
+      if (a.chainSeq !== b.chainSeq) return a.chainSeq - b.chainSeq;
+      const at = Date.parse(a.createdAt);
+      const bt = Date.parse(b.createdAt);
+      if (Number.isFinite(at) && Number.isFinite(bt) && at !== bt) return at - bt;
+      return a.id.localeCompare(b.id);
+    });
   }
   const roundNums = [...byRound.keys()].sort((a, b) => a - b);
 
@@ -615,7 +631,7 @@ export function collaborationTimelineWorkbenchHtml(opts: {
                 ${modelText ? `<span class="dlg-pill is-muted n">${esc(modelText)}</span>` : ''}
                 ${effortText ? `<span class="dlg-pill is-muted n">${esc(effortText)}</span>` : ''}
                 <span class="dlg-pill ${d.mode === 'write' ? 'is-write' : 'is-readonly'}">${esc(delegationModeLabel(d.mode))}</span>
-                ${d.continuedFromRun > 0 ? `<span class="dlg-pill is-muted">复检 ×${d.continuedFromRun + 1}</span>` : ''}
+                ${d.continuedFromRun > 0 ? `<span class="dlg-pill is-muted">复检 #${d.continuedFromRun}</span>` : ''}
               </div>
               <div class="wb-tl-card-right">
                 <span class="dlg-status-pill ${tone}">${esc(delegationStatusLabel(d.status))}</span>
@@ -680,7 +696,7 @@ export function sessionCollabHeaderPillHtml(opts: {
   const needsMe = Boolean(
     collab.pendingApprovals?.length
     || collab.blockedReason
-    || delegations.some(d => d.status === 'waiting_approval' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed' || Boolean(d.readonlyBreachFiles?.length)),
+    || delegations.some(d => d.status === 'waiting_approval' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed' || (Boolean(d.readonlyBreachFiles?.length) && !d.deliveredToParent)),
   );
   const used = collab.activeChainUsed;
   const limit = collab.activeChainLimit;
@@ -786,7 +802,7 @@ export function sessionOverviewAnchorHtml(opts: SessionOverviewAnchorOptions): s
   const needsMe = !isChildSession && Boolean(
     collab?.pendingApprovals?.length
     || collab?.blockedReason
-    || delegations.some(d => d.status === 'waiting_approval' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed' || Boolean(d.readonlyBreachFiles?.length)),
+    || delegations.some(d => d.status === 'waiting_approval' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed' || (Boolean(d.readonlyBreachFiles?.length) && !d.deliveredToParent)),
   );
   const used = collab?.activeChainUsed ?? 0;
   const limit = collab?.activeChainLimit ?? collab?.policy.maxDelegationsPerChain ?? 6;
@@ -857,12 +873,7 @@ export function sessionOverviewAnchorHtml(opts: SessionOverviewAnchorOptions): s
   let collabSectionHtml = '';
   let footerHtml = '';
   if (!isChildSession) {
-    const sorted = [...delegations].sort((a, b) => {
-      const aAct = isActiveDelegationStatus(a.status) ? 0 : 1;
-      const bAct = isActiveDelegationStatus(b.status) ? 0 : 1;
-      if (aAct !== bAct) return aAct - bAct;
-      return Date.parse(b.createdAt) - Date.parse(a.createdAt);
-    });
+    const sorted = [...delegations].sort(compareDelegationsByLatestActivity);
     const sortedNative = [...nativeSubagents].sort((a, b) => {
       const aAct = a.status === 'running' ? 0 : 1;
       const bAct = b.status === 'running' ? 0 : 1;
@@ -891,7 +902,7 @@ export function sessionOverviewAnchorHtml(opts: SessionOverviewAnchorOptions): s
       } else {
         stHtml = `<span class="session-ov-st is-ended">${esc(delegationStatusLabel(d.status))}</span>`;
       }
-      const titleLabel = d.continuedFromRun > 0 ? `${d.title} · 复检 #${d.continuedFromRun + 1}` : d.title;
+      const titleLabel = d.continuedFromRun > 0 ? `${d.title} · 复检 #${d.continuedFromRun}` : d.title;
       return `<button type="button" class="session-ov-sub-item" data-dlg-open="${esc(d.id)}" title="${esc(`${info.name} · ${titleLabel}`)}">
         <span class="session-ov-sub-l"><span class="agent-engine-mark ${agentEngineClass(info.engine)}" aria-hidden="true">${agentEngineIcon(info.engine)}</span><span class="session-ov-sub-title">${esc(titleLabel)}</span></span>
         ${stHtml}
@@ -1059,7 +1070,7 @@ export function roundCollaborationStepperHtml(opts: {
       const effortText = d.targetEffort ?? '';
       const elapsed = formatDelegationElapsed(d, nowMs);
       const badgeText = [info.name, modelText, effortText].filter(Boolean).join(' · ');
-      const recheck = d.continuedFromRun > 0 ? ` ×${d.continuedFromRun + 1}` : '';
+      const recheck = d.continuedFromRun > 0 ? ` · 复检 #${d.continuedFromRun}` : '';
       const iconHtml = isActiveDelegationStatus(d.status)
         ? '<span class="collab-pill-dot is-running" aria-hidden="true"></span>'
         : d.status === 'completed'
@@ -1215,7 +1226,7 @@ export function delegationFeedCardsHtml(
       ? `<span class="dlg-card-meta">${metaBits.map((bit, i) => `${i > 0 ? '<span class="dlg-card-sep" aria-hidden="true">·</span>' : ''}<span${i < 2 ? ' class="n"' : ''}>${esc(bit)}</span>`).join('')}</span>`
       : '';
     const recheckHtml = d.continuedFromRun > 0
-      ? `<span class="dlg-recheck-tag n" title="${esc(`第 ${d.continuedFromRun + 1} 次复检 · ${d.title}`)}">复检 #${d.continuedFromRun + 1}</span>`
+      ? `<span class="dlg-recheck-tag n" title="${esc(`第 ${d.continuedFromRun} 次复检 · ${d.title}`)}">复检 #${d.continuedFromRun}</span>`
       : '';
 
     let bodyHtml = '';
@@ -1274,16 +1285,30 @@ export function delegationFeedCardsHtml(
     </div>`;
   };
 
-  if (delegations.length >= 2) {
-    const doneCount = delegations.filter(d => !isActiveDelegationStatus(d.status)).length;
-    return `<div class="dlg-parallel-group" data-dlg-parallel-group>
-      <div class="dlg-parallel-head">
-        <span class="dlg-parallel-title">并行协作 · ${doneCount}/${delegations.length} 已完成</span>
-      </div>
-      <div class="dlg-parallel-list">${delegations.map(d => renderSingleCard(d, true)).join('')}</div>
-    </div>`;
+  const roundGroups: DelegationRecord[][] = [];
+  const roundGroupIndex = new Map<string, number>();
+  for (const d of delegations) {
+    const groupKey = `${d.parentAttempt}:${d.parentRoundNumber}:${d.chainId}`;
+    const existingIdx = roundGroupIndex.get(groupKey);
+    if (existingIdx !== undefined) {
+      roundGroups[existingIdx].push(d);
+    } else {
+      roundGroupIndex.set(groupKey, roundGroups.length);
+      roundGroups.push([d]);
+    }
   }
-  return `<div class="dlg-single-wrap">${renderSingleCard(delegations[0], false)}</div>`;
+  return roundGroups.map(group => {
+    if (group.length >= 2) {
+      const doneCount = group.filter(d => !isActiveDelegationStatus(d.status)).length;
+      return `<div class="dlg-parallel-group" data-dlg-parallel-group>
+      <div class="dlg-parallel-head">
+        <span class="dlg-parallel-title">并行协作 · ${doneCount}/${group.length} 已完成</span>
+      </div>
+      <div class="dlg-parallel-list">${group.map(d => renderSingleCard(d, true)).join('')}</div>
+    </div>`;
+    }
+    return `<div class="dlg-single-wrap">${renderSingleCard(group[0], false)}</div>`;
+  }).join('');
 }
 
 /**
@@ -1436,11 +1461,17 @@ export function sidebarChildDelegationsHtml(
 ): string {
   if (!collab || !collab.delegations.length) return '';
   const active = collab.delegations.filter(d => isActiveDelegationStatus(d.status));
-  const needsMe = collab.delegations.filter(d => d.status === 'waiting_approval' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed' || Boolean(d.readonlyBreachFiles?.length));
-  const summaryAgent = active[0] ?? needsMe[0] ?? collab.delegations.at(-1)!;
+  const needsMe = collab.delegations.filter(d => d.status === 'waiting_approval' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed' || (Boolean(d.readonlyBreachFiles?.length) && !d.deliveredToParent));
+  const latestDelegation = [...collab.delegations].sort(compareDelegationsByLatestActivity)[0]!;
+  const summaryAgent = needsMe[0] ?? active[0] ?? latestDelegation;
   const info = agentDisplay(agents, summaryAgent.targetAgentId, summaryAgent.targetEngine);
+  const needsMeLabel = needsMe[0]?.readonlyBreachFiles?.length
+    ? '只读越权'
+    : needsMe[0]
+      ? delegationStatusLabel(needsMe[0].status)
+      : '';
   const badgeText = needsMe.length > 0
-    ? `↗ ${info.name} ${delegationStatusLabel(needsMe[0].status)}`
+    ? `↗ ${info.name} ${needsMeLabel}`
     : active.length > 0
       ? `↗ ${info.name} 运行中${active.length > 1 ? ` +${active.length - 1}` : ''}`
       : `↗ ${collab.delegations.length} 个子任务`;

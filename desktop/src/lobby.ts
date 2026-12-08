@@ -37,7 +37,7 @@ export const LANE_LIMIT = 8;
 /**
  * 大厅历史标题与阶段标签集合（视觉规范已统一为全局 Geist 字体，保留导出以兼容旧调用方）。
  */
-export const SERIF_TEXT = ['偃师', '进度', '等你处理', '总管', '设置', '任务详情', ...LANES.map(lane => lane.label)].join('');
+export const SERIF_TEXT = ['Armil', '进度', '等你处理', '总管', '设置', '任务详情', ...LANES.map(lane => lane.label)].join('');
 
 /** 任务当前所在的核心阶段：第一个未完成的；全部完成时为最后一个 */
 export function currentStage(item: BoardItem): StageTask | undefined {

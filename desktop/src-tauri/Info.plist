@@ -3,6 +3,6 @@
 <plist version="1.0">
 <dict>
   <key>NSAppleEventsUsageDescription</key>
-  <string>偃师需要在终端中继续你交出的 Agent 会话。</string>
+  <string>Armil 需要在终端中继续你交出的 Agent 会话。</string>
 </dict>
 </plist>

@@ -37,9 +37,9 @@ test('isLoopbackCoreUrl recognises local loopback core URLs and rejects remote o
 test('desktopOpener falls back cleanly with descriptive errors outside Tauri', async () => {
   const opener = desktopOpener();
   assert.equal(opener.canOpenPaths, false);
-  await assert.rejects(() => opener.pickFolders(), /只有偃师 App/);
-  await assert.rejects(() => opener.openProjectInFinder('/tmp'), /只有偃师 App/);
-  await assert.rejects(() => opener.openProjectInTerminal('/tmp'), /只有偃师 App/);
+  await assert.rejects(() => opener.pickFolders(), /只有 Armil App/);
+  await assert.rejects(() => opener.openProjectInFinder('/tmp'), /只有 Armil App/);
+  await assert.rejects(() => opener.openProjectInTerminal('/tmp'), /只有 Armil App/);
 });
 
 test('Tauri security boundaries stay narrow: dragDropEnabled remains false and capabilities stay minimal', () => {

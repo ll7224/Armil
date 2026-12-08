@@ -511,6 +511,69 @@ test('Review regressions: atomic reassign rollback & zero extra quota burn, canc
     assert.equal(recapped.delegation.effectivePermissionMode, 'default');
     assert.equal(store.getWorkItem(recapped.delegation.childWorkItemId)?.permissionMode, 'default');
 
+    // Audit regressions:
+    // 1) --continue advancing parentRoundNumber moves delegation to the tail of listDelegationsForParent (not stuck at old created_at)
+    // 2) --continue into a new chain resets consecutive_failures to 0
+    // 3) reassignDelegationAtomic honors parentRoundNumber override
+    store.updateDelegation('d_write_reassigned_ok', { status: 'failed', error: 'err1', consecutiveFailures: 1 });
+    store.createDelegationAtomic({
+      id: 'd_mid_round3',
+      parentWorkItemId: parent.id,
+      parentStageId: parentStage.id,
+      parentAttempt: 1,
+      parentRoundNumber: 3,
+      chainId: 'ch_reg',
+      maxLimit: 6,
+      maxParallelReadonly: 2,
+      targetAgentId: 'local-codex',
+      targetEngine: 'codex',
+      effectivePermissionMode: 'auto',
+      mode: 'readonly',
+      title: '中间轮校验',
+      instruction: 'check r3',
+      includeParentContext: false,
+      clientRequestId: 'req-mid-r3',
+      actor: 'agent:local-agy',
+      childGoalPrompt: 'check r3',
+    });
+    store.updateDelegation('d_mid_round3', { status: 'completed', conclusion: 'ok' });
+    const continuedNewChain = store.continueDelegationAtomic({
+      delegationId: 'd_write_reassigned_ok',
+      parentWorkItemId: parent.id,
+      parentStageId: parentStage.id,
+      parentAttempt: 1,
+      parentRoundNumber: 6,
+      chainId: 'ch_reg_new',
+      maxLimit: 6,
+      maxParallelReadonly: 2,
+      instruction: '新链复检',
+      clientRequestId: 'req-cont-new-chain',
+      actor: 'agent:local-agy',
+    });
+    assert.equal(continuedNewChain.delegation.consecutiveFailures, 0, 'continuing into a new chain must reset consecutive_failures');
+    const orderedIds = store.listDelegationsForParent(parent.id).map(d => d.id);
+    assert.equal(orderedIds.at(-1), 'd_write_reassigned_ok', 'continued delegation at round 6 must sort after round 3 delegation');
+
+    store.updateDelegation('d_write_reassigned_ok', { status: 'rate_limited', error: '429' });
+    const reassignedRound9 = store.reassignDelegationAtomic({
+      previousDelegationId: 'd_write_reassigned_ok',
+      newDelegationId: 'd_reassigned_r9',
+      parentWorkItemId: parent.id,
+      parentStageId: parentStage.id,
+      parentAttempt: 1,
+      parentRoundNumber: 9,
+      maxLimit: 6,
+      maxParallelReadonly: 2,
+      targetAgentId: 'local-codex',
+      targetEngine: 'codex',
+      effectivePermissionMode: 'auto',
+      cancelReason: '改派到第 9 轮',
+      clientRequestId: 'req-reassign-r9',
+      actor: 'admin',
+      childGoalPrompt: 'reassigned r9',
+    });
+    assert.equal(reassignedRound9.delegation.parentRoundNumber, 9);
+
     db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });

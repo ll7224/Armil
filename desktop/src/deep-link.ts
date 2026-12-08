@@ -14,7 +14,8 @@ import { listenCockpitNotificationActions } from './notifications.js';
 const WORK_ITEM_ID = /^[A-Za-z0-9-]{1,64}$/;
 
 /**
- * 解析 agent-os://task/<id>；不是任务链接或 id 不合法时返回 undefined。
+ * 解析 agent-os://task/<id> 与 armil://task/<id> | armil://session/<id>；
+ * 不是合法任务/会话链接或 id 不合法时返回 undefined。
  * @param link 外部传入的链接原文
  */
 export function parseTaskLink(link: string): string | undefined {
@@ -24,7 +25,9 @@ export function parseTaskLink(link: string): string | undefined {
   } catch {
     return undefined;
   }
-  if (url.protocol !== 'agent-os:' || url.hostname !== 'task') return undefined;
+  const validAgentOs = url.protocol === 'agent-os:' && url.hostname === 'task';
+  const validArmil = url.protocol === 'armil:' && (url.hostname === 'task' || url.hostname === 'session');
+  if (!validAgentOs && !validArmil) return undefined;
   let id: string;
   try {
     id = decodeURIComponent(url.pathname.replace(/^\/+|\/+$/g, ''));
