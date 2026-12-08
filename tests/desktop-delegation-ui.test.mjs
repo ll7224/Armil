@@ -617,7 +617,8 @@ test('B+C fusion pure renderers: SOTA reviewer model/effort picker, pipeline pre
     ],
     parentAgentId: 'agy',
   });
-  assert.equal(verifyToggle.label, '校验 · GPT-6 Astra');
+  assert.equal(verifyToggle.label, '本轮校验 · GPT-6 Astra');
+  assert.equal(verifyToggle.isTurnScoped, true);
   assert.match(verifyToggle.title, /GPT-6 Astra · codex 2 · high/);
   assert.equal(verifyToggle.active, true);
 
@@ -625,6 +626,7 @@ test('B+C fusion pure renderers: SOTA reviewer model/effort picker, pipeline pre
     policy: {
       enabled: true,
       strategy: 'dual_review',
+      strategyScope: 'session',
       reviewers: [
         { agentId: 'codex', model: 'gpt-5.3-codex', effort: 'xhigh', focus: '边界与回归' },
         { agentId: 'claude', model: 'claude-opus-4-6', effort: 'max', focus: '架构与简洁性' },
@@ -633,7 +635,8 @@ test('B+C fusion pure renderers: SOTA reviewer model/effort picker, pipeline pre
     agents: richAgents,
     parentAgentId: 'agy',
   });
-  assert.equal(dualToggle.label, '双核 · Codex + Claude');
+  assert.equal(dualToggle.label, '持续双核 · Codex + Claude');
+  assert.equal(dualToggle.isTurnScoped, false);
   assert.match(dualToggle.title, /gpt-5\.3-codex · xhigh/);
   assert.match(dualToggle.title, /claude-opus-4-6 · max/);
 
@@ -2205,4 +2208,100 @@ test('Full sweep regressions: round merge freshness, systemEvents partitioning, 
   const c0 = cockpitNotificationCandidate(makeItemForNotify([breachRun0]));
   const c1 = cockpitNotificationCandidate(makeItemForNotify([breachRun1]));
   assert.ok(c0?.key && c1?.key && c0.key !== c1.key, 'repeat readonly breach after --continue must produce distinct notification key');
+});
+
+test('CD2-02: minimal UI convergence - 4-state pill, turn|session scope switch, one-click clear turn override, and suppressed missed-review noise for turn scope', () => {
+  const testAgents = [
+    { id: 'agy', name: 'Antigravity', engine: 'agy', permissionMode: 'auto', defaultModel: 'gemini-3-pro', models: [{ value: 'gemini-3-pro', label: 'Gemini 3 Pro', source: 'catalog' }] },
+    { id: 'codex', name: 'Codex', engine: 'codex', permissionMode: 'auto', defaultModel: 'gpt-5.3-codex', models: [{ value: 'gpt-5.3-codex', label: 'gpt-5.3-codex', source: 'catalog', supportedEfforts: ['high', 'xhigh'] }] },
+    { id: 'claude', name: 'Claude', engine: 'claude-code', permissionMode: 'auto', defaultModel: 'claude-opus-4-6', models: [{ value: 'claude-opus-4-6', label: 'claude-opus-4-6', source: 'catalog', supportedEfforts: ['high', 'max'] }] },
+  ];
+  const autoHtml = collaborationComposerControlHtml({
+    scope: 'session',
+    policy: { enabled: true, strategy: 'auto', maxDelegationsPerChain: 6 },
+    agents: testAgents,
+    parentAgentId: 'agy',
+    popoverOpen: true,
+    envReady: true,
+  });
+  assert.match(autoHtml, />自主协作</);
+  assert.match(autoHtml, /data-collab-scope-bar[^>]*hidden/);
+  assert.match(autoHtml, /data-collab-clear-turn="session"[^>]*hidden/);
+
+  const turnHtml = collaborationComposerControlHtml({
+    scope: 'session',
+    policy: {
+      enabled: true,
+      strategy: 'verify',
+      strategyScope: 'turn',
+      returnAfterTurn: { enabled: false, strategy: 'auto' },
+      reviewers: [{ agentId: 'codex', model: 'gpt-5.3-codex', effort: 'high' }],
+      maxDelegationsPerChain: 6,
+    },
+    agents: testAgents,
+    parentAgentId: 'agy',
+    popoverOpen: true,
+    envReady: true,
+  });
+  assert.match(turnHtml, /本轮校验 ·/);
+  assert.doesNotMatch(turnHtml, /data-collab-scope-bar[^>]*hidden/);
+  assert.doesNotMatch(turnHtml, /data-collab-clear-turn="session"[^>]*hidden/);
+  assert.match(turnHtml, /仅对本轮生效，校验闭环完成后自动关闭协作/);
+
+  const sessionHtml = collaborationComposerControlHtml({
+    scope: 'session',
+    policy: {
+      enabled: true,
+      strategy: 'dual_review',
+      strategyScope: 'session',
+      reviewers: [
+        { agentId: 'codex', model: 'gpt-5.3-codex', effort: 'xhigh' },
+        { agentId: 'claude', model: 'claude-opus-4-6', effort: 'high' },
+      ],
+      maxDelegationsPerChain: 6,
+    },
+    agents: testAgents,
+    parentAgentId: 'agy',
+    popoverOpen: true,
+    envReady: true,
+  });
+  assert.match(sessionHtml, /持续双核 · Codex \+ Claude/);
+  assert.match(sessionHtml, /data-collab-clear-turn="session"[^>]*hidden/);
+  assert.match(sessionHtml, /后续每轮实质改动都会触发/);
+
+  // 主对话流纯净降噪：strategyScope === 'turn' 时绝不弹漏检告警条；仅 session 锁定时才克制提示
+  const turnMissedHtml = roundCollaborationStepperHtml({
+    round: {
+      number: 2,
+      state: 'review',
+      inputs: [{ seq: 1, text: '修个小问题', at: '2026-12-08T10:05:00.000Z', delivered: true }],
+      steps: [],
+      conclusion: '已修复完毕。',
+    },
+    delegations: [],
+    collab: {
+      policy: {
+        enabled: true,
+        strategy: 'verify',
+        strategyScope: 'turn',
+        strategyActivatedAt: '2026-12-08T10:00:00.000Z',
+        maxDelegationsPerChain: 6,
+        maxParallelReadonly: 3,
+        maxDepth: 1,
+        longRunRemindMinutes: 30,
+      },
+      activeChainUsed: 0,
+      activeChainLimit: 6,
+      waitingForDelegations: false,
+      autoResumePaused: false,
+      envReady: true,
+      delegations: [],
+    },
+    agents: testAgents,
+    parentAgentId: 'agy',
+    parentAgentName: 'Antigravity',
+    isLatestRound: true,
+    isCallbackRound: false,
+  });
+  assert.equal(turnMissedHtml, '');
 });

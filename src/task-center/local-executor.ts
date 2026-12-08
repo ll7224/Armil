@@ -32,6 +32,7 @@ import {
   type DelegationMode,
   type SessionCollaborationState,
 } from './delegation.js';
+import { evaluateChildSafetyRedlines } from './delegation-safety.js';
 import { createCodexReplayParser, parseCodexRolloutContextUsage, parseCodexRolloutRounds, type CodexReplayParser } from './codex-session.js';
 import { AgyNativeSubagentTracker, ClaudeNativeSubagentTracker, extractAgyNativeSubagents, extractCodexNativeSubagents, type AgyNativeSubagentsResult } from './native-subagents.js';
 import { withSystemProxyEnv } from './system-proxy.js';
@@ -266,6 +267,15 @@ export interface LocalDelegationHooks {
     policySignature?: string;
   };
   detachParentSession?(parentStageId: string, attempt?: number): void;
+  bindCollaborationTurn?(parentWorkItemId: string, attempt: number, roundNumber: number): void;
+  prepareTurnCollaborationDirective?(
+    parentWorkItemId: string,
+    ctx: { attempt: number; roundNumber: number; lastSignature?: string; alreadyInjectedHint?: boolean },
+  ): {
+    policySignature: string;
+    enabled: boolean;
+    directive?: string;
+  };
   buildTurnCollaborationDirective?(parentWorkItemId: string, lastSignature?: string): {
     policySignature: string;
     directive?: string;
@@ -2636,11 +2646,37 @@ export class LocalStageExecutor implements StageExecutor {
     const wakeupInjectsCollabHint = needsResumeCollabHint
       && Boolean(pendingWakeup && pendingWakeup.kind === 'prompt')
       && !(agent.engine === 'agy' && wakeupIsGoalPrompt);
+    // 休眠唤醒发送用户消息时，同步消费单轮协作指令并绑定 turnBinding（CD2-01）
+    const wakeupRoundNumber = Math.max(1, (this.session(stage).rounds.at(-1)?.number ?? 0) + 1);
+    const wakeupCollabTurn = Boolean(
+      parentCollabAttachment
+      && resuming
+      && !switching
+      && pendingWakeup
+      && pendingWakeup.kind === 'prompt'
+      && pendingWakeup.actor !== 'core'
+      && !wakeupIsGoalPrompt,
+    )
+      ? this.delegationHooks?.prepareTurnCollaborationDirective?.(workItem.id, {
+        attempt: stage.attempts,
+        roundNumber: wakeupRoundNumber,
+        lastSignature: previous?.collabPolicySignature,
+        alreadyInjectedHint: Boolean(previous?.collabHintInjected && !needsResumeCollabHint),
+      })
+      : undefined;
+    if (parentCollabAttachment && !resuming && !switching) {
+      this.delegationHooks?.bindCollaborationTurn?.(workItem.id, stage.attempts, 1);
+    }
+    const effectiveWakeupCollabPrefix = wakeupCollabTurn?.directive
+      ? `${wakeupCollabTurn.directive}\n\n`
+      : (wakeupInjectsCollabHint && parentCollabAttachment ? `${parentCollabAttachment.hintText}\n\n` : '');
+    const effectiveCollabPolicySignature = wakeupCollabTurn?.policySignature ?? parentCollabAttachment?.policySignature;
     const collabHintInjected = parentCollabAttachment
       ? (agent.engine === 'claude-code'
         || Boolean(previous?.collabHintInjected)
         || (!needsResumeCollabHint && !initialGoalBypassesAgyCollabPrefix)
-        || wakeupInjectsCollabHint)
+        || wakeupInjectsCollabHint
+        || Boolean(wakeupCollabTurn?.directive))
       : undefined;
     const effectiveGoalBudget = initialGoalMode ? initialGoalMode.tokenBudget : restartGoalAction?.tokenBudget;
     const nowIso = new Date().toISOString();
@@ -2721,7 +2757,7 @@ export class LocalStageExecutor implements StageExecutor {
         collabDir: parentCollabAttachment.collabDir,
         collabNonce: parentCollabAttachment.nonce,
         ...(collabHintInjected ? { collabHintInjected: true } : {}),
-        ...(collabHintInjected && parentCollabAttachment.policySignature ? { collabPolicySignature: parentCollabAttachment.policySignature } : {}),
+        ...(collabHintInjected && effectiveCollabPolicySignature ? { collabPolicySignature: effectiveCollabPolicySignature } : {}),
       } : {}),
       ...(isDelegationChild ? {
         isDelegationChild: true,
@@ -2780,7 +2816,10 @@ export class LocalStageExecutor implements StageExecutor {
           ...(pendingWakeup.skills?.length ? { skills: pendingWakeup.skills } : {}),
           ...(pendingWakeup.clientMessageId ? { clientMessageId: pendingWakeup.clientMessageId } : {}),
         };
-        inbox.send(claudeUserLine(pendingWakeup.promptText, inlineImages(wakeAttachments)), {
+        const claudeWakePromptText = effectiveWakeupCollabPrefix
+          ? `${effectiveWakeupCollabPrefix}${pendingWakeup.promptText}`
+          : pendingWakeup.promptText;
+        inbox.send(claudeUserLine(claudeWakePromptText, inlineImages(wakeAttachments)), {
           kind: pendingWakeup.kind === 'command' && pendingWakeup.isMaintenanceCommand ? 'command' : 'prompt',
           ...(pendingWakeup.commandName && pendingWakeup.isMaintenanceCommand ? { commandName: pendingWakeup.commandName } : {}),
           actor: pendingWakeup.actor,
@@ -2805,8 +2844,8 @@ export class LocalStageExecutor implements StageExecutor {
             saveCodexPrompt(dir, basePrompt, promptLabel, delivered, initialSkills, undefined, undefined, undefined, restartClientId, restartInputId);
           }
         } else if (resuming && !switching && pendingWakeup && pendingWakeup.kind === 'prompt') {
-          const codexWakePromptText = wakeupInjectsCollabHint && parentCollabAttachment
-            ? `${parentCollabAttachment.hintText}\n\n${pendingWakeup.promptText}`
+          const codexWakePromptText = effectiveWakeupCollabPrefix
+            ? `${effectiveWakeupCollabPrefix}${pendingWakeup.promptText}`
             : pendingWakeup.promptText;
           saveCodexPrompt(dir, codexWakePromptText, pendingWakeup.label, pendingWakeup.attachments ?? [], pendingWakeup.codexSkills ?? [], pendingWakeup.actor, undefined, pendingWakeup.goalAction, pendingWakeup.clientMessageId, pendingWakeup.id);
         } else if (resuming && !switching && pendingWakeup && pendingWakeup.kind === 'goal' && pendingWakeup.goalAction) {
@@ -2826,6 +2865,7 @@ export class LocalStageExecutor implements StageExecutor {
         const codexStart = codexTurnSettings(permissionMode, {
           readonly: delegationMode === 'readonly',
           extraWritableRoots: parentCollabAttachment ? [parentCollabAttachment.collabDir] : undefined,
+          forceApprovalOnRequest: isDelegationChild,
         });
         const codexDevInstructions = codexStatusInThread
           ? (parentCollabAttachment ? `${CODEX_THREAD_STATUS_PROMPT}\n\n${parentCollabAttachment.hintText}` : CODEX_THREAD_STATUS_PROMPT)
@@ -2851,8 +2891,8 @@ export class LocalStageExecutor implements StageExecutor {
           ...(delivered.length ? { wakeupPromptAttachments: delivered } : {}),
         } : {}),
         ...(resuming && pendingWakeup ? {
-          wakeupPromptText: wakeupInjectsCollabHint && parentCollabAttachment
-            ? `${parentCollabAttachment.hintText}\n\n${pendingWakeup.promptText}`
+          wakeupPromptText: effectiveWakeupCollabPrefix
+            ? `${effectiveWakeupCollabPrefix}${pendingWakeup.promptText}`
             : pendingWakeup.promptText,
           wakeupPromptLabel: pendingWakeup.label,
           ...(pendingWakeup.id ? { wakeupPromptInputId: pendingWakeup.id } : {}),
@@ -2907,9 +2947,12 @@ export class LocalStageExecutor implements StageExecutor {
       const claudeSystemPrompt = parentCollabAttachment
         ? `${SESSION_STATUS_PROMPT}\n\n${parentCollabAttachment.hintText}`
         : SESSION_STATUS_PROMPT;
+      const claudeCliPermissionMode = isDelegationChild && permissionMode === 'bypassPermissions'
+        ? 'default'
+        : permissionMode;
       const cliCommand = agent.engine === 'claude-code'
         ? [...command, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages',
-          '--allow-dangerously-skip-permissions', '--permission-mode', permissionMode, '--permission-prompt-tool', 'stdio',
+          '--allow-dangerously-skip-permissions', '--permission-mode', claudeCliPermissionMode, '--permission-prompt-tool', 'stdio',
           ...(previousSessionId ? ['--resume', record.sessionId!] : ['--session-id', record.sessionId!]),
           // 放开这个工作项的附件目录：读附件不用每次审批（Codex 的 workspace-write 本来就能读工作区外的文件）
           '--add-dir', this.attachments.workItemDir(workItem.id),
@@ -3220,6 +3263,7 @@ export class LocalStageExecutor implements StageExecutor {
         return codexTurnSettings(coerceStoredPermissionMode(r?.permissionMode), {
           readonly: r?.delegationMode === 'readonly',
           extraWritableRoots: r?.collabDir ? [r.collabDir] : undefined,
+          forceApprovalOnRequest: Boolean(r?.isDelegationChild),
         }).approvalPolicy;
       },
       sandboxPolicy: () => {
@@ -3227,6 +3271,7 @@ export class LocalStageExecutor implements StageExecutor {
         return codexTurnSettings(coerceStoredPermissionMode(r?.permissionMode), {
           readonly: r?.delegationMode === 'readonly',
           extraWritableRoots: r?.collabDir ? [r.collabDir] : undefined,
+          forceApprovalOnRequest: Boolean(r?.isDelegationChild),
         }).sandboxPolicy;
       },
       model: () => this.record(stage)?.requestedModel,
@@ -3346,13 +3391,22 @@ export class LocalStageExecutor implements StageExecutor {
             && !record.isDelegationChild
             && !asksUser
             && isSafeAgyCollabPermission(request);
-          if (!alreadyHandled && !unsupportedCodex && !asksUser && (activeMode === 'bypassPermissions' || isAgyAutoCollab) && !inbox.closed()) {
+          // CD2-04：协作子任务统一安全红线门禁（1 破坏本地文件/历史、2 权限与目录越权、4 敏感凭据），穿透 bypassPermissions 强制冒泡确认
+          const childSafetyHits = record.isDelegationChild && !alreadyHandled && !unsupportedCodex && !asksUser
+            ? evaluateChildSafetyRedlines(request, {
+                engine: record.engine,
+                mode: record.delegationMode ?? 'readonly',
+                worktree: record.worktree,
+              })
+            : [];
+          const blockedBySafetyRedline = childSafetyHits.length > 0;
+          if (!alreadyHandled && !unsupportedCodex && !asksUser && !blockedBySafetyRedline && (activeMode === 'bypassPermissions' || isAgyAutoCollab) && !inbox.closed()) {
             const responder = record.engine === 'agy' ? agyApprovalLine : record.engine === 'codex' ? codexApprovalLine : claudeApprovalLine;
             inbox.send(responder(request, true, ''), {
               actor: 'core', kind: 'approval_auto', requestId: request.id, allow: true, text: isAgyAutoCollab ? '协作命令自动允许' : '全量放开自动允许',
             });
           } else if (!alreadyHandled) {
-            inbox.recordRequest(request);
+            inbox.recordRequest(blockedBySafetyRedline ? { ...request, safetyHits: childSafetyHits } : request);
             if (unsupportedCodex) inbox.answer(request.id, false, 'core', '驾驶舱暂不支持此 Codex 回调', codexApprovalLine);
             else if (record.isDelegationChild) this.delegationHooks?.onChildApprovalChanged(stage.id, true);
           }
@@ -7676,7 +7730,8 @@ export class LocalStageExecutor implements StageExecutor {
       return { id: request.id, tool: request.tool, detail: approvalDetail(request), at: request.at,
         ...(request.method === 'item/permissions/requestApproval' ? { scope: 'turn' as const } : {}),
         status: request.status, ...(request.by ? { by: request.by, decidedAt: request.decidedAt } : {}),
-        ...(questions.length ? { questions } : {}), ...(request.answers ? { answers: request.answers } : {}) };
+        ...(questions.length ? { questions } : {}), ...(request.answers ? { answers: request.answers } : {}),
+        ...(request.safetyHits?.length ? { safetyHits: request.safetyHits } : {}) };
     });
   }
 
@@ -7722,7 +7777,37 @@ export class LocalStageExecutor implements StageExecutor {
       ? withAttachmentNote(`/goal ${goalObjective}`, delivered)
       : withAttachmentNote(text, delivered);
     if (record?.collaborationEnabled && !record.isDelegationChild && actor !== 'core' && !hasGoalSet) {
-      if (!record.collabHintInjected) {
+      const currentSession = this.session(stage);
+      const lastRound = currentSession.rounds.at(-1);
+      const nextRoundNumber = lastRound
+        ? (lastRound.state === 'running' ? lastRound.number : lastRound.number + 1)
+        : 1;
+      if (this.delegationHooks?.prepareTurnCollaborationDirective) {
+        if (!record.collabHintInjected) {
+          this.delegationHooks.attachParentSession(stage.workItemId, stage.id, stage.attempts, record.collabNonce);
+        }
+        const turnInfo = this.delegationHooks.prepareTurnCollaborationDirective(stage.workItemId, {
+          attempt: stage.attempts,
+          roundNumber: nextRoundNumber,
+          lastSignature: record.collabPolicySignature,
+          alreadyInjectedHint: Boolean(record.collabHintInjected),
+        });
+        if (turnInfo.directive) {
+          body = `${turnInfo.directive}\n\n${body}`;
+        }
+        const nextInjected = Boolean(record.collabHintInjected) || (turnInfo.enabled && Boolean(turnInfo.directive));
+        if (
+          nextInjected !== Boolean(record.collabHintInjected)
+          || (turnInfo.policySignature && turnInfo.policySignature !== record.collabPolicySignature)
+        ) {
+          record = {
+            ...record,
+            ...(nextInjected ? { collabHintInjected: true } : {}),
+            ...(turnInfo.policySignature ? { collabPolicySignature: turnInfo.policySignature } : {}),
+          };
+          writeJson(join(this.dir(stage), 'local.json'), record);
+        }
+      } else if (!record.collabHintInjected) {
         const attached = this.delegationHooks?.attachParentSession(stage.workItemId, stage.id, stage.attempts, record.collabNonce);
         if (attached?.hintText) {
           body = `${attached.hintText}\n\n${body}`;
@@ -7759,6 +7844,7 @@ export class LocalStageExecutor implements StageExecutor {
       const codexTurn = codexTurnSettings(coerceStoredPermissionMode(record.permissionMode), {
         readonly: record.delegationMode === 'readonly',
         extraWritableRoots: record.collabDir ? [record.collabDir] : undefined,
+        forceApprovalOnRequest: Boolean(record.isDelegationChild),
       });
       if (hasGoalSet && goalAction) {
         const hasRichInput = delivered.length > 0 || skills.length > 0 || Boolean(goalAction.withInitialPrompt);
@@ -8297,14 +8383,15 @@ export class LocalStageExecutor implements StageExecutor {
         seq = this.inbox(stage).send(nextSeq => agyModeLine(nextSeq, record.sessionId!, normalized), { kind: 'permission_mode', actor, text: normalized });
       }
     } else {
-      seq = this.inbox(stage).send(nextSeq => claudeModeLine(nextSeq, normalized), { kind: 'permission_mode', actor, text: normalized });
+      const claudeTargetMode = record.isDelegationChild && normalized === 'bypassPermissions' ? 'default' : normalized;
+      seq = this.inbox(stage).send(nextSeq => claudeModeLine(nextSeq, claudeTargetMode), { kind: 'permission_mode', actor, text: normalized });
     }
     writeJson(join(this.dir(stage), 'local.json'), { ...record, permissionMode: normalized });
     if (normalized === 'bypassPermissions') {
       const responder = record.engine === 'agy' ? agyApprovalLine : record.engine === 'codex' ? codexApprovalLine : undefined;
       const inbox = this.inbox(stage);
       let clearedAny = false;
-      for (const pending of inbox.approvals().filter(item => item.status === 'pending' && questionsOf(item).length === 0)) {
+      for (const pending of inbox.approvals().filter(item => item.status === 'pending' && questionsOf(item).length === 0 && !(item.safetyHits?.length))) {
         inbox.answer(pending.id, true, actor, '', responder);
         clearedAny = true;
       }
@@ -8335,7 +8422,7 @@ export class LocalStageExecutor implements StageExecutor {
       const responder = record.engine === 'agy' ? agyApprovalLine : record.engine === 'codex' ? codexApprovalLine : undefined;
       const inbox = this.inbox(stage);
       let clearedAny = false;
-      for (const pending of inbox.approvals().filter(item => item.status === 'pending' && questionsOf(item).length === 0)) {
+      for (const pending of inbox.approvals().filter(item => item.status === 'pending' && questionsOf(item).length === 0 && !(item.safetyHits?.length))) {
         inbox.answer(pending.id, true, actor, '', responder);
         clearedAny = true;
       }

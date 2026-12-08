@@ -3692,6 +3692,16 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
   font-size: 12px;
   font-weight: 500;
 }
+.dlg-card-reason {
+  margin: 4px 0 0;
+  padding-left: 23px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-tertiary, var(--text-secondary));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .dlg-card-preview,
 .dlg-card-summary,
 .dlg-card-error {
@@ -3859,6 +3869,35 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
   background: var(--surface);
 }
 .dlg-bubble-approval.is-question { border-left-color: var(--accent); }
+.dlg-bubble-approval.is-safety-redline {
+  border-color: color-mix(in srgb, var(--stop) 46%, var(--border));
+}
+.dlg-safety-hits {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+.dlg-safety-hit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--stop) 10%, transparent);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.dlg-safety-tag {
+  font-weight: 600;
+  color: var(--stop);
+  white-space: nowrap;
+}
+.dlg-safety-reason {
+  color: var(--text-primary);
+  min-width: 0;
+}
 .dlg-bubble-badge {
   display: flex;
   align-items: center;
@@ -4301,7 +4340,7 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
 .collab-toggle-btn {
   flex: 0 1 auto;
   min-width: 0;
-  max-width: 204px;
+  max-width: 220px;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -4316,6 +4355,31 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
   font: 500 12px/1 var(--ui);
   cursor: pointer;
   transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease);
+}
+.collab-control-wrap.is-turn-scoped .collab-toggle-btn {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  padding-right: 8px;
+}
+.collab-turn-clear-btn {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  border-left: 0;
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: var(--accent-soft);
+  color: var(--accent);
+  cursor: pointer;
+  transition: background-color 140ms var(--ease), color 140ms var(--ease);
+}
+.collab-turn-clear-btn[hidden] { display: none; }
+.collab-turn-clear-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--text-primary);
 }
 .collab-toggle-btn .composer-pill-icon { flex: none; display: inline-grid; place-items: center; }
 .collab-toggle-label {
@@ -4411,6 +4475,57 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
 }
 .collab-topo-svg { max-width: 100%; height: 20px; }
 .collab-strategy-title { font-size: 12px; font-weight: 600; }
+
+/* CD2-02：生效范围分段切换（默认仅本轮，可选持续每轮） */
+.collab-scope-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.collab-scope-bar[hidden] { display: none; }
+.collab-scope-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.collab-scope-seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  gap: 2px;
+}
+.collab-scope-btn {
+  height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: calc(var(--radius-sm) - 2px);
+  background: transparent;
+  color: var(--text-secondary);
+  font: 500 11.5px/1 var(--ui);
+  cursor: pointer;
+  transition: background-color 140ms var(--ease), color 140ms var(--ease);
+}
+.collab-scope-btn:hover:not(:disabled):not(.is-selected) {
+  color: var(--text-primary);
+  background: var(--surface-hover);
+}
+.collab-scope-btn.is-selected {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.collab-scope-note {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
 
 /* 指定 SOTA 校验模型与推理强度区域 */
 .collab-reviewers-section {

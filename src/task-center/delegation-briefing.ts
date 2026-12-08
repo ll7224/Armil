@@ -58,6 +58,7 @@ export function buildChildDelegationPrompt(input: ChildDelegationPromptInput): s
     input.mode === 'readonly'
       ? '- **只读硬约束**：严禁修改、新建、删除或格式化任何仓库文件，严禁执行 git commit/checkout/reset 等写操作；仅进行代码审查、问题定位、只读命令检查（如 diff、单测校验、类型检查），输出清晰可执行的问题清单与修复建议。'
       : '- **可写模式**：允许直接在当前工作区修改文件，请保持改动收敛并说明修改了哪些文件与验证结果。',
+    '- **绝对安全红线（未经用户明确批准严禁触发）**：① 严禁删除文件/目录或执行 `git reset --hard` / `git clean` / `git checkout --` 等破坏性历史操作；② 严禁读写当前工作区之外的路径、提权命令（`sudo`）或修改 `~/.ssh`、`~/.claude`、`~/.codex`、`~/.gemini`、`/etc` 等系统/用户配置；③ 严禁读取、打印或外传 `.env`、私钥（`id_rsa`/`*.pem`/`*.key`）、凭据文件或敏感环境变量。',
     '- 本子会话不允许再委派其他 Agent；完成任务后直接给出完整结论即可，底座会自动把结论回传给主会话。',
   ];
 
@@ -193,7 +194,7 @@ function formatReviewerFlagHints(
   };
 }
 
-/** 父会话协作提示（根据 policy.strategy 与指定的 SOTA 校验模型自动生成，避免把 /collab-* 硬塞进用户正文） */
+/** 父会话协作提示（2.0：支持「按需自主」契机协议、单轮一次性与持续每轮差异化指令、自动透出用户底盘专家配置） */
 export function buildParentCollaborationHint(
   policy: SessionCollaborationPolicy,
   availableAgents: ReadonlyArray<{ id: string; name: string; engine: string; model?: string }>,
@@ -201,19 +202,33 @@ export function buildParentCollaborationHint(
   const agentList = availableAgents.length > 0
     ? availableAgents.map(a => `${a.id}(${a.engine}${a.model ? `/${a.model}` : ''})`).join(', ')
     : '请运行 yanshi-collab agents 查看';
+  const configuredReviewers = (policy.reviewers ?? [])
+    .map((spec, idx) => {
+      const info = formatReviewerFlagHints(spec, availableAgents);
+      const roleTag = spec.focus ? `「${spec.focus}」` : idx === 0 ? '首选校验专家' : `复核位 #${idx + 1}`;
+      return `${roleTag}：${info.label}（\`${info.cmdFlags}\`）`;
+    });
   const lines: string[] = [
     '【协作编排能力已开启】本会话可使用 `yanshi-collab` 命令自主委派其他本地 Agent 协作（默认只读校验、结果自动回传唤醒本会话）：',
     `- 可用目标：${agentList}（单链上限 ${policy.maxDelegationsPerChain} 次，只读同轮最多并发 ${policy.maxParallelReadonly} 个，可写严格串行）。`,
   ];
+  if (configuredReviewers.length > 0 && policy.strategy === 'auto') {
+    lines.push(`- 用户预设专家偏好：${configuredReviewers.join('；')}（未显式传 \`--model\`/\`--effort\` 时底座也会自动继承对应专家配置）。`);
+  }
 
+  const isTurnScoped = policy.strategyScope === 'turn';
   if (policy.strategy === 'verify') {
     const primary = policy.reviewers?.[0];
     const targetInfo = primary
       ? formatReviewerFlagHints(primary, availableAgents)
       : undefined;
+    const scopeHeading = isTurnScoped ? '本轮显式指定：单引擎兜底校验（本轮完成后自动恢复默认）' : '持续锁定：单引擎兜底校验';
+    const execRule = isTurnScoped
+      ? `本轮由用户明确指定兜底校验。完成代码改动或方案落地并自测后，**必须**调用 \`yanshi-collab delegate ${targetInfo ? targetInfo.cmdFlags : '--to <异构目标>'} --mode readonly --title "<一句话主题>" --task "<列出核心改动、边界风险与核查重点>"\` 发起兜底校验；收到 \`[协作回传]\` 后修复阻塞缺陷并用 \`--continue <delegationId>\` 复检闭环。`
+      : `完成实质代码改动、重构或重要方案落地并自测后，**必须**调用 \`yanshi-collab delegate ${targetInfo ? targetInfo.cmdFlags : '--to <异构目标>'} --mode readonly --title "<一句话主题>" --task "<列出核心改动、边界风险与核查重点>"\` 发起兜底校验并闭环；若本轮仅是极小范围的文案/注释微调、单行显而易见小修或纯问答，可直接自行完成并简述理由，无需强拉校验。`;
     lines.push(
-      `- **当前协作工序：单引擎兜底校验**${targetInfo ? `（指定校验专家：${targetInfo.label}）` : '（优先选择异构引擎或强模型）'}。`,
-      `- **执行要求**：完成代码改动或方案落地并自测后，**必须**调用 \`yanshi-collab delegate ${targetInfo ? targetInfo.cmdFlags : '--to <异构目标>'} --mode readonly --title "<一句话主题>" --task "<列出核心改动、边界风险与核查重点>"\` 发起兜底校验；收到 \`[协作回传]\` 后修复阻塞缺陷并用 \`--continue <delegationId>\` 复检闭环。`,
+      `- **当前协作工序：${scopeHeading}**${targetInfo ? `（指定校验专家：${targetInfo.label}）` : '（优先选择异构引擎或强模型）'}。`,
+      `- **执行要求**：${execRule}`,
     );
   } else if (policy.strategy === 'dual_review') {
     const r1 = policy.reviewers?.[0];
@@ -222,16 +237,21 @@ export function buildParentCollaborationHint(
     const t2 = r2 ? formatReviewerFlagHints(r2, availableAgents) : undefined;
     const focus1 = r1?.focus || '边界正确性与回归风险';
     const focus2 = r2?.focus || '架构设计与可维护性';
+    const scopeHeading = isTurnScoped ? '本轮显式指定：双引擎并行复核（本轮完成后自动恢复默认）' : '持续锁定：双引擎并行复核';
     lines.push(
-      `- **当前协作工序：双引擎并行复核**（1 号位「${focus1}」：${t1 ? t1.label : '异构引擎 A'}；2 号位「${focus2}」：${t2 ? t2.label : '异构引擎 B'}）。`,
-      `- **执行要求**：完成实现与自测后，**必须**在同轮并发派发 2 个只读子任务：`,
+      `- **当前协作工序：${scopeHeading}**（1 号位「${focus1}」：${t1 ? t1.label : '异构引擎 A'}；2 号位「${focus2}」：${t2 ? t2.label : '异构引擎 B'}）。`,
+      `- **执行要求**：${isTurnScoped ? '本轮由用户明确指定双引擎复核。完成实现与自测后，**必须**' : '完成实质实现或重要方案并自测后，**必须**'}在同轮并发派发 2 个只读子任务：`,
       `  1) \`yanshi-collab delegate ${t1 ? t1.cmdFlags : '--to <目标A>'} --mode readonly --title "${focus1}审查" --task "重点检查${focus1}"\``,
       `  2) \`yanshi-collab delegate ${t2 ? t2.cmdFlags : '--to <目标B>'} --mode readonly --title "${focus2}审查" --task "重点检查${focus2}"\``,
-      '- 两条派发命令均返回成功后再结束本轮，等待底座汇总两路结果回传唤醒你；合并修复关键问题并按需 `--continue` 复检。',
+      `- 两条派发命令均返回成功后再结束本轮，等待底座汇总两路结果回传唤醒你；合并修复关键问题并按需 \`--continue\` 复检${isTurnScoped ? '。' : '（若本轮仅是极小微调或纯问答，可直接闭环跳过）。'}`,
     );
   } else {
     lines.push(
-      '- 派发示例：`yanshi-collab delegate --to <agent|codex|claude|agy> --title "一句话主题" --task "具体校验要求" [--mode readonly|write] [--model <模型>] [--effort <强度>] [--continue <delegationId>]`。',
+      '- **当前协作模式：按需自主**（由你结合任务复杂度、风险与对话意图自主判断是否需要其他 Agent 协助）：',
+      '  - **建议主动介入的契机**：① 完成重大功能更新、跨模块重构、核心逻辑/状态机/安全/并发改动后，主动请异构引擎或用户预设强模型做只读把关；② 用户在对话中直接提及或暗示需要其他 Agent 协助/复核/给第二意见时，直接顺势委派；③ 面临复杂架构权衡或连续排查/单测受阻时，主动寻求第二视角。',
+      '  - **保持克制原则**：针对大功能后的小范围修复、局部样式/文案微调、简单问答，默认自己直接闭环，不要为了协作而拉起冗余子任务。',
+      '  - **透明与安全边界**：自主委派时请附带 `--reason "<一句话说明为何请其介入>"` 并在回复中简要告知用户；默认优先使用 `--mode readonly`，若确需 `--mode write` 让子 Agent 直接修改代码，底座会先请用户确认再启动。',
+      '- 派发示例：`yanshi-collab delegate --to <agent|codex|claude|agy> --title "一句话主题" --reason "触发原因" --task "具体校验要求" [--mode readonly|write] [--model <模型>] [--effort <强度>] [--continue <delegationId>]`。',
     );
   }
 
@@ -241,16 +261,20 @@ export function buildParentCollaborationHint(
   return lines.join('\n');
 }
 
-/** 轻量单轮协作策略指令（用于策略中途变更，或 verify / dual_review 后续轮次防遗忘，不污染用户可见正文） */
+/** 轻量单轮协作策略指令（用于 verify / dual_review 本轮提醒，区分「仅本轮显式指定」与「持续每轮锁定」，不污染用户可见正文） */
 export function buildTurnCollaborationDirective(
   policy: SessionCollaborationPolicy,
   availableAgents: ReadonlyArray<{ id: string; name: string; engine: string; model?: string }>,
 ): string | undefined {
   if (!policy.enabled) return undefined;
+  const isTurnScoped = policy.strategyScope === 'turn';
   if (policy.strategy === 'verify') {
     const primary = policy.reviewers?.[0];
     const targetInfo = primary ? formatReviewerFlagHints(primary, availableAgents) : undefined;
-    return `【本轮协作工序：兜底校验】本轮如涉及代码修改、设计方案或诊断结论，完成后请务必调用 \`yanshi-collab delegate ${targetInfo ? targetInfo.cmdFlags : '--to <异构目标>'} --mode readonly --title "..." --task "..."\` 做只读兜底校验并等待回传（纯简短问答无需委派）。`;
+    if (isTurnScoped) {
+      return `【本轮显式指定：兜底校验（仅本轮）】用户为本轮指定了兜底校验，完成实现或方案并自测后，请务必调用 \`yanshi-collab delegate ${targetInfo ? targetInfo.cmdFlags : '--to <异构目标>'} --mode readonly --title "..." --task "..."\` 发起只读兜底校验并等待回传闭环（本轮结束后将自动恢复默认协作状态）。`;
+    }
+    return `【持续协作工序：兜底校验】本轮如涉及实质代码修改、重要方案或核心诊断结论，完成后请调用 \`yanshi-collab delegate ${targetInfo ? targetInfo.cmdFlags : '--to <异构目标>'} --mode readonly --title "..." --task "..."\` 做只读兜底校验并等待回传（小范围显而易见微调与纯问答可直接闭环跳过）。`;
   }
   if (policy.strategy === 'dual_review') {
     const r1 = policy.reviewers?.[0];
@@ -259,7 +283,10 @@ export function buildTurnCollaborationDirective(
     const t2 = r2 ? formatReviewerFlagHints(r2, availableAgents) : undefined;
     const f1 = r1?.focus || '边界正确性与回归风险';
     const f2 = r2?.focus || '架构设计与可维护性';
-    return `【本轮协作工序：双引擎并行复核】本轮如涉及代码修改或重要方案，完成后请同轮并发派发 2 个只读复核：1) \`${t1 ? t1.cmdFlags : '--to <目标A>'}\`（${f1}）；2) \`${t2 ? t2.cmdFlags : '--to <目标B>'}\`（${f2}），派发完毕即停轮等汇总回传（纯简短问答无需委派）。`;
+    if (isTurnScoped) {
+      return `【本轮显式指定：双引擎并行复核（仅本轮）】用户为本轮指定了双引擎并行复核，完成后请同轮并发派发 2 个只读复核：1) \`${t1 ? t1.cmdFlags : '--to <目标A>'}\`（${f1}）；2) \`${t2 ? t2.cmdFlags : '--to <目标B>'}\`（${f2}），派发完毕即停轮等汇总回传（本轮结束后将自动恢复默认协作状态）。`;
+    }
+    return `【持续协作工序：双引擎并行复核】本轮如涉及实质代码修改或重要方案，完成后请同轮并发派发 2 个只读复核：1) \`${t1 ? t1.cmdFlags : '--to <目标A>'}\`（${f1}）；2) \`${t2 ? t2.cmdFlags : '--to <目标B>'}\`（${f2}），派发完毕即停轮等汇总回传（小范围微调与纯问答可直接闭环跳过）。`;
   }
   return undefined;
 }

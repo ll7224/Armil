@@ -117,6 +117,8 @@ const READ_ONLY_POLICY: CodexSandboxPolicy = { type: 'readOnly' };
 export interface CodexTurnPolicyOptions {
   readonly?: boolean;
   extraWritableRoots?: readonly string[];
+  /** CD2-04：协作子会话启用安全硬门禁时，禁止下发 approvalPolicy: 'never'，改由核心代理放行非红线请求并强制拦截四大红线 */
+  forceApprovalOnRequest?: boolean;
 }
 
 /** 驾驶舱三档统一权限映射到 Codex app-server 的 approvalPolicy 与 sandbox / sandboxPolicy。 */
@@ -125,14 +127,17 @@ export function codexTurnSettings(mode: CockpitPermissionMode, options?: CodexTu
   sandbox: CodexSandboxMode;
   sandboxPolicy: CodexSandboxPolicy;
 } {
-  const approvalPolicy: CodexApprovalPolicy =
+  const rawApprovalPolicy: CodexApprovalPolicy =
     mode === 'default' || mode === 'untrusted' ? 'untrusted'
       : mode === 'bypassPermissions' || mode === 'never' ? 'never'
         : 'on-request';
+  const approvalPolicy: CodexApprovalPolicy = options?.forceApprovalOnRequest && rawApprovalPolicy === 'never'
+    ? 'on-request'
+    : rawApprovalPolicy;
   if (options?.readonly) {
     return { approvalPolicy, sandbox: 'read-only', sandboxPolicy: READ_ONLY_POLICY };
   }
-  if (mode === 'bypassPermissions' || mode === 'never') {
+  if ((mode === 'bypassPermissions' || mode === 'never') && !options?.forceApprovalOnRequest) {
     return { approvalPolicy: 'never', sandbox: 'danger-full-access', sandboxPolicy: { type: 'dangerFullAccess' } };
   }
   const writableRoots = options?.extraWritableRoots?.length ? [...new Set(options.extraWritableRoots)] : [];

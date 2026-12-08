@@ -122,7 +122,7 @@ async function main() {
       usage: [
         'yanshi-collab agents',
         'yanshi-collab status [--id <delegationId>]',
-        'yanshi-collab delegate --to <codex|claude|agy|agentId> --title <一句话> --task <要求> [--mode readonly|write] [--model <模型>] [--effort <强度>] [--files a.ts,b.ts] [--include-context] [--continue <delegationId>]',
+        'yanshi-collab delegate --to <codex|claude|agy|agentId> --title <一句话> --task <要求> [--reason <触发原因>] [--mode readonly|write] [--model <模型>] [--effort <强度>] [--files a.ts,b.ts] [--include-context] [--continue <delegationId>]',
       ],
     }, 0);
   }
@@ -184,6 +184,7 @@ async function main() {
     const continueId = typeof flags.continue === 'string' ? flags.continue.trim() : undefined;
     const to = typeof flags.to === 'string' ? flags.to.trim() : undefined;
     const title = typeof flags.title === 'string' ? flags.title.trim() : undefined;
+    const reason = typeof flags.reason === 'string' ? flags.reason.trim() : undefined;
     const mode = typeof flags.mode === 'string' ? flags.mode.trim() : undefined;
     const model = typeof flags.model === 'string' ? flags.model.trim() : undefined;
     const effort = typeof flags.effort === 'string' ? flags.effort.trim() : undefined;
@@ -205,6 +206,7 @@ async function main() {
     const res = await sendIpc(collabDir, nonce, stageId, 'delegate', {
       ...(to ? { to } : {}),
       ...(title ? { title } : {}),
+      ...(reason ? { reason } : {}),
       task: task.trim(),
       ...(mode ? { mode } : {}),
       ...(model ? { model } : {}),

@@ -50,6 +50,8 @@ async function until(fn, timeoutMs = 15_000, label = 'condition') {
 test('OpenAPI spec includes Collaboration & Delegation schemas and all 8 endpoints', () => {
   const doc = buildOpenApiDocument('1.0.0');
   assert.ok(doc.components.schemas.CollaborationStrategy);
+  assert.ok(doc.components.schemas.CollaborationStrategyScope);
+  assert.ok(doc.components.schemas.SafetyRedlineHit);
   assert.ok(doc.components.schemas.CollaborationReviewerSpec);
   assert.ok(doc.components.schemas.SessionCollaborationPolicy);
   assert.ok(doc.components.schemas.DelegationRecord);
@@ -60,9 +62,11 @@ test('OpenAPI spec includes Collaboration & Delegation schemas and all 8 endpoin
   assert.ok(doc.components.schemas.StageCollaborationPause);
   assert.ok(doc.components.schemas.StageCollaborationExtend);
   assert.ok(doc.components.schemas.DelegationCancel);
+  assert.ok(doc.components.schemas.DelegationStartApproval);
   assert.ok(doc.components.schemas.DelegationReassign);
   assert.ok(doc.components.schemas.DelegationDetailResponse);
   assert.ok(doc.components.schemas.DelegationActionResponse);
+  assert.ok(doc.paths['/api/v1/delegations/{id}/start-approval']?.post);
   assert.ok(doc.components.schemas.Error.properties.code);
   assert.ok(doc.components.schemas.Error.properties.activeDelegations);
 
@@ -483,6 +487,8 @@ rl.on('line', line => {
   });
   assert.equal(patchRes.status, 200);
   assert.equal(patchRes.json.collaboration.policy.strategy, 'verify');
+  assert.equal(patchRes.json.collaboration.policy.strategyScope, 'turn');
+  assert.deepEqual(patchRes.json.collaboration.policy.returnAfterTurn, { enabled: true, strategy: 'auto' });
   assert.deepEqual(patchRes.json.collaboration.policy.reviewers, [{ agentId: 'reviewer', model: 'gpt-5.3-codex', effort: 'xhigh', focus: '兜底校验' }]);
   assert.deepEqual(patchRes.json.collaboration.policy.allowedAgentIds, ['reviewer', 'backup']);
   assert.equal(patchRes.json.collaboration.policy.maxDelegationsPerChain, 6);

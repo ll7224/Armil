@@ -231,6 +231,7 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
             tool: approval.tool,
             ...(approval.detail ? { detail: approval.detail } : {}),
             ...(approval.questions?.length ? { kind: 'question' as const, questions: approval.questions } : { kind: 'approval' as const }),
+            ...(approval.safetyHits?.length ? { safetyHits: approval.safetyHits } : {}),
             createdAt: approval.at,
           });
         }
@@ -335,6 +336,49 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
     },
     detachParentSession(parentStageId: string, attempt?: number) {
       coordinator.detachParentSession(parentStageId, attempt);
+    },
+    bindCollaborationTurn(parentWorkItemId: string, attempt: number, roundNumber: number) {
+      coordinator.bindCollaborationTurn(parentWorkItemId, attempt, roundNumber);
+    },
+    prepareTurnCollaborationDirective(parentWorkItemId: string, ctx) {
+      coordinator.maybeRevertTurnScopedStrategy(parentWorkItemId, {
+        forceStaleBefore: { attempt: ctx.attempt, roundNumber: ctx.roundNumber },
+      });
+      const policy = coordinator.effectivePolicy(parentWorkItemId);
+      const policySignature = collaborationPolicySignature(policy);
+      if (!policy.enabled) {
+        const turnedOffNotice = ctx.lastSignature && ctx.lastSignature !== policySignature
+          ? '【协作状态已更新：当前协作已关闭】本轮起无需委派其他 Agent，请直接独立完成任务。'
+          : undefined;
+        return { policySignature, enabled: false, ...(turnedOffNotice ? { directive: turnedOffNotice } : {}) };
+      }
+      if (policy.strategyScope === 'turn') {
+        coordinator.bindCollaborationTurn(parentWorkItemId, ctx.attempt, ctx.roundNumber);
+      }
+      const allowed = coordinator.resolveAllowedAgents(parentWorkItemId);
+      if (!ctx.alreadyInjectedHint) {
+        return {
+          policySignature,
+          enabled: true,
+          directive: buildParentCollaborationHint(policy, allowed),
+        };
+      }
+      if (ctx.lastSignature && ctx.lastSignature !== policySignature) {
+        if (policy.strategy === 'auto') {
+          return {
+            policySignature,
+            enabled: true,
+            directive: '【协作策略已恢复为：按需自主】本轮起不再强制要求每轮兜底校验；请自主判断是否需要其他 Agent 协助，小范围修复或普通问答直接自行闭环即可。',
+          };
+        }
+        return {
+          policySignature,
+          enabled: true,
+          directive: buildParentCollaborationHint(policy, allowed),
+        };
+      }
+      const directive = buildTurnCollaborationDirective(policy, allowed);
+      return { policySignature, enabled: true, ...(directive ? { directive } : {}) };
     },
     buildTurnCollaborationDirective(parentWorkItemId: string, lastSignature?: string) {
       const policy = coordinator.effectivePolicy(parentWorkItemId);

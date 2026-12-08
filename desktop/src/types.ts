@@ -36,6 +36,18 @@ export interface WorkItemGoalMode {
 }
 
 export type CollaborationStrategy = 'auto' | 'verify' | 'dual_review';
+export type CollaborationStrategyScope = 'turn' | 'session';
+
+export interface CollaborationReturnTarget {
+  enabled: boolean;
+  strategy: CollaborationStrategy;
+}
+
+export interface CollaborationTurnBinding {
+  attempt: number;
+  roundNumber: number;
+  consumedAt: string;
+}
 
 export interface CollaborationReviewerSpec {
   agentId: string;
@@ -47,6 +59,8 @@ export interface CollaborationReviewerSpec {
 export interface SessionCollaborationPolicyInput {
   enabled: boolean;
   strategy?: CollaborationStrategy;
+  strategyScope?: CollaborationStrategyScope;
+  returnAfterTurn?: CollaborationReturnTarget;
   reviewers?: CollaborationReviewerSpec[];
   allowedAgentIds?: string[];
   maxDelegationsPerChain?: number;
@@ -57,6 +71,9 @@ export interface SessionCollaborationPolicyInput {
 export interface SessionCollaborationPolicy {
   enabled: boolean;
   strategy?: CollaborationStrategy;
+  strategyScope?: CollaborationStrategyScope;
+  returnAfterTurn?: CollaborationReturnTarget;
+  turnBinding?: CollaborationTurnBinding;
   reviewers?: CollaborationReviewerSpec[];
   strategyActivatedAt?: string;
   allowedAgentIds?: string[];
@@ -215,6 +232,19 @@ export interface UsageOverview {
 
 /** 执行中的 Agent 在做什么（大厅 L6 的第一步：旁观）；接管随 PC-07 */
 /** 接管期间交来的一次工具审批（PC-07 第三片） */
+export type SafetyRedlineCode =
+  | 'destructive_fs'
+  | 'privilege_or_scope_breach'
+  | 'sensitive_credentials'
+  | 'write_delegation';
+
+export interface SafetyRedlineHit {
+  code: SafetyRedlineCode;
+  label: string;
+  reason: string;
+  matchedTarget?: string;
+}
+
 export interface StageApproval {
   scope?: 'turn';
   id: string;
@@ -230,6 +260,8 @@ export interface StageApproval {
   questions?: StageApprovalQuestion[];
   /** 已提交的回答；isSecret 的题已打码 */
   answers?: Record<string, string[]>;
+  /** CD2-04：命中的协作子任务绝对安全红线列表 */
+  safetyHits?: SafetyRedlineHit[];
 }
 
 /** Agent 向人提出的一道结构化问题：有选项时单选，isOther 允许自己填写，isSecret 按密码输入 */

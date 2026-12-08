@@ -9,7 +9,7 @@ import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCock
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
 import { adaptEffortForModel, agentDisplayName, agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitEngineId, type CockpitProjectAccountPolicy, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatQuotaReset, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ProcessInventoryResponse, type ResolvedEffortMeta, type SessionAttachment, type SessionDeletePreview, type SessionEffortState, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionModelState, type SessionRound, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, type WorktreeTreeResponse, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
 import type { EnginesAccountsController } from './engines-accounts-controller.js';
-import { formatGoalElapsed, formatGoalTokenProgress, goalStatusLabel, mergeSessionRoundsByNumber, parseTokenBudgetInput, delegationStatusLabel, formatDelegationElapsed, isActiveDelegationStatus, isCollabCallbackText, normalizeCollaborationStrategyUi, parseCollabCallbackSummary, partitionSessionDelegations, partitionSystemEvents, resolveEffectiveReviewers, reviewerEffortOptions, type DelegationRecord, type SessionCollaborationState, type StageCollaborationPatch } from '../cockpit.js';
+import { formatGoalElapsed, formatGoalTokenProgress, goalStatusLabel, mergeSessionRoundsByNumber, parseTokenBudgetInput, delegationStatusLabel, formatDelegationElapsed, isActiveDelegationStatus, isCollabCallbackText, normalizeCollaborationStrategyScopeUi, normalizeCollaborationStrategyUi, parseCollabCallbackSummary, partitionSessionDelegations, partitionSystemEvents, resolveEffectiveReviewers, reviewerEffortOptions, type DelegationRecord, type SessionCollaborationState, type StageCollaborationPatch } from '../cockpit.js';
 import { formatBudgetForInput, goalDockBarHtml, type GoalEditDraft } from './goal-bar.js';
 import { composerAddControlHtml, composerGoalActiveChipHtml, type ComposerAddControlState, type ComposerAddScope } from './composer-add-menu.js';
 import {
@@ -21,6 +21,7 @@ import {
   collaborationComposerControlHtml,
   collaborationDockBarHtml,
   collaborationReviewersHtml,
+  collaborationScopeNoteText,
   collaborationTimelineWorkbenchHtml,
   collaborationToggleMeta,
   delegationApprovalCardsHtml,
@@ -37,7 +38,7 @@ import { formatBucketCost, formatBucketTokensHtml } from './usage-format.js';
 import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, WORKTREE_KIND_LABELS } from './worktrees-settings.js';
 import { processesDialogHtml, type ProcessPolicyDraft } from './processes-settings.js';
 import type { MobileSettingsController } from './mobile-settings.js';
-import type { CollaborationReviewerSpec, CollaborationStrategy, SessionCollaborationPolicy, SessionCollaborationPolicyInput, TaskEvent, WorkspaceMode } from '../types.js';
+import type { CollaborationReturnTarget, CollaborationReviewerSpec, CollaborationStrategy, CollaborationStrategyScope, SessionCollaborationPolicy, SessionCollaborationPolicyInput, TaskEvent, WorkspaceMode } from '../types.js';
 import { questionCardHtml, readAllQuestionDrafts, readQuestionAnswers } from './question-card.js';
 import { callsign, esc, since } from './dom.js';
 import { agentEngineClass, agentEngineIcon, ARMIL_PLAN_CORE_ICON, CODE_BLOCK_ICONS, GOAL_ICONS, ICONS } from './icons.js';
@@ -1913,9 +1914,11 @@ export class CockpitApp {
   private childDelegationStreamAbort?: AbortController;
   private childDelegationStreamStageId?: string;
   private delegationRequest = 0;
-  /** CD-05：自主协作开关、气泡、侧栏子任务折叠态与 409 活跃子任务行内确认 */
+  /** CD-05 / CD2-02：自主协作开关、生效范围、气泡、侧栏子任务折叠态与 409 活跃子任务行内确认 */
   private newCollabEnabled = false;
   private newCollabStrategy: CollaborationStrategy = 'auto';
+  private newCollabStrategyScope: CollaborationStrategyScope = 'turn';
+  private newCollabReturnAfterTurn?: CollaborationReturnTarget;
   private newCollabReviewers?: CollaborationReviewerSpec[];
   private newCollabAllowedAgentIds?: string[];
   private newCollabMaxPerChain = 6;
@@ -5119,6 +5122,14 @@ export class CockpitApp {
     const policy: SessionCollaborationPolicyInput = {
       enabled: this.newCollabEnabled,
       strategy: this.newCollabStrategy,
+      ...(this.newCollabEnabled && this.newCollabStrategy !== 'auto'
+        ? {
+            strategyScope: this.newCollabStrategyScope,
+            ...(this.newCollabStrategyScope === 'turn' && this.newCollabReturnAfterTurn
+              ? { returnAfterTurn: this.newCollabReturnAfterTurn }
+              : {}),
+          }
+        : {}),
       ...(this.newCollabReviewers?.length ? { reviewers: this.newCollabReviewers } : {}),
       ...(this.newCollabAllowedAgentIds?.length ? { allowedAgentIds: this.newCollabAllowedAgentIds } : {}),
       maxDelegationsPerChain: this.newCollabMaxPerChain,
@@ -6064,7 +6075,11 @@ export class CockpitApp {
     if (!toggleBtn || popoverOpen !== Boolean(popover)) return false;
 
     const toggleMeta = collaborationToggleMeta({ policy, agents, parentAgentId, activeCount });
+    const showClearTurn = Boolean(toggleMeta.isTurnScoped && activeCount === 0);
+    const controlWrap = slot.querySelector<HTMLElement>(`[data-collab-control="${scope}"]`);
+    if (controlWrap) controlWrap.classList.toggle('is-turn-scoped', showClearTurn);
     toggleBtn.classList.toggle('is-active', toggleMeta.active);
+    toggleBtn.classList.toggle('is-turn', Boolean(toggleMeta.isTurnScoped));
     toggleBtn.setAttribute('aria-expanded', popoverOpen ? 'true' : 'false');
     toggleBtn.title = toggleMeta.title;
     toggleBtn.disabled = disabled;
@@ -6072,6 +6087,11 @@ export class CockpitApp {
     if (iconEl && iconEl.innerHTML !== toggleMeta.iconHtml) iconEl.innerHTML = toggleMeta.iconHtml;
     const labelEl = toggleBtn.querySelector<HTMLElement>('[data-collab-toggle-label]');
     if (labelEl && labelEl.textContent !== toggleMeta.label) labelEl.textContent = toggleMeta.label;
+    const clearTurnBtn = slot.querySelector<HTMLButtonElement>(`[data-collab-clear-turn="${scope}"]`);
+    if (clearTurnBtn) {
+      clearTurnBtn.hidden = !showClearTurn;
+      clearTurnBtn.disabled = disabled;
+    }
 
     if (!popover) return true;
 
@@ -6104,6 +6124,24 @@ export class CockpitApp {
       card.classList.toggle('is-selected', isSelected);
       card.setAttribute('aria-checked', isSelected ? 'true' : 'false');
       card.disabled = disabled;
+    }
+
+    const showScopeBar = enabled && (strategy === 'verify' || strategy === 'dual_review');
+    const strategyScope = normalizeCollaborationStrategyScopeUi(policy.strategyScope, 'turn');
+    const scopeBar = popover.querySelector<HTMLElement>('[data-collab-scope-bar]');
+    if (scopeBar) {
+      scopeBar.hidden = !showScopeBar;
+      for (const btn of scopeBar.querySelectorAll<HTMLButtonElement>(`[data-collab-scope-opt][data-collab-scope="${scope}"]`)) {
+        const isSelected = btn.dataset.collabScopeOpt === strategyScope;
+        btn.classList.toggle('is-selected', isSelected);
+        btn.setAttribute('aria-checked', isSelected ? 'true' : 'false');
+        btn.disabled = disabled;
+      }
+      const noteEl = scopeBar.querySelector<HTMLElement>('[data-collab-scope-note]');
+      if (noteEl) {
+        const nextNote = collaborationScopeNoteText(policy);
+        if (noteEl.textContent !== nextNote) noteEl.textContent = nextNote;
+      }
     }
 
     const reviewersSection = popover.querySelector<HTMLElement>('[data-collab-reviewers-section]');
@@ -8942,9 +8980,10 @@ export class CockpitApp {
 
   private buildSessionCollabPolicy(
     item: CockpitItem,
-    overrides: Partial<Omit<SessionCollaborationPolicy, 'reviewers' | 'allowedAgentIds'>> & {
+    overrides: Partial<Omit<SessionCollaborationPolicy, 'reviewers' | 'allowedAgentIds' | 'returnAfterTurn'>> & {
       reviewers?: CollaborationReviewerSpec[] | null;
       allowedAgentIds?: string[] | null;
+      returnAfterTurn?: CollaborationReturnTarget | null;
     },
   ): { policy: SessionCollaborationPolicy; patch: StageCollaborationPatch } {
     const prev = item.session.collaboration?.policy;
@@ -8952,6 +8991,22 @@ export class CockpitApp {
     const prevStrategy = normalizeCollaborationStrategyUi(prev?.strategy);
     const nextEnabled = overrides.enabled !== undefined ? overrides.enabled : prevEnabled;
     const nextStrategy = overrides.strategy !== undefined ? normalizeCollaborationStrategyUi(overrides.strategy) : prevStrategy;
+    const hasScopedStrategy = nextEnabled && nextStrategy !== 'auto';
+    const hadScopedStrategy = prevEnabled && prevStrategy !== 'auto';
+    const nextStrategyScope: CollaborationStrategyScope | undefined = !hasScopedStrategy
+      ? undefined
+      : overrides.strategyScope !== undefined
+        ? overrides.strategyScope
+        : hadScopedStrategy && prev?.strategyScope
+          ? prev.strategyScope
+          : 'turn';
+    const nextReturnAfterTurn: CollaborationReturnTarget | undefined = !hasScopedStrategy || nextStrategyScope !== 'turn'
+      ? undefined
+      : overrides.returnAfterTurn !== undefined
+        ? (overrides.returnAfterTurn ?? undefined)
+        : prev?.strategyScope === 'turn' && prev.returnAfterTurn
+          ? prev.returnAfterTurn
+          : { enabled: prevEnabled, strategy: 'auto' };
     const nextReviewers = overrides.reviewers === null
       ? undefined
       : overrides.reviewers !== undefined
@@ -8963,9 +9018,9 @@ export class CockpitApp {
         ? overrides.allowedAgentIds
         : prev?.allowedAgentIds;
     const nextMaxPerChain = overrides.maxDelegationsPerChain ?? prev?.maxDelegationsPerChain ?? 6;
-    const strategySwitchedOn = nextEnabled && nextStrategy !== 'auto'
-      && (!prevEnabled || prevStrategy !== nextStrategy);
-    const nextStrategyActivatedAt = !nextEnabled || nextStrategy === 'auto'
+    const strategySwitchedOn = hasScopedStrategy
+      && (!prevEnabled || prevStrategy !== nextStrategy || prev?.strategyScope !== nextStrategyScope);
+    const nextStrategyActivatedAt = !hasScopedStrategy
       ? undefined
       : strategySwitchedOn
         ? new Date().toISOString()
@@ -8973,6 +9028,8 @@ export class CockpitApp {
     const policy: SessionCollaborationPolicy = {
       enabled: nextEnabled,
       strategy: nextStrategy,
+      ...(nextStrategyScope ? { strategyScope: nextStrategyScope } : {}),
+      ...(nextReturnAfterTurn ? { returnAfterTurn: nextReturnAfterTurn } : {}),
       ...(nextReviewers?.length ? { reviewers: nextReviewers } : {}),
       ...(nextStrategyActivatedAt ? { strategyActivatedAt: nextStrategyActivatedAt } : {}),
       ...(nextAllowed?.length ? { allowedAgentIds: nextAllowed } : {}),
@@ -8984,6 +9041,8 @@ export class CockpitApp {
     const patch: StageCollaborationPatch = {
       ...(overrides.enabled !== undefined ? { enabled: policy.enabled } : {}),
       ...(overrides.strategy !== undefined ? { strategy: policy.strategy } : {}),
+      ...(overrides.strategyScope !== undefined ? { strategyScope: overrides.strategyScope } : {}),
+      ...(overrides.returnAfterTurn !== undefined ? { returnAfterTurn: overrides.returnAfterTurn } : {}),
       ...(overrides.reviewers !== undefined ? { reviewers: policy.reviewers?.length ? policy.reviewers : null } : {}),
       ...(overrides.allowedAgentIds !== undefined ? { allowedAgentIds: policy.allowedAgentIds?.length ? policy.allowedAgentIds : null } : {}),
       ...(overrides.maxDelegationsPerChain !== undefined ? { maxDelegationsPerChain: policy.maxDelegationsPerChain } : {}),
@@ -8994,8 +9053,13 @@ export class CockpitApp {
   /** 比较全部可变策略字段（仅允许 strategyActivatedAt 存在性一致但毫秒略有差异，避免把本地乐观回显误判为冲突） */
   private collabPolicyFieldsEqual(a?: SessionCollaborationPolicy, b?: SessionCollaborationPolicy): boolean {
     if (!a || !b) return false;
+    const aStrategy = normalizeCollaborationStrategyUi(a.strategy);
+    const bStrategy = normalizeCollaborationStrategyUi(b.strategy);
+    const aScope = a.enabled && aStrategy !== 'auto' ? normalizeCollaborationStrategyScopeUi(a.strategyScope, 'turn') : '';
+    const bScope = b.enabled && bStrategy !== 'auto' ? normalizeCollaborationStrategyScopeUi(b.strategyScope, 'turn') : '';
     return Boolean(a.enabled) === Boolean(b.enabled)
-      && normalizeCollaborationStrategyUi(a.strategy) === normalizeCollaborationStrategyUi(b.strategy)
+      && aStrategy === bStrategy
+      && aScope === bScope
       && (a.maxDelegationsPerChain ?? 6) === (b.maxDelegationsPerChain ?? 6)
       && (a.maxParallelReadonly ?? 3) === (b.maxParallelReadonly ?? 3)
       && (a.longRunRemindMinutes ?? 30) === (b.longRunRemindMinutes ?? 30)
@@ -9209,12 +9273,29 @@ export class CockpitApp {
     });
   }
 
-  /** B+C 融合：统一更新协作策略或指定评审位（SOTA 模型 + 推理强度），支持新建页与已开启会话 0ms 热切换 */
-  private updateCollabStrategy(scope: 'new' | 'session', strategy: CollaborationStrategy): void {
+  /** B+C / CD2-02：统一更新协作策略或指定评审位（默认仅本轮，可显式切换持续每轮），支持新建页与已开启会话 0ms 热切换 */
+  private updateCollabStrategy(
+    scope: 'new' | 'session',
+    strategy: CollaborationStrategy,
+    explicitStrategyScope?: CollaborationStrategyScope,
+  ): void {
     if (scope === 'new') {
       const agents = this.newAgents();
+      const prevEnabled = this.newCollabEnabled;
+      const prevStrategy = this.newCollabStrategy;
       this.newCollabEnabled = true;
       this.newCollabStrategy = strategy;
+      if (strategy === 'auto') {
+        this.newCollabStrategyScope = 'turn';
+        this.newCollabReturnAfterTurn = undefined;
+      } else {
+        const nextScope: CollaborationStrategyScope = explicitStrategyScope
+          ?? (prevEnabled && prevStrategy !== 'auto' ? this.newCollabStrategyScope : 'turn');
+        this.newCollabStrategyScope = nextScope;
+        this.newCollabReturnAfterTurn = nextScope === 'turn'
+          ? (this.newCollabReturnAfterTurn ?? { enabled: prevEnabled, strategy: 'auto' })
+          : undefined;
+      }
       this.newCollabReviewers = strategy === 'auto'
         ? this.newCollabReviewers
         : resolveEffectiveReviewers(agents, this.newAgent, strategy, this.newCollabReviewers);
@@ -9226,15 +9307,62 @@ export class CockpitApp {
     if (!item) return;
     const agents = agentsForProject(this.data?.agents ?? [], item.workItem.projectId);
     const parentAgentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop;
-    const existingReviewers = item.session.collaboration?.policy.reviewers;
+    const prevPolicy = item.session.collaboration?.policy;
+    const existingReviewers = prevPolicy?.reviewers;
     const nextReviewers = strategy === 'auto'
       ? existingReviewers
       : resolveEffectiveReviewers(agents, parentAgentId, strategy, existingReviewers);
+    const nextScope: CollaborationStrategyScope | undefined = strategy === 'auto'
+      ? undefined
+      : explicitStrategyScope
+        ?? (prevPolicy?.enabled && normalizeCollaborationStrategyUi(prevPolicy.strategy) !== 'auto' && prevPolicy.strategyScope
+          ? prevPolicy.strategyScope
+          : 'turn');
     this.collabFocusedReviewerSlot = strategy === 'dual_review' ? 0 : null;
     this.mutateSessionCollabPolicy(item, {
       enabled: true,
       strategy,
+      ...(nextScope ? { strategyScope: nextScope } : {}),
       ...(nextReviewers?.length ? { reviewers: nextReviewers } : {}),
+    });
+  }
+
+  private updateCollabStrategyScope(scope: 'new' | 'session', nextStrategyScope: CollaborationStrategyScope): void {
+    if (scope === 'new') {
+      if (!this.newCollabEnabled || this.newCollabStrategy === 'auto') return;
+      this.newCollabStrategyScope = nextStrategyScope;
+      this.newCollabReturnAfterTurn = nextStrategyScope === 'turn'
+        ? (this.newCollabReturnAfterTurn ?? { enabled: true, strategy: 'auto' })
+        : undefined;
+      this.syncNewCollabControl();
+      return;
+    }
+    const item = this.current;
+    if (!item) return;
+    const prev = item.session.collaboration?.policy;
+    if (!prev?.enabled || normalizeCollaborationStrategyUi(prev.strategy) === 'auto') return;
+    this.mutateSessionCollabPolicy(item, { strategyScope: nextStrategyScope });
+  }
+
+  private clearCollabTurnOverride(scope: 'new' | 'session'): void {
+    if (scope === 'new') {
+      const target = this.newCollabReturnAfterTurn ?? { enabled: true, strategy: 'auto' as CollaborationStrategy };
+      this.newCollabEnabled = target.enabled;
+      this.newCollabStrategy = target.enabled ? target.strategy : 'auto';
+      this.newCollabStrategyScope = 'turn';
+      this.newCollabReturnAfterTurn = undefined;
+      this.collabFocusedReviewerSlot = null;
+      this.syncNewCollabControl();
+      return;
+    }
+    const item = this.current;
+    if (!item) return;
+    const prev = item.session.collaboration?.policy;
+    const target = prev?.returnAfterTurn ?? { enabled: true, strategy: 'auto' as CollaborationStrategy };
+    this.collabFocusedReviewerSlot = null;
+    this.mutateSessionCollabPolicy(item, {
+      enabled: target.enabled,
+      strategy: target.enabled ? target.strategy : 'auto',
     });
   }
 
@@ -10995,6 +11123,17 @@ export class CockpitApp {
       if (target.dataset.dlgDiff) { void this.openDelegationDiffTab(target.dataset.dlgDiff, undefined, target); return; }
       if (target.dataset.dlgCancel) { void this.cancelDelegationAction(target.dataset.dlgCancel); return; }
       if (target.dataset.dlgReassign && target.dataset.dlgTarget) { void this.reassignDelegationAction(target.dataset.dlgReassign, target.dataset.dlgTarget); return; }
+      if (target.dataset.dlgStartApprove && target.dataset.dlgId) {
+        const allow = target.dataset.dlgStartApprove === 'allow';
+        const dlgId = target.dataset.dlgId;
+        const card = target.closest('[data-dlg-write-gate], [data-approval-card], [data-dlg-bubble-approval]');
+        const noteEl = card?.querySelector<HTMLTextAreaElement>('[data-approval-message]');
+        const reason = noteEl?.value.trim() || undefined;
+        void this.action(async () => {
+          await this.client.resolveDelegationStartApproval(dlgId, allow, reason);
+        });
+        return;
+      }
       if (target.dataset.dlgApprove && target.dataset.approvalId && target.dataset.childStageId) {
         const decision = target.dataset.dlgApprove === 'allow' ? 'allow' : 'deny';
         const attempt = Number(target.dataset.childAttempt ?? '1') || 1;
@@ -11051,6 +11190,17 @@ export class CockpitApp {
         this.updateCollabStrategy(scope, strategy);
         return;
       }
+      if (target.dataset.collabScopeOpt && target.dataset.collabScope) {
+        const scope = target.dataset.collabScope === 'new' ? 'new' : 'session';
+        const nextScope: CollaborationStrategyScope = target.dataset.collabScopeOpt === 'session' ? 'session' : 'turn';
+        this.updateCollabStrategyScope(scope, nextScope);
+        return;
+      }
+      if (target.dataset.collabClearTurn) {
+        const scope = target.dataset.collabClearTurn === 'new' ? 'new' : 'session';
+        this.clearCollabTurnOverride(scope);
+        return;
+      }
       if (target.dataset.collabReviewerEffort && target.dataset.effortValue) {
         const scope = target.dataset.collabReviewerEffort === 'new' ? 'new' : 'session';
         const slotIndex = Math.max(0, Number(target.dataset.reviewerSlot) || 0);
@@ -11091,7 +11241,7 @@ export class CockpitApp {
         const skill = target.dataset.collabInsertSkill;
         const scope = target.dataset.collabScope === 'new' ? 'new' : 'session';
         const strategy: CollaborationStrategy = skill === 'collab-dual-review' ? 'dual_review' : 'verify';
-        this.updateCollabStrategy(scope, strategy);
+        this.updateCollabStrategy(scope, strategy, 'turn');
         return;
       }
       if (target.dataset.collabPause && this.current) {
@@ -12251,7 +12401,13 @@ export class CockpitApp {
                 enabled: true,
                 strategy: this.newCollabStrategy,
                 ...(this.newCollabStrategy !== 'auto'
-                  ? { reviewers: resolveEffectiveReviewers(this.newAgents(), agentId, this.newCollabStrategy, this.newCollabReviewers) }
+                  ? {
+                      strategyScope: this.newCollabStrategyScope,
+                      ...(this.newCollabStrategyScope === 'turn' && this.newCollabReturnAfterTurn
+                        ? { returnAfterTurn: this.newCollabReturnAfterTurn }
+                        : {}),
+                      reviewers: resolveEffectiveReviewers(this.newAgents(), agentId, this.newCollabStrategy, this.newCollabReviewers),
+                    }
                   : {}),
                 ...(this.newCollabAllowedAgentIds?.length ? { allowedAgentIds: this.newCollabAllowedAgentIds } : {}),
                 maxDelegationsPerChain: this.newCollabMaxPerChain,
@@ -12259,7 +12415,7 @@ export class CockpitApp {
             } : {}),
           });
           savePreference('newSessionProject', projectId);
-          this.newGoal = ''; this.newGoalMode = false; this.composerAddPopover = null; this.newCollabEnabled = false; this.newCollabStrategy = 'auto'; this.newCollabReviewers = undefined; this.newCollabAllowedAgentIds = undefined; this.newCollabMaxPerChain = 6; this.collabPopoverScope = null; this.collabFocusedReviewerSlot = null; this.newModel = 'default'; this.newEffort = 'default'; this.newWorkspaceBaseRef = ''; this.newCustomModelOpen = false; this.newCustomModelDraft = ''; this.modelEffortPopover = null; this.effortFallbackNotice = '';
+          this.newGoal = ''; this.newGoalMode = false; this.composerAddPopover = null; this.newCollabEnabled = false; this.newCollabStrategy = 'auto'; this.newCollabStrategyScope = 'turn'; this.newCollabReturnAfterTurn = undefined; this.newCollabReviewers = undefined; this.newCollabAllowedAgentIds = undefined; this.newCollabMaxPerChain = 6; this.collabPopoverScope = null; this.collabFocusedReviewerSlot = null; this.newModel = 'default'; this.newEffort = 'default'; this.newWorkspaceBaseRef = ''; this.newCustomModelOpen = false; this.newCustomModelDraft = ''; this.modelEffortPopover = null; this.effortFallbackNotice = '';
           if (newEditor) { setComposerValue(newEditor, '', []); resetComposerUndo(newEditor, ''); }
           this.attachments.clear('new'); await this.refresh(); this.select(created.id);
         });

@@ -18,8 +18,10 @@ import type { AgentEngine, ModelRoute } from './config.js';
 import type { CockpitPermissionMode, UnifiedCockpitPermissionMode } from './permission.js';
 import {
   normalizeCollaborationPolicy,
+  type CollaborationReturnTarget,
   type CollaborationReviewerSpec,
   type CollaborationStrategy,
+  type CollaborationStrategyScope,
   type DelegationChainState,
   type DelegationMode,
   type DelegationRecord,
@@ -1731,7 +1733,12 @@ export class TaskStore {
   }
 
   /** createWorkItem 的事务内实现；返回新工作项 id */
-  private insertWorkItem(input: NewWorkItem, at: string, sessionSource?: SessionHandoffSource): string {
+  private insertWorkItem(
+    input: NewWorkItem,
+    at: string,
+    sessionSource?: SessionHandoffSource,
+    opts?: { initialStageStatus?: 'ready' | 'blocked' },
+  ): string {
     const id = randomUUID();
     const stages = input.template ? templateStages(input.template, { needsProduct: input.needsProduct }) : [CLASSIFY_STAGE];
     this.stmt(`
@@ -1751,10 +1758,10 @@ export class TaskStore {
           ...(input.collaboration.enabled && input.collaboration.strategy && input.collaboration.strategy !== 'auto' && !input.collaboration.strategyActivatedAt
             ? { strategyActivatedAt: at }
             : {}),
-        }))
+        }, { defaultStrategyScope: 'turn' }))
         : null,
       input.parentWorkItemId ?? null, at, at);
-    this.insertStages(id, 0, stages, at);
+    this.insertStages(id, 0, stages, at, opts?.initialStageStatus ?? 'ready');
     this.appendEvent('work_item.created', { workItem: this.getWorkItem(id)!, stages: this.listStageTasks(id) }, at);
     return id;
   }
@@ -4404,14 +4411,20 @@ export class TaskStore {
   }
 
   /** 在当前事务内插入阶段：从 startSeq 起编号，第一个阶段仅当 startSeq 为 0 时就绪（其余由前序完成后解锁） */
-  private insertStages(workItemId: string, startSeq: number, stages: StageDefinition[], at: string): void {
+  private insertStages(
+    workItemId: string,
+    startSeq: number,
+    stages: StageDefinition[],
+    at: string,
+    firstStageStatus: 'ready' | 'blocked' = 'ready',
+  ): void {
     const insert = this.stmt(`
       INSERT INTO stage_tasks (id, work_item_id, seq, stage_key, capability, status, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `);
     stages.forEach((stage, offset) => {
       const seq = startSeq + offset;
-      insert.run(randomUUID(), workItemId, seq, stage.key, stage.capability, seq === 0 ? 'ready' : 'blocked', at, at);
+      insert.run(randomUUID(), workItemId, seq, stage.key, stage.capability, seq === 0 ? firstStageStatus : 'blocked', at, at);
     });
   }
 
@@ -4770,6 +4783,8 @@ export class TaskStore {
     patch: {
       enabled?: boolean;
       strategy?: CollaborationStrategy;
+      strategyScope?: CollaborationStrategyScope;
+      returnAfterTurn?: CollaborationReturnTarget | null;
       reviewers?: CollaborationReviewerSpec[] | null;
       allowedAgentIds?: string[] | null;
       maxDelegationsPerChain?: number;
@@ -4791,24 +4806,48 @@ export class TaskStore {
       previous = normalizeCollaborationPolicy(item.collaboration);
       const nextEnabled = patch.enabled !== undefined ? patch.enabled : previous.enabled;
       const nextStrategy = patch.strategy !== undefined ? patch.strategy : previous.strategy;
-      const strategySwitchedOn = nextEnabled && nextStrategy !== 'auto'
-        && (!previous.enabled || previous.strategy !== nextStrategy || !previous.strategyActivatedAt);
-      const nextStrategyActivatedAt = !nextEnabled || nextStrategy === 'auto'
+      const hasScopedStrategy = nextEnabled && nextStrategy !== 'auto';
+      const hadScopedStrategy = previous.enabled && previous.strategy !== 'auto';
+      const nextStrategyScope: CollaborationStrategyScope | undefined = !hasScopedStrategy
+        ? undefined
+        : patch.strategyScope !== undefined
+          ? patch.strategyScope
+          : hadScopedStrategy && previous.strategyScope
+            ? previous.strategyScope
+            : 'turn';
+      const strategySwitchedOn = hasScopedStrategy
+        && (!previous.enabled || previous.strategy !== nextStrategy || previous.strategyScope !== nextStrategyScope || !previous.strategyActivatedAt);
+      const nextStrategyActivatedAt = !hasScopedStrategy
         ? undefined
         : strategySwitchedOn
           ? at
           : previous.strategyActivatedAt;
+      const nextReturnAfterTurn: CollaborationReturnTarget | undefined = !hasScopedStrategy || nextStrategyScope !== 'turn'
+        ? undefined
+        : patch.returnAfterTurn !== undefined
+          ? (patch.returnAfterTurn ?? undefined)
+          : previous.strategyScope === 'turn' && previous.returnAfterTurn
+            ? previous.returnAfterTurn
+            : { enabled: previous.enabled, strategy: 'auto' };
+      const rearmTurn = nextStrategyScope === 'turn'
+        && (!hadScopedStrategy || previous.strategyScope !== 'turn' || previous.strategy !== nextStrategy || patch.strategyScope === 'turn');
+      const nextTurnBinding = nextStrategyScope === 'turn' && !rearmTurn
+        ? previous.turnBinding
+        : undefined;
       normalized = normalizeCollaborationPolicy({
         ...previous,
         ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
         ...(patch.strategy !== undefined ? { strategy: patch.strategy } : {}),
+        strategyScope: nextStrategyScope,
+        returnAfterTurn: nextReturnAfterTurn,
+        turnBinding: nextTurnBinding,
         ...(patch.reviewers !== undefined ? { reviewers: patch.reviewers ?? undefined } : {}),
         ...(patch.allowedAgentIds !== undefined ? { allowedAgentIds: patch.allowedAgentIds ?? undefined } : {}),
         ...(patch.maxDelegationsPerChain !== undefined ? { maxDelegationsPerChain: patch.maxDelegationsPerChain } : {}),
         ...(patch.maxParallelReadonly !== undefined ? { maxParallelReadonly: patch.maxParallelReadonly } : {}),
         ...(patch.longRunRemindMinutes !== undefined ? { longRunRemindMinutes: patch.longRunRemindMinutes } : {}),
         strategyActivatedAt: nextStrategyActivatedAt,
-      });
+      }, { defaultStrategyScope: 'turn' });
       this.stmt('UPDATE work_items SET collaboration_json = ? WHERE id = ?')
         .run(JSON.stringify(normalized), workItemId);
       const latestChain = this.stmt('SELECT chain_id, used_count, max_limit FROM session_collaboration_chains WHERE parent_work_item_id = ? ORDER BY created_at DESC LIMIT 1')
@@ -4821,6 +4860,90 @@ export class TaskStore {
       this.appendEvent('work_item.updated', { workItem: updated, collaborationOnly: true, ...(actor ? { actor } : {}) }, at);
     });
     return { previous, policy: normalized, updated };
+  }
+
+  /** 将「仅本轮」协作策略绑定至已发送的父轮次，防止未发送前误回退并支持核心重启后幂等还原（CD2-01） */
+  bindCollaborationTurn(
+    workItemId: string,
+    binding: { attempt: number; roundNumber: number },
+  ): SessionCollaborationPolicy | undefined {
+    const at = new Date(this.now()).toISOString();
+    let nextPolicy: SessionCollaborationPolicy | undefined;
+    this.transaction(() => {
+      const item = this.getWorkItem(workItemId);
+      if (!item || item.template !== 'session' || item.parentWorkItemId) return;
+      const current = normalizeCollaborationPolicy(item.collaboration);
+      if (!current.enabled || current.strategy === 'auto' || current.strategyScope !== 'turn') return;
+      if (
+        current.turnBinding
+        && current.turnBinding.attempt === binding.attempt
+        && current.turnBinding.roundNumber === binding.roundNumber
+      ) {
+        nextPolicy = current;
+        return;
+      }
+      const normalized = normalizeCollaborationPolicy({
+        ...current,
+        turnBinding: {
+          attempt: Math.max(1, Math.trunc(binding.attempt)),
+          roundNumber: Math.max(1, Math.trunc(binding.roundNumber)),
+          consumedAt: at,
+        },
+      });
+      this.stmt('UPDATE work_items SET collaboration_json = ? WHERE id = ?')
+        .run(JSON.stringify(normalized), workItemId);
+      nextPolicy = normalized;
+    });
+    return nextPolicy;
+  }
+
+  /** 单轮协作闭环结束后原子还原至 returnAfterTurn 底盘状态，并推送 collaborationOnly 事件（CD2-01） */
+  revertCollaborationAfterTurn(
+    workItemId: string,
+    actor = 'core',
+    opts: { onlyIfBound?: boolean } = {},
+  ): { reverted: boolean; policy?: SessionCollaborationPolicy; updated?: WorkItem } {
+    const at = new Date(this.now()).toISOString();
+    let reverted = false;
+    let nextPolicy: SessionCollaborationPolicy | undefined;
+    let updated: WorkItem | undefined;
+    this.transaction(() => {
+      const item = this.getWorkItem(workItemId);
+      if (!item || item.template !== 'session' || item.parentWorkItemId) return;
+      const current = normalizeCollaborationPolicy(item.collaboration);
+      if (!current.enabled || current.strategy === 'auto' || current.strategyScope !== 'turn') return;
+      if (opts.onlyIfBound !== false && !current.turnBinding) return;
+      const target = current.returnAfterTurn ?? { enabled: true, strategy: 'auto' as CollaborationStrategy };
+      const normalized = normalizeCollaborationPolicy({
+        ...current,
+        enabled: target.enabled,
+        strategy: target.enabled ? target.strategy : 'auto',
+        strategyScope: undefined,
+        returnAfterTurn: undefined,
+        turnBinding: undefined,
+        strategyActivatedAt: undefined,
+      });
+      this.stmt('UPDATE work_items SET collaboration_json = ? WHERE id = ?')
+        .run(JSON.stringify(normalized), workItemId);
+      updated = this.getWorkItem(workItemId)!;
+      this.appendEvent('work_item.updated', { workItem: updated, collaborationOnly: true, actor }, at);
+      nextPolicy = normalized;
+      reverted = true;
+    });
+    return { reverted, ...(nextPolicy ? { policy: nextPolicy } : {}), ...(updated ? { updated } : {}) };
+  }
+
+  /** 列出所有存在已绑定单轮协作策略（turnBinding）的主会话，供核心重启幂等还原 */
+  listWorkItemsWithBoundCollaborationTurn(): WorkItem[] {
+    const rows = this.stmt(
+      `SELECT * FROM work_items
+       WHERE deleted_at IS NULL
+         AND archived_at IS NULL
+         AND parent_work_item_id IS NULL
+         AND template = 'session'
+         AND collaboration_json LIKE '%"turnBinding"%'`,
+    ).all() as Row[];
+    return rows.map(toWorkItem).filter(wi => Boolean(wi.collaboration?.strategyScope === 'turn' && wi.collaboration?.turnBinding));
   }
 
   updateWorkItemCollaboration(workItemId: string, policy: SessionCollaborationPolicy, actor?: string): WorkItem {
@@ -4869,6 +4992,9 @@ export class TaskStore {
       mode: row.mode as DelegationMode,
       title: row.title as string,
       instruction: row.instruction as string,
+      ...(row.trigger_reason != null ? { triggerReason: row.trigger_reason as string } : {}),
+      ...(row.start_approval_status != null ? { startApprovalStatus: row.start_approval_status as DelegationRecord['startApprovalStatus'] } : {}),
+      ...(row.start_approval_reason != null ? { startApprovalReason: row.start_approval_reason as string } : {}),
       ...(row.focus_files_json != null ? { focusFiles: JSON.parse(row.focus_files_json as string) as string[] } : {}),
       ...(row.include_parent_context ? { includeParentContext: true } : {}),
       continuedFromRun: Number(row.continued_from_run ?? 0),
@@ -5078,6 +5204,9 @@ export class TaskStore {
     mode: DelegationMode;
     title: string;
     instruction: string;
+    triggerReason?: string;
+    /** 红线 6：自主 write 委派需先经用户确认后才启动子会话 */
+    requireStartApproval?: boolean;
     focusFiles?: string[];
     includeParentContext?: boolean;
     clientRequestId: string;
@@ -5124,6 +5253,7 @@ export class TaskStore {
         }
       }
 
+      const requireStartApproval = Boolean(input.requireStartApproval);
       const childWorkItemId = this.insertWorkItem({
         projectId: parent.projectId,
         template: 'session',
@@ -5135,7 +5265,7 @@ export class TaskStore {
         ...(input.targetEffort ? { effort: input.targetEffort } : {}),
         workspaceMode: parent.workspaceMode ?? 'local',
         parentWorkItemId: parent.id,
-      }, at);
+      }, at, undefined, { initialStageStatus: requireStartApproval ? 'blocked' : 'ready' });
       const childStage = this.listStageTasks(childWorkItemId)[0];
       if (!childStage) throw new WorkItemControlError(500, '未能创建协作子会话阶段');
 
@@ -5143,22 +5273,25 @@ export class TaskStore {
       this.stmt('UPDATE session_collaboration_chains SET used_count = ?, updated_at = ? WHERE chain_id = ?')
         .run(nextUsed, at, chain.chainId);
 
+      const initialStatus: DelegationStatus = requireStartApproval ? 'waiting_approval' : 'queued';
       this.stmt(`
         INSERT INTO session_delegations (
           id, parent_work_item_id, parent_stage_id, parent_attempt, parent_round_number,
           chain_id, chain_seq, depth, child_work_item_id, child_stage_id,
           target_agent_id, target_engine, target_model, effective_permission_mode,
-          mode, title, instruction, focus_files_json, include_parent_context,
+          mode, title, instruction, trigger_reason, start_approval_status, focus_files_json, include_parent_context,
           continued_from_run, status, delivered_to_parent, before_tree,
           changed_files_count, consecutive_failures, client_request_id, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'queued', 0, ?, 0, 0, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, 0, 0, ?, ?)
       `).run(
         input.id, input.parentWorkItemId, input.parentStageId, input.parentAttempt, input.parentRoundNumber,
         chain.chainId, nextUsed, childWorkItemId, childStage.id,
         input.targetAgentId, input.targetEngine, input.targetModel ?? null, input.effectivePermissionMode,
-        input.mode, input.title, input.instruction,
+        input.mode, input.title, input.instruction, input.triggerReason ?? null,
+        requireStartApproval ? 'pending' : null,
         input.focusFiles?.length ? JSON.stringify(input.focusFiles) : null,
         input.includeParentContext ? 1 : 0,
+        initialStatus,
         input.beforeTree ?? null, input.clientRequestId, at,
       );
 
@@ -5381,15 +5514,15 @@ export class TaskStore {
           id, parent_work_item_id, parent_stage_id, parent_attempt, parent_round_number,
           chain_id, chain_seq, depth, child_work_item_id, child_stage_id,
           target_agent_id, target_engine, target_model, effective_permission_mode,
-          mode, title, instruction, focus_files_json, include_parent_context,
+          mode, title, instruction, trigger_reason, focus_files_json, include_parent_context,
           continued_from_run, status, delivered_to_parent, before_tree,
           changed_files_count, consecutive_failures, client_request_id, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'queued', 0, ?, 0, 0, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'queued', 0, ?, 0, 0, ?, ?)
       `).run(
         input.newDelegationId, input.parentWorkItemId, input.parentStageId, input.parentAttempt, input.parentRoundNumber ?? prev.parentRoundNumber,
         chain.chainId, prev.chainSeq, childWorkItemId, childStage.id,
         input.targetAgentId, input.targetEngine, input.targetModel ?? null, input.effectivePermissionMode,
-        prev.mode, prev.title, prev.instruction,
+        prev.mode, prev.title, prev.instruction, prev.triggerReason ?? null,
         prev.focusFiles?.length ? JSON.stringify(prev.focusFiles) : null,
         prev.includeParentContext ? 1 : 0,
         input.beforeTree ?? null, input.clientRequestId, at,
@@ -5422,37 +5555,89 @@ export class TaskStore {
   /**
    * 原子停止排队中（ready）、运行中（claimed）或受阻（blocked）的协作子会话，确保不会在取消后被调度器重新认领执行。
    */
+  /** 红线 6：审批或拒绝处于启动前确认状态的自主 write 委派（CD2-05） */
+  resolveDelegationStartApproval(
+    delegationId: string,
+    input: { allow: boolean; reason?: string; actor: string },
+  ): { delegation: DelegationRecord; approved: boolean } {
+    const at = new Date(this.now()).toISOString();
+    let out!: { delegation: DelegationRecord; approved: boolean };
+    this.transaction(() => {
+      const existing = this.getDelegation(delegationId);
+      if (!existing) throw new WorkItemControlError(404, '协作子任务不存在');
+      if (existing.status !== 'waiting_approval' || existing.startApprovalStatus !== 'pending') {
+        throw new WorkItemControlError(409, '该协作子任务当前不处于可写委派启动前确认状态');
+      }
+      const note = input.reason?.trim() ? input.reason.trim().slice(0, 500) : undefined;
+      if (input.allow) {
+        const otherActive = this.listActiveDelegations(existing.parentWorkItemId).filter(d => d.id !== existing.id);
+        if (otherActive.length > 0) {
+          throw new WorkItemControlError(409, 'WRITE_LOCKED:当前已有其他活跃子任务，同一工作区一次只允许执行一个可写子任务');
+        }
+        this.stmt(`
+          UPDATE session_delegations
+          SET status = 'queued', start_approval_status = 'approved', start_approval_reason = ?
+          WHERE id = ?
+        `).run(note ?? null, existing.id);
+        this.stmt(`
+          UPDATE stage_tasks
+          SET status = 'ready', updated_at = ?
+          WHERE id = ? AND status = 'blocked'
+        `).run(at, existing.childStageId);
+        const childStage = this.getStageTask(existing.childStageId);
+        if (childStage) {
+          this.appendEvent('stage_task.updated', { stageTask: childStage }, at);
+        }
+        out = { delegation: this.getDelegation(existing.id)!, approved: true };
+        return;
+      }
+      // 拒绝可写委派：标记 failed 以便温和回传父 Agent，但严格不递增 consecutive_failures（避免人工拒绝误触熔断）
+      const denyError = note
+        ? `用户拒绝了可写委派请求（${note}），请你自行修改或改用只读模式协作`
+        : '用户拒绝了可写委派请求，请你自行修改或改用只读模式协作';
+      this.stmt(`
+        UPDATE session_delegations
+        SET status = 'failed', start_approval_status = 'denied', start_approval_reason = ?, error = ?, finished_at = ?
+        WHERE id = ?
+      `).run(note ?? null, denyError, at, existing.id);
+      this.stopChildDelegationWorkItemInTx(existing.childWorkItemId, denyError, at);
+      out = { delegation: this.getDelegation(existing.id)!, approved: false };
+    });
+    return out;
+  }
+
+  private stopChildDelegationWorkItemInTx(childWorkItemId: string, reason: string, at: string): WorkItem | undefined {
+    const item = this.getWorkItem(childWorkItemId);
+    if (!item || !item.parentWorkItemId) return undefined;
+    if (item.stoppedAt) return item;
+    for (const pending of this.listStageTasks(childWorkItemId).filter(s => s.status !== 'completed')) {
+      this.stmt(`UPDATE stage_tasks SET status = 'failed', owner = NULL, lease_expires_at = NULL,
+        attention_reason = NULL, waiting_reason = NULL, error = ?, updated_at = ? WHERE id = ?`).run(reason, at, pending.id);
+      this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(pending.id)! }, at);
+    }
+    for (const gate of this.listGates({ workItemId: childWorkItemId }).filter(g => g.status === 'pending' || g.status === 'approved')) {
+      this.stmt(`UPDATE gate_approvals SET status = 'superseded', decision_note = ?, decided_at = ? WHERE id = ?`)
+        .run(reason, at, gate.id);
+      this.appendEvent('gate.updated', { gate: this.getGate(gate.id)! }, at);
+    }
+    for (const escalation of this.listEscalations({ workItemId: childWorkItemId, status: 'pending' })) {
+      this.stmt(`UPDATE escalations SET status = 'rejected', decision_note = ?, decided_at = ? WHERE id = ?`)
+        .run(reason, at, escalation.id);
+      this.appendEvent('escalation.updated', { escalation: this.getEscalation(escalation.id)! }, at);
+    }
+    for (const artifact of this.listArtifacts({ workItemId: childWorkItemId }).filter(a => a.status === 'pending')) {
+      this.stmt(`UPDATE product_artifacts SET status = 'superseded' WHERE id = ?`).run(artifact.id);
+      this.appendEvent('artifact.updated', { artifact: this.getArtifact(artifact.id)! }, at);
+    }
+    this.stopWorkItem(childWorkItemId, reason, at);
+    return this.getWorkItem(childWorkItemId);
+  }
+
   stopChildDelegationWorkItem(childWorkItemId: string, reason: string): WorkItem | undefined {
     const at = new Date(this.now()).toISOString();
     let stopped: WorkItem | undefined;
     this.transaction(() => {
-      const item = this.getWorkItem(childWorkItemId);
-      if (!item || !item.parentWorkItemId) return;
-      if (item.stoppedAt) {
-        stopped = item;
-        return;
-      }
-      for (const pending of this.listStageTasks(childWorkItemId).filter(s => s.status !== 'completed')) {
-        this.stmt(`UPDATE stage_tasks SET status = 'failed', owner = NULL, lease_expires_at = NULL,
-          attention_reason = NULL, waiting_reason = NULL, error = ?, updated_at = ? WHERE id = ?`).run(reason, at, pending.id);
-        this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(pending.id)! }, at);
-      }
-      for (const gate of this.listGates({ workItemId: childWorkItemId }).filter(g => g.status === 'pending' || g.status === 'approved')) {
-        this.stmt(`UPDATE gate_approvals SET status = 'superseded', decision_note = ?, decided_at = ? WHERE id = ?`)
-          .run(reason, at, gate.id);
-        this.appendEvent('gate.updated', { gate: this.getGate(gate.id)! }, at);
-      }
-      for (const escalation of this.listEscalations({ workItemId: childWorkItemId, status: 'pending' })) {
-        this.stmt(`UPDATE escalations SET status = 'rejected', decision_note = ?, decided_at = ? WHERE id = ?`)
-          .run(reason, at, escalation.id);
-        this.appendEvent('escalation.updated', { escalation: this.getEscalation(escalation.id)! }, at);
-      }
-      for (const artifact of this.listArtifacts({ workItemId: childWorkItemId }).filter(a => a.status === 'pending')) {
-        this.stmt(`UPDATE product_artifacts SET status = 'superseded' WHERE id = ?`).run(artifact.id);
-        this.appendEvent('artifact.updated', { artifact: this.getArtifact(artifact.id)! }, at);
-      }
-      this.stopWorkItem(childWorkItemId, reason, at);
-      stopped = this.getWorkItem(childWorkItemId);
+      stopped = this.stopChildDelegationWorkItemInTx(childWorkItemId, reason, at);
     });
     return stopped;
   }

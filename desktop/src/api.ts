@@ -565,6 +565,12 @@ export class CoreClient {
   cancelDelegation(delegationId: string, reason?: string): Promise<{ delegation: import('./cockpit.js').DelegationRecord; collaboration: import('./cockpit.js').SessionCollaborationState }> {
     return this.request(`/api/v1/delegations/${encodeURIComponent(delegationId)}/cancel`, { method: 'POST', body: JSON.stringify(reason ? { reason } : {}) });
   }
+  resolveDelegationStartApproval(delegationId: string, allow: boolean, reason?: string): Promise<{ delegation: import('./cockpit.js').DelegationRecord; collaboration: import('./cockpit.js').SessionCollaborationState }> {
+    return this.request(`/api/v1/delegations/${encodeURIComponent(delegationId)}/start-approval`, {
+      method: 'POST',
+      body: JSON.stringify({ allow, ...(reason ? { reason } : {}) }),
+    });
+  }
   reassignDelegation(delegationId: string, targetAgentId: string, targetModel?: string, targetEffort?: string): Promise<{ delegation: import('./cockpit.js').DelegationRecord; collaboration: import('./cockpit.js').SessionCollaborationState }> {
     return this.request(`/api/v1/delegations/${encodeURIComponent(delegationId)}/reassign`, {
       method: 'POST',

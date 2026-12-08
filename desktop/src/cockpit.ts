@@ -1,4 +1,4 @@
-import type { CollaborationReviewerSpec, CollaborationStrategy, PermissionMode, SessionCollaborationPolicy, StageApproval, StageApprovalQuestion, StageTask, UnifiedPermissionMode, WorkItem, WorkspaceMode } from './types.js';
+import type { CollaborationReturnTarget, CollaborationReviewerSpec, CollaborationStrategy, CollaborationStrategyScope, PermissionMode, SafetyRedlineHit, SessionCollaborationPolicy, StageApproval, StageApprovalQuestion, StageTask, UnifiedPermissionMode, WorkItem, WorkspaceMode } from './types.js';
 import { isImagePath, stepFilePaths } from './links.js';
 
 export type SessionState = 'running' | 'question' | 'review' | 'waiting' | 'interrupted' | 'elsewhere' | 'accepted';
@@ -578,7 +578,8 @@ export type DelegationStatus =
   | 'completed'
   | 'failed'
   | 'cancelled';
-export type DelegationBlockedReason = 'limit_reached' | 'consecutive_failures' | 'rate_limited' | 'stop_unconfirmed';
+export type DelegationBlockedReason = 'limit_reached' | 'consecutive_failures' | 'rate_limited' | 'stop_unconfirmed' | 'loop_detected';
+export type DelegationStartApprovalStatus = 'pending' | 'approved' | 'denied';
 
 export interface DelegationRecord {
   id: string;
@@ -599,6 +600,9 @@ export interface DelegationRecord {
   mode: DelegationMode;
   title: string;
   instruction: string;
+  triggerReason?: string;
+  startApprovalStatus?: DelegationStartApprovalStatus;
+  startApprovalReason?: string;
   focusFiles?: string[];
   includeParentContext?: boolean;
   continuedFromRun: number;
@@ -631,8 +635,9 @@ export interface DelegationPendingApproval {
   approvalId: string;
   tool: string;
   detail?: string;
-  kind?: 'approval' | 'question';
+  kind?: 'approval' | 'question' | 'write_delegation';
   questions?: StageApprovalQuestion[];
+  safetyHits?: SafetyRedlineHit[];
   createdAt: string;
 }
 
@@ -654,6 +659,8 @@ export interface SessionCollaborationState {
 export interface StageCollaborationPatch {
   enabled?: boolean;
   strategy?: CollaborationStrategy;
+  strategyScope?: CollaborationStrategyScope;
+  returnAfterTurn?: CollaborationReturnTarget | null;
   reviewers?: CollaborationReviewerSpec[] | null;
   allowedAgentIds?: string[] | null;
   maxDelegationsPerChain?: number;
@@ -1568,6 +1575,14 @@ export function delegationModeLabel(mode: DelegationMode): string {
 
 export function normalizeCollaborationStrategyUi(raw?: string): CollaborationStrategy {
   return raw === 'verify' || raw === 'dual_review' ? raw : 'auto';
+}
+
+export function normalizeCollaborationStrategyScopeUi(
+  raw?: string,
+  fallback: CollaborationStrategyScope = 'turn',
+): CollaborationStrategyScope {
+  if (raw === 'turn' || raw === 'session') return raw;
+  return fallback;
 }
 
 export function collaborationStrategyLabel(strategy?: CollaborationStrategy, short = false): string {
