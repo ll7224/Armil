@@ -148,17 +148,26 @@ test('a queued switch shows up in the session view and can be cancelled before t
   const h = await harness(t);
   await h.settled(1);
   await h.local.sendInput(h.stage(), '慢慢做这一步', 'admin');
+  let sessionChangeCount = 0;
+  const unsub = h.local.subscribeSession(h.stageId, () => { sessionChangeCount += 1; });
+  t.after(unsub);
   const requestId = randomUUID();
+  const countBeforeQueue = sessionChangeCount;
   const queued = await h.request(`/stages/${h.stageId}/switch?attempt=1`, { requestId, agentId: 'codex', note: '换 Codex 来' });
   assert.equal(queued.status, 202, JSON.stringify(queued.body));
+  assert.ok(sessionChangeCount > countBeforeQueue, 'requestSwitch notifies session SSE subscribers immediately');
   if (queued.body.pending) {
     const view = h.session(); SessionSchema.parse(view);
     assert.deepEqual({ ...view.pendingSwitch, requestedAt: 'x' }, { requestId, agentId: 'codex', fromAgentId: 'claude', note: '换 Codex 来', requestedAt: 'x' });
+    const summary = h.local.sessionSidebarSummary(h.stage(), 'default', 'default', 'default');
+    assert.equal(summary.pendingSwitch?.requestId, requestId, 'sessionSidebarSummary reflects pendingSwitch without stale cache');
   }
+  const countBeforeCancel = sessionChangeCount;
   const cancelled = await h.request(`/stages/${h.stageId}/switch?attempt=1&requestId=${requestId}`, undefined, 'DELETE');
   // 假 CLI 很快：这一轮可能在取消前就结束并已交接，那时取消被拒（409），否则必须成功
   if (cancelled.status === 409) { assert.match(cancelled.body.error, /已经在交接|执行尝试已变化/); return; }
   assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+  assert.ok(sessionChangeCount > countBeforeCancel, 'cancelSwitch notifies session SSE subscribers immediately');
   assert.equal(h.session().pendingSwitch, undefined);
   await until(() => h.session().rounds.length === 2 && h.session().canAccept, 'second claude round');
   await new Promise(resolve => setTimeout(resolve, 200));

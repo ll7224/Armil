@@ -3068,8 +3068,11 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!deps.cockpit || switchItem?.template !== 'session' || !getCockpitProjectSet().has(switchItem.projectId)) throw new HttpError(409, '仅本机驾驶舱会话可以在本会话里交接');
       if (switchItem.parentWorkItemId) throw new HttpError(409, '协作子会话不支持本会话交接');
       if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
-      try { return send(res, 200, { cancelled: deps.cockpit.executor.cancelSwitch(stage, url.searchParams.get('requestId') ?? undefined) }); }
+      let cancelled: boolean;
+      try { cancelled = deps.cockpit.executor.cancelSwitch(stage, url.searchParams.get('requestId') ?? undefined); }
       catch (error) { throw new HttpError(409, (error as Error).message); }
+      if (cancelled) deps.cockpit.executor.notifySessionChange?.(stage.id);
+      return send(res, 200, { cancelled });
     }
     if (sessionSwitch && method === 'POST') {
       const stage = store.getStageTask(decodeURIComponent(sessionSwitch[1]));
@@ -3119,12 +3122,14 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           if (error instanceof WorkItemControlError || error instanceof HttpError) throw error;
           throw new HttpError(409, (error as Error).message);
         }
+        deps.cockpit.executor.notifySessionChange?.(stage.id);
         return send(res, 202, { accepted: true, pending: false });
       }
       let result;
       try {
         result = deps.cockpit.executor.requestSwitch(stage, switchReq);
       } catch (error) { throw new HttpError(409, (error as Error).message); }
+      deps.cockpit.executor.notifySessionChange?.(stage.id);
       return send(res, 202, { accepted: true, ...result });
     }
     // 带摘要新开会话（NX-04）：走本会话交接的同一条路，目标是当前 Agent 自己、开新的原生会话
@@ -3175,12 +3180,14 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           if (error instanceof WorkItemControlError || error instanceof HttpError) throw error;
           throw new HttpError(409, (error as Error).message);
         }
+        deps.cockpit.executor.notifySessionChange?.(stage.id);
         return send(res, 202, { accepted: true, pending: false });
       }
       let result;
       try {
         result = deps.cockpit.executor.requestSwitch(stage, forkReq);
       } catch (error) { throw new HttpError(409, (error as Error).message); }
+      deps.cockpit.executor.notifySessionChange?.(stage.id);
       return send(res, 202, { accepted: true, ...result });
     }
     const sessionAccept = /^\/api\/v1\/stages\/([^/]+)\/accept$/.exec(path);

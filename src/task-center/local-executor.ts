@@ -3868,6 +3868,7 @@ export class LocalStageExecutor implements StageExecutor {
             if (problem !== switchBlocked && readJson<SessionSwitch>(switchPath)?.requestId === switchRequest.requestId) {
               writeJson(switchPath, problem ? { ...switchRequest, blocked: problem } : switchRequest);
               this.sessionCache.delete(stage.id);
+              this.notifySessionChange(stage.id);
             }
             if (problem) ready = false;
           }
@@ -6613,6 +6614,8 @@ export class LocalStageExecutor implements StageExecutor {
     // 先核对 worktree：等停掉当前 Agent 后才发现接不上，会话就只剩一次失败的尝试（#2BC685）
     this.assertWorktree(record, { purpose: 'switch' });
     writeJson(path, { ...request, ...(record.agentId ?? stage.agentId ? { fromAgentId: record.agentId ?? stage.agentId } : {}) });
+    this.sessionCache.delete(stage.id);
+    this.notifySessionChange(stage.id);
     return { pending: view.state === 'running' || view.pendingInputs.length > 0 };
   }
 
@@ -6679,6 +6682,7 @@ export class LocalStageExecutor implements StageExecutor {
     if (requestId && pending.requestId !== requestId) throw new Error('交接请求已变化，请刷新后重试');
     unlinkSync(path);
     this.sessionCache.delete(stage.id);
+    this.notifySessionChange(stage.id);
     return true;
   }
 
