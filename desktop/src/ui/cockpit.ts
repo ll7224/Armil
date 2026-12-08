@@ -40,7 +40,7 @@ import type { MobileSettingsController } from './mobile-settings.js';
 import type { CollaborationReviewerSpec, CollaborationStrategy, SessionCollaborationPolicy, SessionCollaborationPolicyInput, TaskEvent, WorkspaceMode } from '../types.js';
 import { questionCardHtml, readAllQuestionDrafts, readQuestionAnswers } from './question-card.js';
 import { callsign, esc, since } from './dom.js';
-import { agentEngineClass, agentEngineIcon, ARMIL_PLAN_CORE_ICON, GOAL_ICONS, ICONS } from './icons.js';
+import { agentEngineClass, agentEngineIcon, ARMIL_PLAN_CORE_ICON, CODE_BLOCK_ICONS, GOAL_ICONS, ICONS } from './icons.js';
 import { composerButton, handoffDividerText, switchMenu, type ComposerButtonMode } from '../session-switch.js';
 import { ComposerAttachments, composerAttachmentsHtml, inputAttachmentsHtml, transferFiles, type ComposerAttachment } from '../attachments.js';
 import { classifyHref, fileSizeLabel, isImagePath, linkifyText, looksLikeFilePath, parseFileRef, pathCrumbs, resolveRelativePath, splitUrlTail, stepFilePaths, type FileRef } from '../links.js';
@@ -292,6 +292,38 @@ const MD_HTML_BLOCK_START_RE = /^[ \t]{0,3}<(?:details|table|div|section|article
 const MD_TAG_A_RE = /<a[\s>]/i;
 const MD_TAG_CODE_RE = /<code[\s>]/i;
 const MD_TAG_IMG_RE = /<img[\s>]/i;
+const MD_TAG_PRE_RE = /<pre[\s>]/i;
+/** 围栏代码块写的语言（marked 输出 `<code class="language-xxx">`） */
+const CODE_LANG_RE = /(?:^|\s)language-([\w+#.-]+)/;
+
+/**
+ * 给代码块套上外壳：顶部写语言，围栏没写语言时只在右上角留复制按钮；复制按钮平时隐藏，悬停或键盘聚焦时出现。
+ * 在 DOMPurify 之后加（净化规则不允许 button，回复正文里写的按钮照旧被剥掉），点击由 `CockpitApp.copyCodeBlock` 处理。
+ */
+function wrapCodeBlock(pre: HTMLPreElement): void {
+  if (pre.parentElement?.classList.contains('session-code')) return;
+  const doc = pre.ownerDocument;
+  const lang = CODE_LANG_RE.exec(pre.querySelector('code')?.className ?? '')?.[1] ?? '';
+  const wrap = doc.createElement('div');
+  wrap.className = lang ? 'session-code' : 'session-code is-bare';
+  const head = doc.createElement('div');
+  head.className = 'session-code-head';
+  if (lang) {
+    const label = doc.createElement('span');
+    label.className = 'session-code-lang';
+    label.textContent = lang;
+    head.append(label);
+  }
+  const button = doc.createElement('button');
+  button.type = 'button';
+  button.className = 'session-code-copy';
+  button.dataset.codeCopy = '';
+  button.setAttribute('aria-label', '复制代码');
+  button.innerHTML = `<span class="reicon-box" aria-hidden="true">${CODE_BLOCK_ICONS.copy}</span><span class="session-code-copy-label">复制</span>`;
+  head.append(button);
+  pre.replaceWith(wrap);
+  wrap.append(head, pre);
+}
 
 /**
  * 将长篇 Markdown 按安全顶层空行切分为独立块（严格避开围栏代码块、松散列表、缩进代码块、引用块、HTML 块与引用链接定义），
@@ -449,6 +481,9 @@ function renderSingleMarkdownBlockFragment(
       link.setAttribute('href', value.trim()); markFileLink(link, resolve(parseFileRef(value)!));
       code.replaceWith(link); link.append(code);
     }
+  }
+  if (MD_TAG_PRE_RE.test(rawHtml)) {
+    for (const pre of fragment.querySelectorAll('pre')) wrapCodeBlock(pre);
   }
   let hasImages = false;
   if (MD_TAG_IMG_RE.test(rawHtml)) {
@@ -1619,6 +1654,8 @@ export class CockpitApp {
   private pendingScrollLog?: HTMLElement;
   /** 会话日志的滚动保持：跟随最新输出，或在用户往上翻时保持视口内容不动（见 session-log-scroll.ts） */
   private sessionScroll?: SessionLogScroll;
+  /** 代码块复制按钮「已复制」提示的复原计时器（按钮被重绘移除后随 WeakMap 一起回收） */
+  private readonly codeCopyTimers = new WeakMap<HTMLButtonElement, ReturnType<typeof setTimeout>>();
   private resizeRaf?: number;
   /** 最近访问会话的离屏日志 DOM Fragment LRU（上限 6），切回会话零 HTML/Markdown 重解析瞬开 */
   private readonly sessionLogDomCache = new Map<string, { attempt: number; logKey: string; diffLinksDisabled: string; fragment: DocumentFragment }>();
@@ -4865,6 +4902,18 @@ export class CockpitApp {
     return parseLeadingGoalCommand(draft)?.action === 'set';
   }
 
+  /**
+   * Agent 停下来等你回答（问你 / 等你），且现在就能回复：回复输入框描强调色边。
+   * 准备交接、准备设目标时输入框写的是别的内容，不提示；已归档、离线或忙时输入停用，也不提示。
+   */
+  private sessionAwaitsReply(item: CockpitItem, replyDisabled: boolean): boolean {
+    const { state } = item.session;
+    return !replyDisabled
+      && !item.workItem.archivedAt
+      && (state === 'question' || state === 'waiting')
+      && !this.switchTargets.get(item.workItem.id)
+      && !this.isSessionGoalArmed(item);
+  }
   private sessionReplyPlaceholder(item: CockpitItem, engine: string, canWakeReply: boolean): string {
     const { session } = item;
     const armedTarget = this.switchTargets.get(item.workItem.id);
@@ -5701,6 +5750,9 @@ export class CockpitApp {
     const placeholder = this.sessionReplyPlaceholder(item, engine, canWakeReply);
     input.placeholder = placeholder;
     if (replyEditor) replyEditor.dataset.placeholder = placeholder;
+    // 等你回答：回复输入框用强调色描边提示（取代原来结论上的红色竖边）
+    (replyEditor?.closest<HTMLElement>('.cockpit-composer') ?? content.querySelector<HTMLElement>('.cockpit-composer-reply'))
+      ?.classList.toggle('is-awaiting', this.sessionAwaitsReply(item, replyDisabled));
     const questionKey = `${item.workItem.id}:${session.history?.totalRounds ?? session.rounds.at(-1)?.number ?? 0}:${session.state}`;
     const sessionAddWrap = refs?.composerAddWrap ?? content.querySelector<HTMLElement>('[data-composer-add-wrap="session"]');
     const addMenuActive = this.composerAddPopover === 'session'
@@ -10317,6 +10369,7 @@ export class CockpitApp {
       }
       if (anchor && !anchor.hasAttribute('download')) { event.preventDefault(); this.openLink(anchor); return; }
       if (!target || target.hasAttribute('disabled')) return;
+      if (target.hasAttribute('data-code-copy')) { void this.copyCodeBlock(target as HTMLButtonElement); return; }
       if (target.dataset.slashIdx !== undefined) {
         this.slashCtrl.executeRow(Number(target.dataset.slashIdx), 'enter');
         return;
@@ -13631,6 +13684,37 @@ export class CockpitApp {
     this.saveDismissedSystemEvents();
     this.logKey = '';
     this.render();
+  }
+  /**
+   * 复制代码块的原文（不含语言名与按钮）；按钮短暂换成「已复制」/「复制失败」，1.6 秒后复原。
+   * 剪贴板只在用户点击时写入（WKWebView 要求用户手势）。
+   */
+  private async copyCodeBlock(button: HTMLButtonElement): Promise<void> {
+    const block = button.closest('.session-code');
+    const text = block?.querySelector('pre')?.textContent ?? '';
+    let copied = false;
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch { /* 剪贴板不可用或被拒绝：按复制失败提示 */ }
+    if (this.lifetime.signal.aborted || !button.isConnected) return;
+    const label = button.querySelector('.session-code-copy-label');
+    const icon = button.querySelector('.reicon-box');
+    button.dataset.copied = copied ? 'true' : 'false';
+    button.setAttribute('aria-label', copied ? '已复制代码' : '复制失败');
+    if (label) label.textContent = copied ? '已复制' : '复制失败';
+    if (icon && copied) icon.innerHTML = CODE_BLOCK_ICONS.check;
+    clearTimeout(this.codeCopyTimers.get(button));
+    this.codeCopyTimers.set(button, setTimeout(() => {
+      this.codeCopyTimers.delete(button);
+      if (!button.isConnected) return;
+      delete button.dataset.copied;
+      button.setAttribute('aria-label', '复制代码');
+      if (label) label.textContent = '复制';
+      if (icon) icon.innerHTML = CODE_BLOCK_ICONS.copy;
+    }, 1600));
   }
   /** 当前会话日志元素对应的滚动保持器；会话外壳重建、日志换了新元素时换一个新的 */
   private scrollKeeper(log: HTMLElement): SessionLogScroll {
