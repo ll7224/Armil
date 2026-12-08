@@ -86,6 +86,8 @@ export interface DelegationRuntimeAdapter {
   captureWorktreeTree(worktree: string): string | undefined;
   /** 计算两棵 tree（或 base..tree）之间的改动文件清单 */
   diffWorktreeFiles(worktree: string, fromRef: string, toTree: string): BriefingFile[];
+  /** 可选严格版：git diff 失败时返回 undefined，供只读核验区分“零改动”与“无法核验” */
+  diffWorktreeFilesStrict?(worktree: string, fromRef: string, toTree: string): BriefingFile[] | undefined;
   /** 可选：显式 --include-context 时生成父会话分层背景摘要 */
   buildParentContextBriefing?(parentWorkItemId: string): Promise<string | undefined> | string | undefined;
   /** 拉起新创建的协作子会话（共享 worktree，不注入协作环境变量） */
@@ -96,8 +98,8 @@ export interface DelegationRuntimeAdapter {
   syncChildPermissionMode?(delegation: DelegationRecord, permissionMode: UnifiedCockpitPermissionMode): Promise<void> | void;
   /** 中止运行中或排队中的子会话 */
   stopChildSession(delegation: DelegationRecord, reason: string): Promise<void> | void;
-  /** 唤醒父会话（若父已休眠则自动走 pendingWakeup / resume），将回传包作为下一轮输入投递 */
-  wakeParentSession(parentWorkItemId: string, parentStageId: string, callbackMessage: string, batchDelegationIds: readonly string[]): Promise<void> | void;
+  /** 唤醒父会话（若父已休眠则自动走 pendingWakeup / resume），将回传包作为下一轮输入投递；deliveryKey 用于父 inbox 幂等去重 */
+  wakeParentSession(parentWorkItemId: string, parentStageId: string, callbackMessage: string, batchDelegationIds: readonly string[], deliveryKey?: string): Promise<void> | void;
   /** 获取某父会话下所有子会话当前挂起的工具审批 / 显式交互提问 */
   listChildPendingApprovals(parentWorkItemId: string): DelegationPendingApproval[];
   /** 可选：获取子会话日志绝对路径（用于超长结论指针） */
@@ -196,11 +198,19 @@ export class DelegationCoordinator {
     return { collabDir, nonce, stageId: parentStageId };
   }
 
-  detachParentSession(parentStageId: string): void {
+  detachParentSession(parentStageId: string, attempt?: number): void {
     const prev = this.attached.get(parentStageId);
     if (!prev) return;
+    if (attempt !== undefined && prev.attempt !== attempt) return;
     prev.watcher.stop();
     this.attached.delete(parentStageId);
+  }
+
+  /** 供诊断与测试核查当前是否仍持有指定父阶段的 File-Box 监听 */
+  isParentSessionAttached(parentStageId: string, attempt?: number): boolean {
+    const prev = this.attached.get(parentStageId);
+    if (!prev) return false;
+    return attempt === undefined || prev.attempt === attempt;
   }
 
   /** 用户向父会话发出新的一条主动消息时开启新的协作链（重置单链 6 次额度计数） */
@@ -210,6 +220,11 @@ export class DelegationCoordinator {
     const policy = this.effectivePolicy(parentWorkItemId);
     this.store.ensureDelegationChain(chainId, parentWorkItemId, policy.maxDelegationsPerChain);
     return chainId;
+  }
+
+  /** 归档或删除父会话时释放内存中的活跃协作链缓存 */
+  clearActiveChain(parentWorkItemId: string): void {
+    this.activeChains.delete(parentWorkItemId);
   }
 
   /** 获取当前父会话活跃协作链 ID（没有则按已有最新链或自动新建） */
@@ -530,7 +545,7 @@ export class DelegationCoordinator {
   /** 子会话进入工具审批或显式交互提问（Q15：安全边界永远冒泡给人类） */
   onChildApprovalChanged(childStageId: string, hasPendingApproval: boolean): void {
     const delegation = this.store.getDelegationByChildStage(childStageId);
-    if (!delegation || isTerminalDelegationStatus(delegation.status)) return;
+    if (!delegation || isTerminalDelegationStatus(delegation.status) || delegation.status === 'stop_unconfirmed') return;
     const nextStatus = hasPendingApproval ? 'waiting_approval' : 'running';
     if (delegation.status !== nextStatus) {
       this.store.updateDelegation(delegation.id, { status: nextStatus });
@@ -541,7 +556,7 @@ export class DelegationCoordinator {
   /** 子会话撞 429 且账号池无备用号（Q14：冒泡进等我，支持改派或重试） */
   onChildRateLimited(childStageId: string, detail: string): void {
     const delegation = this.store.getDelegationByChildStage(childStageId);
-    if (!delegation || isTerminalDelegationStatus(delegation.status)) return;
+    if (!delegation || isTerminalDelegationStatus(delegation.status) || delegation.status === 'stop_unconfirmed') return;
     this.store.updateDelegation(delegation.id, { status: 'rate_limited', error: detail });
     this.runtime.notifyParentChanged(delegation.parentWorkItemId, delegation.parentStageId);
   }
@@ -549,7 +564,7 @@ export class DelegationCoordinator {
   /** 子会话一轮结束（正常完成 / 文本提问 / 失败 / 取消）：执行事后快照核验与父会话唤醒屏障判定 */
   async onChildRoundSettled(childStageId: string, outcome: ChildTurnSettlement): Promise<void> {
     const delegation = this.store.getDelegationByChildStage(childStageId);
-    if (!delegation || isTerminalDelegationStatus(delegation.status)) return;
+    if (!delegation || isTerminalDelegationStatus(delegation.status) || delegation.status === 'stop_unconfirmed') return;
 
     const finishedAt = new Date(this.now()).toISOString();
     if (outcome.rateLimited) {
@@ -563,9 +578,46 @@ export class DelegationCoordinator {
 
     const parentCtx = this.runtime.getParentContext(delegation.parentWorkItemId);
     const afterTree = parentCtx ? this.runtime.captureWorktreeTree(parentCtx.worktree) : undefined;
-    const changed = parentCtx && delegation.beforeTree && afterTree && delegation.beforeTree !== afterTree
-      ? this.runtime.diffWorktreeFiles(parentCtx.worktree, delegation.beforeTree, afterTree)
-      : [];
+    let diffVerified = false;
+    let changed: BriefingFile[] = [];
+    if (parentCtx && delegation.beforeTree && afterTree) {
+      if (delegation.beforeTree === afterTree) {
+        diffVerified = true;
+      } else {
+        try {
+          const strict = this.runtime.diffWorktreeFilesStrict
+            ? this.runtime.diffWorktreeFilesStrict(parentCtx.worktree, delegation.beforeTree, afterTree)
+            : this.runtime.diffWorktreeFiles(parentCtx.worktree, delegation.beforeTree, afterTree);
+          if (strict !== undefined) {
+            diffVerified = true;
+            changed = strict;
+          }
+        } catch {
+          diffVerified = false;
+        }
+      }
+    }
+    const myStartMs = Date.parse(delegation.startedAt ?? delegation.createdAt);
+    const myEndMs = this.now();
+    const siblings = this.store.listDelegationsForParent(delegation.parentWorkItemId);
+    const hasOverlappingSibling = siblings.some(other => {
+      if (other.id === delegation.id) return false;
+      const otherStartMs = Date.parse(other.startedAt ?? other.createdAt);
+      const otherEndMs = other.finishedAt ? Date.parse(other.finishedAt) : Number.POSITIVE_INFINITY;
+      return otherStartMs <= myEndMs && otherEndMs >= myStartMs;
+    });
+    let readonlyVerification: DelegationRecord['readonlyVerification'] | null = null;
+    if (delegation.mode === 'readonly') {
+      if (!diffVerified) {
+        readonlyVerification = 'unverifiable';
+      } else if (changed.length === 0) {
+        readonlyVerification = 'clean';
+      } else if (hasOverlappingSibling || parentCtx?.isRunningTurn) {
+        readonlyVerification = 'shared_dirty';
+      } else {
+        readonlyVerification = 'breach';
+      }
+    }
     const readonlyBreachFiles = delegation.mode === 'readonly' && changed.length > 0
       ? changed.map(f => f.path)
       : null;
@@ -597,6 +649,7 @@ export class DelegationCoordinator {
       afterTree: afterTree ?? null,
       changedFilesCount: changed.length,
       readonlyBreachFiles,
+      readonlyVerification,
       conclusion: outcome.conclusion ?? null,
       error: outcome.error ?? null,
       consecutiveFailures,
@@ -626,12 +679,28 @@ export class DelegationCoordinator {
       const ctx = this.runtime.getParentContext(parentWorkItemId);
       if (!ctx || ctx.isRunningTurn) return false;
 
+      // 先补投核心重启前已持久化但尚未确认送达的待投递批次（以稳定 batchKey 做父 inbox 幂等去重）
+      let deliveredAny = false;
+      const pendingBatches = this.store.listPendingDelegationDeliveries(parentWorkItemId);
+      for (const batch of pendingBatches) {
+        await this.runtime.wakeParentSession(
+          batch.parentWorkItemId,
+          ctx.parentStageId,
+          batch.callbackMessage,
+          batch.delegationIds,
+          batch.batchKey,
+        );
+        this.store.confirmDelegationDeliveryBatch(batch.batchKey);
+        this.runtime.notifyParentChanged(parentWorkItemId, ctx.parentStageId);
+        deliveredAny = true;
+      }
+
       const active = this.store.listActiveDelegations(parentWorkItemId);
-      if (active.length > 0) return false;
+      if (active.length > 0) return deliveredAny;
 
       const undelivered = this.store.listUndeliveredDelegations(parentWorkItemId)
         .filter(d => isTerminalDelegationStatus(d.status));
-      if (undelivered.length === 0) return false;
+      if (undelivered.length === 0) return deliveredAny;
 
       const chainIdsToCheck = new Set<string>(undelivered.map(d => d.chainId));
       const latestChain = this.store.getLatestDelegationChain(parentWorkItemId);
@@ -639,29 +708,25 @@ export class DelegationCoordinator {
       const cachedActiveChain = this.activeChains.get(parentWorkItemId);
       if (cachedActiveChain) chainIdsToCheck.add(cachedActiveChain);
       for (const cid of chainIdsToCheck) {
-        if (this.store.getDelegationChain(cid)?.autoResumePaused) return false;
+        if (this.store.getDelegationChain(cid)?.autoResumePaused) return deliveredAny;
       }
 
       // Q14：若存在同目标连续失败 >= 2 次，停止自动续跑进入「等我」
       if (undelivered.some(d => d.status === 'failed' && d.consecutiveFailures >= DEFAULT_CONSECUTIVE_FAILURE_LIMIT)) {
         this.runtime.notifyParentChanged(parentWorkItemId, ctx.parentStageId);
-        return false;
+        return deliveredAny;
       }
 
       // 若全部待回传子任务均为手动取消，不再自动唤醒父会话（把控制权留给人）
       if (undelivered.every(d => d.status === 'cancelled')) {
         this.store.claimUndeliveredDelegationsForWakeup(parentWorkItemId, undelivered.map(d => d.id));
         this.runtime.notifyParentChanged(parentWorkItemId, ctx.parentStageId);
-        return false;
+        return deliveredAny;
       }
 
-      const claimed = this.store.claimUndeliveredDelegationsForWakeup(parentWorkItemId, undelivered.map(d => d.id));
-      if (claimed.length === 0) return false;
-
-      const claimedIds = claimed.map(d => d.id);
       const agents = this.runtime.listAgents(this.store.getWorkItem(parentWorkItemId)?.projectId ?? '');
       const agentNameById = new Map(agents.map(a => [a.id, a.name]));
-      const items: CallbackDelegationItem[] = claimed.map(d => ({
+      const items: CallbackDelegationItem[] = undelivered.map(d => ({
         delegation: d,
         targetLabel: agentNameById.get(d.targetAgentId) ?? d.targetAgentId,
         changedFiles: d.mode === 'write' && d.beforeTree && d.afterTree && d.beforeTree !== d.afterTree
@@ -671,12 +736,27 @@ export class DelegationCoordinator {
       }));
 
       const callbackMessage = buildParentCallbackMessage(items);
-      try {
-        await this.runtime.wakeParentSession(parentWorkItemId, ctx.parentStageId, callbackMessage, claimedIds);
-      } catch (error) {
-        this.store.unclaimDelegationsWakeup(parentWorkItemId, claimedIds);
-        throw error;
+      const batch = this.store.prepareDelegationDeliveryBatch({
+        parentWorkItemId,
+        parentStageId: ctx.parentStageId,
+        delegationIds: undelivered.map(d => d.id),
+        callbackMessage,
+      });
+      if (!batch) return deliveredAny;
+      if (batch.status === 'delivered') {
+        this.store.confirmDelegationDeliveryBatch(batch.batchKey);
+        this.runtime.notifyParentChanged(parentWorkItemId, ctx.parentStageId);
+        return true;
       }
+
+      await this.runtime.wakeParentSession(
+        parentWorkItemId,
+        ctx.parentStageId,
+        batch.callbackMessage,
+        batch.delegationIds,
+        batch.batchKey,
+      );
+      this.store.confirmDelegationDeliveryBatch(batch.batchKey);
       this.runtime.notifyParentChanged(parentWorkItemId, ctx.parentStageId);
       return true;
     } finally {
@@ -684,12 +764,23 @@ export class DelegationCoordinator {
     }
   }
 
-  /** 取消单个排队中或运行中的子任务 */
+  /** 取消单个排队中或运行中（含停止未确认）的子任务 */
   async cancelDelegation(delegationId: string, reason = '用户取消子任务'): Promise<DelegationRecord> {
     const delegation = this.store.getDelegation(delegationId);
     if (!delegation) throw new WorkItemControlError(404, '协作子任务不存在');
     if (isTerminalDelegationStatus(delegation.status)) return delegation;
-    await this.runtime.stopChildSession(delegation, reason);
+    try {
+      await this.runtime.stopChildSession(delegation, reason);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      const stopMsg = `停止未确认：${detail}`;
+      this.store.updateDelegation(delegation.id, {
+        status: 'stop_unconfirmed',
+        error: stopMsg,
+      });
+      this.runtime.notifyParentChanged(delegation.parentWorkItemId, delegation.parentStageId);
+      throw new WorkItemControlError(409, `STOP_UNCONFIRMED:${stopMsg}；已保留工作区占用，确认进程退出前不会放行新任务或归档/删除`);
+    }
     const updated = this.store.updateDelegation(delegation.id, {
       status: 'cancelled',
       error: reason,
@@ -700,23 +791,43 @@ export class DelegationCoordinator {
     return updated;
   }
 
-  /** 父会话被打断或用户确认停止所有活跃子任务时级联取消 */
+  /** 父会话被打断或用户确认停止所有活跃子任务时级联取消；任一子任务停机未确认时保留占用并阻断调用方 */
   async cancelActiveDelegationsForParent(parentWorkItemId: string, reason = '父会话已打断，级联取消子任务'): Promise<DelegationRecord[]> {
     const active = this.store.listActiveDelegations(parentWorkItemId);
     const stopped: DelegationRecord[] = [];
+    const unconfirmed: Array<{ delegation: DelegationRecord; message: string }> = [];
     for (const d of active) {
-      await this.runtime.stopChildSession(d, reason);
-      const updated = this.store.updateDelegation(d.id, {
-        status: 'cancelled',
-        error: reason,
-        finishedAt: new Date(this.now()).toISOString(),
-      });
-      if (updated) stopped.push(updated);
+      try {
+        await this.runtime.stopChildSession(d, reason);
+        const updated = this.store.updateDelegation(d.id, {
+          status: 'cancelled',
+          error: reason,
+          finishedAt: new Date(this.now()).toISOString(),
+        });
+        if (updated) stopped.push(updated);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        const stopMsg = `停止未确认：${detail}`;
+        const marked = this.store.updateDelegation(d.id, {
+          status: 'stop_unconfirmed',
+          error: stopMsg,
+        }) ?? d;
+        unconfirmed.push({ delegation: marked, message: stopMsg });
+      }
     }
     if (stopped.length > 0) {
       this.store.claimUndeliveredDelegationsForWakeup(parentWorkItemId, stopped.map(d => d.id));
+    }
+    if (stopped.length > 0 || unconfirmed.length > 0) {
       const ctx = this.runtime.getParentContext(parentWorkItemId);
       if (ctx) this.runtime.notifyParentChanged(parentWorkItemId, ctx.parentStageId);
+    }
+    if (unconfirmed.length > 0) {
+      const summary = unconfirmed.map(u => `${u.delegation.title}（${u.message}）`).join('；');
+      throw new WorkItemControlError(
+        409,
+        `STOP_UNCONFIRMED:仍有 ${unconfirmed.length} 个子任务停止未确认，已保留工作区占用，暂不继续后续操作：${summary}`,
+      );
     }
     return stopped;
   }
@@ -764,6 +875,19 @@ export class DelegationCoordinator {
       focusFiles: prev.focusFiles,
       parentContextBriefing,
     });
+    // 先确认旧子进程已停止，再创建新委派；停机未确认时保留占用并拒绝改派
+    try {
+      await this.runtime.stopChildSession(prev, cancelReason);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      const stopMsg = `停止未确认：${detail}`;
+      this.store.updateDelegation(prev.id, {
+        status: 'stop_unconfirmed',
+        error: stopMsg,
+      });
+      this.runtime.notifyParentChanged(parent.id, ctx.parentStageId);
+      throw new WorkItemControlError(409, `STOP_UNCONFIRMED:无法确认原子任务已退出，拒绝改派以保护工作区：${stopMsg}`);
+    }
     const reassigned = this.store.reassignDelegationAtomic({
       previousDelegationId: prev.id,
       newDelegationId: newId,
@@ -784,7 +908,6 @@ export class DelegationCoordinator {
       beforeTree,
       childGoalPrompt,
     });
-    await this.runtime.stopChildSession(prev, cancelReason);
     await this.launchChild(reassigned.delegation, ctx.worktree, childGoalPrompt, false);
     this.runtime.notifyParentChanged(parent.id, ctx.parentStageId);
     return this.store.getDelegation(reassigned.delegation.id)!;
@@ -1017,8 +1140,11 @@ export class DelegationCoordinator {
     const nowMs = this.now();
     for (const d of this.store.listActiveDelegations()) {
       if (d.status !== 'running' || !d.startedAt || d.longRunRemindedAt) continue;
+      const parent = this.store.getWorkItem(d.parentWorkItemId);
       const policy = this.effectivePolicy(d.parentWorkItemId);
-      const mins = policy.longRunRemindMinutes > 0 ? policy.longRunRemindMinutes : globalRemindMins;
+      const mins = parent?.collaboration?.longRunRemindMinutes !== undefined
+        ? policy.longRunRemindMinutes
+        : globalRemindMins;
       if (mins <= 0) continue;
       const elapsedMs = nowMs - Date.parse(d.startedAt);
       if (Number.isFinite(elapsedMs) && elapsedMs >= mins * 60_000) {
@@ -1044,15 +1170,26 @@ export class DelegationCoordinator {
       seenIds.add(d.id);
       return true;
     });
+    for (const batch of this.store.listPendingDelegationDeliveries()) {
+      parentsToCheck.add(batch.parentWorkItemId);
+    }
     for (const d of candidates) {
       parentsToCheck.add(d.parentWorkItemId);
       if (isActiveDelegationStatus(d.status) && this.runtime.inspectChildAfterRestart) {
         const inspected = await this.runtime.inspectChildAfterRestart(d);
         if (!inspected.alive) {
-          await this.onChildRoundSettled(d.childStageId, inspected.settled ?? {
-            sessionState: 'failed',
-            error: '核心重启时子会话进程已退出',
-          });
+          if (d.status === 'stop_unconfirmed') {
+            this.store.updateDelegation(d.id, {
+              status: 'cancelled',
+              error: d.error ? `${d.error}（核心重启后已确认进程退出）` : '核心重启后已确认进程退出',
+              finishedAt: new Date(this.now()).toISOString(),
+            });
+          } else {
+            await this.onChildRoundSettled(d.childStageId, inspected.settled ?? {
+              sessionState: 'failed',
+              error: '核心重启时子会话进程已退出',
+            });
+          }
         } else if (d.status === 'queued') {
           this.store.updateDelegation(d.id, {
             status: 'running',
@@ -1064,6 +1201,61 @@ export class DelegationCoordinator {
     for (const parentId of parentsToCheck) {
       await this.maybeWakeParent(parentId);
     }
+  }
+
+  /** 构造挂入侧栏未选中会话的轻量协作摘要：只保留状态、计数、阻塞与待审批摘要，不读取子日志预览、不携带长正文 */
+  buildCollaborationSummary(parentWorkItemId: string): SessionCollaborationState {
+    const policy = this.effectivePolicy(parentWorkItemId);
+    const delegations = this.store.listDelegationsForParent(parentWorkItemId);
+    const latestChain = this.store.getLatestDelegationChain(parentWorkItemId);
+    const activeChainId = this.activeChains.get(parentWorkItemId) ?? latestChain?.chainId;
+    const chain = activeChainId ? this.store.getDelegationChain(activeChainId) : latestChain;
+    const activeDelegations = delegations.filter(d => isActiveDelegationStatus(d.status));
+    const undeliveredTerminal = delegations.filter(d => !d.deliveredToParent && isTerminalDelegationStatus(d.status));
+    const anyUndeliveredPaused = undeliveredTerminal.some(d => this.store.getDelegationChain(d.chainId)?.autoResumePaused);
+    const isPaused = Boolean(chain?.autoResumePaused || anyUndeliveredPaused);
+    const waitingForDelegations = activeDelegations.length > 0 || (undeliveredTerminal.length > 0 && !isPaused);
+
+    let blockedReason: DelegationBlockedReason | undefined;
+    let blockedDetail: string | undefined;
+    const stopUnconfirmed = activeDelegations.find(d => d.status === 'stop_unconfirmed');
+    const rateLimited = activeDelegations.find(d => d.status === 'rate_limited');
+    const repeatedFailure = undeliveredTerminal.find(d => d.status === 'failed' && d.consecutiveFailures >= DEFAULT_CONSECUTIVE_FAILURE_LIMIT);
+    if (stopUnconfirmed) {
+      blockedReason = 'stop_unconfirmed';
+      blockedDetail = stopUnconfirmed.error || `子任务「${stopUnconfirmed.title}」停止未确认`;
+    } else if (rateLimited) {
+      blockedReason = 'rate_limited';
+      blockedDetail = rateLimited.error || `子任务「${rateLimited.title}」遇到 429 额度受限`;
+    } else if (repeatedFailure) {
+      blockedReason = 'consecutive_failures';
+      blockedDetail = `子任务「${repeatedFailure.title}」连续失败 ${repeatedFailure.consecutiveFailures} 次`;
+    } else if (chain && chain.usedCount >= chain.maxLimit && activeDelegations.length === 0) {
+      blockedReason = 'limit_reached';
+      blockedDetail = `本次协作链已用完上限（${chain.usedCount}/${chain.maxLimit}）`;
+    }
+
+    const pendingApprovals = activeDelegations.length > 0
+      ? this.runtime.listChildPendingApprovals(parentWorkItemId)
+      : [];
+
+    // 侧栏仅需子任务元数据（id/status/title/targetAgentId/readonlyBreachFiles 等），裁掉大段 instruction/conclusion 正文
+    const compactDelegations = delegations.map(({ conclusion: _c, instruction: _i, livePreview: _p, ...rest }) => ({
+      ...rest,
+      instruction: '',
+    }));
+
+    return {
+      policy,
+      ...(chain ? { activeChainId: chain.chainId } : {}),
+      activeChainUsed: chain?.usedCount ?? 0,
+      activeChainLimit: chain?.maxLimit ?? policy.maxDelegationsPerChain,
+      waitingForDelegations,
+      autoResumePaused: isPaused,
+      ...(blockedReason ? { blockedReason, blockedDetail } : {}),
+      ...(pendingApprovals.length > 0 ? { pendingApprovals } : {}),
+      delegations: compactDelegations,
+    };
   }
 
   /** 构造挂入 LocalCockpitSession.collaboration 的运行时聚合状态 */
@@ -1081,9 +1273,13 @@ export class DelegationCoordinator {
 
     let blockedReason: DelegationBlockedReason | undefined;
     let blockedDetail: string | undefined;
+    const stopUnconfirmed = activeDelegations.find(d => d.status === 'stop_unconfirmed');
     const rateLimited = activeDelegations.find(d => d.status === 'rate_limited');
     const repeatedFailure = undeliveredTerminal.find(d => d.status === 'failed' && d.consecutiveFailures >= DEFAULT_CONSECUTIVE_FAILURE_LIMIT);
-    if (rateLimited) {
+    if (stopUnconfirmed) {
+      blockedReason = 'stop_unconfirmed';
+      blockedDetail = stopUnconfirmed.error || `子任务「${stopUnconfirmed.title}」停止未确认，工作区占用已保留，请重试停止或排查残留进程`;
+    } else if (rateLimited) {
       blockedReason = 'rate_limited';
       blockedDetail = rateLimited.error || `子任务「${rateLimited.title}」遇到 429 额度受限，可一键改派其他引擎`;
     } else if (repeatedFailure) {

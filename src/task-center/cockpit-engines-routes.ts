@@ -44,6 +44,7 @@ export interface CockpitEnginesRouteContext {
   defaultProject?: () => ProjectConfig | undefined;
   engineForAgent?: (agentId: string) => string | undefined;
   confirmRotation?: (stage: import('./store.js').StageTask, item: import('./store.js').WorkItem, attempt: number) => Promise<void>;
+  withStageLock?: <T>(stageId: string, fn: () => Promise<T>) => Promise<T>;
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   send: (res: ServerResponse, status: number, body: unknown) => void;
   /** 本次请求的操作主体标识（admin 或 mobile:<deviceId>） */
@@ -613,16 +614,6 @@ export async function handleCockpitEnginesRoute(
   if (switchAccountMatch && method === 'POST') {
     const stageId = decodeURIComponent(switchAccountMatch[1]);
     try {
-      const stage = ctx.store.getStageTask(stageId);
-      if (!stage) {
-        ctx.send(res, 404, { error: '阶段不存在' });
-        return true;
-      }
-      const workItem = ctx.store.getWorkItem(stage.workItemId);
-      if (!workItem || workItem.template !== 'session') {
-        ctx.send(res, 409, { error: '仅本机驾驶舱会话支持切换账号' });
-        return true;
-      }
       const body = await ctx.readJsonBody(req);
       const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : '';
       const pinToSession = body.pinToSession === true;
@@ -630,26 +621,39 @@ export async function handleCockpitEnginesRoute(
         ctx.send(res, 400, { error: '请选择目标账号' });
         return true;
       }
-      const acct = ctx.engineAccounts.requireAccount(accountId);
-      const engine = ctx.executor.sessionEngine(stage) ?? ctx.engineForAgent?.(stage.agentId ?? workItem.requestedAgents?.develop ?? '');
-      if (workItem.archivedAt || !engine || engine !== acct.engine) throw new EngineAccountError(409, '会话已归档或目标账号与当前引擎不匹配');
-      const eligible = ctx.accountPool.pickAccount({ engine, projectId: workItem.projectId, sessionAccountId: acct.id, sessionAccountPinned: true });
-      if (eligible.kind === 'none') throw new EngineAccountError(409, eligible.reason);
-      ctx.store.updateWorkItemAccount(workItem.id, acct.id, pinToSession, ctx.actor);
-      const retiredActive = ctx.executor.retireSessionForAccountSwitch(stage, acct.id, acct.label, pinToSession);
-      ctx.send(res, 200, {
-        switched: true,
-        workItemId: workItem.id,
-        stageId: stage.id,
-        account: {
-          id: acct.id,
-          label: acct.label,
-          ...(acct.accountLabel ? { accountLabel: acct.accountLabel } : {}),
-          ...(acct.routeLabel ? { routeLabel: acct.routeLabel } : {}),
-          pinned: pinToSession,
-        },
-        retiredActive,
-      });
+      const runSwitch = async () => {
+        const stage = ctx.store.getStageTask(stageId);
+        if (!stage) {
+          ctx.send(res, 404, { error: '阶段不存在' });
+          return;
+        }
+        const workItem = ctx.store.getWorkItem(stage.workItemId);
+        if (!workItem || workItem.template !== 'session') {
+          ctx.send(res, 409, { error: '仅本机驾驶舱会话支持切换账号' });
+          return;
+        }
+        const acct = ctx.engineAccounts.requireAccount(accountId);
+        const engine = ctx.executor.sessionEngine(stage) ?? ctx.engineForAgent?.(stage.agentId ?? workItem.requestedAgents?.develop ?? '');
+        if (workItem.archivedAt || !engine || engine !== acct.engine) throw new EngineAccountError(409, '会话已归档或目标账号与当前引擎不匹配');
+        const eligible = ctx.accountPool.pickAccount({ engine, projectId: workItem.projectId, sessionAccountId: acct.id, sessionAccountPinned: true });
+        if (eligible.kind === 'none') throw new EngineAccountError(409, eligible.reason);
+        ctx.store.updateWorkItemAccount(workItem.id, acct.id, pinToSession, ctx.actor);
+        const retiredActive = ctx.executor.retireSessionForAccountSwitch(stage, acct.id, acct.label, pinToSession);
+        ctx.send(res, 200, {
+          switched: true,
+          workItemId: workItem.id,
+          stageId: stage.id,
+          account: {
+            id: acct.id,
+            label: acct.label,
+            ...(acct.accountLabel ? { accountLabel: acct.accountLabel } : {}),
+            ...(acct.routeLabel ? { routeLabel: acct.routeLabel } : {}),
+            pinned: pinToSession,
+          },
+          retiredActive,
+        });
+      };
+      await (ctx.withStageLock ? ctx.withStageLock(stageId, runSwitch) : runSwitch());
     } catch (error) {
       sendErr(error);
     }

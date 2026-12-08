@@ -565,7 +565,9 @@ test('redesigned engines-accounts view renders iconic category cards, compact ti
 
   // Audit CSS in cockpit.css: verify strict 4px spacing grid on .ea-* and .cockpit-engine-popover declarations
   const css = readFileSync(new URL('../desktop/src/cockpit.css', import.meta.url), 'utf8');
-  const eaBlock = css.slice(css.indexOf('/* 引擎与账号管理'));
+  const eaStart = css.indexOf('/* 引擎与账号管理');
+  const eaEnd = css.indexOf('/* 目标模式停靠条', eaStart);
+  const eaBlock = eaStart >= 0 ? css.slice(eaStart, eaEnd > eaStart ? eaEnd : undefined) : '';
   const popoverStart = css.indexOf('.cockpit-engine-popover {');
   const popoverEnd = css.indexOf('.cockpit-core-meta {');
   const popoverBlock = popoverStart >= 0 && popoverEnd > popoverStart ? css.slice(popoverStart, popoverEnd) : '';

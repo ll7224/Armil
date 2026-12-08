@@ -17,6 +17,7 @@ import {
   type UpstreamAuthMode,
 } from './config.js';
 import type { CockpitEngineRouteKind, SessionModelEngine } from './session-model.js';
+import { redactSessionSecrets } from './session.js';
 import {
   accountSecretRefFor,
   deleteAccountSecret,
@@ -941,8 +942,8 @@ export class EngineAccountRegistry {
 
     let nextStatus = patch.status ?? current.status;
     let nextCooldownUntil = patch.cooldownUntil === undefined ? current.cooldownUntil : (patch.cooldownUntil ?? undefined);
-    let nextCooldownReason = patch.cooldownReason === undefined ? current.cooldownReason : (patch.cooldownReason ?? undefined);
-    let nextLastError = patch.lastError === undefined ? current.lastError : (patch.lastError ?? undefined);
+    let nextCooldownReason = patch.cooldownReason === undefined ? current.cooldownReason : (patch.cooldownReason ? redactSessionSecrets(patch.cooldownReason) : undefined);
+    let nextLastError = patch.lastError === undefined ? current.lastError : (patch.lastError ? redactSessionSecrets(patch.lastError) : undefined);
 
     const credentialsUpdated = (current.kind === 'relay' || current.kind === 'api_key')
       && (patch.apiKey !== undefined || patch.baseUrl !== undefined || patch.secretHeaders !== undefined);
@@ -1093,11 +1094,12 @@ export class EngineAccountRegistry {
   markAccountCooling(accountId: string, untilIso: string, reason: string): LocalAccountRecord {
     const acct = this.requireAccount(accountId);
     const at = this.nowIso();
+    const safeReason = redactSessionSecrets(reason);
     this.db.prepare(`
       UPDATE local_accounts
       SET status = 'cooling', cooldown_until = ?, cooldown_reason = ?, last_error = ?, updated_at = ?
       WHERE id = ?
-    `).run(untilIso, reason, reason, at, accountId);
+    `).run(untilIso, safeReason, safeReason, at, accountId);
     this.emit({ kind: 'account', action: 'cooling', engine: acct.engine, accountId });
     return this.requireAccount(accountId);
   }
@@ -1105,11 +1107,12 @@ export class EngineAccountRegistry {
   markAccountAuthExpired(accountId: string, reason: string): LocalAccountRecord {
     const acct = this.requireAccount(accountId);
     const at = this.nowIso();
+    const safeReason = redactSessionSecrets(reason);
     this.db.prepare(`
       UPDATE local_accounts
       SET status = 'auth_expired', cooldown_until = NULL, cooldown_reason = NULL, last_error = ?, updated_at = ?
       WHERE id = ?
-    `).run(reason, at, accountId);
+    `).run(safeReason, at, accountId);
     this.emit({ kind: 'account', action: 'auth_expired', engine: acct.engine, accountId });
     return this.requireAccount(accountId);
   }

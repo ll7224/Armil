@@ -224,7 +224,14 @@ test('agy startup authenticate failure: exposes restart, allows switching model/
 
   const interrupted = interruptedSnap.items.find(x => x.stage.id === stageId);
   assert.equal(interrupted.session.sessionId, undefined);
-  assert.equal(interrupted.session.rounds.length, 0);
+  // 首轮鉴权失败也必须保留用户的开场输入作为失败轮次（带感叹号与原地重试入口），不能丢失已发对话
+  assert.equal(interrupted.session.rounds.length, 1);
+  assert.equal(interrupted.session.rounds[0].state, 'interrupted');
+  assert.equal(interrupted.session.rounds[0].inputs[0].text, '帮我思考 worktree 绑定对话的设计');
+  assert.equal(interrupted.session.rounds[0].error?.kind, 'auth');
+  assert.equal(interrupted.session.fault?.kind, 'auth');
+  assert.equal(interrupted.session.fault?.recoverable, true);
+  assert.equal(interrupted.session.fault?.recoveryMode, 'restart');
   assert.equal(interrupted.session.resume.available, false);
   assert.match(interrupted.session.resume.reason, /session id/);
   assert.deepEqual(interrupted.session.restart, { available: true, kind: 'start' });

@@ -28,6 +28,7 @@ import {
   delegationApprovalCardsHtml,
   delegationFeedCardsHtml,
   delegationWorkbenchHtml,
+  nativeSubagentWorkbenchHtml,
   reviewerAgentOptionsHtml,
   reviewerEffortButtonsHtml,
   reviewerModelOptionsHtml,
@@ -66,6 +67,7 @@ import {
   loadWorkbenchAutoSave,
   loadWorkbenchTreeOpen,
   loadWorkbenchWidthPct,
+  nativeSubagentTabId,
   parseUnifiedPatch,
   readOnlyReasonMessage,
   reconstructOriginalFromPatch,
@@ -86,6 +88,7 @@ import {
   type WorkbenchDiffViewMode,
   type WorkbenchFileTab,
   type WorkbenchLineRange,
+  type WorkbenchNativeSubagentTab,
   type WorkbenchState,
 } from '../workbench.js';
 import { createCodeMirrorPatchDiffHost, defaultFileEditorHostFactory, isJsdomEnvironment, type FileEditorHostFactory, type FileEditorHostInstance, type PatchDiffHostInstance } from './file-editor-host.js';
@@ -355,10 +358,22 @@ export const TOOL_OUTPUT_PREVIEW_LENGTH = 12_000;
 export const SESSION_ROUNDS_PER_PAGE = 10;
 const DIFF_PREVIEW_LENGTH = 120_000;
 
+function fastStringHash(value: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 5381;
+  for (let i = 0; i < value.length; i++) {
+    const ch = value.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 = (Math.imul(h2, 33) ^ ch) >>> 0;
+  }
+  return `${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`;
+}
+
 function contentSignature(value: string | undefined): string {
   if (value === undefined) return '-';
-  const edge = 128;
-  return `${value.length}:${value.slice(0, edge)}:${value.slice(-edge)}`;
+  if (value.length <= 64) return `${value.length}:${value}`;
+  return `${value.length}:${fastStringHash(value)}`;
 }
 
 function structuredSignature(value: unknown, depth = 0): string {
@@ -397,9 +412,10 @@ export function sessionLogKey(
     contentSignature(round.conclusion),
     round.diff ? [round.diff.attempt, round.diff.index, round.diff.files, round.diff.additions, round.diff.deletions, round.diff.error, round.diff.fileList?.length ?? 0] : undefined,
     round.intervention && [round.intervention.id, round.intervention.category, round.intervention.subtype, contentSignature(round.intervention.reason)],
+    round.error && [round.error.kind, round.error.summary, round.error.detail, round.error.retryable, round.error.hadSideEffects, round.error.retrySource?.attempt, round.error.retrySource?.seq, round.error.retrySource?.kind, round.error.retrySource?.inputId, round.error.accountId],
     round.agent?.id, round.handoff?.at,
   ]);
-  const pending = pendingInputs.map(input => [input.seq, input.at, input.delivered, contentSignature(input.text), input.attachments?.map(item => item.id), input.skills?.map(item => item.name)]);
+  const pending = pendingInputs.map(input => [input.seq, input.at, input.delivered, contentSignature(input.text), input.attachments?.map(item => item.id), input.skills?.map(item => item.name), (input as SessionInput & { failedError?: string }).failedError]);
   const events = systemEvents.map(ev => [ev.id, ev.seq, ev.afterRound, ev.command, ev.status, contentSignature(ev.summary), contentSignature(ev.detail)]);
   const extra = uiState ? [
     [...(uiState.dismissedSystemEvents ?? [])].sort(),
@@ -724,11 +740,79 @@ function mobileInputSourceTag(actor: string | undefined, deviceNames?: ReadonlyM
   return `<span class="session-user-source" data-mobile-actor="${esc(actor)}">${esc(formatMobileActor(actor, deviceNames))}</span>`;
 }
 
-function roundInputsHtml(round: SessionRound, expandedUserMsgs: ReadonlySet<string>, mobileDeviceNames?: ReadonlyMap<string, string>): string {
+const SVG_FAULT_ALERT = '<svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="6.5"/><path d="M9 5.8v3.8M9 12.4h.01"/></svg>';
+
+interface RoundFaultRenderContext {
+  engine: string;
+  canAct: boolean;
+  altAccount?: { id: string; label: string };
+}
+
+function roundFaultAttrs(src: { attempt: number; seq: number; kind: 'inbox' | 'wakeup' | 'initial'; inputId?: string }, mode: 'retry' | 'continue'): string {
+  return `data-round-retry data-retry-attempt="${src.attempt}" data-retry-seq="${src.seq}" data-retry-kind="${esc(src.kind)}"${src.inputId ? ` data-retry-input-id="${esc(src.inputId)}"` : ''} data-retry-mode="${mode}"`;
+}
+
+function roundFaultHtml(round: SessionRound, ctx?: RoundFaultRenderContext): string {
+  const err = round.error;
+  if (!err || err.kind === 'user_cancelled') {
+    return round.state === 'interrupted' ? '<p class="session-interrupted">这一轮已中断，等你继续。</p>' : '';
+  }
+  if (round.state === 'running') return '';
+  const kindCls = err.kind === 'network' ? 'is-network' : err.kind === 'auth' ? 'is-auth' : err.kind === 'quota' ? 'is-quota' : 'is-fatal';
+  const hasProgress = round.steps.length > 0 || Boolean(round.conclusion);
+  const summaryBase = err.kind === 'auth' && err.accountLabel
+    ? `账号「${err.accountLabel}」认证失败或凭据已失效`
+    : err.kind === 'quota' && err.accountLabel
+      ? `账号「${err.accountLabel}」触发限额`
+      : err.summary;
+  const summaryText = hasProgress && err.kind === 'network' ? `${summaryBase}，本轮未完成` : summaryBase;
+  const src = err.retrySource;
+  const canInPlaceRetry = Boolean(err.retryable && !err.hadSideEffects);
+  const actions: string[] = [];
+  if (ctx?.canAct) {
+    if (src) {
+      if (canInPlaceRetry) {
+        actions.push(`<button type="button" class="session-fault-btn is-primary" ${roundFaultAttrs(src, 'retry')}>${hasProgress ? '重试本轮' : '重试'}</button>`);
+      } else {
+        actions.push(`<button type="button" class="session-fault-btn is-primary" ${roundFaultAttrs(src, 'continue')}>继续执行</button>`);
+      }
+      if ((err.kind === 'auth' || err.kind === 'quota') && ctx.altAccount) {
+        const switchMode = canInPlaceRetry ? 'retry' : 'continue';
+        actions.push(`<button type="button" class="session-fault-btn is-primary" data-round-retry-switch="${esc(ctx.altAccount.id)}" data-retry-attempt="${src.attempt}" data-retry-seq="${src.seq}" data-retry-kind="${esc(src.kind)}"${src.inputId ? ` data-retry-input-id="${esc(src.inputId)}"` : ''} data-retry-mode="${switchMode}">切至「${esc(ctx.altAccount.label)}」并${canInPlaceRetry ? '重试' : '继续'}</button>`);
+      }
+    }
+    if (err.kind === 'auth' || err.kind === 'quota') {
+      actions.push(`<button type="button" class="session-fault-btn" data-open-engines-view="${esc(ctx.engine)}">${err.kind === 'auth' ? '检查账号' : '账号与限额'}</button>`);
+    }
+    if (!err.hadSideEffects && round.inputs.some(i => i.text)) {
+      actions.push(`<button type="button" class="session-fault-btn is-quiet" data-round-edit-resend="${round.number}">放回输入框</button>`);
+    }
+  }
+  const detailHtml = err.detail && err.detail !== summaryBase
+    ? `<details class="session-fault-detail"><summary>详情</summary><code>${esc(err.detail)}</code></details>`
+    : '';
+  return `<div class="session-round-fault ${kindCls}" data-round-fault="${esc(err.kind)}" role="status">
+    <div class="session-round-fault-main">
+      <span class="session-round-fault-icon">${SVG_FAULT_ALERT}</span>
+      <span class="session-round-fault-text">${esc(summaryText)}</span>
+      ${actions.length ? `<span class="session-round-fault-actions">${actions.join('')}</span>` : ''}
+    </div>
+    ${detailHtml}
+  </div>`;
+}
+
+function roundInputsHtml(round: SessionRound, expandedUserMsgs: ReadonlySet<string>, mobileDeviceNames?: ReadonlyMap<string, string>, faultCtx?: RoundFaultRenderContext): string {
   if (round.goalContinuation && !round.inputs.length) {
     return `<div class="session-goal-cont-head" data-goal-continuation="${round.goalContinuationIndex ?? round.number}"><span class="session-goal-cont-pill"><span class="session-goal-cont-icon" aria-hidden="true">${GOAL_ICONS.goalSmall}</span><span>${esc(goalContinuationLabel(round))}</span></span></div>`;
   }
-  return round.inputs.map(input => {
+  const showBubbleAlert = Boolean(
+    round.state === 'interrupted'
+    && round.error
+    && round.error.kind !== 'user_cancelled'
+    && !round.steps.length
+    && !round.conclusion,
+  );
+  return round.inputs.map((input, idx) => {
     const msgKey = `${round.number}:${input.seq}`;
     if (isCollabCallbackText(input.text)) {
       const summary = parseCollabCallbackSummary(input.text);
@@ -744,7 +828,12 @@ function roundInputsHtml(round: SessionRound, expandedUserMsgs: ReadonlySet<stri
     const sourceBadge = round.source === 'terminal'
       ? '<span class="session-user-source">终端</span>'
       : mobileInputSourceTag(input.actor, mobileDeviceNames);
-    return `<div class="session-user-row" data-user-row="${esc(msgKey)}"><div class="session-user${isLong && !isExpanded ? ' is-clamped' : ''}" data-user-msg="${esc(msgKey)}">${sourceBadge}${input.text ? `<div class="session-user-body">${renderUserMessageHtml(input.text, input.skills)}</div>` : ''}${isLong ? `<button type="button" class="session-user-toggle" data-user-msg-toggle="${esc(msgKey)}" aria-expanded="${isExpanded ? 'true' : 'false'}">${isExpanded ? `收起 ${FLOW_ICONS.chevUp}` : `展开全部 ${FLOW_ICONS.chevDown}`}</button>` : ''}${inputAttachmentsHtml(input.attachments)}</div></div>`;
+    const alertBtn = showBubbleAlert && idx === round.inputs.length - 1
+      ? (faultCtx?.canAct && round.error?.retryable && round.error.retrySource
+        ? `<button type="button" class="session-user-fault-dot is-${esc(round.error.kind)}" ${roundFaultAttrs(round.error.retrySource, 'retry')} aria-label="${esc(`${round.error.summary}，点击重试`)}" title="${esc(`${round.error.summary} · 点击重试`)}">${SVG_FAULT_ALERT}</button>`
+        : `<span class="session-user-fault-dot is-${esc(round.error!.kind)}" aria-label="${esc(round.error!.summary)}" title="${esc(round.error!.summary)}">${SVG_FAULT_ALERT}</span>`)
+      : '';
+    return `<div class="session-user-row${alertBtn ? ' has-fault' : ''}" data-user-row="${esc(msgKey)}">${alertBtn}<div class="session-user${isLong && !isExpanded ? ' is-clamped' : ''}${alertBtn ? ' is-fault' : ''}" data-user-msg="${esc(msgKey)}">${sourceBadge}${input.text ? `<div class="session-user-body">${renderUserMessageHtml(input.text, input.skills)}</div>` : ''}${isLong ? `<button type="button" class="session-user-toggle" data-user-msg-toggle="${esc(msgKey)}" aria-expanded="${isExpanded ? 'true' : 'false'}">${isExpanded ? `收起 ${FLOW_ICONS.chevUp}` : `展开全部 ${FLOW_ICONS.chevDown}`}</button>` : ''}${inputAttachmentsHtml(input.attachments)}</div></div>`;
   }).join('');
 }
 
@@ -807,6 +896,7 @@ function roundArticleHtml(
     runningStartMs?: number;
     hideRoundDiff?: boolean;
     mobileDeviceNames?: ReadonlyMap<string, string>;
+    faultCtx?: RoundFaultRenderContext;
   },
 ): string {
   const diffHtml = opts.hideRoundDiff ? '' : sessionRoundDiffHtml(round, opts.isLatestRound, opts.expandedDiffCards, opts.showAllDiffCards);
@@ -832,15 +922,16 @@ function roundArticleHtml(
     : '';
   const inputsHtml = round.goalContinuation && !round.inputs.length
     ? `<div class="session-goal-cont-head" data-goal-continuation="${round.goalContinuationIndex ?? round.number}"><span class="session-goal-cont-pill"><span class="session-goal-cont-icon" aria-hidden="true">${GOAL_ICONS.goalSmall}</span><span>${esc(goalContinuationLabel(round))}</span></span>${collapseBtn}</div>`
-    : roundInputsHtml(round, opts.expandedUserMsgs, opts.mobileDeviceNames);
+    : roundInputsHtml(round, opts.expandedUserMsgs, opts.mobileDeviceNames, opts.faultCtx);
   const processHtml = roundProcessHtml(round, opts.processOpen, opts.expandedOutputs, opts.openSteps, opts.openGroups, opts.closedImageGroups, opts.worktree, opts.runningStartMs);
   const answerHtml = roundAnswerHtml(round, opts.showSpeaker, opts.roundSpeaker);
+  const faultHtml = roundFaultHtml(round, opts.faultCtx);
   return `<article class="session-round${round.goalContinuation ? ' is-goal-cont' : ''}" data-round="${round.number}" data-state="${round.state}">
       ${inputsHtml}
       ${processHtml}
       ${answerHtml}
       ${diffHtml}
-      ${round.state === 'interrupted' ? '<p class="session-interrupted">这一轮已中断，等你继续。</p>' : ''}
+      ${faultHtml}
     </article>`;
 }
 
@@ -906,10 +997,11 @@ function roundRenderKey(
   worktree?: string,
   expandedGoalContRounds?: ReadonlySet<number>,
   mobileDeviceNames?: ReadonlyMap<string, string>,
+  faultCtxKey?: string,
 ): string {
   return JSON.stringify([
     round.number, round.state, round.durationMs, round.outputTokens, round.outputDurationMs, round.lastRequestOutputTokens, round.lastRequestDurationMs, round.thinkingTokens, round.source, round.goalContinuation, round.goalContinuationIndex,
-    isLatestRound, showSpeaker, roundSpeaker, worktree ?? '', Boolean(expandedGoalContRounds?.has(round.number)),
+    isLatestRound, showSpeaker, roundSpeaker, worktree ?? '', Boolean(expandedGoalContRounds?.has(round.number)), faultCtxKey ?? '',
     round.inputs.map(input => [
       input.seq, input.at, input.delivered,
       input.actor ? formatMobileActor(input.actor, mobileDeviceNames) : '',
@@ -928,6 +1020,7 @@ function roundRenderKey(
     contentSignature(round.conclusion),
     round.diff ? [round.diff.attempt, round.diff.index, round.diff.files, round.diff.additions, round.diff.deletions, round.diff.error, round.diff.fileList?.length ?? 0, expandedDiffCards.has(round.number), showAllDiffCards.has(round.number)] : undefined,
     round.intervention && [round.intervention.id, round.intervention.category, round.intervention.subtype, contentSignature(round.intervention.reason)],
+    round.error && [round.error.kind, round.error.summary, round.error.detail, round.error.retryable, round.error.hadSideEffects, round.error.retrySource?.attempt, round.error.retrySource?.seq, round.error.retrySource?.kind, round.error.retrySource?.inputId, round.error.accountId],
     round.agent?.id, round.handoff?.at,
   ]);
 }
@@ -1179,6 +1272,22 @@ function collectRoundOpenState(article: HTMLElement | undefined): {
   return { openSteps, openGroups, closedImageGroups };
 }
 
+const LOADED_OLDER_ROUNDS_MAX_BYTES = 4 * 1024 * 1024;
+
+function estimateClientRoundBytes(round: SessionRound): number {
+  let total = 256;
+  if (round.conclusion) total += round.conclusion.length * 2;
+  for (const input of round.inputs) {
+    total += 64 + (input.text?.length ?? 0) * 2;
+  }
+  for (const step of round.steps) {
+    total += 128;
+    if (step.text) total += step.text.length * 2;
+    if (step.output) total += step.output.length * 2;
+  }
+  return total;
+}
+
 export class CockpitApp {
   private data?: CockpitSnapshot;
   private selected?: string;
@@ -1206,7 +1315,17 @@ export class CockpitApp {
   private sessionTokenSyncKey = '';
   private optimisticSeq = 0;
   /** 已点击发送但尚未收到服务端回执/推送的乐观输入，按工作项 id 隔离 */
-  private readonly optimisticInputs = new Map<string, Array<{ localId: string; seq?: number; minServerSeq: number; text: string; at: string; attachments?: SessionAttachment[]; attempt: number }>>();
+  private readonly optimisticInputs = new Map<string, Array<{
+    localId: string;
+    seq?: number;
+    minServerSeq: number;
+    text: string;
+    at: string;
+    attachments?: SessionAttachment[];
+    rawAttachments?: ComposerAttachment[];
+    attempt: number;
+    failedError?: string;
+  }>>();
   /** 乐观发送期间暂存的附件快照（发送成功释放预览 URL，失败时还原回输入框） */
   private readonly inflightTakenAttachments = new Set<ComposerAttachment[]>();
   private newGoal = '';
@@ -1224,6 +1343,9 @@ export class CockpitApp {
   private hydratedWorkspaceProjectId = '';
   private newCustomModelOpen = false;
   private newCustomModelDraft = '';
+  private archivedPageLimit = 20;
+  private loadingMoreArchived = false;
+  private sessionDetailSeq = 0;
   private headerCustomModel: { workItemId: string; open: boolean; draft: string } = { workItemId: '', open: false, draft: '' };
   private modelEffortPopover: 'new' | 'session' | null = null;
   private permissionPopover: 'new' | 'session' | null = null;
@@ -1343,7 +1465,18 @@ export class CockpitApp {
     | { kind: 'project-remove'; projectId: string; projectName: string; loading: boolean; preview?: CockpitProjectRemoveResponse; choice: 'unload' | 'keep'; error?: string }
     | { kind: 'process-governance'; loading: boolean; busy: boolean; parkingId?: string; data?: ProcessInventoryResponse; error?: string; notice?: { message: string; error?: boolean }; policyDraft?: ProcessPolicyDraft }
     | { kind: 'mobile-pairing' }
-    | { kind: 'workbench-unsaved'; action: 'close-tab' | 'close-workbench'; tabId?: string; files: string[]; saving?: boolean; error?: string } = null;
+    | {
+        kind: 'workbench-unsaved';
+        action: 'close-tab' | 'close-workbench' | 'leave-session';
+        tabId?: string;
+        files: string[];
+        saving?: boolean;
+        error?: string;
+        promptDesc?: string;
+        saveLabel?: string;
+        discardChanges?: boolean;
+        proceed?: () => void;
+      } = null;
   private mobileSettingsCtrl?: MobileSettingsController;
   private mobileDeviceNames?: Map<string, string>;
   private mobileDeviceNamesPending = false;
@@ -1372,6 +1505,7 @@ export class CockpitApp {
   private readonly attachments: ComposerAttachments;
   /** 回放里图片附件的 blob: 预览地址（按附件 id 缓存，停止时释放） */
   private readonly attachmentPreviews = new Map<string, Promise<string>>();
+  private imageViewerSeq = 0;
   /** 右侧分屏文件与改动工作台（NX-07 / NX-08）：多 Tab、拖拽分屏、CM6 宿主、文件树与轻编辑；切换会话后重置 */
   private workbench: WorkbenchState = createWorkbenchState();
   private workbenchWidthPct = WORKBENCH_DEFAULT_WIDTH_PCT;
@@ -1389,6 +1523,7 @@ export class CockpitApp {
   private wbTreeFilterTimer?: ReturnType<typeof setTimeout>;
   private readonly wbTreeCollapsedDirs = new Set<string>();
   private readonly wbAutoSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly wbSavingPromises = new Map<string, Promise<boolean>>();
   private readonly wbFlashTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private wbHotReloadSig = '';
   private wbHotReloadRequest = 0;
@@ -1912,49 +2047,105 @@ export class CockpitApp {
   private pruneOptimisticInputs(item: CockpitItem): void {
     const list = this.optimisticInputs?.get(item.workItem.id);
     if (!list?.length) return;
-    const serverPendingSeqs = new Set(item.session.pendingInputs.map(entry => entry.seq));
-    const serverRoundSeqs = new Set(item.session.rounds.flatMap(round => round.inputs.map(entry => entry.seq)));
+    const pendingSet = new Set(item.session.pendingInputs);
     const allServerInputs = [...item.session.pendingInputs, ...item.session.rounds.flatMap(round => round.inputs)];
-    const consumedServerSeqs = new Set<number>();
+    const consumedServerInputs = new Set<SessionInput>();
     const now = Date.now();
     const remaining = list.filter(entry => {
-      if (entry.attempt !== item.stage.attempts) return false;
-      if (entry.seq !== undefined && entry.seq > 0 && (serverPendingSeqs.has(entry.seq) || serverRoundSeqs.has(entry.seq))) {
-        consumedServerSeqs.add(entry.seq);
+      // 1. 精确 clientMessageId 匹配（最高优先级：即便此前 HTTP 回包丢失标了 failedError，只要 SSE 已带回同 ID 服务端记录就立即收起假失败气泡）
+      const matchedById = allServerInputs.find(serverInput => !consumedServerInputs.has(serverInput) && serverInput.clientMessageId && serverInput.clientMessageId === entry.localId);
+      if (matchedById) {
+        consumedServerInputs.add(matchedById);
         return false;
       }
+      // 2. 尚未拿到服务端 202 的本地失败气泡绝不回退到文本/序号模糊匹配，避免被另一条同文消息（如 ID=A）误确认而丢失未送达消息 B
+      if (entry.failedError) return true;
       const entryMs = Date.parse(entry.at);
+      // 3. 兼容未回传 clientMessageId 的旧服务端：严禁命中带不同 clientMessageId 的记录，并强制核验服务端真实 attempt，
+      //    多 attempt 场景下若旧轮次既无 clientMessageId 又无 attempt 字段，绝不凭 10 秒时间窗或同序号误消新 attempt 气泡
+      const sameAttemptEligible = (serverInput: SessionInput): boolean => {
+        if (serverInput.clientMessageId && serverInput.clientMessageId !== entry.localId) return false;
+        const serverAttempt = serverInput.attempt ?? (pendingSet.has(serverInput) ? item.stage.attempts : undefined);
+        if (serverAttempt !== undefined) return serverAttempt === entry.attempt;
+        return entry.attempt === 1 && item.stage.attempts === 1;
+      };
+      if (entry.seq !== undefined && entry.seq > 0 && entry.attempt === item.stage.attempts) {
+        const matchedBySeq = allServerInputs.find(serverInput => {
+          if (consumedServerInputs.has(serverInput)) return false;
+          if (!sameAttemptEligible(serverInput)) return false;
+          if (serverInput.seq !== entry.seq) return false;
+          if (pendingSet.has(serverInput)) return true;
+          if (serverInput.text.trim() !== entry.text.trim()) return false;
+          if ((serverInput.attachments?.length ?? 0) !== (entry.attachments?.length ?? 0)) return false;
+          const serverMs = Date.parse(serverInput.at);
+          return Number.isFinite(entryMs) && Number.isFinite(serverMs) && serverMs >= entryMs - 10_000;
+        });
+        if (matchedBySeq) {
+          consumedServerInputs.add(matchedBySeq);
+          return false;
+        }
+      }
       const matched = allServerInputs.find(serverInput => {
-        if (serverInput.seq <= entry.minServerSeq || consumedServerSeqs.has(serverInput.seq)) return false;
+        if (consumedServerInputs.has(serverInput)) return false;
+        if (!sameAttemptEligible(serverInput)) return false;
+        if (entry.attempt === item.stage.attempts && serverInput.seq <= entry.minServerSeq) return false;
         if (serverInput.text.trim() !== entry.text.trim()) return false;
         if ((serverInput.attachments?.length ?? 0) !== (entry.attachments?.length ?? 0)) return false;
         const serverMs = Date.parse(serverInput.at);
         return Number.isFinite(entryMs) && Number.isFinite(serverMs) && serverMs >= entryMs - 10_000;
       });
       if (matched) {
-        consumedServerSeqs.add(matched.seq);
+        consumedServerInputs.add(matched);
         return false;
       }
+      if (entry.attempt !== item.stage.attempts && entry.seq !== undefined && entry.seq > 0) return false;
       if (entry.seq !== undefined && Number.isFinite(entryMs) && now - entryMs > 30_000) return false;
       return true;
     });
     if (remaining.length) this.optimisticInputs.set(item.workItem.id, remaining);
     else this.optimisticInputs.delete(item.workItem.id);
   }
-  private mergedPendingInputs(item: CockpitItem): SessionInput[] {
+  private mergedPendingInputs(item: CockpitItem): Array<SessionInput & { localId?: string; failedError?: string }> {
     this.pruneOptimisticInputs(item);
     const optimistic = this.optimisticInputs?.get(item.workItem.id);
     if (!optimistic?.length) return item.session.pendingInputs;
     return [
       ...item.session.pendingInputs,
-      ...optimistic.map((entry, idx): SessionInput => ({
+      ...optimistic.map((entry, idx): SessionInput & { localId?: string; failedError?: string } => ({
         seq: entry.seq && entry.seq > 0 ? entry.seq : -(idx + 1),
         text: entry.text,
         at: entry.at,
         delivered: false,
+        localId: entry.localId,
+        ...(entry.failedError ? { failedError: entry.failedError } : {}),
         ...(entry.attachments?.length ? { attachments: entry.attachments } : {}),
       })),
     ];
+  }
+  private findAlternateReadyAccount(item: CockpitItem, engine: string, failedAccountId?: string): { id: string; label: string } | undefined {
+    const engStatus = this.data?.engines?.find(e => e.engine === engine);
+    const list = engStatus?.accountsPreview ?? [];
+    if (!list.length) return undefined;
+    const currentId = failedAccountId ?? item.session.account?.id ?? item.workItem.accountId ?? engStatus?.activeAccountId;
+    const project = cockpitProjects(this.data).find(p => p.id === item.workItem.projectId);
+    const policy = project?.accountPolicies?.[engine as keyof NonNullable<typeof project.accountPolicies>];
+    const allowedSet = policy && (policy.mode === 'pin' || policy.mode === 'allowlist') ? new Set(policy.allowedAccountIds) : undefined;
+    const candidate = list.find(acct =>
+      acct.id !== currentId
+      && acct.enabled
+      && acct.status === 'ready'
+      && (!policy?.blockRelays || (acct.kind !== 'relay' && acct.routeKind !== 'relay'))
+      && (!allowedSet || allowedSet.has(acct.id)),
+    );
+    return candidate ? { id: candidate.id, label: candidate.label } : undefined;
+  }
+  private canSessionWakeReply(item: CockpitItem): boolean {
+    const { session } = item;
+    if (item.workItem.archivedAt || session.state === 'accepted' || session.state === 'elsewhere') return false;
+    if (session.resume?.available && (session.hibernated || item.stage.status === 'needs_attention' || item.stage.status === 'failed')) {
+      return true;
+    }
+    return Boolean(session.fault?.recoverable && (session.resume?.available || (session.restart?.available && session.restart.kind === 'start')));
   }
   private activePollIntervalMs(): number {
     if (this.sessionStreamLive && this.state.kind === 'live') {
@@ -1980,20 +2171,39 @@ export class CockpitApp {
       this.schedulePoll();
     }
   }
+  private setLoadedOlderRounds(key: string, rounds: SessionRound[]): void {
+    const trimmed = [...rounds];
+    let bytes = 0;
+    for (const round of trimmed) bytes += estimateClientRoundBytes(round);
+    while (trimmed.length > 0 && bytes > LOADED_OLDER_ROUNDS_MAX_BYTES) {
+      const dropped = trimmed.shift()!;
+      bytes -= estimateClientRoundBytes(dropped);
+    }
+    if (trimmed.length > 0) this.loadedOlderRounds.set(key, trimmed);
+    else this.loadedOlderRounds.delete(key);
+  }
+
   private mergeOlderRoundsIntoItem(item: CockpitItem): CockpitItem {
     const key = `${item.workItem.id}:${item.stage.attempts}`;
+    if (item.workItem.id !== this.selected) {
+      this.summaryRounds.delete(key);
+      this.loadedOlderRounds.delete(key);
+      return item;
+    }
     const previousSummary = this.summaryRounds.get(key);
     const latest = item.session.rounds;
-    if (item.session.history && previousSummary?.length && latest.length && latest[0].number > previousSummary[0].number) {
-      const existing = this.loadedOlderRounds.get(key) ?? [];
-      const merged = mergeSessionRoundsByNumber(existing, previousSummary.filter(round => round.number < latest[0].number));
-      this.loadedOlderRounds.set(key, merged);
+    const existingOlder = this.loadedOlderRounds.get(key);
+    if (item.session.history && existingOlder?.length && previousSummary?.length && latest.length && latest[0].number > previousSummary[0].number) {
+      const displaced = previousSummary.filter(round => round.number < latest[0].number);
+      if (displaced.length) {
+        this.setLoadedOlderRounds(key, mergeSessionRoundsByNumber(existingOlder, displaced));
+      }
     }
     if (item.session.history) this.summaryRounds.set(key, latest);
-    const older = this.loadedOlderRounds.get(key) ?? [];
-    if (!older.length) return item;
-    // 冲突时永远以较新的 item.session.rounds 为准，不让陈旧缓存覆盖实时轮次
-    const rounds = mergeSessionRoundsByNumber(older, item.session.rounds);
+    const older = this.loadedOlderRounds.get(key);
+    if (!older?.length) return item;
+    // 冲突时永远以较新的 latest 为准，不让陈旧缓存覆盖实时轮次
+    const rounds = mergeSessionRoundsByNumber(older, latest);
     const oldestNum = rounds[0]?.number ?? 1;
     const history = item.session.history
       ? {
@@ -2171,13 +2381,41 @@ export class CockpitApp {
   }
   focusTask(id: string, delegationId?: string): void {
     if (this.data?.items.some(item => item.workItem.id === id)) {
-      this.select(id);
-      if (delegationId) {
-        void this.openDelegationTab(delegationId);
-      }
+      this.requestSelect(id, {
+        onAfterSelect: delegationId ? () => { void this.openDelegationTab(delegationId); } : undefined,
+      });
     } else {
-      this.onFactory(id);
+      this.guardWorkbenchUnsaved(() => this.onFactory(id), {
+        desc: '离开驾驶舱前是否保存以下文件的修改？',
+        saveLabel: '保存并离开',
+      });
     }
+  }
+  private requestSelect(id?: string, options?: { onAfterSelect?: () => void }): void {
+    if (this.isWorkbenchUnsavedSaving()) return;
+    if (id !== undefined && id === this.selected) {
+      this.slashCtrl.close();
+      this.closeContextMenu();
+      this.closeProjectMenu();
+      if (this.activeView !== 'sessions') {
+        this.activeView = 'sessions';
+        this.render();
+      }
+      options?.onAfterSelect?.();
+      return;
+    }
+    if (id === undefined && this.selected === undefined) {
+      this.select();
+      options?.onAfterSelect?.();
+      return;
+    }
+    this.guardWorkbenchUnsaved(() => {
+      this.select(id);
+      options?.onAfterSelect?.();
+    }, {
+      desc: id ? '切换会话前是否保存以下文件的修改？' : '前往新建会话前是否保存以下文件的修改？',
+      saveLabel: id ? '保存并切换' : '保存并继续',
+    });
   }
   private select(id?: string): void {
     this.activeView = 'sessions';
@@ -2205,15 +2443,55 @@ export class CockpitApp {
     if (!id && this.current && cockpitProjects(this.data).some(project => project.id === this.current!.workItem.projectId)) {
       this.newProjectId = this.current.workItem.projectId;
     }
+    // 切离旧会话时释放旧会话的已加载历史页，避免未选中会话在桌面囤积正文
+    const prevSelected = this.selected;
+    if (prevSelected && prevSelected !== id) {
+      const prevPrefix = `${prevSelected}:`;
+      for (const key of [...this.loadedOlderRounds.keys()]) {
+        if (key.startsWith(prevPrefix)) this.loadedOlderRounds.delete(key);
+      }
+      for (const key of [...this.summaryRounds.keys()]) {
+        if (key.startsWith(prevPrefix)) this.summaryRounds.delete(key);
+      }
+      for (const key of [...this.visibleRoundCounts.keys()]) {
+        if (key.startsWith(prevPrefix)) this.visibleRoundCounts.delete(key);
+      }
+      if (this.data) {
+        const prevIdx = this.data.items.findIndex(item => item.workItem.id === prevSelected);
+        if (prevIdx >= 0) {
+          const prevItem = this.data.items[prevIdx];
+          if (prevItem.session.history && prevItem.session.rounds.length > SESSION_ROUNDS_PER_PAGE) {
+            const trimmedRounds = prevItem.session.rounds.slice(-SESSION_ROUNDS_PER_PAGE);
+            const firstNum = trimmedRounds[0]?.number;
+            const trimmedItem: CockpitItem = {
+              ...prevItem,
+              session: {
+                ...prevItem.session,
+                rounds: trimmedRounds,
+                history: {
+                  ...prevItem.session.history,
+                  hasEarlier: Boolean(firstNum && firstNum > 1),
+                  ...(firstNum && firstNum > 1 ? { nextBeforeRound: firstNum } : {}),
+                },
+              },
+            };
+            this.data.items[prevIdx] = trimmedItem;
+            this.sessionLru?.set(trimmedItem);
+          }
+        }
+      }
+    }
     this.selected = id;
     if (id) {
       const targetIdx = this.data?.items.findIndex(item => item.workItem.id === id) ?? -1;
       const target = targetIdx >= 0 ? this.data!.items[targetIdx] : undefined;
       if (target) {
         const cached = this.sessionLru?.get(id);
-        if (cached && cached.stage.attempts === target.stage.attempts && cached.session.rounds.length > target.session.rounds.length) {
+        if (cached && cached.stage.attempts === target.stage.attempts && (!cached.session.summaryOnly) && (target.session.summaryOnly || cached.session.rounds.length > target.session.rounds.length)) {
           // 冲突轮次必须以服务端刚拉回的 target 为准，避免切走再切回时旧 LRU 覆盖最新完成轮
-          const mergedRounds = mergeSessionRoundsByNumber(cached.session.rounds, target.session.rounds);
+          const mergedRounds = target.session.summaryOnly
+            ? cached.session.rounds
+            : mergeSessionRoundsByNumber(cached.session.rounds, target.session.rounds);
           const oldestNum = mergedRounds[0]?.number ?? 1;
           const history = target.session.history
             ? {
@@ -2222,11 +2500,19 @@ export class CockpitApp {
               ...(oldestNum > 1 ? { nextBeforeRound: oldestNum } : {}),
             }
             : undefined;
-          const hydrated = { ...target, session: { ...target.session, rounds: mergedRounds, ...(history ? { history } : {}) } };
+          const hydrated = target.session.summaryOnly
+            ? { ...target, session: { ...cached.session } }
+            : { ...target, session: { ...target.session, rounds: mergedRounds, ...(history ? { history } : {}) } };
           this.data!.items[targetIdx] = hydrated;
           this.sessionLru.set(hydrated);
-        } else {
+        } else if (!target.session.summaryOnly) {
           this.sessionLru?.set(target);
+        }
+        if (target.session.history && !target.session.summaryOnly) {
+          this.summaryRounds.set(`${target.workItem.id}:${target.stage.attempts}`, target.session.rounds);
+        }
+        if (target.session.summaryOnly) {
+          void this.loadSessionDetail(target);
         }
       }
       if (target && !isArchivedSession(target)) {
@@ -2256,6 +2542,58 @@ export class CockpitApp {
       setComposerSelection(field, len, len);
     }
   }
+  private async loadSessionDetail(target: CockpitItem): Promise<void> {
+    if (this.lifetime.signal.aborted || typeof this.client.cockpitSession !== 'function') return;
+    const seq = ++this.sessionDetailSeq;
+    try {
+      const detail = await this.client.cockpitSession(target.stage.id, this.lifetime.signal, {
+        history: 'summary',
+        limit: SESSION_ROUNDS_PER_PAGE,
+      });
+      if (this.lifetime.signal.aborted || seq !== this.sessionDetailSeq || this.selected !== target.workItem.id) return;
+      const merged = this.applyPendingConfigLock(this.mergeOlderRoundsIntoItem(detail));
+      this.replaceSessionItem(merged);
+    } catch {
+      // 旧核心或仅模拟 /cockpit 的测试环境可能未提供单会话接口，保持现有状态
+    }
+  }
+
+  private async loadMoreArchivedSessions(): Promise<void> {
+    if (this.loadingMoreArchived || !this.online || this.lifetime.signal.aborted) return;
+    const pagination = this.data?.archivedPagination;
+    if (!pagination?.hasMore) return;
+    this.loadingMoreArchived = true;
+    this.render();
+    try {
+      const offset = pagination.nextOffset ?? pagination.loaded;
+      if (typeof this.client.cockpitArchived === 'function') {
+        const page = await this.client.cockpitArchived({ limit: 20, offset }, this.lifetime.signal);
+        if (this.lifetime.signal.aborted || !this.data) return;
+        const existingIds = new Set(this.data.items.map(i => i.workItem.id));
+        const appended = page.items.filter(i => !existingIds.has(i.workItem.id));
+        this.archivedPageLimit = Math.max(this.archivedPageLimit, offset + page.items.length);
+        this.data = {
+          ...this.data,
+          items: [...this.data.items, ...appended],
+          archivedPagination: {
+            total: page.total,
+            loaded: offset + page.items.length,
+            hasMore: page.hasMore,
+            ...(page.nextOffset !== undefined ? { nextOffset: page.nextOffset } : {}),
+          },
+        };
+      } else {
+        this.archivedPageLimit += 20;
+        await this.refresh();
+      }
+    } catch (error) {
+      if (!this.lifetime.signal.aborted) this.error = (error as Error).message;
+    } finally {
+      this.loadingMoreArchived = false;
+      this.render();
+    }
+  }
+
   private async refresh(): Promise<void> {
     if (this.lifetime.signal.aborted) return;
     if (this.reading) { this.refreshAgain = true; return new Promise<void>(resolve => this.refreshWaiters.push(resolve)); }
@@ -2266,7 +2604,13 @@ export class CockpitApp {
       (this.data?.items ?? []).map(candidate => [candidate.stage.id, candidate.session.collaboration]),
     );
     try {
-      const data = await this.client.cockpit(this.lifetime.signal, { history: 'summary', limit: SESSION_ROUNDS_PER_PAGE });
+      const data = await this.client.cockpit(this.lifetime.signal, {
+        history: 'summary',
+        limit: SESSION_ROUNDS_PER_PAGE,
+        view: 'sidebar',
+        ...(this.selected ? { selectedWorkItemId: this.selected } : {}),
+        archivedLimit: this.archivedPageLimit,
+      });
       if (this.lifetime.signal.aborted) return;
       const streamedStageId = (this.sessionStreamSeq ?? 0) > streamSeqAtStart ? this.sessionStreamStageId : undefined;
       const streamedCurrent = streamedStageId ? this.data?.items.find(candidate => candidate.stage.id === streamedStageId) : undefined;
@@ -2316,14 +2660,21 @@ export class CockpitApp {
         }
         const merged = this.applyPendingConfigLock(this.mergeOlderRoundsIntoItem(candidate));
         this.pruneOptimisticInputs?.(merged);
-        if (merged.workItem.id === this.selected || this.sessionLru?.get(merged.workItem.id)) {
+        if (!merged.session.summaryOnly && (merged.workItem.id === this.selected || this.sessionLru?.get(merged.workItem.id))) {
           this.sessionLru?.set(merged);
         }
         return merged;
       });
-      for (const key of this.loadedOlderRounds.keys()) if (!historyKeys.has(key)) this.loadedOlderRounds.delete(key);
-      for (const key of this.summaryRounds.keys()) if (!historyKeys.has(key)) this.summaryRounds.delete(key);
-      for (const key of this.visibleRoundCounts.keys()) if (!historyKeys.has(key)) this.visibleRoundCounts.delete(key);
+      const selectedPrefix = this.selected ? `${this.selected}:` : '';
+      for (const key of this.loadedOlderRounds.keys()) {
+        if (!historyKeys.has(key) || !selectedPrefix || !key.startsWith(selectedPrefix)) this.loadedOlderRounds.delete(key);
+      }
+      for (const key of this.summaryRounds.keys()) {
+        if (!historyKeys.has(key) || !selectedPrefix || !key.startsWith(selectedPrefix)) this.summaryRounds.delete(key);
+      }
+      for (const key of this.visibleRoundCounts.keys()) {
+        if (!historyKeys.has(key)) this.visibleRoundCounts.delete(key);
+      }
       for (const map of [this.expandedGoalContRounds, this.goalExpanded, this.goalEditing, this.goalBudgetDrafts, this.goalNotices, this.sessionDraftRev] as const) {
         for (const key of map.keys()) if (!validWorkItemIds.has(key)) map.delete(key);
       }
@@ -2452,6 +2803,9 @@ export class CockpitApp {
         Boolean(this.data?.available),
         this.endedQuery,
         endedOpen,
+        this.loadingMoreArchived,
+        this.data?.archivedPagination?.total ?? -1,
+        this.data?.archivedPagination?.hasMore ?? false,
         this.contextMenu?.workItemId ?? '',
         this.projectMenu?.projectId ?? '',
         this.flashProjectId ?? '',
@@ -2538,7 +2892,11 @@ export class CockpitApp {
           ? `<div class="cockpit-projects-empty" data-projects-empty><p>还没有项目</p><button type="button" class="btn-line" data-add-project${canAddProjects ? '' : ' disabled'}>选择本地文件夹</button></div>`
           : '';
         const activeHtml = `<div class="cockpit-projects-label"><span>Projects</span>${addProjectBtn}</div>${noticeHtml}${noProjectsHtml}${projectGroupsHtml}`;
-        const archiveHtml = `<details class="cockpit-group is-ended cockpit-archive" data-ended-drawer${endedOpen ? ' open' : ''}><summary class="cockpit-archive-toggle"><svg class="cockpit-archive-chevron" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5L8 6L4 9.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>已归档</span><span class="n">${endedGroup.items.length}</span></summary><div class="cockpit-archive-body"><label class="cockpit-ended-search"><span class="sr">搜索已归档会话</span><input data-ended-search type="search" value="${esc(this.endedQuery)}" placeholder="${projectList.length > 1 ? '搜索标题、Agent 或项目…' : '搜索已归档会话…'}" aria-label="搜索已归档会话"></label>${endedItems.map(item => renderSessionButton(item, true)).join('') || `<p class="cockpit-group-empty">${this.endedQuery ? '没有匹配的会话' : '归档或验收后的会话留在这里'}</p>`}</div></details>`;
+        const archivedTotal = this.data?.archivedPagination?.total ?? endedGroup.items.length;
+        const loadMoreArchivedHtml = this.data?.archivedPagination?.hasMore
+          ? `<button type="button" class="btn-line cockpit-archive-more" data-archived-load-more${this.loadingMoreArchived || !this.online ? ' disabled' : ''}>${this.loadingMoreArchived ? '加载中…' : `加载更多已归档（${endedGroup.items.length}/${archivedTotal}）`}</button>`
+          : '';
+        const archiveHtml = `<details class="cockpit-group is-ended cockpit-archive" data-ended-drawer${endedOpen ? ' open' : ''}><summary class="cockpit-archive-toggle"><svg class="cockpit-archive-chevron" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5L8 6L4 9.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>已归档</span><span class="n">${archivedTotal}</span></summary><div class="cockpit-archive-body"><label class="cockpit-ended-search"><span class="sr">搜索已归档会话</span><input data-ended-search type="search" value="${esc(this.endedQuery)}" placeholder="${projectList.length > 1 ? '搜索标题、Agent 或项目…' : '搜索已归档会话…'}" aria-label="搜索已归档会话"></label>${endedItems.map(item => renderSessionButton(item, true)).join('') || `<p class="cockpit-group-empty">${this.endedQuery ? '没有匹配的会话' : '归档或验收后的会话留在这里'}</p>`}${loadMoreArchivedHtml}</div></details>`;
         const navHead = `<div class="cockpit-nav-head"><button class="cockpit-nav-new${!this.selected ? ' is-selected' : ''}" type="button" data-new-session><svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><path d="M7 2.5v9M2.5 7h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg><span>新建会话</span><kbd>⌘N</kbd></button><button class="cockpit-nav-jump" type="button" data-jump aria-label="跳转会话" title="跳转会话 (⌘K)"><svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><circle cx="6" cy="6" r="4" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M9.2 9.2L12.2 12.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button></div>`;
         nav.innerHTML = `${navHead}<div class="cockpit-nav-active">${activeHtml}</div>${archiveHtml}`;
         this.lastProjectMenuHighlight = this.projectMenu?.projectId ?? '';
@@ -3101,9 +3459,12 @@ export class CockpitApp {
 
   /** 侧栏项目行「+」与「⋯ → 在此项目新建会话」：打开新建页并选中这个项目 */
   private newSessionIn(projectId: string): void {
-    this.select();
-    this.selectNewProject(projectId);
-    this.root.querySelector<HTMLElement>('[data-composer-editor="new"]')?.focus();
+    this.requestSelect(undefined, {
+      onAfterSelect: () => {
+        this.selectNewProject(projectId);
+        this.root.querySelector<HTMLElement>('[data-composer-editor="new"]')?.focus();
+      },
+    });
   }
 
   /** 换新建会话的项目：Agent 不能用这个项目时换成第一个能用的；工作区模式按项目记忆重新取 */
@@ -3991,13 +4352,19 @@ export class CockpitApp {
           : session.state === 'question' || session.state === 'waiting'
             ? '回答它'
             : session.state === 'interrupted'
-              ? (canWakeReply
-                ? (session.hibernated ? '发消息自动唤醒并继续…' : '直接发消息自动续接，或点上方「接着这次会话」…')
-                : session.restart?.available
-                  ? (session.restart.kind === 'switch'
-                    ? '交接未建立成功，可先切换模型后点上方「重试交接」'
-                    : '会话未建立成功，可先切换模型后点上方「重新开始」')
-                  : '会话已中断，暂无法直接恢复')
+              ? (session.fault?.recoverable
+                ? (session.fault.kind === 'network'
+                  ? '网络恢复后直接发消息继续，或点上方消息旁的「重试」…'
+                  : session.fault.kind === 'auth'
+                    ? '切换或修复账号后直接发消息继续，或点上方「重试」…'
+                    : '切换账号或稍后直接发消息继续…')
+                : canWakeReply
+                  ? (session.hibernated ? '发消息自动唤醒并继续…' : '直接发消息自动续接，或点上方「接着这次会话」…')
+                  : session.restart?.available
+                    ? (session.restart.kind === 'switch'
+                      ? '交接未建立成功，可先切换模型后点上方「重试交接」'
+                      : '会话未建立成功，可先切换模型后点上方「重新开始」')
+                    : '会话已中断，暂无法直接恢复')
               : engine === 'agy' ? '下一轮要它做什么？当前轮完成后开始…' : '追加要求，它做完当前这一步后看到…';
   }
 
@@ -4016,14 +4383,7 @@ export class CockpitApp {
     const switchArmed = this.switchTargets.has(id);
     if (switchArmed && this.sessionGoalArmed.delete(id)) this.bumpSessionDraftRev(id);
 
-    const archived = Boolean(item.workItem.archivedAt);
-    const canWakeReply = opts?.canWakeReply ?? Boolean(
-      !archived
-      && item.session.state !== 'accepted'
-      && item.session.state !== 'elsewhere'
-      && item.session.resume?.available
-      && (item.session.hibernated || item.stage.status === 'needs_attention' || item.stage.status === 'failed'),
-    );
+    const canWakeReply = opts?.canWakeReply ?? this.canSessionWakeReply(item);
     const disabled = opts?.replyDisabled ?? (!this.online || (!canWakeReply && item.stage.status !== 'claimed') || item.session.state === 'elsewhere' || this.busy);
     if (disabled && this.composerAddPopover === 'session') this.composerAddPopover = null;
     const goalArmed = !switchArmed && this.isSessionGoalArmed(item);
@@ -4492,10 +4852,13 @@ export class CockpitApp {
         session.collaboration.activeChainLimit,
         session.collaboration.blockedReason ?? '',
         session.collaboration.pendingApprovals?.length ?? 0,
-        session.collaboration.delegations.map(d => [d.id, d.parentRoundNumber, d.status, d.title, d.targetAgentId, d.targetEngine, d.continuedFromRun, d.deliveredToParent, d.readonlyBreachFiles?.join(',') ?? '', d.startedAt ?? '', d.finishedAt ?? '', d.conclusion?.slice(0, 80) ?? '']),
+        session.collaboration.delegations.map(d => [d.id, d.parentRoundNumber, d.status, d.title, d.targetAgentId, d.targetEngine, d.continuedFromRun, d.deliveredToParent, d.readonlyBreachFiles?.join(',') ?? '', d.startedAt ?? '', d.finishedAt ?? '', contentSignature(d.conclusion)]),
       ]
       : null;
-    const headerKey = JSON.stringify([item.workItem.title, archived, origin, originExists, session.state, session.rounds.length, session.pendingInputs.length, session.approvals.some(a => a.status === 'pending'), wsMode, isGitRepo, unloaded, pinned, changeStatus, session.workspace?.appliedAt, session.workspace?.hasArchivedSnapshot, session.workspace?.archiveDirty, session.workspace?.archiveUnmergedCommits, noticeText, hookError, displayBranch, session.worktree, hasSessionId, session.canAccept, session.resume, session.restart, session.handoff, session.hibernated, session.retireAfterTurn, session.account, session.rotationNotice, engineAccountsPreview, activeSessionAccountId, projectPolicy, item.workItem.accountPinned, session.changes, resume, this.online, this.busy, this.escapeOptions, this.sessionMoreMenuOpen, this.sessionOverviewOpen, wbDiffOpen, wbFileOpen, wbCollabOpen, collabHeaderSig, item.stage.status, item.stage.attempts, sessionLabel(item)]);
+    const nativeSubHeaderSig = session.nativeSubagents?.length
+      ? session.nativeSubagents.map(s => [s.id, s.status, s.role, s.liveActivity ?? '', s.toolCallCount ?? 0, s.completedAt ?? ''])
+      : null;
+    const headerKey = JSON.stringify([item.workItem.title, archived, origin, originExists, session.state, session.rounds.length, session.pendingInputs.length, session.approvals.some(a => a.status === 'pending'), wsMode, isGitRepo, unloaded, pinned, changeStatus, session.workspace?.appliedAt, session.workspace?.hasArchivedSnapshot, session.workspace?.archiveDirty, session.workspace?.archiveUnmergedCommits, noticeText, hookError, displayBranch, session.worktree, hasSessionId, session.canAccept, session.resume, session.restart, session.handoff, session.hibernated, session.fault, session.retireAfterTurn, session.account, session.rotationNotice, engineAccountsPreview, activeSessionAccountId, projectPolicy, item.workItem.accountPinned, session.changes, resume, this.online, this.busy, this.escapeOptions, this.sessionMoreMenuOpen, this.sessionOverviewOpen, wbDiffOpen, wbFileOpen, wbCollabOpen, collabHeaderSig, nativeSubHeaderSig, item.stage.status, item.stage.attempts, sessionLabel(item)]);
     if (head.dataset.headerKey !== headerKey) {
       head.dataset.headerKey = headerKey;
       const wsBadge = wsMode === 'local'
@@ -4590,6 +4953,7 @@ export class CockpitApp {
       const overviewAnchorHtml = sessionOverviewAnchorHtml({
         open: this.sessionOverviewOpen,
         collab: session.collaboration,
+        nativeSubagents: session.nativeSubagents,
         agents: this.data?.agents ?? [],
         isChildSession: Boolean(item.workItem.parentWorkItemId),
         isGitRepo,
@@ -4679,7 +5043,12 @@ export class CockpitApp {
         session.collaboration.delegations.map(d => [d.id, d.parentAttempt, d.parentRoundNumber, d.chainId, d.chainSeq, d.status, d.title, d.mode, d.targetAgentId, d.targetModel ?? '', d.targetEffort ?? '', d.continuedFromRun, d.changedFilesCount, d.readonlyBreachFiles?.join(',') ?? '', d.livePreview ?? '', d.conclusion ?? '', d.error ?? '', d.startedAt ?? '', d.finishedAt ?? '']),
       ])
       : '';
-    const key = `${baseLogKey}\0${hasOlder ? 1 : 0}\0${historyLoading ? 1 : 0}\0${engine}\0${session.state === 'running' ? 1 : 0}\0${collabLogKey}`;
+    const faultLogKey = JSON.stringify([
+      this.online && !this.busy && !archived && session.state !== 'accepted' && session.state !== 'elsewhere',
+      session.fault ?? null,
+      this.findAlternateReadyAccount(item, engine, session.fault?.accountId)?.id ?? '',
+    ]);
+    const key = `${baseLogKey}\0${hasOlder ? 1 : 0}\0${historyLoading ? 1 : 0}\0${engine}\0${session.state === 'running' ? 1 : 0}\0${collabLogKey}\0${faultLogKey}`;
     let diffCardChanged = false;
     if (key !== this.logKey) {
       diffCardChanged = this.patchSessionLog(log, item, engine, visibleRounds, pendingInputs, systemEvents, {
@@ -4696,13 +5065,7 @@ export class CockpitApp {
     this.updateRunningStatusUi(item, content, refs);
     const input = (refs?.input ?? content.querySelector<HTMLTextAreaElement>('[name="input"]'))!;
     const replyEditor = refs ? refs.replyEditor : content.querySelector<HTMLElement>('[data-composer-editor="session"]');
-    const canWakeReply = Boolean(
-      !archived
-      && session.state !== 'accepted'
-      && session.state !== 'elsewhere'
-      && session.resume?.available
-      && (session.hibernated || item.stage.status === 'needs_attention' || item.stage.status === 'failed'),
-    );
+    const canWakeReply = this.canSessionWakeReply(item);
     const replyDisabled = !this.online || (!canWakeReply && item.stage.status !== 'claimed') || session.state === 'elsewhere' || this.busy;
     input.disabled = replyDisabled;
     if (replyEditor) syncComposerDisabled(replyEditor, replyDisabled);
@@ -4741,6 +5104,7 @@ export class CockpitApp {
       : item.workItem.archivedAt ? (unloaded ? '会话已归档并释放工作区目录，续接时自动恢复' : '会话已归档，对话记录已保留')
       : unloaded ? (canWakeReply ? '工作区目录已释放，发消息或点上方「恢复工作区」将自动重建' : '工作区目录已释放，点上方「恢复工作区」或「接着这次会话」自动重建')
       : session.hibernated ? (session.resume?.available ? '' : (session.resume?.reason ?? session.hibernated.message ?? '休眠会话暂时无法自动唤醒'))
+      : session.fault?.recoverable ? ''
       : session.state === 'interrupted' ? item.stage.attentionReason ?? item.stage.error ?? '会话已中断，原 worktree 保留'
       : item.stage.status === 'ready' && item.stage.resumeRequest && item.stage.retryAgentId && item.stage.retryAgentId !== item.stage.agentId ? `正在交给 ${this.agentName(item.stage.retryAgentId)}…`
       : item.stage.status === 'ready' && item.stage.resumeRequest ? '正在唤醒会话…'
@@ -4844,13 +5208,21 @@ export class CockpitApp {
         hintSpans.push('<span class="setup-note">已随 Codex 升级回收旧版进程；发消息将以新版自动恢复</span>');
       } else if (session.hibernated && !archived && session.hibernated.reason === 'config_changed') {
         hintSpans.push('<span class="setup-note">已随 Codex 模型配置更新回收旧进程；发消息将以最新模型列表自动恢复</span>');
-      } else if (session.state === 'interrupted' && this.canEditSessionControls(item)) {
+      } else if (session.state === 'interrupted' && !session.fault?.recoverable && this.canEditSessionControls(item)) {
         if (!session.resume?.available && session.restart?.available) {
           const restartAction = session.restart.kind === 'switch' ? '重试交接' : '重新开始';
           hintSpans.push(`<span class="setup-note">可先切换模型或思考强度，点上方「${restartAction}」即按新配置继续</span>`);
         }
       }
-      if (showSilenceHint) {
+      const activeNativeSubs = (session.nativeSubagents ?? []).filter(sub => sub.status === 'running');
+      if (session.state === 'running' && activeNativeSubs.length > 0) {
+        const firstSub = activeNativeSubs[0];
+        const activitySummary = firstSub.liveActivity ? `：${firstSub.liveActivity}` : '';
+        const subText = activeNativeSubs.length > 1
+          ? `正在并行运行 ${activeNativeSubs.length} 个子智能体（${firstSub.role}${activitySummary}），点顶栏右上角可查看实时进度`
+          : `子智能体「${firstSub.role}」运行中${activitySummary}，点顶栏右上角可查看实时进度`;
+        hintSpans.push(`<span class="setup-note session-subagent-note" data-running-subagent-note>${esc(subText)}</span>`);
+      } else if (showSilenceHint) {
         hintSpans.push(`<span class="setup-note session-idle-note" data-running-idle-note>已 ${esc(sessionDuration(silenceMs))} 无新输出，可能在等待上游响应或后台任务；如确认已卡住可点右侧停止按钮打断</span>`);
       }
       if (session.model?.pending && modelHint.note) hintSpans.push(`<span class="setup-note">${esc(modelHint.note)}</span>`);
@@ -5297,6 +5669,7 @@ export class CockpitApp {
     }
     const archived = Boolean(item.workItem.archivedAt);
     const disabled = !this.online || archived || item.session.state === 'accepted' || item.session.state === 'elsewhere';
+    const canPause = item.stage.status === 'claimed' && item.session.state !== 'interrupted' && !item.session.hibernated;
     const expanded = Boolean(this.goalExpanded.get(scope));
     const editing = this.goalEditing.get(scope);
     const confirmAgyClear = this.goalConfirmAgyClear.has(scope);
@@ -5321,6 +5694,7 @@ export class CockpitApp {
       confirmAgyClear,
       busy,
       disabled,
+      canPause,
       notice ?? null,
     ]);
     const renderKey = JSON.stringify([
@@ -5368,6 +5742,7 @@ export class CockpitApp {
         confirmAgyClear,
         busy,
         disabled,
+        canPause,
         notice,
       });
       slot.innerHTML = html;
@@ -5397,6 +5772,7 @@ export class CockpitApp {
         confirmAgyClear,
         busy,
         disabled,
+        canPause,
         notice,
       });
       slot.innerHTML = html;
@@ -5771,7 +6147,13 @@ export class CockpitApp {
         }
       }
 
-      const rKey = roundRenderKey(round, isLatestRound, showSpeaker, roundSpeaker, this.expandedOutputs, opts.expandedUserMsgs, opts.expandedDiffCards, opts.showAllDiffCards, session.worktree, opts.expandedGoalContRounds, this.mobileDeviceNames);
+      const faultCanAct = this.online && !this.busy && !item.workItem.archivedAt && session.state !== 'accepted' && session.state !== 'elsewhere' && session.state !== 'running' && item.stage.status !== 'ready';
+      const altAccount = round.error && (round.error.kind === 'auth' || round.error.kind === 'quota')
+        ? this.findAlternateReadyAccount(item, engine, round.error.accountId)
+        : undefined;
+      const faultCtx: RoundFaultRenderContext = { engine, canAct: faultCanAct, ...(altAccount ? { altAccount } : {}) };
+      const faultCtxKey = (round.state === 'interrupted' || Boolean(round.error)) ? `${engine}:${faultCanAct ? 1 : 0}:${altAccount?.id ?? ''}` : '';
+      const rKey = roundRenderKey(round, isLatestRound, showSpeaker, roundSpeaker, this.expandedOutputs, opts.expandedUserMsgs, opts.expandedDiffCards, opts.showAllDiffCards, session.worktree, opts.expandedGoalContRounds, this.mobileDeviceNames, faultCtxKey);
       const prevArticle = existingRounds.get(numStr);
       if (prevArticle && prevArticle.dataset.renderKey === rKey) {
         desired.push(prevArticle);
@@ -5807,6 +6189,7 @@ export class CockpitApp {
           expandedGoalContRounds: opts.expandedGoalContRounds,
           worktree: session.worktree,
           mobileDeviceNames: this.mobileDeviceNames,
+          faultCtx,
           ...(round.state === 'running' ? { runningStartMs: this.resolveRunningRoundStartMs(item, round) } : {}),
         }));
         article.dataset.renderKey = rKey;
@@ -5834,13 +6217,35 @@ export class CockpitApp {
         : engine === 'agy' && session.state === 'running'
           ? '等待当前轮结束后开始'
           : '正在送达';
-      const queuedKey = JSON.stringify(pendingInputs.map(input => [
-        input.seq, input.delivered, tagFor(input), input.actor ? formatMobileActor(input.actor, this.mobileDeviceNames) : '', contentSignature(input.text), input.attachments?.map(att => att.id ?? att.name),
-      ]));
+      const queuedKey = JSON.stringify(pendingInputs.map(input => {
+        const ext = input as SessionInput & { localId?: string; failedError?: string };
+        return [input.seq, input.delivered, tagFor(input), input.actor ? formatMobileActor(input.actor, this.mobileDeviceNames) : '', contentSignature(input.text), input.attachments?.map(att => att.id ?? att.name), ext.localId ?? '', ext.failedError ?? '', this.online];
+      }));
       if (existingQueued && existingQueued.dataset.queuedKey === queuedKey) {
         desired.push(existingQueued);
       } else {
-        const queuedEl = htmlToElement(doc, `<div class="session-queued" data-session-queued>${pendingInputs.map(input => `<div class="session-user-row"><div class="session-user is-pending">${mobileInputSourceTag(input.actor, this.mobileDeviceNames)}${input.text ? `<div class="session-user-body">${esc(input.text)}</div>` : ''}${input.attachments?.length ? `<div class="session-queued-meta">附件 ${esc(input.attachments.map(att => att.name).join('、'))}</div>` : ''}<span class="session-queued-tag">${tagFor(input)}</span></div></div>`).join('')}</div>`);
+        const queuedHtml = pendingInputs.map(input => {
+          const ext = input as SessionInput & { localId?: string; failedError?: string };
+          const sourceTag = mobileInputSourceTag(input.actor, this.mobileDeviceNames);
+          if (ext.failedError && ext.localId) {
+            return `<div class="session-user-row has-fault" data-local-failed="${esc(ext.localId)}">
+              <button type="button" class="session-user-fault-dot is-network" data-local-retry="${esc(ext.localId)}" aria-label="发送失败，点击重试" title="${esc(`${ext.failedError} · 点击重试`)}"${this.online ? '' : ' disabled'}>${SVG_FAULT_ALERT}</button>
+              <div class="session-user is-fault">${sourceTag}${input.text ? `<div class="session-user-body">${esc(input.text)}</div>` : ''}${input.attachments?.length ? `<div class="session-queued-meta">附件 ${esc(input.attachments.map(att => att.name).join('、'))}</div>` : ''}</div>
+            </div>
+            <div class="session-round-fault is-network" data-local-fault-bar="${esc(ext.localId)}" role="status">
+              <div class="session-round-fault-main">
+                <span class="session-round-fault-icon">${SVG_FAULT_ALERT}</span>
+                <span class="session-round-fault-text">${esc(ext.failedError)}</span>
+                <span class="session-round-fault-actions">
+                  <button type="button" class="session-fault-btn is-primary" data-local-retry="${esc(ext.localId)}"${this.online ? '' : ' disabled'}>重试</button>
+                  <button type="button" class="session-fault-btn is-quiet" data-local-edit="${esc(ext.localId)}">放回输入框</button>
+                </span>
+              </div>
+            </div>`;
+          }
+          return `<div class="session-user-row"><div class="session-user is-pending">${sourceTag}${input.text ? `<div class="session-user-body">${esc(input.text)}</div>` : ''}${input.attachments?.length ? `<div class="session-queued-meta">附件 ${esc(input.attachments.map(att => att.name).join('、'))}</div>` : ''}<span class="session-queued-tag">${tagFor(input)}</span></div></div>`;
+        }).join('');
+        const queuedEl = htmlToElement(doc, `<div class="session-queued" data-session-queued>${queuedHtml}</div>`);
         queuedEl.dataset.queuedKey = queuedKey;
         desired.push(queuedEl);
         mutated = true;
@@ -6255,7 +6660,7 @@ export class CockpitApp {
           : '';
       return `<div class="session-recovery" role="status"><strong>这次会话已归档</strong><span>${archivedNote}</span><div class="session-actions"><button class="btn-line" type="button" data-session-unarchive${enabled ? '' : ' disabled'}>取消归档</button>${archivedPrimary}</div></div>`;
     }
-    if (session.state === 'interrupted' && !(session.hibernated && session.resume?.available)) {
+    if (session.state === 'interrupted' && !(session.hibernated && session.resume?.available) && !session.fault?.recoverable) {
       if (session.resume?.available) {
         return `<div class="session-recovery" role="status"><strong>这次会话已中断</strong><span>${esc(session.resume?.reason ?? item.stage.attentionReason ?? item.stage.error ?? (unloaded ? '工作区目录已释放，点「接着这次会话」将自动恢复原路径工作区' : '原 worktree 与会话记录已保留'))}</span><button class="btn-ink" data-session-resume${enabled ? '' : ' disabled'}>接着这次会话</button></div>`;
       }
@@ -6311,15 +6716,18 @@ export class CockpitApp {
         };
         if (err.status === 409 && err.code === 'ACTIVE_DELEGATIONS' && Array.isArray(err.activeDelegations)) {
           if (this.confirmDialog) this.closeConfirmDialog();
-          if (this.selected !== workItemId) this.select(workItemId);
-          this.pendingActiveDelegationsGuard = {
-            workItemId,
-            actionLabel,
-            activeDelegations: err.activeDelegations,
-            retry: async () => { await this.runGuardedLifecycleAction(workItemId, actionLabel, fn, true); },
+          const applyGuard = () => {
+            this.pendingActiveDelegationsGuard = {
+              workItemId,
+              actionLabel,
+              activeDelegations: err.activeDelegations!,
+              retry: async () => { await this.runGuardedLifecycleAction(workItemId, actionLabel, fn, true); },
+            };
+            this.error = '';
+            this.render();
           };
-          this.error = '';
-          this.render();
+          if (this.selected !== workItemId) this.requestSelect(workItemId, { onAfterSelect: applyGuard });
+          else applyGuard();
           return;
         }
         throw error;
@@ -6341,7 +6749,13 @@ export class CockpitApp {
     if (!this.terminal.available || this.openedTerminals.has(this.terminalKey(item))) return;
     await this.action(async () => {
       // A manual reopen also checks the core again; a stale banner cannot launch a resumed session.
-      const data = await this.client.cockpit(this.lifetime.signal, { history: 'summary', limit: SESSION_ROUNDS_PER_PAGE });
+      const data = await this.client.cockpit(this.lifetime.signal, {
+        history: 'summary',
+        limit: SESSION_ROUNDS_PER_PAGE,
+        view: 'sidebar',
+        ...(this.selected ? { selectedWorkItemId: this.selected } : {}),
+        archivedLimit: this.archivedPageLimit,
+      });
       if (this.lifetime.signal.aborted) return;
       const fresh = data.items.find(candidate => candidate.workItem.id === item.workItem.id);
       this.data = data;
@@ -6577,7 +6991,19 @@ export class CockpitApp {
   }
 
   /** 另开会话交给…（CK-09）：新 worktree 与新会话，补充说明取输入框里的内容 */
-  private async handoff(agentId: string, attempt: number, round: number): Promise<void> {
+  private handoff(agentId: string, attempt: number, round: number): void {
+    const item = this.current;
+    if (!item || !this.online || this.busy) return;
+    this.guardWorkbenchUnsaved(() => {
+      void this.executeHandoff(agentId, attempt, round);
+    }, {
+      desc: '转交并切换会话前是否保存以下文件的修改？',
+      saveLabel: '保存并继续',
+      discardChanges: true,
+    });
+  }
+
+  private async executeHandoff(agentId: string, attempt: number, round: number): Promise<void> {
     const item = this.current;
     if (!item || !this.online || this.busy) return;
     const editor = this.root.querySelector<HTMLElement>('[data-composer-editor="session"]');
@@ -6716,6 +7142,7 @@ export class CockpitApp {
     const wasOpen = this.workbench.open;
     this.cancelWorkbenchResize();
     this.clearWorkbenchTimers();
+    this.wbSavingPromises.clear();
     this.destroyEditorHost();
     this.destroyDiffHost();
     this.stopChildDelegationStream();
@@ -6823,11 +7250,13 @@ export class CockpitApp {
             const isActive = tab.id === this.workbench.activeTabId;
             const icon = tab.kind === 'delegation'
               ? `<span class="agent-engine-mark ${agentEngineClass(tab.targetEngine)}" aria-hidden="true">${agentEngineIcon(tab.targetEngine)}</span>`
-              : tab.kind === 'collab_timeline'
-                ? ICONS.collab
-                : tab.kind === 'diff'
-                  ? WB_ICONS.diff
-                  : tab.result?.kind === 'directory' ? WB_ICONS.folder : WB_ICONS.file;
+              : tab.kind === 'native_subagent'
+                ? `<span class="agent-engine-mark ${agentEngineClass(tab.engine)}" aria-hidden="true">${agentEngineIcon(tab.engine)}</span>`
+                : tab.kind === 'collab_timeline'
+                  ? ICONS.collab
+                  : tab.kind === 'diff'
+                    ? WB_ICONS.diff
+                    : tab.result?.kind === 'directory' ? WB_ICONS.folder : WB_ICONS.file;
             const label = workbenchTabLabel(tab);
             const title = workbenchTabTitle(tab);
             const dirtyDot = isFileTabDirty(tab)
@@ -6895,6 +7324,18 @@ export class CockpitApp {
       if (delegationDrawer) {
         delegationDrawer.hidden = false;
         this.renderCollabTimelineWorkbench(delegationDrawer);
+      }
+    } else if (active.kind === 'native_subagent') {
+      this.destroyEditorHost();
+      this.destroyDiffHost();
+      this.stopChildDelegationStream();
+      this.file = undefined;
+      this.wbOpenMenuOpen = false;
+      diffDrawer.hidden = true;
+      fileDrawer.hidden = true;
+      if (delegationDrawer) {
+        delegationDrawer.hidden = false;
+        this.renderNativeSubagentWorkbench(delegationDrawer, active);
       }
     } else {
       this.destroyDiffHost();
@@ -7084,6 +7525,7 @@ export class CockpitApp {
     const target = this.workbench.tabs.find(tab => tab.id === tabId);
     if (!target) return;
     this.clearAutoSaveTimer(tabId);
+    this.wbSavingPromises.delete(tabId);
     if (target.kind === 'diff') this.diffRequest++;
     else if (target.kind === 'delegation') this.delegationRequest++;
     else { this.fileRequest++; this.fileDiffRequest++; }
@@ -7111,6 +7553,7 @@ export class CockpitApp {
   private forceCloseWorkbench(): void {
     const active = activeWorkbenchTab(this.workbench);
     this.clearWorkbenchTimers();
+    this.wbSavingPromises.clear();
     this.diffRequest++;
     this.delegationRequest++;
     this.fileRequest++;
@@ -7134,20 +7577,105 @@ export class CockpitApp {
     this.forceCloseWorkbench();
   }
 
-  private openWorkbenchUnsavedConfirm(action: 'close-tab' | 'close-workbench', tabs: WorkbenchFileTab[], tabId?: string): void {
+  private isWorkbenchUnsavedSaving(): boolean {
+    return this.confirmDialog?.kind === 'workbench-unsaved' && Boolean(this.confirmDialog.saving);
+  }
+
+  private isConfirmDialogBusy(): boolean {
+    return this.busy || this.isWorkbenchUnsavedSaving();
+  }
+
+  private rescheduleWorkbenchAutoSave(): void {
+    if (!this.wbAutoSave) return;
+    for (const tab of dirtyFileTabs(this.workbench)) {
+      if (!tab.saving && !tab.conflict && this.canEditFileTab(tab).editable) {
+        this.scheduleAutoSave(tab.id);
+      }
+    }
+  }
+
+  private discardDirtyFileTabs(): void {
+    const dirty = dirtyFileTabs(this.workbench);
+    if (!dirty.length) return;
+    for (const tab of dirty) this.clearAutoSaveTimer(tab.id);
+    const nextTabs = this.workbench.tabs.map(tab => {
+      if (tab.kind !== 'file' || !tab.dirty) return tab;
+      return {
+        ...tab,
+        draftContent: undefined,
+        dirty: false,
+        canUndo: false,
+        canRedo: false,
+        saveError: undefined,
+        conflict: undefined,
+        conflictViewingDiff: false,
+      };
+    });
+    this.setWorkbenchState({ ...this.workbench, tabs: nextTabs });
+  }
+
+  private guardWorkbenchUnsaved(
+    proceed: () => void,
+    options?: { desc?: string; saveLabel?: string; discardChanges?: boolean },
+  ): void {
+    if (this.isWorkbenchUnsavedSaving()) return;
+    const dirty = dirtyFileTabs(this.workbench);
+    if (!dirty.length) {
+      proceed();
+      return;
+    }
+    this.openWorkbenchUnsavedConfirm('leave-session', dirty, undefined, {
+      promptDesc: options?.desc ?? '离开当前会话前是否保存以下文件的修改？',
+      saveLabel: options?.saveLabel ?? '保存并继续',
+      discardChanges: options?.discardChanges,
+      proceed,
+    });
+  }
+
+  private openWorkbenchUnsavedConfirm(
+    action: 'close-tab' | 'close-workbench' | 'leave-session',
+    tabs: WorkbenchFileTab[],
+    tabId?: string,
+    extra?: { promptDesc?: string; saveLabel?: string; discardChanges?: boolean; proceed?: () => void },
+  ): void {
     this.confirmDialog = {
       kind: 'workbench-unsaved',
       action,
       ...(tabId ? { tabId } : {}),
       files: tabs.map(tab => tab.result?.path ?? tab.ref.path),
+      ...(extra?.promptDesc ? { promptDesc: extra.promptDesc } : {}),
+      ...(extra?.saveLabel ? { saveLabel: extra.saveLabel } : {}),
+      ...(extra?.discardChanges ? { discardChanges: extra.discardChanges } : {}),
+      ...(extra?.proceed ? { proceed: extra.proceed } : {}),
     };
     this.confirmDialogKey = '';
     this.renderConfirmDialog();
   }
 
+  private cancelConfirmDialog(): void {
+    if (this.isConfirmDialogBusy()) return;
+    const wasUnsaved = this.confirmDialog?.kind === 'workbench-unsaved';
+    this.closeConfirmDialog();
+    if (wasUnsaved && this.wbAutoSave) this.rescheduleWorkbenchAutoSave();
+  }
+
+  private confirmWorkbenchUnsavedDiscard(): void {
+    if (this.confirmDialog?.kind !== 'workbench-unsaved' || this.confirmDialog.saving) return;
+    const { action, tabId, discardChanges, proceed } = this.confirmDialog;
+    this.closeConfirmDialog();
+    if (action === 'close-tab' && tabId) this.forceCloseTab(tabId);
+    else if (action === 'close-workbench') this.forceCloseWorkbench();
+    else {
+      this.clearWorkbenchTimers();
+      if (discardChanges) this.discardDirtyFileTabs();
+      proceed?.();
+    }
+  }
+
   private async confirmWorkbenchUnsavedSaveAndClose(): Promise<void> {
     if (this.confirmDialog?.kind !== 'workbench-unsaved' || this.confirmDialog.saving) return;
-    const { action, tabId } = this.confirmDialog;
+    const { action, tabId, proceed } = this.confirmDialog;
+    const sourceWorkItemId = this.selected;
     const targets = action === 'close-tab' && tabId
       ? this.workbench.tabs.filter((tab): tab is WorkbenchFileTab => tab.kind === 'file' && tab.id === tabId && Boolean(tab.dirty))
       : dirtyFileTabs(this.workbench);
@@ -7156,15 +7684,36 @@ export class CockpitApp {
     this.renderConfirmDialog();
     for (const tab of targets) {
       const ok = await this.saveFileTab(tab.id);
+      if (this.lifetime.signal.aborted || this.selected !== sourceWorkItemId) {
+        this.closeConfirmDialog();
+        return;
+      }
       if (!ok) {
         this.closeConfirmDialog();
+        if (this.activeView !== 'sessions') {
+          this.activeView = 'sessions';
+          this.render();
+        }
         this.activateWorkbenchTab(tab.id);
         return;
       }
     }
+    const remainingDirty = action === 'close-tab' && tabId
+      ? this.workbench.tabs.filter((tab): tab is WorkbenchFileTab => tab.kind === 'file' && tab.id === tabId && Boolean(tab.dirty))
+      : dirtyFileTabs(this.workbench);
+    if (remainingDirty.length > 0) {
+      this.closeConfirmDialog();
+      if (this.activeView !== 'sessions') {
+        this.activeView = 'sessions';
+        this.render();
+      }
+      this.activateWorkbenchTab(remainingDirty[0].id);
+      return;
+    }
     this.closeConfirmDialog();
     if (action === 'close-tab' && tabId) this.forceCloseTab(tabId);
-    else this.forceCloseWorkbench();
+    else if (action === 'close-workbench') this.forceCloseWorkbench();
+    else proceed?.();
   }
 
   private toggleWorkbenchMaximize(): void {
@@ -7557,6 +8106,38 @@ export class CockpitApp {
       drawer.innerHTML = html;
       const nextScroll = drawer.querySelector<HTMLElement>('.wb-tl-scroll');
       if (nextScroll && prevScrollTop > 0) nextScroll.scrollTop = prevScrollTop;
+    }
+  }
+
+  private openNativeSubagentTab(subagentId: string): void {
+    const parent = this.current;
+    const sub = parent?.session.nativeSubagents?.find(s => s.id === subagentId);
+    if (!parent || !sub) return;
+    const tab: WorkbenchNativeSubagentTab = {
+      kind: 'native_subagent',
+      id: nativeSubagentTabId(sub.id),
+      subagentId: sub.id,
+      parentWorkItemId: parent.workItem.id,
+      engine: sub.engine,
+      role: sub.role,
+      title: sub.title,
+    };
+    this.setWorkbenchState(upsertWorkbenchTab(this.workbench, tab));
+  }
+
+  private renderNativeSubagentWorkbench(drawer: HTMLElement, tab: WorkbenchNativeSubagentTab): void {
+    const item = this.current;
+    const sub = item?.session.nativeSubagents?.find(s => s.id === tab.subagentId);
+    if (!sub) {
+      drawer.innerHTML = '<div class="wb-dlg-shell"><p class="wb-native-sub-empty">未找到该原生子智能体记录。</p></div>';
+      drawer.dataset.nativeSubHtml = '';
+      return;
+    }
+    const html = nativeSubagentWorkbenchHtml(sub);
+    const curPanel = drawer.querySelector<HTMLElement>('[data-wb-native-subagent]');
+    if (curPanel?.dataset.wbNativeSubagent !== tab.subagentId || drawer.dataset.nativeSubHtml !== html) {
+      drawer.dataset.nativeSubHtml = html;
+      drawer.innerHTML = html;
     }
   }
 
@@ -8256,11 +8837,21 @@ export class CockpitApp {
         if (this.current?.stage.id !== item.stage.id || this.current.stage.attempts !== item.stage.attempts) return;
         const existing = this.loadedOlderRounds.get(roundKey) ?? [];
         const merged = mergeSessionRoundsByNumber(page.rounds, existing);
-        this.loadedOlderRounds.set(roundKey, merged);
+        this.setLoadedOlderRounds(roundKey, merged);
+        const retainedOlder = this.loadedOlderRounds.get(roundKey) ?? [];
         const currentItem = this.data?.items.find(candidate => candidate.stage.id === item.stage.id && candidate.stage.attempts === item.stage.attempts);
         if (currentItem) {
-          const nextRounds = mergeSessionRoundsByNumber(merged, currentItem.session.rounds);
-          currentItem.session = { ...currentItem.session, rounds: nextRounds, history: { totalRounds: Math.max(page.totalRounds, nextRounds.at(-1)?.number ?? nextRounds.length), hasEarlier: page.hasEarlier, ...(page.nextBeforeRound ? { nextBeforeRound: page.nextBeforeRound } : {}) } };
+          const combinedRounds = mergeSessionRoundsByNumber(retainedOlder, currentItem.session.rounds);
+          const earliest = combinedRounds[0]?.number;
+          currentItem.session = {
+            ...currentItem.session,
+            rounds: combinedRounds,
+            history: {
+              totalRounds: Math.max(page.totalRounds, combinedRounds.at(-1)?.number ?? combinedRounds.length),
+              hasEarlier: Boolean(page.hasEarlier || (earliest && earliest > 1)),
+              ...(earliest && earliest > 1 ? { nextBeforeRound: earliest } : page.nextBeforeRound ? { nextBeforeRound: page.nextBeforeRound } : {}),
+            },
+          };
           this.sessionLru?.set(currentItem);
         }
         const currentCount = this.visibleRoundCounts.get(roundKey) ?? SESSION_ROUNDS_PER_PAGE;
@@ -8852,8 +9443,7 @@ export class CockpitApp {
     const confirmDialogEl = this.root.querySelector<HTMLDialogElement>('[data-session-confirm]');
     confirmDialogEl?.addEventListener('cancel', event => {
       event.preventDefault();
-      if (this.busy) return;
-      this.closeConfirmDialog();
+      this.cancelConfirmDialog();
     }, { signal });
     const trackConfirmBackdrop = (event: Event) => {
       this.confirmBackdropDown = event.target === confirmDialogEl;
@@ -8890,11 +9480,11 @@ export class CockpitApp {
       const target = (event.target as Element).closest<HTMLElement>('button');
       const anchor = (event.target as Element).closest?.<HTMLAnchorElement>('a[href], a[data-link-kind]');
       const dialog = event.target as HTMLElement;
-      if (dialog.matches?.('dialog[data-attachment-viewer]')) { (dialog as HTMLDialogElement).close(); return; }
+      if (dialog.matches?.('dialog[data-attachment-viewer]')) { this.imageViewerSeq++; (dialog as HTMLDialogElement).close(); return; }
       if (dialog.matches?.('dialog[data-session-confirm]')) {
         const fromBackdrop = this.confirmBackdropDown;
         this.confirmBackdropDown = false;
-        if (fromBackdrop && !this.busy) this.closeConfirmDialog();
+        if (fromBackdrop) this.cancelConfirmDialog();
         return;
       }
       this.confirmBackdropDown = false;
@@ -9249,10 +9839,18 @@ export class CockpitApp {
       if (target.dataset.procOpenSession && this.confirmDialog?.kind === 'process-governance') {
         const id = target.dataset.procOpenSession;
         this.closeConfirmDialog();
-        this.select(id);
+        this.requestSelect(id);
         return;
       }
-      if (target.hasAttribute('data-switch-core')) { this.railPopover = null; this.onSignOut(); return; }
+      if (target.hasAttribute('data-switch-core')) {
+        this.railPopover = null;
+        this.renderRailState();
+        this.guardWorkbenchUnsaved(() => this.onSignOut(), {
+          desc: '切换核心前是否保存以下文件的修改？',
+          saveLabel: '保存并切换',
+        });
+        return;
+      }
       if (target.hasAttribute('data-attach')) {
         const fileInput = target.closest('.cockpit-composer')?.querySelector<HTMLInputElement>('[data-attach-input]')
           ?? target.closest('[data-composer-add-wrap]')?.querySelector<HTMLInputElement>('[data-attach-input]')
@@ -9264,7 +9862,7 @@ export class CockpitApp {
       if (target.dataset.attachmentRemove) { const scope = this.composerScope(target); if (scope) this.attachments.remove(scope, target.dataset.attachmentRemove); return; }
       if (target.dataset.attachmentOpen) { this.openAttachment(target.dataset.attachmentOpen, target.dataset.attachmentName ?? ''); return; }
       if (target.dataset.attachmentDownload) { void this.downloadAttachment(target.dataset.attachmentDownload, target.dataset.attachmentName ?? '附件', target as HTMLButtonElement); return; }
-      if (target.hasAttribute('data-attachment-viewer-close')) { target.closest('dialog')?.close(); return; }
+      if (target.hasAttribute('data-attachment-viewer-close')) { this.imageViewerSeq++; target.closest('dialog')?.close(); return; }
       if (target.hasAttribute('data-wb-open-root')) { void this.openWorkbenchRootWithTree(target); return; }
       if (target.hasAttribute('data-wb-toggle-tree')) { this.toggleWorkbenchTree(); return; }
       if (target.hasAttribute('data-wb-dlg-open-outline')) {
@@ -9329,10 +9927,7 @@ export class CockpitApp {
         return;
       }
       if (target.hasAttribute('data-wb-unsaved-discard') && this.confirmDialog?.kind === 'workbench-unsaved') {
-        const { action, tabId } = this.confirmDialog;
-        this.closeConfirmDialog();
-        if (action === 'close-tab' && tabId) this.forceCloseTab(tabId);
-        else this.forceCloseWorkbench();
+        this.confirmWorkbenchUnsavedDiscard();
         return;
       }
       if (target.dataset.wbTabClose !== undefined) { event.stopPropagation(); this.closeWorkbenchTabById(target.dataset.wbTabClose); return; }
@@ -9362,19 +9957,35 @@ export class CockpitApp {
         return;
       }
       if (target.dataset.fileImageZoom !== undefined) { this.openFileImage(target.dataset.fileImageZoom); return; }
-      if (target.hasAttribute('data-factory')) this.onFactory();
-      if (target.hasAttribute('data-new-session')) this.select();
-      if (target.dataset.session) this.select(target.dataset.session);
-      if (target.dataset.sessionSource) this.focusTask(target.dataset.sessionSource);
-      if (target.dataset.sessionHandoffAgent) void this.handoff(target.dataset.sessionHandoffAgent, Number(target.dataset.handoffAttempt), Number(target.dataset.handoffRound));
-      if (target.hasAttribute('data-jump')) this.openPalette();
+      if (target.hasAttribute('data-factory')) {
+        this.guardWorkbenchUnsaved(() => this.onFactory(), {
+          desc: '离开驾驶舱前是否保存以下文件的修改？',
+          saveLabel: '保存并离开',
+        });
+        return;
+      }
+      if (target.hasAttribute('data-archived-load-more')) { void this.loadMoreArchivedSessions(); return; }
+      if (target.hasAttribute('data-new-session')) { this.requestSelect(); return; }
+      if (target.dataset.session) { this.requestSelect(target.dataset.session); return; }
+      if (target.dataset.sessionSource) { this.focusTask(target.dataset.sessionSource); return; }
+      if (target.dataset.sessionHandoffAgent) { this.handoff(target.dataset.sessionHandoffAgent, Number(target.dataset.handoffAttempt), Number(target.dataset.handoffRound)); return; }
+      if (target.hasAttribute('data-jump')) { this.openPalette(); return; }
       if (target.dataset.jumpSession) {
         const palette = this.root.querySelector<HTMLDialogElement>('[data-session-palette]');
         palette?.close?.();
         palette?.removeAttribute('open');
-        this.select(target.dataset.jumpSession);
+        this.requestSelect(target.dataset.jumpSession);
+        return;
       }
-      if (target.hasAttribute('data-cockpit-disconnect')) void deleteToken(this.client.baseUrl).then(() => this.onSignOut());
+      if (target.hasAttribute('data-cockpit-disconnect')) {
+        this.guardWorkbenchUnsaved(() => {
+          void deleteToken(this.client.baseUrl).then(() => this.onSignOut());
+        }, {
+          desc: '断开连接前是否保存以下文件的修改？',
+          saveLabel: '保存并断开',
+        });
+        return;
+      }
       if (target.dataset.projectNew) {
         // 按钮在 <summary> 里：不让它顺带折叠 / 展开项目组
         event.preventDefault();
@@ -9424,7 +10035,7 @@ export class CockpitApp {
       if (target.dataset.projectRemoveOpen && this.confirmDialog?.kind === 'project-remove') {
         const id = target.dataset.projectRemoveOpen;
         this.closeConfirmDialog();
-        this.select(id);
+        this.requestSelect(id);
         return;
       }
       if (target.hasAttribute('data-project-cleanup-run') && this.confirmDialog?.kind === 'project-cleanup') {
@@ -9450,7 +10061,7 @@ export class CockpitApp {
         else if (action === 'delete') this.openDeleteConfirm(item);
         return;
       }
-      if (target.hasAttribute('data-confirm-cancel')) { if (!this.busy) this.closeConfirmDialog(); return; }
+      if (target.hasAttribute('data-confirm-cancel')) { this.cancelConfirmDialog(); return; }
       if (target.hasAttribute('data-confirm-archive') && this.confirmDialog?.kind === 'archive-running') {
         const workItemId = this.confirmDialog.item.workItem.id;
         this.closeConfirmDialog();
@@ -9554,6 +10165,11 @@ export class CockpitApp {
         void this.openDelegationTab(target.dataset.dlgOpen, target);
         return;
       }
+      if (target.dataset.nativeSubagentOpen) {
+        if (this.sessionOverviewOpen) { this.sessionOverviewOpen = false; this.render(); }
+        this.openNativeSubagentTab(target.dataset.nativeSubagentOpen);
+        return;
+      }
       if (target.dataset.dlgDiff) { void this.openDelegationDiffTab(target.dataset.dlgDiff, undefined, target); return; }
       if (target.dataset.dlgCancel) { void this.cancelDelegationAction(target.dataset.dlgCancel); return; }
       if (target.dataset.dlgReassign && target.dataset.dlgTarget) { void this.reassignDelegationAction(target.dataset.dlgReassign, target.dataset.dlgTarget); return; }
@@ -9579,8 +10195,9 @@ export class CockpitApp {
       if (target.dataset.sidebarOpenDlg && target.dataset.parentId) {
         const parentId = target.dataset.parentId;
         const dlgId = target.dataset.sidebarOpenDlg;
-        if (this.selected !== parentId) this.select(parentId);
-        void this.openDelegationTab(dlgId, target);
+        this.requestSelect(parentId, {
+          onAfterSelect: () => { void this.openDelegationTab(dlgId, target); },
+        });
         return;
       }
       if (target.hasAttribute('data-collab-timeline-open')) {
@@ -9784,6 +10401,117 @@ export class CockpitApp {
       if (target.hasAttribute('data-session-terminal') && this.current) void this.openTerminal(this.current);
       if (target.hasAttribute('data-session-resume') && this.current) { const item = this.current; void this.action(async () => { await this.client.resumeSession(item.workItem.id, item.stage.id, item.stage.attempts); }); }
       if (target.hasAttribute('data-session-restart') && this.current) { const item = this.current; void this.action(async () => { await this.client.restartSession(item.workItem.id, item.stage.id, item.stage.attempts); }); }
+      if ((target.hasAttribute('data-round-retry') || target.dataset.roundRetrySwitch) && this.current) {
+        const item = this.current;
+        const attempt = Number(target.dataset.retryAttempt);
+        const seq = Number(target.dataset.retrySeq);
+        const kind = target.dataset.retryKind as 'inbox' | 'wakeup' | 'initial' | undefined;
+        const inputId = target.dataset.retryInputId || undefined;
+        const mode = (target.dataset.retryMode === 'continue' ? 'continue' : 'retry') as 'retry' | 'continue';
+        const accountId = target.dataset.roundRetrySwitch || undefined;
+        if (Number.isFinite(attempt) && Number.isFinite(seq) && kind) {
+          void this.action(async () => {
+            await this.client.retryStageInput(item.stage.id, {
+              attempt,
+              seq,
+              kind,
+              ...(inputId ? { inputId } : {}),
+              mode,
+              ...(accountId ? { accountId } : {}),
+            });
+          });
+        }
+      }
+      if (target.dataset.roundEditResend && this.current) {
+        const item = this.current;
+        const roundNum = Number(target.dataset.roundEditResend);
+        const round = item.session.rounds.find(r => r.number === roundNum);
+        const text = round?.inputs.map(i => i.text).filter(Boolean).join('\n\n') ?? '';
+        if (text) {
+          const scope = item.workItem.id;
+          this.drafts.set(scope, text);
+          this.bumpSessionDraftRev(scope);
+          const refs = this.getSessionRefs(scope);
+          const liveInput = refs?.input ?? this.root.querySelector<HTMLTextAreaElement>('[data-session-compose] textarea');
+          const liveEditor = refs ? refs.replyEditor : this.root.querySelector<HTMLElement>('[data-composer-editor="session"]');
+          if (liveInput) liveInput.value = text;
+          if (liveEditor) {
+            setComposerValue(liveEditor, text, this.slashCtrl.skillsForScope('session'), { forceAll: true });
+            resetComposerUndo(liveEditor, text);
+            liveEditor.focus();
+            setComposerSelection(liveEditor, text.length, text.length);
+          } else {
+            liveInput?.focus();
+          }
+          this.syncPrimaryButton();
+        }
+      }
+      if (target.dataset.localRetry && this.current) {
+        const item = this.current;
+        const localId = target.dataset.localRetry;
+        const scope = item.workItem.id;
+        const list = this.optimisticInputs.get(scope);
+        const entry = list?.find(e => e.localId === localId);
+        if (entry && this.online) {
+          delete entry.failedError;
+          entry.attempt = item.stage.attempts;
+          entry.at = new Date().toISOString();
+          this.error = '';
+          this.render();
+          const retryAtts = entry.rawAttachments ?? [];
+          const attIds = retryAtts.map(att => att.meta?.id).filter((id): id is string => Boolean(id));
+          void (async () => {
+            try {
+              const agentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop ?? '';
+              const catalog = entry.text.includes('/') && agentId
+                ? await this.slashCtrl.resolveCatalog('session', agentId, item.workItem.projectId, item.stage.id, item.stage.attempts)
+                : undefined;
+              const matchedSkills = extractMatchedSkills(entry.text, catalog?.skills ?? []);
+              const skillRefs = matchedSkills.map(skill => ({ name: skill.name, path: skill.entryFilePath }));
+              const result = skillRefs.length
+                ? await this.client.sendStageInput(item.stage.id, entry.text, attIds, skillRefs, entry.localId)
+                : await this.client.sendStageInput(item.stage.id, entry.text, attIds, [], entry.localId);
+              if (retryAtts.length) this.attachments.release(retryAtts);
+              if (this.lifetime.signal.aborted) return;
+              if (result && typeof result.seq === 'number') entry.seq = result.seq;
+              await this.refresh();
+            } catch (error) {
+              if (this.lifetime.signal.aborted) return;
+              entry.failedError = /fetch|network|load failed|timeout|econn|offline/i.test(String((error as Error)?.message ?? ''))
+                ? '网络异常，送达状态未确认'
+                : String((error as Error)?.message ?? '发送失败');
+              this.render();
+            }
+          })();
+        }
+      }
+      if (target.dataset.localEdit && this.current) {
+        const item = this.current;
+        const localId = target.dataset.localEdit;
+        const scope = item.workItem.id;
+        const list = this.optimisticInputs.get(scope);
+        const entry = list?.find(e => e.localId === localId);
+        if (entry) {
+          const rest = list!.filter(e => e.localId !== localId);
+          if (rest.length) this.optimisticInputs.set(scope, rest);
+          else this.optimisticInputs.delete(scope);
+          if (entry.rawAttachments?.length) this.attachments.restore(scope, entry.rawAttachments);
+          if (entry.text) {
+            this.drafts.set(scope, entry.text);
+            this.bumpSessionDraftRev(scope);
+            const refs = this.getSessionRefs(scope);
+            const liveInput = refs?.input ?? this.root.querySelector<HTMLTextAreaElement>('[data-session-compose] textarea');
+            const liveEditor = refs ? refs.replyEditor : this.root.querySelector<HTMLElement>('[data-composer-editor="session"]');
+            if (liveInput) liveInput.value = entry.text;
+            if (liveEditor) {
+              setComposerValue(liveEditor, entry.text, this.slashCtrl.skillsForScope('session'), { forceAll: true });
+              resetComposerUndo(liveEditor, entry.text);
+              liveEditor.focus();
+            }
+          }
+          this.render();
+        }
+      }
       if (target.dataset.sessionSwitchAgent) this.armSwitch(target.dataset.sessionSwitchAgent);
       if (target.hasAttribute('data-session-switch-cancel')) this.disarmSwitch();
       if (target.hasAttribute('data-session-switch-dequeue') && this.current) this.cancelQueuedSwitch(this.current);
@@ -10092,6 +10820,12 @@ export class CockpitApp {
       if (this.composerAddPopover) this.positionComposerAddPopover(this.composerAddPopover);
       const switchMenu = this.root.querySelector<HTMLDetailsElement>('details.session-switch[open]');
       if (switchMenu) this.fitSwitchMenu(switchMenu);
+    }, { signal });
+    window.addEventListener('beforeunload', event => {
+      if (dirtyFileTabs(this.workbench).length > 0) {
+        event.preventDefault();
+        event.returnValue = '';
+      }
     }, { signal });
     // 附件：粘贴截图 / 文件、拖进输入框、选择文件。粘贴纯文字时走纯文本插入并自动高亮匹配的 Skill。
     this.root.addEventListener('paste', event => {
@@ -10792,14 +11526,25 @@ export class CockpitApp {
         input.value = '';
         if (replyEditor) { setComposerValue(replyEditor, '', []); resetComposerUndo(replyEditor, ''); }
         this.sessionTokenSyncKey = '';
-        const localId = `opt-${++this.optimisticSeq}`;
-        const optimisticEntry: { localId: string; seq?: number; minServerSeq: number; text: string; at: string; attachments?: SessionAttachment[]; attempt: number } = {
+        const localId = `msg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}-${++this.optimisticSeq}`;
+        const optimisticEntry: {
+          localId: string;
+          seq?: number;
+          minServerSeq: number;
+          text: string;
+          at: string;
+          attachments?: SessionAttachment[];
+          rawAttachments?: ComposerAttachment[];
+          attempt: number;
+          failedError?: string;
+        } = {
           localId,
           minServerSeq,
           text,
           at: new Date().toISOString(),
           attempt: item.stage.attempts,
           ...(attachmentMetas.length ? { attachments: attachmentMetas } : {}),
+          ...(takenAttachments.length ? { rawAttachments: takenAttachments } : {}),
         };
         const queue = this.optimisticInputs.get(scope) ?? [];
         queue.push(optimisticEntry);
@@ -10818,8 +11563,8 @@ export class CockpitApp {
             const matchedSkills = extractMatchedSkills(text, catalog?.skills ?? []);
             const skillRefs = matchedSkills.map(skill => ({ name: skill.name, path: skill.entryFilePath }));
             const result = skillRefs.length
-              ? await this.client.sendStageInput(item.stage.id, text, attachments, skillRefs)
-              : await this.client.sendStageInput(item.stage.id, text, attachments);
+              ? await this.client.sendStageInput(item.stage.id, text, attachments, skillRefs, localId)
+              : await this.client.sendStageInput(item.stage.id, text, attachments, [], localId);
             this.inflightTakenAttachments.delete(takenAttachments);
             this.attachments.release(takenAttachments);
             if (this.lifetime.signal.aborted) return;
@@ -10835,6 +11580,14 @@ export class CockpitApp {
             this.inflightTakenAttachments.delete(takenAttachments);
             if (this.lifetime.signal.aborted) {
               this.attachments.release(takenAttachments);
+              return;
+            }
+            const errMsg = String((error as Error)?.message ?? error ?? '发送失败');
+            const isNetErr = !this.online || /fetch|network|load failed|timeout|econn|offline|socket|aborted/i.test(errMsg);
+            if (isNetErr) {
+              optimisticEntry.failedError = '网络异常，送达状态未确认';
+              this.error = '';
+              this.render();
               return;
             }
             const cur = this.optimisticInputs.get(scope);
@@ -10857,7 +11610,7 @@ export class CockpitApp {
                 }
               }
             }
-            this.error = (error as Error).message;
+            this.error = errMsg;
             this.render();
           }
         })();
@@ -10869,7 +11622,7 @@ export class CockpitApp {
       }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'n') {
         event.preventDefault();
-        if (!this.busy) this.select();
+        if (!this.busy) this.requestSelect();
       }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
@@ -10909,8 +11662,11 @@ export class CockpitApp {
           if (next) {
             event.preventDefault();
             const nextId = next.dataset.session!;
-            this.select(nextId);
-            [...this.root.querySelectorAll<HTMLButtonElement>('[data-cockpit-nav] [data-session]')].find(button => button.dataset.session === nextId)?.focus();
+            this.requestSelect(nextId, {
+              onAfterSelect: () => {
+                [...this.root.querySelectorAll<HTMLButtonElement>('[data-cockpit-nav] [data-session]')].find(button => button.dataset.session === nextId)?.focus();
+              },
+            });
           }
         }
       }
@@ -10959,7 +11715,7 @@ export class CockpitApp {
           return;
         }
         if (this.confirmDialog) {
-          if (!this.busy) this.closeConfirmDialog();
+          if (!this.isConfirmDialogBusy()) this.cancelConfirmDialog();
           else event.preventDefault();
           return;
         }
@@ -11069,13 +11825,25 @@ export class CockpitApp {
     slot.innerHTML = composerAttachmentsHtml(list);
     slot.hidden = !list.length;
   }
-  /** 取回图片附件的内容生成 blob: 地址；同一 id 只取一次，失败时下次重试 */
+  /** 取回图片附件的内容生成 blob: 地址；LRU 限容并回收旧 URL，失败时下次重试 */
   private attachmentPreview(id: string): Promise<string> {
-    let preview = this.attachmentPreviews.get(id);
-    if (!preview) {
-      preview = this.client.attachmentBlob(id).then(blob => URL.createObjectURL(blob));
-      preview.catch(() => this.attachmentPreviews.delete(id));
-      this.attachmentPreviews.set(id, preview);
+    const existing = this.attachmentPreviews.get(id);
+    if (existing) {
+      this.attachmentPreviews.delete(id);
+      this.attachmentPreviews.set(id, existing);
+      return existing;
+    }
+    const preview = this.client.attachmentBlob(id).then(blob => URL.createObjectURL(blob));
+    preview.catch(() => {
+      if (this.attachmentPreviews.get(id) === preview) this.attachmentPreviews.delete(id);
+    });
+    this.attachmentPreviews.set(id, preview);
+    while (this.attachmentPreviews.size > 32) {
+      const oldestKey = this.attachmentPreviews.keys().next().value;
+      if (oldestKey === undefined || oldestKey === id) break;
+      const oldest = this.attachmentPreviews.get(oldestKey);
+      this.attachmentPreviews.delete(oldestKey);
+      if (oldest) void oldest.then(url => URL.revokeObjectURL(url), () => undefined);
     }
     return preview;
   }
@@ -11096,11 +11864,21 @@ export class CockpitApp {
   private openAttachment(id: string, name: string): void {
     this.showImage(this.attachmentPreview(id), name, '图片已清理');
   }
-  /** 图片查看框：附件与 worktree 里的图片共用 */
+  /** 图片查看框：附件与 worktree 里的图片共用；按单调序号防止慢响应覆盖新打开的图片 */
   private showImage(preview: Promise<string>, name: string, missing: string): void {
     const dialog = this.root.querySelector<HTMLDialogElement>('[data-attachment-viewer]')!;
+    const seq = ++this.imageViewerSeq;
+    dialog.dataset.viewerSeq = String(seq);
     dialog.innerHTML = `<figure><img alt="${esc(name)}"><figcaption>${esc(name)}</figcaption></figure><button class="btn-line" type="button" data-attachment-viewer-close>关闭</button>`;
-    void preview.then(url => { dialog.querySelector('img')!.src = url; }, () => { dialog.querySelector('figure')!.textContent = missing; });
+    void preview.then(url => {
+      if (this.lifetime.signal.aborted || this.imageViewerSeq !== seq || !dialog.isConnected) return;
+      const img = dialog.querySelector('img');
+      if (img) img.src = url;
+    }, () => {
+      if (this.lifetime.signal.aborted || this.imageViewerSeq !== seq || !dialog.isConnected) return;
+      const fig = dialog.querySelector('figure');
+      if (fig) fig.textContent = missing;
+    });
     if (!dialog.open) dialog.showModal?.();
   }
 
@@ -11200,6 +11978,7 @@ export class CockpitApp {
     const timer = setTimeout(() => {
       this.wbAutoSaveTimers.delete(tabId);
       if (this.lifetime.signal.aborted) return;
+      if (this.confirmDialog?.kind === 'workbench-unsaved') return;
       const tab = this.workbench.tabs.find(t => t.kind === 'file' && t.id === tabId) as WorkbenchFileTab | undefined;
       if (!tab || !tab.dirty || tab.saving || tab.conflict) return;
       if (!this.canEditFileTab(tab).editable) return;
@@ -11225,75 +12004,92 @@ export class CockpitApp {
   private async saveFileTab(tabId: string, options: { expectedEtagOverride?: string } = {}): Promise<boolean> {
     this.clearAutoSaveTimer(tabId);
     const item = this.current;
-    const tab = this.workbench.tabs.find(candidate => candidate.kind === 'file' && candidate.id === tabId) as WorkbenchFileTab | undefined;
-    if (!item || !tab || tab.result?.kind !== 'text') return false;
-    if (tab.saving) return false;
-    const { editable, readOnlyReason } = this.canEditFileTab(tab);
+    const initialTab = this.workbench.tabs.find(candidate => candidate.kind === 'file' && candidate.id === tabId) as WorkbenchFileTab | undefined;
+    if (!item || !initialTab || initialTab.result?.kind !== 'text') return false;
+    const textResult = initialTab.result;
+    if (initialTab.saving) {
+      const inflight = this.wbSavingPromises.get(tabId);
+      if (!inflight) return false;
+      const inflightOk = await inflight;
+      if (!inflightOk || this.current?.workItem.id !== item.workItem.id) return false;
+      const latestTab = this.workbench.tabs.find(candidate => candidate.kind === 'file' && candidate.id === tabId) as WorkbenchFileTab | undefined;
+      if (!latestTab || (!latestTab.dirty && !options.expectedEtagOverride)) return true;
+      return this.saveFileTab(tabId, options);
+    }
+    const { editable, readOnlyReason } = this.canEditFileTab(initialTab);
     if (!editable) {
       if (readOnlyReason) {
         this.updateFileTabById(tabId, cur => ({ ...cur, saveError: readOnlyReason }));
       }
       return false;
     }
-    const expectedEtag = options.expectedEtagOverride ?? tab.result.etag;
+    const expectedEtag = options.expectedEtagOverride ?? textResult.etag;
     if (!expectedEtag) return false;
-    const contentToSave = tab.draftContent ?? tab.result.content;
-    if (!tab.dirty && !options.expectedEtagOverride) return true;
+    const contentToSave = initialTab.draftContent ?? textResult.content;
+    if (!initialTab.dirty && !options.expectedEtagOverride) return true;
 
     this.updateFileTabById(tabId, cur => ({ ...cur, saving: true, saveError: undefined, note: undefined }));
-    try {
-      const outcome = await this.client.writeSessionFile(item.stage.id, item.stage.attempts, {
-        path: tab.result.path,
-        content: contentToSave,
-        expectedEtag,
-      });
-      if (this.current?.workItem.id !== item.workItem.id) return false;
-      if (outcome.ok) {
-        this.updateFileTabById(tabId, cur => {
-          if (cur.result?.kind !== 'text') return { ...cur, saving: false };
-          const stillEditedDuringSave = cur.draftContent !== undefined && cur.draftContent !== contentToSave;
-          return {
-            ...cur,
-            result: {
-              ...cur.result,
-              content: contentToSave,
-              etag: outcome.etag,
-              size: outcome.size,
-              mtimeMs: outcome.mtimeMs,
-            },
-            draftContent: stillEditedDuringSave ? cur.draftContent : undefined,
-            dirty: stillEditedDuringSave,
-            saving: false,
-            saveError: undefined,
-            conflict: undefined,
-            conflictViewingDiff: false,
-            externalUpdatePending: false,
-            originalContent: undefined,
-            note: '已保存',
-          };
+    const run = (async (): Promise<boolean> => {
+      try {
+        const outcome = await this.client.writeSessionFile(item.stage.id, item.stage.attempts, {
+          path: textResult.path,
+          content: contentToSave,
+          expectedEtag,
         });
-        if (this.wbTreeOpen) void this.loadWorkbenchTree(true);
-        return true;
-      }
-      if ('conflict' in outcome && outcome.conflict) {
+        if (this.current?.workItem.id !== item.workItem.id) return false;
+        if (outcome.ok) {
+          this.updateFileTabById(tabId, cur => {
+            if (cur.result?.kind !== 'text') return { ...cur, saving: false };
+            const stillEditedDuringSave = cur.draftContent !== undefined && cur.draftContent !== contentToSave;
+            return {
+              ...cur,
+              result: {
+                ...cur.result,
+                content: contentToSave,
+                etag: outcome.etag,
+                size: outcome.size,
+                mtimeMs: outcome.mtimeMs,
+              },
+              draftContent: stillEditedDuringSave ? cur.draftContent : undefined,
+              dirty: stillEditedDuringSave,
+              saving: false,
+              saveError: undefined,
+              conflict: undefined,
+              conflictViewingDiff: false,
+              externalUpdatePending: false,
+              originalContent: undefined,
+              note: '已保存',
+            };
+          });
+          if (this.wbTreeOpen) void this.loadWorkbenchTree(true);
+          return true;
+        }
+        if ('conflict' in outcome && outcome.conflict) {
+          this.updateFileTabById(tabId, cur => ({
+            ...cur,
+            saving: false,
+            conflict: outcome,
+            externalUpdatePending: false,
+            saveError: undefined,
+          }));
+          return false;
+        }
+        return false;
+      } catch (error) {
+        if (this.current?.workItem.id !== item.workItem.id) return false;
         this.updateFileTabById(tabId, cur => ({
           ...cur,
           saving: false,
-          conflict: outcome,
-          externalUpdatePending: false,
-          saveError: undefined,
+          saveError: `保存失败：${(error as Error).message}`,
         }));
         return false;
       }
-      return false;
-    } catch (error) {
-      if (this.current?.workItem.id !== item.workItem.id) return false;
-      this.updateFileTabById(tabId, cur => ({
-        ...cur,
-        saving: false,
-        saveError: `保存失败：${(error as Error).message}`,
-      }));
-      return false;
+    })();
+    this.wbSavingPromises.set(tabId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.wbSavingPromises.get(tabId) === run) this.wbSavingPromises.delete(tabId);
     }
   }
 
@@ -11518,11 +12314,9 @@ export class CockpitApp {
     this.wbOpenMenuOpen = false;
 
     const initialId = fileTabId(ref.path);
-    const existingDirty = !fromFileView
-      ? this.workbench.tabs.find(
-        (tab): tab is WorkbenchFileTab => tab.kind === 'file' && tab.id === initialId && Boolean(tab.dirty),
-      )
-      : undefined;
+    const existingDirty = this.workbench.tabs.find(
+      (tab): tab is WorkbenchFileTab => tab.kind === 'file' && tab.id === initialId && Boolean(tab.dirty),
+    );
     if (existingDirty) {
       const updated: WorkbenchFileTab = { ...existingDirty, ref, ...(ref.line ? { rendered: false } : {}) };
       this.setWorkbenchState(upsertWorkbenchTab(this.workbench, updated));
@@ -11544,7 +12338,7 @@ export class CockpitApp {
     };
 
     const currentActive = activeWorkbenchTab(this.workbench);
-    if (fromFileView && currentActive?.kind === 'file') {
+    if (fromFileView && currentActive?.kind === 'file' && !isFileTabDirty(currentActive)) {
       // 在文件视图内部点面包屑 / 目录项 / 文档相对链接：就地替换当前文件 Tab，保持单次 Esc 关闭体验
       const replaced = this.workbench.tabs
         .filter(tab => tab.id === currentActive.id || tab.id !== initialId)
@@ -11855,15 +12649,27 @@ export class CockpitApp {
     this.renderWorkbench();
   }
 
-  /** worktree 里一张图片的 blob: 预览地址 */
+  /** worktree 里一张图片的 blob: 预览地址（LRU 限容并释放旧 URL） */
   private fileImage(path: string): Promise<string> {
     const item = this.current!;
     const key = `${item.stage.id}:${item.stage.attempts}:${path}`;
-    let preview = this.fileImages.get(key);
-    if (!preview) {
-      preview = this.client.sessionFileBlob(item.stage.id, item.stage.attempts, path).then(blob => URL.createObjectURL(blob));
-      preview.catch(() => this.fileImages.delete(key));
-      this.fileImages.set(key, preview);
+    const existing = this.fileImages.get(key);
+    if (existing) {
+      this.fileImages.delete(key);
+      this.fileImages.set(key, existing);
+      return existing;
+    }
+    const preview = this.client.sessionFileBlob(item.stage.id, item.stage.attempts, path).then(blob => URL.createObjectURL(blob));
+    preview.catch(() => {
+      if (this.fileImages.get(key) === preview) this.fileImages.delete(key);
+    });
+    this.fileImages.set(key, preview);
+    while (this.fileImages.size > 32) {
+      const oldestKey = this.fileImages.keys().next().value;
+      if (oldestKey === undefined || oldestKey === key) break;
+      const oldest = this.fileImages.get(oldestKey);
+      this.fileImages.delete(oldestKey);
+      if (oldest) void oldest.then(url => URL.revokeObjectURL(url), () => undefined);
     }
     return preview;
   }
@@ -12763,16 +13569,27 @@ export class CockpitApp {
   }
 
   private openLocalToWorktreeDialog(item: CockpitItem): void {
-    const currentAgentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop ?? this.agentsForItem(item)[0]?.id ?? '';
-    this.confirmDialog = {
-      kind: 'local-to-worktree',
-      item,
-      agentId: currentAgentId,
-      includeLocalDirty: false,
-      note: '',
+    const open = () => {
+      const currentAgentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop ?? this.agentsForItem(item)[0]?.id ?? '';
+      this.confirmDialog = {
+        kind: 'local-to-worktree',
+        item,
+        agentId: currentAgentId,
+        includeLocalDirty: false,
+        note: '',
+      };
+      this.confirmDialogKey = '';
+      this.renderConfirmDialog();
     };
-    this.confirmDialogKey = '';
-    this.renderConfirmDialog();
+    if (item.workItem.id === this.selected) {
+      this.guardWorkbenchUnsaved(open, {
+        desc: '转到隔离工作区前是否保存以下文件的修改？',
+        saveLabel: '保存并继续',
+        discardChanges: true,
+      });
+      return;
+    }
+    open();
   }
 
   private async submitLocalToWorktree(): Promise<void> {
@@ -12819,7 +13636,7 @@ export class CockpitApp {
       this.handoffRequest = undefined;
       this.closeConfirmDialog();
       await this.refresh();
-      this.select(result.workItem.id);
+      this.requestSelect(result.workItem.id);
     };
     this.busy = true;
     this.render();
@@ -12833,13 +13650,17 @@ export class CockpitApp {
       };
       if (err.status === 409 && err.code === 'ACTIVE_DELEGATIONS' && Array.isArray(err.activeDelegations)) {
         this.closeConfirmDialog();
-        if (this.selected !== item.workItem.id) this.select(item.workItem.id);
-        this.pendingActiveDelegationsGuard = {
-          workItemId: item.workItem.id,
-          actionLabel: '转到隔离工作区继续',
-          activeDelegations: err.activeDelegations,
-          retry: async () => { await this.runGuardedLifecycleAction(item.workItem.id, '转到隔离工作区继续', executeHandoff, true); },
+        const applyGuard = () => {
+          this.pendingActiveDelegationsGuard = {
+            workItemId: item.workItem.id,
+            actionLabel: '转到隔离工作区继续',
+            activeDelegations: err.activeDelegations!,
+            retry: async () => { await this.runGuardedLifecycleAction(item.workItem.id, '转到隔离工作区继续', executeHandoff, true); },
+          };
+          this.render();
         };
+        if (this.selected !== item.workItem.id) this.requestSelect(item.workItem.id, { onAfterSelect: applyGuard });
+        else applyGuard();
       } else if (this.confirmDialog?.kind === 'local-to-worktree') {
         this.confirmDialog = { ...this.confirmDialog, agentId, includeLocalDirty, note: rawNote, error: (error as Error).message };
         this.confirmDialogKey = '';
@@ -12916,45 +13737,67 @@ export class CockpitApp {
   }
 
   private requestArchiveSession(item: CockpitItem): void {
-    if (item.session.state === 'running') {
-      this.confirmDialog = { kind: 'archive-running', item };
-      this.confirmDialogKey = '';
-      this.renderConfirmDialog();
+    const proceed = () => {
+      if (item.session.state === 'running') {
+        this.confirmDialog = { kind: 'archive-running', item };
+        this.confirmDialogKey = '';
+        this.renderConfirmDialog();
+        return;
+      }
+      void this.archiveSession(item.workItem.id, true);
+    };
+    if (item.workItem.id === this.selected) {
+      this.guardWorkbenchUnsaved(proceed, {
+        desc: '归档当前会话前是否保存以下文件的修改？',
+        saveLabel: '保存并继续',
+        discardChanges: true,
+      });
       return;
     }
-    void this.archiveSession(item.workItem.id, true);
+    proceed();
   }
 
   private openDeleteConfirm(item: CockpitItem): void {
-    const reqSeq = ++this.deletePreviewSeq;
-    this.confirmDialog = { kind: 'delete', item, loading: true, removeWorktree: false };
-    this.confirmDialogKey = '';
-    this.renderConfirmDialog();
-    void this.client.previewDeleteCockpitSession(item.workItem.id).then(preview => {
-      if (reqSeq !== this.deletePreviewSeq || this.lifetime.signal.aborted) return;
-      if (this.confirmDialog?.kind !== 'delete' || this.confirmDialog.item.workItem.id !== item.workItem.id) return;
-      this.confirmDialog = {
-        kind: 'delete',
-        item,
-        loading: false,
-        preview,
-        removeWorktree: Boolean(preview.worktree?.defaultRemove),
-      };
+    const open = () => {
+      const reqSeq = ++this.deletePreviewSeq;
+      this.confirmDialog = { kind: 'delete', item, loading: true, removeWorktree: false };
       this.confirmDialogKey = '';
       this.renderConfirmDialog();
-    }).catch(error => {
-      if (reqSeq !== this.deletePreviewSeq || this.lifetime.signal.aborted) return;
-      if (this.confirmDialog?.kind !== 'delete' || this.confirmDialog.item.workItem.id !== item.workItem.id) return;
-      this.confirmDialog = {
-        kind: 'delete',
-        item,
-        loading: false,
-        previewError: (error as Error).message,
-        removeWorktree: false,
-      };
-      this.confirmDialogKey = '';
-      this.renderConfirmDialog();
-    });
+      void this.client.previewDeleteCockpitSession(item.workItem.id).then(preview => {
+        if (reqSeq !== this.deletePreviewSeq || this.lifetime.signal.aborted) return;
+        if (this.confirmDialog?.kind !== 'delete' || this.confirmDialog.item.workItem.id !== item.workItem.id) return;
+        this.confirmDialog = {
+          kind: 'delete',
+          item,
+          loading: false,
+          preview,
+          removeWorktree: Boolean(preview.worktree?.defaultRemove),
+        };
+        this.confirmDialogKey = '';
+        this.renderConfirmDialog();
+      }).catch(error => {
+        if (reqSeq !== this.deletePreviewSeq || this.lifetime.signal.aborted) return;
+        if (this.confirmDialog?.kind !== 'delete' || this.confirmDialog.item.workItem.id !== item.workItem.id) return;
+        this.confirmDialog = {
+          kind: 'delete',
+          item,
+          loading: false,
+          previewError: (error as Error).message,
+          removeWorktree: false,
+        };
+        this.confirmDialogKey = '';
+        this.renderConfirmDialog();
+      });
+    };
+    if (item.workItem.id === this.selected) {
+      this.guardWorkbenchUnsaved(open, {
+        desc: '删除当前会话前是否保存以下文件的修改？',
+        saveLabel: '保存并继续',
+        discardChanges: true,
+      });
+      return;
+    }
+    open();
   }
 
   private closeConfirmDialog(): void {
@@ -13066,7 +13909,10 @@ export class CockpitApp {
           dlg.files,
           Boolean(dlg.saving),
           dlg.error ?? '',
+          dlg.promptDesc ?? '',
+          dlg.saveLabel ?? '',
           this.online,
+          Boolean(this.current),
         ]);
     }
   }
@@ -13162,19 +14008,20 @@ export class CockpitApp {
         policyDraft: this.confirmDialog.policyDraft,
       });
     } else if (this.confirmDialog.kind === 'workbench-unsaved') {
-      const { files, saving } = this.confirmDialog;
+      const { files, saving, promptDesc, saveLabel } = this.confirmDialog;
       const listHtml = files.length
         ? `<ul class="cockpit-conflict-files">${files.map(file => `<li><code>${esc(file)}</code></li>`).join('')}</ul>`
         : '';
       const btnDisabled = saving ? ' disabled' : '';
+      const saveDisabled = !this.online || !this.current || saving ? ' disabled' : '';
       dialog.innerHTML = `<div class="cockpit-confirm-card" data-wb-unsaved-dialog>
         <h2>有尚未保存的文件修改</h2>
-        <p class="cockpit-confirm-desc">关闭前是否保存以下文件的修改？</p>
+        <p class="cockpit-confirm-desc">${esc(promptDesc ?? '关闭前是否保存以下文件的修改？')}</p>
         ${listHtml}
         <div class="cockpit-confirm-actions">
           <button type="button" class="btn-line" data-confirm-cancel${btnDisabled}>取消</button>
           <button type="button" class="btn-line" data-wb-unsaved-discard${btnDisabled}>放弃更改</button>
-          <button type="button" class="btn-ink" data-wb-unsaved-save${!this.online || saving ? ' disabled' : ''}>${saving ? '保存中…' : '保存并关闭'}</button>
+          <button type="button" class="btn-ink" data-wb-unsaved-save${saveDisabled}>${saving ? '保存中…' : esc(saveLabel ?? '保存并关闭')}</button>
         </div>
       </div>`;
     } else if (this.confirmDialog.kind === 'archive-running') {
@@ -13532,6 +14379,7 @@ export class CockpitApp {
     await this.runGuardedLifecycleAction(workItemId, '归档会话', async stop => {
       const result = await this.client.archiveCockpitSession(workItemId, true, stop ? { stopActiveDelegations: true } : undefined);
       if (this.selected === workItemId) {
+        this.resetWorkbench();
         this.selected = undefined;
         this.diff = undefined;
         this.diffRound = undefined;
@@ -13549,16 +14397,27 @@ export class CockpitApp {
   }
 
   private async unloadWorktree(workItemId: string): Promise<void> {
-    await this.runGuardedLifecycleAction(workItemId, '卸载工作区', async stop => {
-      const result = await this.client.unloadSessionWorktree(workItemId, stop ? { stopActiveDelegations: true } : undefined);
-      if (result?.skippedReason) {
-        this.worktreeNotice = {
-          workItemId,
-          text: `未卸载 Worktree：${result.skippedReason}`,
-          global: this.selected !== workItemId,
-        };
-      }
-    });
+    const run = async () => {
+      await this.runGuardedLifecycleAction(workItemId, '卸载工作区', async stop => {
+        const result = await this.client.unloadSessionWorktree(workItemId, stop ? { stopActiveDelegations: true } : undefined);
+        if (result?.skippedReason) {
+          this.worktreeNotice = {
+            workItemId,
+            text: `未卸载 Worktree：${result.skippedReason}`,
+            global: this.selected !== workItemId,
+          };
+        }
+      });
+    };
+    if (workItemId === this.selected && dirtyFileTabs(this.workbench).length > 0) {
+      this.guardWorkbenchUnsaved(() => { void run(); }, {
+        desc: '卸载当前工作区前是否保存以下文件的修改？',
+        saveLabel: '保存并继续',
+        discardChanges: true,
+      });
+      return;
+    }
+    await run();
   }
 
   private async rehydrateWorktree(workItemId: string): Promise<void> {
@@ -13700,6 +14559,7 @@ export class CockpitApp {
       }
       if (removedDismissed) this.saveDismissedSystemEvents();
       if (this.selected === workItemId) {
+        this.resetWorkbench();
         this.selected = undefined;
         this.diff = undefined;
         this.diffRound = undefined;

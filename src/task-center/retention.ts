@@ -11,10 +11,11 @@
  * 5. 数据库：每天一份 VACUUM INTO 快照，只保留最近 snapshotKeep 份。
  * 预览环境：首期没有单独的预览销毁接口，关闭 PR 会触发托管平台对该 PR 预览环境的回收。
  */
-import { existsSync, type Dirent, type Stats } from 'node:fs';
-import { mkdir, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { createReadStream, createWriteStream, existsSync, type Dirent, type Stats } from 'node:fs';
+import { mkdir, readdir, rename, rm, stat, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
-import { gzipSync } from 'node:zlib';
+import { pipeline } from 'node:stream/promises';
+import { createGzip } from 'node:zlib';
 import { codeHostUnavailable, repoRefOf, type CodeHost } from './code-host.js';
 import type { ProjectConfig, TaskCenterConfig } from './config.js';
 import type { GitWorkspaces } from './git-workspace.js';
@@ -338,10 +339,18 @@ export class RetentionService {
           throw error;
         }
         if (name.endsWith('.log') && stage?.status !== 'claimed' && now - info.mtimeMs > LOG_SETTLE_MS) {
-          await writeFile(`${path}.gz`, gzipSync(await readFile(path)));
-          await utimes(`${path}.gz`, info.atime, info.mtime);
-          await rm(path);
-          report.compressedLogs++;
+          const gzPath = `${path}.gz`;
+          const tmpPath = `${gzPath}.${process.pid}.${Date.now()}.tmp`;
+          try {
+            await pipeline(createReadStream(path), createGzip(), createWriteStream(tmpPath));
+            await utimes(tmpPath, info.atime, info.mtime);
+            await rename(tmpPath, gzPath);
+            await rm(path);
+            report.compressedLogs++;
+          } catch (error) {
+            await rm(tmpPath, { force: true }).catch(() => undefined);
+            throw error;
+          }
         } else if (name.endsWith('.log.gz') && now - info.mtimeMs > retention.logDays * DAY_MS) {
           await rm(path);
           report.deletedLogs++;

@@ -11,7 +11,7 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, closeSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, lstatSync, opendirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, type Dirent } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { sniffImageType } from './attachments.js';
 
@@ -21,6 +21,8 @@ export const MAX_TEXT_BYTES = 1024 * 1024;
 export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 /** 单层目录最多列出的条目数 */
 export const MAX_DIRECTORY_ENTRIES = 1000;
+/** 单层目录扫描上限：超过此数立刻提前停止 readdir/stat，避免超大目录阻塞事件循环 */
+const MAX_DIRECTORY_SCAN_ENTRIES = MAX_DIRECTORY_ENTRIES * 2;
 /** 递归文件树默认最多返回的条目数 */
 export const MAX_TREE_ENTRIES = 3000;
 /** 筛选文件树时的最大扫描上限，防止超大目录阻塞事件循环 */
@@ -166,12 +168,28 @@ function imageType(path: string, head: Buffer): string | undefined {
 }
 
 /** 读取 worktree 里的一个文件或目录 */
-export function readWorktreeFile(worktree: string, requested: string): WorktreeFile {
+export function readWorktreeFile(worktree: string, requested: string, options?: { scanLimit?: number }): WorktreeFile {
   const { real, path } = resolveWorktreePath(worktree, requested);
   const stat = statSync(real);
   if (stat.isDirectory()) {
-    const all = readdirSync(real, { withFileTypes: true });
-    const entries = all.map((entry): WorktreeDirectoryEntry => {
+    const scanLimit = Math.max(1, options?.scanLimit ?? MAX_DIRECTORY_SCAN_ENTRIES);
+    const scannedDirents: Dirent[] = [];
+    let scanTruncated = false;
+    const dir = opendirSync(real);
+    try {
+      while (true) {
+        const entry = dir.readSync();
+        if (!entry) break;
+        if (scannedDirents.length >= scanLimit) {
+          scanTruncated = true;
+          break;
+        }
+        scannedDirents.push(entry);
+      }
+    } finally {
+      dir.closeSync();
+    }
+    const entries = scannedDirents.map((entry): WorktreeDirectoryEntry => {
       // 符号链接按指向的类型显示；指向坏掉或越界的，读取时再拒绝
       let type: WorktreeDirectoryEntry['type'] = entry.isDirectory() ? 'directory' : entry.isFile() ? 'file' : 'other';
       let size: number | undefined;
@@ -181,7 +199,8 @@ export function readWorktreeFile(worktree: string, requested: string): WorktreeF
       }
       return { name: entry.name, type, ...(size === undefined ? {} : { size }) };
     }).sort((a, b) => (a.type === 'directory' ? 0 : 1) - (b.type === 'directory' ? 0 : 1) || a.name.localeCompare(b.name));
-    return { kind: 'directory', path, entries: entries.slice(0, MAX_DIRECTORY_ENTRIES), ...(entries.length > MAX_DIRECTORY_ENTRIES ? { truncated: true as const } : {}) };
+    const truncated = scanTruncated || entries.length > MAX_DIRECTORY_ENTRIES;
+    return { kind: 'directory', path, entries: entries.slice(0, MAX_DIRECTORY_ENTRIES), ...(truncated ? { truncated: true as const } : {}) };
   }
   if (!stat.isFile()) throw new WorktreeFileError(415, '这不是普通文件，不能预览');
   const head = readPrefix(real, Math.min(stat.size, Math.max(BINARY_SNIFF_BYTES, 1024)));
@@ -718,8 +737,26 @@ export function readWorktreeTree(worktree: string, options: ReadWorktreeTreeOpti
 
   const walk = (absDir: string, relPrefix: string) => {
     if (scanned >= scanCap) { scanTruncated = true; return; }
-    let dirents;
-    try { dirents = readdirSync(absDir, { withFileTypes: true }); } catch { return; }
+    const dirents: Dirent[] = [];
+    const perDirBudget = Math.max(1, scanCap - scanned);
+    let dirHandle: ReturnType<typeof opendirSync>;
+    try { dirHandle = opendirSync(absDir); } catch { return; }
+    try {
+      while (true) {
+        const entry = dirHandle.readSync();
+        if (!entry) break;
+        const name = entry.name;
+        if (IGNORED_TREE_FILES.has(name)) continue;
+        if (entry.isDirectory() && DEFAULT_TREE_IGNORE_DIRS.has(name)) continue;
+        if (dirents.length >= perDirBudget) {
+          scanTruncated = true;
+          break;
+        }
+        dirents.push(entry);
+      }
+    } finally {
+      dirHandle.closeSync();
+    }
     dirents.sort((a, b) => {
       const aDir = a.isDirectory() ? 0 : 1;
       const bDir = b.isDirectory() ? 0 : 1;

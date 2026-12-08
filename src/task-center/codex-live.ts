@@ -19,9 +19,11 @@ import { basename, join, sep } from 'node:path';
 import { CODEX_USER_INPUT_METHOD, type ApprovalAnswers, type ApprovalQuestion, type ApprovalRequest, type AttemptInbox, type InboxEntry, type TurnSignal } from './live-input.js';
 import type { CockpitPermissionMode } from './permission.js';
 import { publicAttachment, type DeliveredAttachment } from './attachments.js';
+import { classifySessionFault } from './session-model.js';
 import {
   cloneSessionGoalState,
   goalCapabilitiesForEngine,
+  redactSessionSecrets,
   type SessionGoalState,
   type SessionGoalStatus,
 } from './session.js';
@@ -308,6 +310,8 @@ export interface CodexState {
   turnId?: string;
   /** 已经结束（或被拒绝）的 turn/start 里最大的输入序号：比它新的 turn/start 还在路上 */
   settledStartSeq: number;
+  /** 已被 Codex 拒绝（返回 RPC error）的 turn/start 序号集合，持久化供 codexBusy / parkSession 判定空闲 */
+  rejectedStartSeqs?: number[];
   /** Codex 线程级目标状态快照（来自 thread/goal/set|get|updated） */
   goal?: SessionGoalState;
   /** 最近一次目标控制 RPC 报错 */
@@ -399,15 +403,16 @@ export function codexSetGoal(
   inbox: AttemptInbox,
   controlDir: string,
   actor: string,
-  params: CodexGoalSetInput & { label?: string },
+  params: CodexGoalSetInput & { label?: string; clientMessageId?: string; kind?: 'prompt' | 'protocol' },
 ): number {
   const state = readCodexState(controlDir);
   if (!state.threadId) throw new Error('Codex 的会话还没建立好，请稍后再试');
   return inbox.send(seq => codexGoalSetLine(seq, state.threadId!, params), {
     actor,
-    kind: 'protocol',
+    kind: params.kind ?? 'protocol',
     method: 'thread/goal/set',
     ...(params.label ? { text: params.label } : params.objective ? { text: params.objective } : {}),
+    ...(params.clientMessageId ? { clientMessageId: params.clientMessageId } : {}),
   });
 }
 
@@ -496,6 +501,8 @@ export function saveCodexPrompt(
   actor?: string,
   command?: CodexWakeupCommand,
   goalAction?: CodexWakeupGoalAction,
+  clientMessageId?: string,
+  inputId?: string,
 ): void {
   writeFileSync(join(controlDir, PROMPT_FILE), JSON.stringify({
     text,
@@ -505,6 +512,8 @@ export function saveCodexPrompt(
     ...(skills.length ? { skills } : {}),
     ...(command ? { command } : {}),
     ...(goalAction ? { goalAction } : {}),
+    ...(clientMessageId ? { clientMessageId } : {}),
+    ...(inputId ? { inputId } : {}),
   }), { mode: 0o600 });
 }
 
@@ -514,8 +523,11 @@ export function readCodexPrompt(controlDir: string): {
   label?: string;
   actor?: string;
   attachments?: DeliveredAttachment[];
+  skills?: CodexSkillInput[];
   command?: CodexWakeupCommand;
   goalAction?: CodexWakeupGoalAction;
+  clientMessageId?: string;
+  inputId?: string;
 } | undefined {
   try {
     const prompt = JSON.parse(readFileSync(join(controlDir, PROMPT_FILE), 'utf8')) as {
@@ -523,8 +535,11 @@ export function readCodexPrompt(controlDir: string): {
       label?: unknown;
       actor?: unknown;
       attachments?: DeliveredAttachment[];
+      skills?: CodexSkillInput[];
       command?: CodexWakeupCommand;
       goalAction?: CodexWakeupGoalAction;
+      clientMessageId?: unknown;
+      inputId?: unknown;
     };
     const command = prompt.command && (prompt.command.name === 'compact' || prompt.command.name === 'review')
       ? { name: prompt.command.name, ...(typeof prompt.command.args === 'string' ? { args: prompt.command.args } : {}) }
@@ -547,8 +562,11 @@ export function readCodexPrompt(controlDir: string): {
           ...(typeof prompt.label === 'string' ? { label: prompt.label } : {}),
           ...(typeof prompt.actor === 'string' ? { actor: prompt.actor } : {}),
           ...(Array.isArray(prompt.attachments) ? { attachments: prompt.attachments } : {}),
+          ...(Array.isArray(prompt.skills) ? { skills: prompt.skills } : {}),
           ...(command ? { command } : {}),
           ...(goalAction ? { goalAction } : {}),
+          ...(typeof prompt.clientMessageId === 'string' && prompt.clientMessageId ? { clientMessageId: prompt.clientMessageId } : {}),
+          ...(typeof prompt.inputId === 'string' && prompt.inputId ? { inputId: prompt.inputId } : {}),
         }
       : undefined;
   } catch { return undefined; }
@@ -561,7 +579,7 @@ function startsInFlight(entries: InboxEntry[], state: CodexState, rejected: Read
 
 /** 是否有一轮在跑或马上要开始：这时关闭 stdin 会让 Codex 立即退出、丢掉这一轮 */
 export function codexBusy(inbox: AttemptInbox, state: CodexState): boolean {
-  return Boolean(state.turnId) || startsInFlight(inbox.entries(), state, new Set());
+  return Boolean(state.turnId) || startsInFlight(inbox.entries(), state, new Set(state.rejectedStartSeqs ?? []));
 }
 
 /** 新开一轮的审批策略：有人接管时 on-request（越过沙箱时问人），否则 never */
@@ -586,6 +604,8 @@ export function codexSendText(
   attachments: readonly DeliveredAttachment[] = [],
   effort?: string,
   skills: readonly CodexSkillInput[] = [],
+  clientMessageId?: string,
+  deliveryKey?: string,
 ): number {
   const state = readCodexState(controlDir);
   if (!state.threadId) throw new Error('Codex 的会话还没建立好，请稍后再发');
@@ -594,6 +614,8 @@ export function codexSendText(
     text: label,
     ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}),
     ...(skills.length ? { skills: publicSkills(skills) } : {}),
+    ...(clientMessageId ? { clientMessageId } : {}),
+    ...(deliveryKey ? { deliveryKey } : {}),
   };
   const input = textInput(text, attachments, skills);
   if (state.turnId) return inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId: state.threadId, expectedTurnId: state.turnId, input }), { ...meta, method: 'turn/steer' });
@@ -696,7 +718,11 @@ export class CodexDriver {
       syncGoalOnResume?: boolean;
     } = {}) {
     this.previousState = readCodexState(controlDir);
-    this.state = { settledStartSeq: 0 };
+    this.state = {
+      settledStartSeq: 0,
+      ...(this.previousState.rejectedStartSeqs?.length ? { rejectedStartSeqs: [...this.previousState.rejectedStartSeqs] } : {}),
+    };
+    for (const seq of this.previousState.rejectedStartSeqs ?? []) this.rejected.add(seq);
   }
 
   /** 线程没能开始或接上时的原因 */
@@ -748,7 +774,15 @@ export class CodexDriver {
     } else if (message.method === 'turn/completed') {
       const turnId = String(message.params?.turn?.id ?? '');
       const started = this.startOf.get(turnId) ?? 0;
-      this.save({ ...this.state, turnId: undefined, settledStartSeq: Math.max(this.state.settledStartSeq, started) });
+      const nextSettled = Math.max(this.state.settledStartSeq, started);
+      for (const seq of this.rejected) {
+        if (seq <= nextSettled) this.rejected.delete(seq);
+      }
+      const remainingRejected = [...this.rejected].sort((a, b) => a - b);
+      const next: CodexState = { ...this.state, turnId: undefined, settledStartSeq: nextSettled };
+      if (remainingRejected.length) next.rejectedStartSeqs = remainingRejected;
+      else delete next.rejectedStartSeqs;
+      this.save(next);
       if (this.state.goal?.status === 'active') return false;
       return !this.inbox.takenOver() && !startsInFlight(this.inbox.entries(), this.state, this.rejected);
     }
@@ -799,7 +833,7 @@ export class CodexDriver {
       if (message.error) {
         this.save({
           ...this.state,
-          goalError: String(message.error.message ?? `${entry.method} 失败`),
+          goalError: redactSessionSecrets(String(message.error.message ?? `${entry.method} 失败`)),
           goalSettledSeq: nextSettledSeq,
         });
         return;
@@ -817,7 +851,7 @@ export class CodexDriver {
       if (message.error) {
         this.save({
           ...this.state,
-          goalError: String(message.error.message ?? 'thread/goal/clear 失败'),
+          goalError: redactSessionSecrets(String(message.error.message ?? 'thread/goal/clear 失败')),
           goalSettledSeq: nextSettledSeq,
         });
         return;
@@ -831,9 +865,24 @@ export class CodexDriver {
     }
     if (entry.method === 'turn/start') {
       if (message.error) {
-        this.rejected.add(entry.seq);
+        if (entry.seq > this.state.settledStartSeq) this.rejected.add(entry.seq);
+        for (const seq of this.rejected) {
+          if (seq <= this.state.settledStartSeq) this.rejected.delete(seq);
+        }
+        // 仅按 settledStartSeq 水位淘汰旧记录（内存与磁盘同步清理），确保长期会话无泄漏且连续 65+ 次拒绝后 codexBusy 准确
+        const mergedRejected = [...this.rejected].sort((a, b) => a - b);
+        const nextRejectedState: CodexState = { ...this.state };
+        if (mergedRejected.length) nextRejectedState.rejectedStartSeqs = mergedRejected;
+        else delete nextRejectedState.rejectedStartSeqs;
+        this.save(nextRejectedState);
         if (entry.kind === 'prompt') {
-          this.failure = `Codex 拒绝开始任务：${String(message.error.message ?? 'turn/start 失败')}`;
+          const rawErr = String(message.error.message ?? 'turn/start 失败');
+          const fault = classifySessionFault(rawErr);
+          // 线程已建立且属于断网 / 账号 / 限额类可恢复报错：不关闭进程，留给用户在原会话直接重试或切号继续
+          if (this.state.threadId && fault?.recoverable) {
+            return;
+          }
+          this.failure = `Codex 拒绝开始任务：${rawErr}`;
           this.inbox.close();
         } else this.retry(entry);
         return;
@@ -900,6 +949,7 @@ export class CodexDriver {
       skills?: CodexSkillInput[];
       command?: CodexWakeupCommand;
       goalAction?: CodexWakeupGoalAction;
+      clientMessageId?: string;
     };
     try { prompt = JSON.parse(readFileSync(join(this.controlDir, PROMPT_FILE), 'utf8')) as typeof prompt; } catch { return; }
     if (prompt.goalAction) {
@@ -937,6 +987,7 @@ export class CodexDriver {
           kind: 'prompt',
           method: 'thread/goal/set',
           text: prompt.label ?? objective,
+          ...(prompt.clientMessageId ? { clientMessageId: prompt.clientMessageId } : {}),
         });
         return;
       }
@@ -982,6 +1033,7 @@ export class CodexDriver {
       actor: prompt.actor ?? 'core', kind: 'prompt', text: prompt.label ?? '（任务提示词）', method: 'turn/start',
       ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}),
       ...(skills.length ? { skills: publicSkills(skills) } : {}),
+      ...(prompt.clientMessageId ? { clientMessageId: prompt.clientMessageId } : {}),
     });
   }
 

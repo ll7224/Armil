@@ -26,6 +26,8 @@ export interface SchedulerOptions {
   pollIntervalMs: number;
   /** 全局同时执行的阶段数上限，缺省 1 */
   globalConcurrency?: number;
+  /** 全局协作子会话独立并发上限（至少为 1，防止父等子死锁的同时限制跨父会话总进程数），缺省 6 */
+  maxDelegationConcurrency?: number;
   /** 其他占用同一并发额度的执行（例如产品讨论回复）。 */
   externalRuns?: () => ReadonlyArray<{ projectId: string; agentId: string }>;
   /** 单个阶段最多被认领几次；达到后中断不再重试，转为待人处理。缺省 3 */
@@ -122,6 +124,7 @@ interface Run {
 /** 项目未配置时间限制时的默认值（与配置默认值一致） */
 const DEFAULT_SILENT_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_MAX_DURATION_MS = 60 * 60_000;
+const DEFAULT_MAX_DELEGATION_CONCURRENCY = 6;
 
 /** 把毫秒格式化为便于阅读的时长 */
 function formatDuration(ms: number): string {
@@ -453,11 +456,30 @@ export class TaskScheduler {
     }
   }
 
+  /** 当前正在执行的协作子会话总数 */
+  private runningDelegationChildren(): number {
+    let count = 0;
+    for (const run of this.runs.values()) if (run.isDelegationChild) count++;
+    return count;
+  }
+
+  private delegationConcurrencyLimit(): number {
+    return Math.max(1, this.options.maxDelegationConcurrency ?? DEFAULT_MAX_DELEGATION_CONCURRENCY);
+  }
+
   private hasReadyDelegationChild(): boolean {
+    const limit = this.delegationConcurrencyLimit();
+    const atCap = this.runningDelegationChildren() >= limit;
     for (const project of this.getProjects()) {
       for (const ready of this.store.listReadyStages(project.id)) {
         if (this.controls.has(ready.workItemId)) continue;
-        if (this.store.getWorkItem(ready.workItemId)?.parentWorkItemId) return true;
+        if (this.store.getWorkItem(ready.workItemId)?.parentWorkItemId) {
+          if (atCap) {
+            this.store.setWaitingReason(ready.id, `等待协作子任务并发额度空闲（上限 ${limit}）`);
+            continue;
+          }
+          return true;
+        }
       }
     }
     return false;
@@ -531,11 +553,17 @@ export class TaskScheduler {
       const readyStages = this.store.listReadyStages(project.id);
       if (readyStages.length === 0) continue;
       const projectAtCapacity = this.runningIn(project.id) >= project.maxConcurrency || !this.anySlotFor(project.id);
+      const delegationLimit = this.delegationConcurrencyLimit();
+      const delegationAtCapacity = this.runningDelegationChildren() >= delegationLimit;
       for (const ready of readyStages) {
         if (this.controls.has(ready.workItemId)) continue;
         const readyItem = this.store.getWorkItem(ready.workItemId);
         const isDelegationChild = Boolean(readyItem?.parentWorkItemId);
         if (!isDelegationChild && projectAtCapacity) continue;
+        if (isDelegationChild && delegationAtCapacity) {
+          this.store.setWaitingReason(ready.id, `等待协作子任务并发额度空闲（上限 ${delegationLimit}）`);
+          continue;
+        }
         const boundMachine = readyItem?.machineId;
         const dependency = this.store.dependencyReason(ready.workItemId);
         if (dependency) { this.store.setWaitingReason(ready.id, dependency); continue; }

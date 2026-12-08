@@ -9,10 +9,13 @@ import type { CoreClient } from '../api.js';
 import type {
   CockpitEngineFullView,
   CockpitEngineId,
+  CockpitLoginSessionView,
   CockpitRotationStrategy,
 } from '../cockpit.js';
 import { isLoopbackCoreUrl, type NativeOpener } from '../native-open.js';
 import {
+  renderEnginesAccountsModal,
+  renderEnginesAccountsPageBody,
   renderEnginesAccountsView,
   type AccountActionFeedback,
   type EnginesViewModalState,
@@ -46,6 +49,55 @@ function defaultAuthMode(engine: CockpitEngineId): 'bearer' | 'x-api-key' | 'x-g
   return engine === 'claude-code' ? 'x-api-key' : engine === 'agy' ? 'x-goog-api-key' : 'bearer';
 }
 
+function formatErrorText(error: unknown): string {
+  if (error instanceof Error && error.message.trim()) return error.message.trim();
+  if (typeof error === 'string' && error.trim()) return error.trim();
+  if (error && typeof error === 'object' && 'message' in error && typeof (error as { message?: unknown }).message === 'string') {
+    const msg = (error as { message: string }).message.trim();
+    if (msg) return msg;
+  }
+  return '未知错误';
+}
+
+/**
+ * 判断桌面端是否应在捕获到授权 URL 后自动拉起系统浏览器：
+ * - 连接远端核心时：原生 CLI 在远端机器运行，始终由本机桌面端自动拉起一次；
+ * - 连接本机核心时：仅当原生 CLI 不会自己拉起浏览器时自动拉起（例如 `agy acp --login` 仅打印授权链接并等待粘贴回调码，
+ *   或设备码 / 无浏览器兜底提示），避免与自行拉起浏览器的 `claude auth login` / `codex login` 重复开双标签。
+ */
+export function shouldAutoOpenAuthUrl(
+  baseUrl: string,
+  login: Pick<CockpitLoginSessionView, 'engine' | 'authUrl' | 'outputTail'>,
+): boolean {
+  if (!login.authUrl) return false;
+  if (!isLoopbackCoreUrl(baseUrl)) return true;
+  const tail = login.outputTail ?? '';
+  if (/\bopening\s+(?:your\s+)?browser\b|starting\s+local\s+login\s+server/i.test(tail)) {
+    return false;
+  }
+  if (
+    /\bopen\s+(?:this|the)\s+(?:link|url)\s+in\s+(?:a|your)\s+browser\b|no\s+browser\s+is\s+available|could\s+not\s+open\s+(?:a\s+)?browser|failed\s+to\s+open\s+(?:a\s+)?browser/i.test(tail)
+    || /redirect_uri=https?(?:%3A%2F%2F|:\/\/)antigravity\.google(?:%2F|\/)oauth-callback/i.test(login.authUrl)
+  ) {
+    return true;
+  }
+  return login.engine === 'agy';
+}
+
+function sameLoginView(a?: CockpitLoginSessionView, b?: CockpitLoginSessionView): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.loginId === b.loginId
+    && a.engine === b.engine
+    && a.accountId === b.accountId
+    && a.status === b.status
+    && a.authUrl === b.authUrl
+    && a.outputTail === b.outputTail
+    && a.error === b.error
+    && a.finishedAt === b.finishedAt
+    && a.account?.id === b.account?.id;
+}
+
 export class EnginesAccountsController {
   private engines: CockpitEngineFullView[] = [];
   private selectedTab: EnginesViewTab = 'agy';
@@ -60,9 +112,16 @@ export class EnginesAccountsController {
   private envDraft?: string;
   private testResult?: { ok: boolean; message: string };
   private modal?: EnginesViewModalState;
-  private loginPollTimer?: ReturnType<typeof setInterval>;
+  private loginPollTimer?: ReturnType<typeof setTimeout>;
+  private loginPollToken = 0;
+  private loginPollFailures = 0;
+  private loadSeq = 0;
   private autoOpenedLoginId?: string;
-  private bound = false;
+  private boundHost?: HTMLElement;
+  private lastRenderedHost?: HTMLElement;
+  private lastPageHtml?: string;
+  private lastModalHtml?: string;
+  private lastFullHtml?: string;
 
   constructor(private readonly options: EnginesAccountsControllerOptions) {}
 
@@ -85,17 +144,22 @@ export class EnginesAccountsController {
 
   async load(): Promise<void> {
     if (!this.options.isOnline()) return;
+    const seq = ++this.loadSeq;
     this.loading = true;
     this.render();
     try {
       const res = await this.options.client.cockpitEngines();
+      if (seq !== this.loadSeq) return;
       this.engines = res.engines;
       this.syncDraftsFromCurrent();
     } catch (error) {
+      if (seq !== this.loadSeq) return;
       this.notice = { text: `读取引擎与账号失败：${(error as Error).message}`, tone: 'error' };
     } finally {
-      this.loading = false;
-      this.render();
+      if (seq === this.loadSeq) {
+        this.loading = false;
+        this.render();
+      }
     }
   }
 
@@ -133,12 +197,15 @@ export class EnginesAccountsController {
     this.stopLoginPoll();
     const login = this.modal?.login;
     this.modal = undefined;
+    this.autoOpenedLoginId = undefined;
     if (login && ['pending', 'waiting_browser'].includes(login.status)) void this.options.client.cancelCockpitLogin(login.loginId).catch(() => {});
   }
 
   private stopLoginPoll(): void {
+    this.loginPollToken++;
+    this.loginPollFailures = 0;
     if (this.loginPollTimer) {
-      clearInterval(this.loginPollTimer);
+      clearTimeout(this.loginPollTimer);
       this.loginPollTimer = undefined;
     }
   }
@@ -167,11 +234,7 @@ export class EnginesAccountsController {
     const host = this.options.host();
     if (!host) return;
     this.bindHost();
-    const oldInput = host.querySelector<HTMLInputElement>('[data-ea-pty-input]');
-    const hadFocus = oldInput && oldInput === document.activeElement;
-    if (this.modal?.login && oldInput) this.modal.showPty = oldInput.closest('details')?.open;
-    const cliOpen = Boolean(host.querySelector<HTMLDetailsElement>('.ea-cli-drawer')?.open);
-    host.innerHTML = renderEnginesAccountsView({
+    const viewState = {
       engines: this.engines,
       selectedTab: this.selectedTab,
       selectedEngine: this.selectedEngine,
@@ -185,28 +248,83 @@ export class EnginesAccountsController {
       testResult: this.testResult,
       modal: this.modal,
       online: this.options.isOnline(),
-    });
-    if (cliOpen) {
-      const nextDrawer = host.querySelector<HTMLDetailsElement>('.ea-cli-drawer');
-      if (nextDrawer) nextDrawer.open = true;
+    };
+
+    let pageBody = host.querySelector<HTMLElement>('[data-ea-page-body]');
+    let modalSlot = host.querySelector<HTMLElement>('[data-ea-modal-slot]');
+    if (host !== this.lastRenderedHost || !pageBody || !modalSlot) {
+      host.innerHTML = '<div class="ea-page" data-ea-view><div class="ea-page-body" data-ea-page-body></div><div class="ea-modal-slot" data-ea-modal-slot></div></div>';
+      this.lastRenderedHost = host;
+      this.lastPageHtml = undefined;
+      this.lastModalHtml = undefined;
+      this.lastFullHtml = undefined;
+      pageBody = host.querySelector<HTMLElement>('[data-ea-page-body]');
+      modalSlot = host.querySelector<HTMLElement>('[data-ea-modal-slot]');
     }
-    const input = host.querySelector<HTMLInputElement>('[data-ea-pty-input]');
-    if (oldInput && input) { input.value = oldInput.value; if (hadFocus) input.focus(); }
+
+    if (!pageBody || !modalSlot) {
+      const fullHtml = renderEnginesAccountsView(viewState);
+      if (fullHtml === this.lastFullHtml) return;
+      host.innerHTML = fullHtml;
+      this.lastFullHtml = fullHtml;
+      return;
+    }
+
+    const nextPageHtml = renderEnginesAccountsPageBody(viewState);
+    if (nextPageHtml !== this.lastPageHtml) {
+      const cliOpen = Boolean(pageBody.querySelector<HTMLDetailsElement>('.ea-cli-drawer')?.open);
+      const scrollTop = pageBody.querySelector<HTMLElement>('.ea-content')?.scrollTop ?? 0;
+      pageBody.innerHTML = nextPageHtml;
+      this.lastPageHtml = nextPageHtml;
+      if (cliOpen) {
+        const nextDrawer = pageBody.querySelector<HTMLDetailsElement>('.ea-cli-drawer');
+        if (nextDrawer) nextDrawer.open = true;
+      }
+      const nextContent = pageBody.querySelector<HTMLElement>('.ea-content');
+      if (nextContent && scrollTop > 0) nextContent.scrollTop = scrollTop;
+    }
+
+    const nextModalHtml = this.modal ? renderEnginesAccountsModal(this.modal, this.engines) : '';
+    if (nextModalHtml !== this.lastModalHtml) {
+      const oldInput = modalSlot.querySelector<HTMLInputElement>('[data-ea-pty-input]');
+      const hadFocus = Boolean(oldInput && typeof document !== 'undefined' && oldInput === document.activeElement);
+      const oldValue = oldInput?.value;
+      const selStart = oldInput?.selectionStart ?? null;
+      const selEnd = oldInput?.selectionEnd ?? null;
+      const modalScrollTop = modalSlot.querySelector<HTMLElement>('.ea-modal')?.scrollTop ?? 0;
+      modalSlot.innerHTML = nextModalHtml;
+      this.lastModalHtml = nextModalHtml;
+      const nextModal = modalSlot.querySelector<HTMLElement>('.ea-modal');
+      if (nextModal && modalScrollTop > 0) nextModal.scrollTop = modalScrollTop;
+      const input = modalSlot.querySelector<HTMLInputElement>('[data-ea-pty-input]');
+      if (oldInput && input && oldValue !== undefined) {
+        input.value = oldValue;
+        if (hadFocus) {
+          input.focus();
+          if (selStart !== null && selEnd !== null) {
+            try { input.setSelectionRange(selStart, selEnd); } catch { /* ignore */ }
+          }
+        }
+      }
+    }
   }
 
   private bindHost(): void {
     const host = this.options.host();
-    if (!host || this.bound) return;
-    this.bound = true;
+    if (!host || this.boundHost === host) return;
+    this.boundHost = host;
 
     host.addEventListener('click', event => {
-      const eventEl = event.target as HTMLElement | null;
+      const rawTarget = event.target as Node | null;
+      const eventEl = rawTarget && 'closest' in rawTarget
+        ? rawTarget as HTMLElement
+        : rawTarget?.parentElement ?? null;
       // Close any open `⋯` overflow menus when clicking outside them
       for (const openMenu of host.querySelectorAll<HTMLDetailsElement>('details.ea-more-menu[open]')) {
         if (!eventEl || !openMenu.contains(eventEl)) openMenu.open = false;
       }
 
-      const target = eventEl?.closest<HTMLElement>('[data-ea-close],[data-ea-scan],[data-ea-select-engine],[data-ea-pick-candidate],[data-ea-test-cmd],[data-ea-save-cmd],[data-ea-refresh-pool],[data-ea-open-add],[data-ea-activate],[data-ea-clear-cooldown],[data-ea-recover],[data-ea-relogin],[data-ea-refresh-one],[data-ea-move-up],[data-ea-move-down],[data-ea-toggle-acct],[data-ea-delete],[data-ea-modal-close],[data-ea-modal-tab],[data-ea-modal-engine],[data-ea-tos-confirm],[data-ea-start-oauth],[data-ea-open-auth-url],[data-ea-pty-send],[data-ea-cancel-login],[data-ea-test-relay],[data-ea-save-relay]');
+      const target = eventEl?.closest<HTMLElement>('[data-ea-close],[data-ea-scan],[data-ea-select-engine],[data-ea-pick-candidate],[data-ea-test-cmd],[data-ea-save-cmd],[data-ea-refresh-pool],[data-ea-open-add],[data-ea-activate],[data-ea-clear-cooldown],[data-ea-recover],[data-ea-relogin],[data-ea-refresh-one],[data-ea-move-up],[data-ea-move-down],[data-ea-toggle-acct],[data-ea-delete],[data-ea-modal-close],[data-ea-modal-tab],[data-ea-modal-engine],[data-ea-tos-confirm],[data-ea-start-oauth],[data-ea-open-auth-url],[data-ea-copy-auth-url],[data-ea-pty-send],[data-ea-cancel-login],[data-ea-test-relay],[data-ea-save-relay]');
       if (!target) return;
 
       const parentMenu = target.closest<HTMLDetailsElement>('details.ea-more-menu[open]');
@@ -300,8 +418,14 @@ export class EnginesAccountsController {
       }
       if (target.hasAttribute('data-ea-tos-confirm')) { void this.confirmRotationTos(); return; }
       if (target.hasAttribute('data-ea-start-oauth')) { void this.startOAuth(); return; }
-      if (target.dataset.eaOpenAuthUrl) {
-        void this.openBrowserUrl(target.dataset.eaOpenAuthUrl);
+      if (target.hasAttribute('data-ea-open-auth-url')) {
+        const url = target.dataset.eaOpenAuthUrl || this.modal?.login?.authUrl;
+        if (url) void this.openBrowserUrl(url, { manual: true });
+        return;
+      }
+      if (target.hasAttribute('data-ea-copy-auth-url')) {
+        const url = target.dataset.eaCopyAuthUrl || this.modal?.login?.authUrl;
+        if (url) void this.copyAuthUrl(url);
         return;
       }
       if (target.hasAttribute('data-ea-pty-send')) {
@@ -355,6 +479,24 @@ export class EnginesAccountsController {
         this.updateModalField(target.dataset.eaField, target);
       }
     });
+
+    host.addEventListener('keydown', event => {
+      const target = event.target as HTMLInputElement | null;
+      if (!target || !target.hasAttribute('data-ea-pty-input')) return;
+      if (event.key === 'Enter' && !event.isComposing && this.modal?.login) {
+        event.preventDefault();
+        const text = target.value;
+        target.value = '';
+        void this.sendPtyInput(this.modal.login.loginId, text);
+      }
+    });
+
+    host.addEventListener('toggle', event => {
+      const target = event.target as HTMLDetailsElement | null;
+      if (target?.classList?.contains('ea-pty-box') && this.modal?.kind === 'add-account' && this.modal.login) {
+        this.modal.showPty = target.open;
+      }
+    }, true);
   }
 
   private updateModalField(field: string, el: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement): void {
@@ -650,11 +792,11 @@ export class EnginesAccountsController {
     this.render();
   }
 
-  private maybeAutoOpenAuthUrl(loginId: string, authUrl?: string): void {
-    if (!authUrl || this.autoOpenedLoginId === loginId) return;
-    if (isLoopbackCoreUrl(this.options.client.baseUrl)) return;
-    this.autoOpenedLoginId = loginId;
-    void this.openBrowserUrl(authUrl);
+  private maybeAutoOpenAuthUrl(login?: CockpitLoginSessionView): void {
+    if (!login?.authUrl || this.autoOpenedLoginId === login.loginId) return;
+    if (!shouldAutoOpenAuthUrl(this.options.client.baseUrl, login)) return;
+    this.autoOpenedLoginId = login.loginId;
+    void this.openBrowserUrl(login.authUrl, { manual: false });
   }
 
   private async reloginAccount(accountId: string, engineHint?: string): Promise<void> {
@@ -668,10 +810,10 @@ export class EnginesAccountsController {
       if (this.modal !== pending) { await this.options.client.cancelCockpitLogin(res.login.loginId); return; }
       this.modal = { kind: 'add-account', engine: targetEng.engine, tab: 'oauth', login: res.login };
       this.autoOpenedLoginId = undefined;
-      this.maybeAutoOpenAuthUrl(res.login.loginId, res.login.authUrl);
+      this.maybeAutoOpenAuthUrl(res.login);
       this.startLoginPoll(res.login.loginId);
     } catch (error) {
-      this.modal = { kind: 'add-account', engine: targetEng.engine, tab: 'oauth', error: (error as Error).message };
+      this.modal = { kind: 'add-account', engine: targetEng.engine, tab: 'oauth', error: formatErrorText(error) };
     }
     this.render();
   }
@@ -680,6 +822,7 @@ export class EnginesAccountsController {
     if (!this.modal || this.modal.kind !== 'add-account') return;
     this.modal.busy = true;
     this.modal.error = undefined;
+    this.modal.openUrlFeedback = undefined;
     this.render();
     try {
       const pending = this.modal;
@@ -692,54 +835,92 @@ export class EnginesAccountsController {
       this.modal.busy = false;
       this.modal.login = res.login;
       this.autoOpenedLoginId = undefined;
-      this.maybeAutoOpenAuthUrl(res.login.loginId, res.login.authUrl);
+      this.maybeAutoOpenAuthUrl(res.login);
       this.startLoginPoll(res.login.loginId);
     } catch (error) {
       if (this.modal) {
         this.modal.busy = false;
-        this.modal.error = (error as Error).message;
+        this.modal.error = formatErrorText(error);
       }
     }
     this.render();
   }
 
-  private startLoginPoll(loginId: string): void {
-    this.stopLoginPoll();
-    this.loginPollTimer = setInterval(() => {
-      void this.pollLogin(loginId);
-    }, 800);
+  private static isTerminalLoginStatus(status?: string): boolean {
+    return status === 'succeeded' || status === 'failed' || status === 'cancelled';
   }
 
-  private async pollLogin(loginId: string): Promise<void> {
-    if (!this.modal || this.modal.kind !== 'add-account' || this.modal.login?.loginId !== loginId) {
+  private startLoginPoll(loginId: string): void {
+    this.stopLoginPoll();
+    const token = this.loginPollToken;
+    this.scheduleNextLoginPoll(loginId, token, 800);
+  }
+
+  private scheduleNextLoginPoll(loginId: string, token: number, delayMs: number): void {
+    if (token !== this.loginPollToken) return;
+    if (this.loginPollTimer) clearTimeout(this.loginPollTimer);
+    this.loginPollTimer = setTimeout(() => {
+      this.loginPollTimer = undefined;
+      void this.pollLogin(loginId, token);
+    }, delayMs);
+  }
+
+  private async pollLogin(loginId: string, token: number): Promise<void> {
+    if (token !== this.loginPollToken || !this.modal || this.modal.kind !== 'add-account' || this.modal.login?.loginId !== loginId) {
+      return;
+    }
+    if (EnginesAccountsController.isTerminalLoginStatus(this.modal.login.status)) {
       this.stopLoginPoll();
       return;
     }
     try {
       const res = await this.options.client.getCockpitLogin(loginId);
-      if (this.modal?.login?.loginId !== loginId) return;
-      this.modal.login = res.login;
-      this.maybeAutoOpenAuthUrl(loginId, res.login.authUrl);
-      if (res.login.status === 'succeeded' || res.login.status === 'failed' || res.login.status === 'cancelled') {
+      if (token !== this.loginPollToken || !this.modal || this.modal.kind !== 'add-account' || this.modal.login?.loginId !== loginId) return;
+      // 终态单调：已进入 succeeded/failed/cancelled 后忽略迟到的非终态响应
+      if (EnginesAccountsController.isTerminalLoginStatus(this.modal.login.status) && !EnginesAccountsController.isTerminalLoginStatus(res.login.status)) {
         this.stopLoginPoll();
+        return;
+      }
+      this.loginPollFailures = 0;
+      const changed = !sameLoginView(this.modal.login, res.login);
+      this.modal.login = res.login;
+      this.maybeAutoOpenAuthUrl(res.login);
+      if (EnginesAccountsController.isTerminalLoginStatus(res.login.status)) {
+        this.modal.openUrlFeedback = undefined;
+        this.stopLoginPoll();
+        this.render();
         if (res.login.status === 'succeeded') {
           await this.load();
           this.options.onMutated();
         }
+        return;
       }
-      this.render();
-    } catch {
+      if (changed) this.render();
+      this.scheduleNextLoginPoll(loginId, token, 800);
+    } catch (error) {
+      if (token !== this.loginPollToken || !this.modal || this.modal.kind !== 'add-account' || this.modal.login?.loginId !== loginId) return;
+      this.loginPollFailures++;
+      if (this.loginPollFailures <= 5) {
+        const backoffMs = Math.min(5000, 800 * (2 ** (this.loginPollFailures - 1)));
+        this.scheduleNextLoginPoll(loginId, token, backoffMs);
+        return;
+      }
       this.stopLoginPoll();
+      this.modal.error = `登录状态轮询中断：${formatErrorText(error)}`;
+      this.render();
     }
   }
 
   private async sendPtyInput(loginId: string, text: string): Promise<void> {
     try {
       const res = await this.options.client.sendCockpitLoginInput(loginId, text);
-      if (this.modal?.kind === 'add-account') this.modal.login = res.login;
+      if (this.modal?.kind === 'add-account') {
+        this.modal.error = undefined;
+        this.modal.login = res.login;
+      }
       this.render();
     } catch (error) {
-      if (this.modal?.kind === 'add-account') this.modal.error = (error as Error).message;
+      if (this.modal?.kind === 'add-account') this.modal.error = formatErrorText(error);
       this.render();
     }
   }
@@ -750,17 +931,78 @@ export class EnginesAccountsController {
       await this.options.client.cancelCockpitLogin(loginId);
     } catch { /* ignore */ }
     this.modal = undefined;
+    this.autoOpenedLoginId = undefined;
     this.render();
   }
 
-  private async openBrowserUrl(url: string): Promise<void> {
+  private async openBrowserUrl(rawUrl: string, options: { manual?: boolean } = {}): Promise<void> {
+    const url = rawUrl.trim();
+    if (!url) return;
+    // 在进入任何 await 前同步触发 opener.url / window.open，保留浏览器用户点击手势以免被拦截弹窗。
+    let openPromise: Promise<void>;
     try {
-      if (this.options.opener.url) {
-        await this.options.opener.url(url);
-      } else if (typeof window !== 'undefined') {
+      if (typeof this.options.opener?.url === 'function') {
+        openPromise = Promise.resolve(this.options.opener.url(url));
+      } else if (typeof window !== 'undefined' && typeof window.open === 'function') {
         window.open(url, '_blank', 'noopener,noreferrer');
+        openPromise = Promise.resolve();
+      } else {
+        openPromise = Promise.reject(new Error('当前环境不支持直接拉起浏览器'));
       }
-    } catch { /* user can still click manual open or copy */ }
+    } catch (error) {
+      openPromise = Promise.reject(error);
+    }
+    try {
+      await openPromise;
+      if (this.modal?.kind === 'add-account' && this.modal.login?.authUrl) {
+        this.modal.openUrlFeedback = {
+          tone: 'ok',
+          text: options.manual
+            ? '已调用默认浏览器打开授权页（若窗口未置顶，请切换浏览器查看或点「复制链接」手动打开）'
+            : '已自动调用默认浏览器打开授权页（如未弹出，可点击上方按钮或「复制链接」手动打开）',
+        };
+        this.render();
+      }
+    } catch (error) {
+      if (this.modal?.kind === 'add-account' && this.modal.login?.authUrl) {
+        this.modal.openUrlFeedback = {
+          tone: 'error',
+          text: `打开浏览器失败（${formatErrorText(error)}），请点击「复制链接」后在浏览器地址栏粘贴打开`,
+        };
+        this.render();
+      }
+    }
+  }
+
+  private async copyAuthUrl(rawUrl: string): Promise<void> {
+    const url = rawUrl.trim();
+    if (!url) return;
+    let copied = false;
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
+        await navigator.clipboard.writeText(url);
+        copied = true;
+      }
+    } catch { /* fallback below */ }
+    if (!copied && typeof document !== 'undefined' && typeof document.execCommand === 'function') {
+      try {
+        const area = document.createElement('textarea');
+        area.value = url;
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        copied = document.execCommand('copy');
+        area.remove();
+      } catch { /* ignore */ }
+    }
+    if (this.modal?.kind === 'add-account' && this.modal.login?.authUrl) {
+      this.modal.openUrlFeedback = copied
+        ? { tone: 'ok', text: '已复制授权链接，请粘贴到浏览器地址栏完成授权' }
+        : { tone: 'error', text: '无法访问剪贴板，请直接选中下方链接复制后在浏览器打开' };
+      this.render();
+    }
   }
 
   private async testRelay(): Promise<void> {

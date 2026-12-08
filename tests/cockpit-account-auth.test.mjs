@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { EngineAccountRegistry } from '../src/task-center/engine-account-registry.ts';
-import { AccountAuthManager } from '../src/task-center/account-auth.ts';
+import { AccountAuthManager, extractAuthUrl, formatOutputTail } from '../src/task-center/account-auth.ts';
 import { accountIsolationDir } from '../src/task-center/account-isolation.ts';
 
 function fakeJwt(payload) {
@@ -149,4 +149,28 @@ setTimeout(() => process.exit(0), 3000);
   assert.equal(captured?.authUrl, fullUrl);
   assert.doesNotMatch(captured?.outputTail ?? '', /\x1b\]8;;|\x07/);
   auth.cancelLogin(started.loginId);
+});
+
+test('AP-03: formatOutputTail preserves multi-line agy OAuth prompt beyond 160 chars while redacting secrets', () => {
+  const longUrl = 'https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com&code_challenge=ATtKM7TFy3e7f8YmxsA8hhMB9lGjDz09F4y0RuRabrw&code_challenge_method=S256&prompt=consent&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fuserinfo.email+openid&state=VtUlvslmXaIakUx3-qR0Sw';
+  const raw = [
+    'Open this link in a browser to log in with Google:',
+    '',
+    `  ${longUrl}`,
+    '',
+    'Then paste the authorization code, or the full URL of the page you land on, and press Enter:',
+    'debug header Bearer secret-jwt-token-12345 api_key=sk-test1234567890',
+  ].join('\r\n');
+
+  const tail = formatOutputTail(raw);
+  assert.ok(tail.includes('\n'), 'must preserve newlines instead of collapsing to single line');
+  assert.match(tail, /Then paste the authorization code, or the full URL of the page you land on, and press Enter:/);
+  assert.doesNotMatch(tail, /secret-jwt-token-12345|sk-test1234567890/);
+  assert.match(tail, /Bearer \*\*\*/);
+
+  // Unterminated half-chunk URL should not be published prematurely unless allowUnterminated is set
+  const halfChunk = `Open this link: ${longUrl.slice(0, 70)}`;
+  assert.equal(extractAuthUrl(halfChunk), undefined);
+  assert.equal(extractAuthUrl(halfChunk, { allowUnterminated: true }), longUrl.slice(0, 70));
+  assert.equal(extractAuthUrl(`${raw}\r\n`), longUrl);
 });

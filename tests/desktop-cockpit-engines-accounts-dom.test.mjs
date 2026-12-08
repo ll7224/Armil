@@ -525,43 +525,67 @@ test('AP-05 DOM: picking a Magpie candidate fills "agy run acp" and pinning same
   await until(() => document.querySelector('[data-ea-cmd-input]')?.value === '/Applications/magpie.app/Contents/MacOS/magpie agy run acp');
 });
 
-test('AP-05 DOM: local agy login auto-expands paste box without double-opening browser; remote core auto-opens once', async t => {
+test('AP-05 DOM: local agy login auto-opens browser once and keeps modal DOM stable across polls; local claude CLI does not double-open; remote core auto-opens once', async t => {
   const agyFull = makeEngineFull('agy');
+  const claudeFull = makeEngineFull('claude-code');
   const makeSnap = () => ({
     available: true,
     projects: [makeProject('p1', 'demo', '/repos/demo')],
-    agents: [{ id: 'local-agy', name: 'agy', engine: 'agy', permissionMode: 'auto' }],
-    engines: [makeEngineStatus('agy')],
+    agents: [
+      { id: 'local-agy', name: 'agy', engine: 'agy', permissionMode: 'auto' },
+      { id: 'local-claude', name: 'claude', engine: 'claude-code', permissionMode: 'auto' },
+    ],
+    engines: [makeEngineStatus('agy'), makeEngineStatus('claude-code')],
     todayInterventions: { called: 0, proactive: 0, acceptance: 0, handoff: 0, escape: 0 },
     items: [],
   });
-  const loginPayload = {
+  const agyLoginPayload = {
     loginId: 'login-agy-paste',
     engine: 'agy',
     accountId: 'agy-oauth-new',
     isNewAccount: true,
     status: 'waiting_browser',
-    authUrl: 'https://accounts.google.com/o/oauth2/auth?state=abc',
-    outputTail: 'Open this link in a browser to log in with Google:\nThen paste the authorization code, or the full URL of the page you land on, and press Enter:',
+    authUrl: 'https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=abc',
+    outputTail: 'Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=abc\n\nThen paste the authorization code, or the full URL of the page you land on, and press Enter:',
+    ptySupported: true,
+    startedAt: at,
+  };
+  const claudeLoginPayload = {
+    loginId: 'login-claude-browser',
+    engine: 'claude-code',
+    accountId: 'claude-oauth-new',
+    isNewAccount: true,
+    status: 'waiting_browser',
+    authUrl: 'https://claude.com/cai/oauth/authorize?code=true&state=xyz',
+    outputTail: 'Opening browser to sign in…\nIf the browser didn\'t open, visit: https://claude.com/cai/oauth/authorize?code=true&state=xyz\nPaste code here if prompted > ',
     ptySupported: true,
     startedAt: at,
   };
   const makeRoutes = () => async (method, path) => {
-    if (method === 'GET' && path === '/api/v1/cockpit/engines') return Response.json({ engines: [agyFull] });
-    if (method === 'POST' && path === '/api/v1/cockpit/engines/agy/accounts/login/start') return Response.json({ login: loginPayload });
-    if (method === 'GET' && path === '/api/v1/cockpit/login/login-agy-paste') return Response.json({ login: loginPayload });
-    if (method === 'POST' && path === '/api/v1/cockpit/login/login-agy-paste/cancel') return Response.json({ login: { ...loginPayload, status: 'cancelled' } });
+    if (method === 'GET' && path === '/api/v1/cockpit/engines') return Response.json({ engines: [agyFull, claudeFull] });
+    if (method === 'POST' && path === '/api/v1/cockpit/engines/agy/accounts/login/start') return Response.json({ login: agyLoginPayload });
+    if (method === 'GET' && path === '/api/v1/cockpit/login/login-agy-paste') return Response.json({ login: agyLoginPayload });
+    if (method === 'POST' && path === '/api/v1/cockpit/login/login-agy-paste/cancel') return Response.json({ login: { ...agyLoginPayload, status: 'cancelled' } });
+    if (method === 'POST' && path === '/api/v1/cockpit/engines/claude-code/accounts/login/start') return Response.json({ login: claudeLoginPayload });
+    if (method === 'GET' && path === '/api/v1/cockpit/login/login-claude-browser') return Response.json({ login: claudeLoginPayload });
+    if (method === 'POST' && path === '/api/v1/cockpit/login/login-claude-browser/cancel') return Response.json({ login: { ...claudeLoginPayload, status: 'cancelled' } });
     return undefined;
   };
 
-  // Case A: 本机核心 — 不自动调用 opener.url，且因提示粘贴验证码自动展开终端输入区
+  // Case A: 本机核心 + agy（原生 agy acp --login 不会自拉浏览器）→ 自动调用 opener.url 一次、展开粘贴区、无变化轮询不重建按钮 DOM、手动打开失败时显式报错
   const localOpened = [];
+  let failManualOpen = false;
   {
     const { until } = await mountCockpit(t, {
       baseUrl: 'http://127.0.0.1:17429',
       snapshot: makeSnap(),
       routes: makeRoutes(),
-      opener: { url: async u => { localOpened.push(u); } },
+      opener: {
+        url: async u => {
+          localOpened.push(u);
+          if (failManualOpen) throw '系统没能打开：LaunchServices failed';
+        },
+      },
     });
     document.querySelector('[data-rail-popover-toggle="engines"]').click();
     await until(() => document.querySelector('[data-open-engines-view="agy"]'));
@@ -570,12 +594,47 @@ test('AP-05 DOM: local agy login auto-expands paste box without double-opening b
     document.querySelector('[data-ea-open-add]').click();
     await until(() => document.querySelector('[data-ea-start-oauth]'));
     document.querySelector('[data-ea-start-oauth]').click();
-    await until(() => document.querySelector('[data-ea-open-auth-url]'));
-    assert.equal(localOpened.length, 0, 'local core must not auto-open browser a second time');
+    await until(() => document.querySelector('[data-ea-open-auth-url]') && localOpened.length === 1);
+    assert.equal(localOpened[0], agyLoginPayload.authUrl, 'local agy login must auto-open browser once since agy acp --login does not open browser');
     assert.equal(document.querySelector('.ea-pty-box')?.hasAttribute('open'), true, 'paste-code flow auto-expands PTY input drawer');
+    await until(() => document.querySelector('[data-ea-open-url-feedback]'));
+
+    // 确认按钮 DOM 节点在未变化刷新下保持原引用，不会被 innerHTML 整页重写吞掉点击
+    const btnBefore = document.querySelector('[data-ea-open-auth-url]');
+    await new Promise(resolve => setTimeout(resolve, 900));
+    const btnAfter = document.querySelector('[data-ea-open-auth-url]');
+    assert.equal(btnBefore, btnAfter, 'unchanged login poll must not recreate auth button DOM node');
+
+    // 手动点击失败时不再静默吞错，应展示失败原因与复制引导
+    failManualOpen = true;
+    btnAfter.click();
+    await until(() => document.querySelector('[data-ea-open-url-feedback]')?.textContent?.includes('LaunchServices failed'));
+    assert.equal(localOpened.length, 2);
   }
 
-  // Case B: 远端核心 — 自动调用 opener.url 打开一次授权页
+  // Case B: 本机核心 + Claude Code（CLI 明确打印 Opening browser to sign in…）→ 不重复自动拉起，仍允许手动点按钮打开
+  const claudeLocalOpened = [];
+  {
+    const { until } = await mountCockpit(t, {
+      baseUrl: 'http://127.0.0.1:17429',
+      snapshot: makeSnap(),
+      routes: makeRoutes(),
+      opener: { url: async u => { claudeLocalOpened.push(u); } },
+    });
+    document.querySelector('[data-rail-popover-toggle="engines"]').click();
+    await until(() => document.querySelector('[data-open-engines-view="claude-code"]'));
+    document.querySelector('[data-open-engines-view="claude-code"]').click();
+    await until(() => document.querySelector('[data-ea-open-add]'));
+    document.querySelector('[data-ea-open-add]').click();
+    await until(() => document.querySelector('[data-ea-start-oauth]'));
+    document.querySelector('[data-ea-start-oauth]').click();
+    await until(() => document.querySelector('[data-ea-open-auth-url]'));
+    assert.equal(claudeLocalOpened.length, 0, 'local core must not double-open when CLI already opens browser');
+    document.querySelector('[data-ea-open-auth-url]').click();
+    await until(() => claudeLocalOpened.length === 1 && claudeLocalOpened[0] === claudeLoginPayload.authUrl);
+  }
+
+  // Case C: 远端核心 + Claude Code — 即便 CLI 打印 Opening browser，远端机器无本地浏览器，桌面端仍须自动打开一次
   const remoteOpened = [];
   {
     const { until } = await mountCockpit(t, {
@@ -585,14 +644,14 @@ test('AP-05 DOM: local agy login auto-expands paste box without double-opening b
       opener: { url: async u => { remoteOpened.push(u); } },
     });
     document.querySelector('[data-rail-popover-toggle="engines"]').click();
-    await until(() => document.querySelector('[data-open-engines-view="agy"]'));
-    document.querySelector('[data-open-engines-view="agy"]').click();
+    await until(() => document.querySelector('[data-open-engines-view="claude-code"]'));
+    document.querySelector('[data-open-engines-view="claude-code"]').click();
     await until(() => document.querySelector('[data-ea-open-add]'));
     document.querySelector('[data-ea-open-add]').click();
     await until(() => document.querySelector('[data-ea-start-oauth]'));
     document.querySelector('[data-ea-start-oauth]').click();
     await until(() => remoteOpened.length === 1);
-    assert.equal(remoteOpened[0], loginPayload.authUrl);
+    assert.equal(remoteOpened[0], claudeLoginPayload.authUrl);
   }
 });
 

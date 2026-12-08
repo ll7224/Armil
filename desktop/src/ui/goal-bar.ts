@@ -31,6 +31,8 @@ export interface GoalBarViewState {
   confirmAgyClear?: boolean;
   busy?: boolean;
   disabled?: boolean;
+  /** 会话阶段是否在线可暂停目标（默认 true；离线/休眠/中断时禁用暂停按钮） */
+  canPause?: boolean;
   notice?: { message: string; error?: boolean };
   nowMs?: number;
 }
@@ -87,9 +89,11 @@ export function goalDockBarHtml(state: GoalBarViewState): string {
     && goal.status !== 'complete'
     && goal.status !== 'cancelling',
   );
+  const pauseDisabled = interactiveDisabled || state.canPause === false;
+  const pauseTitle = state.canPause === false ? '会话当前离线或已中断，无法暂停目标' : '暂停目标';
   const pauseResumeBtn = canShowPauseResume
     ? goal.status === 'active'
-      ? `<button type="button" class="goal-dock-icon-btn" data-goal-pause aria-label="暂停目标" title="暂停目标"${interactiveDisabled ? ' disabled' : ''}>${GOAL_ICONS.pauseCircle}</button>`
+      ? `<button type="button" class="goal-dock-icon-btn" data-goal-pause aria-label="暂停目标" title="${pauseTitle}"${pauseDisabled ? ' disabled' : ''}>${GOAL_ICONS.pauseCircle}</button>`
       : `<button type="button" class="goal-dock-icon-btn" data-goal-resume aria-label="恢复目标" title="恢复目标"${interactiveDisabled ? ' disabled' : ''}>${GOAL_ICONS.playCircle}</button>`
     : '';
 
