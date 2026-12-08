@@ -224,7 +224,10 @@ test('Desktop UI optimizations: incremental markdown XSS-safety, zero sidebar re
 
   // 2. CSS containment & compositor rules
   const css = readFileSync(resolve('desktop/src/cockpit.css'), 'utf8');
-  assert.match(css, /content-visibility:\s*auto/);
+  // 文件树行保留 content-visibility；会话轮次不能用：视口外按占位高度排版、滚到附近才换真实高度，会让进入会话停在随机位置、往上滚时内容跳动
+  assert.match(css, /\.wb-tree-list > li \{[^}]*content-visibility:\s*auto/);
+  assert.doesNotMatch(css, /\.session-round[^{]*\{[^}]*content-visibility/);
+  assert.match(css, /\.session-log \{[^}]*overflow-anchor:\s*none/);
   assert.match(css, /contain:\s*layout style/);
   assert.match(css, /\.cockpit-body\.is-nav-resizing \*/);
   assert.match(css, /\.cockpit-effort-thumb\s*\{[^}]*translate3d\(calc\(\(100cqi/);

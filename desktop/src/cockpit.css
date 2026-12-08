@@ -825,13 +825,14 @@
 .session-recovery button { flex: none; }
 /* 对话阅读区 */
 .session-log-shell { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-.session-log { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 64px var(--space-9) var(--space-9); scroll-padding-bottom: var(--space-9); }
+/* 浏览器自带的滚动锚定关掉：跟随最新与保持阅读位置由 session-log-scroll.ts 统一处理，两套同时调整会叠加 */
+.session-log { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain; padding: 64px var(--space-9) var(--space-9); scroll-padding-bottom: var(--space-9); }
 .session-scroll-bottom { position: absolute; left: 50%; bottom: var(--space-4); z-index: 3; transform: translateX(-50%); width: 32px; height: 32px; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-max); background: var(--canvas); color: var(--text-primary); display: inline-grid; place-items: center; box-shadow: var(--popover-shadow); transition: background-color 140ms var(--ease), transform 140ms var(--ease); }
 .session-scroll-bottom:hover { background: var(--surface); transform: translateX(-50%) translateY(-1px); }
 .session-scroll-bottom[hidden] { display: none; }
 .session-history-more { display: block; margin: 0 auto var(--space-6); border-radius: var(--radius-max); padding: var(--space-1) var(--space-4); font-size: 14px; }
+/* 轮次不用 content-visibility：视口外的轮次按 220px 占位、滚到附近才换成真实高度，会让进入会话停在随机位置、往上滚时内容跳动 */
 .session-round { max-width: 800px; margin: 0 auto; contain: layout style; }
-.session-round:not([data-state="running"]) { content-visibility: auto; contain-intrinsic-size: auto 220px; }
 .session-round + .session-round { margin-top: var(--space-9); }
 
 /* 用户消息：右对齐柔和浅底圆角块，超 8 行柔和折叠 */

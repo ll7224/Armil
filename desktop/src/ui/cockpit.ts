@@ -111,6 +111,7 @@ import {
 import type { SkillsStatusFilter, SkillsViewTab } from './skills.js';
 import type { SkillsController } from './skills-controller.js';
 import { SlashController, type SlashCapabilities } from './slash-controller.js';
+import { SessionLogScroll } from './session-log-scroll.js';
 
 const ENGINE_LAZY_REFRESH_MAX_AGE_MS = 5 * 60_000;
 const ENGINE_LAZY_REFRESH_COOLDOWN_MS = 60_000;
@@ -1616,9 +1617,11 @@ export class CockpitApp {
   private readonly prefetchInFlight = new Set<string>();
   private scrollRaf?: number;
   private pendingScrollLog?: HTMLElement;
+  /** 会话日志的滚动保持：跟随最新输出，或在用户往上翻时保持视口内容不动（见 session-log-scroll.ts） */
+  private sessionScroll?: SessionLogScroll;
   private resizeRaf?: number;
   /** 最近访问会话的离屏日志 DOM Fragment LRU（上限 6），切回会话零 HTML/Markdown 重解析瞬开 */
-  private readonly sessionLogDomCache = new Map<string, { attempt: number; logKey: string; scrollTop: number; diffLinksDisabled: string; fragment: DocumentFragment }>();
+  private readonly sessionLogDomCache = new Map<string, { attempt: number; logKey: string; diffLinksDisabled: string; fragment: DocumentFragment }>();
   private sessionStreamAbort?: AbortController;
   private sessionStreamStageId?: string;
   private sessionStreamLive = false;
@@ -2234,6 +2237,8 @@ export class CockpitApp {
     if (this.scrollRaf !== undefined && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.scrollRaf);
     this.scrollRaf = undefined;
     this.pendingScrollLog = undefined;
+    this.sessionScroll?.dispose();
+    this.sessionScroll = undefined;
     if (this.resizeRaf !== undefined && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.resizeRaf);
     this.resizeRaf = undefined;
     this.stopSessionStream();
@@ -5202,7 +5207,6 @@ export class CockpitApp {
     this.sessionLogDomCache.set(prevRefs.workItemId, {
       attempt: prevItem.stage.attempts,
       logKey: this.logKey,
-      scrollTop: prevRefs.log.scrollTop,
       diffLinksDisabled: prevRefs.log.dataset.diffLinksDisabled ?? '',
       fragment: frag,
     });
@@ -5357,16 +5361,17 @@ export class CockpitApp {
         if (cachedDom && cachedDom.attempt === item.stage.attempts) {
           this.sessionLogDomCache.delete(item.workItem.id);
           reusableRefs.log.replaceChildren(cachedDom.fragment);
-          reusableRefs.log.scrollTop = cachedDom.scrollTop;
           reusableRefs.log.dataset.diffLinksDisabled = cachedDom.diffLinksDisabled;
           this.logKey = cachedDom.logKey;
-          this.syncScrollBottomButton(reusableRefs.log);
         } else {
           this.sessionLogDomCache.delete(item.workItem.id);
           reusableRefs.log.textContent = '';
           delete reusableRefs.log.dataset.diffLinksDisabled;
           this.logKey = '';
         }
+        // 进入会话一律停在最新一轮，并跟随之后的输出
+        this.scrollKeeper(reusableRefs.log).stickToBottom();
+        this.syncScrollBottomButton(reusableRefs.log);
         const draft = this.drafts.get(item.workItem.id) ?? '';
         const replyEditor = reusableRefs.replyEditor;
         if (replyEditor) {
@@ -5386,13 +5391,16 @@ export class CockpitApp {
         if (refs && cachedDom && cachedDom.attempt === item.stage.attempts) {
           this.sessionLogDomCache.delete(item.workItem.id);
           refs.log.replaceChildren(cachedDom.fragment);
-          refs.log.scrollTop = cachedDom.scrollTop;
           refs.log.dataset.diffLinksDisabled = cachedDom.diffLinksDisabled;
           this.logKey = cachedDom.logKey;
-          this.syncScrollBottomButton(refs.log);
         } else {
           this.sessionLogDomCache.delete(item.workItem.id);
           this.logKey = '';
+        }
+        if (refs) {
+          // 进入会话一律停在最新一轮，并跟随之后的输出
+          this.scrollKeeper(refs.log).stickToBottom();
+          this.syncScrollBottomButton(refs.log);
         }
         const draft = this.drafts.get(item.workItem.id) ?? '';
         const replyEditor = (refs?.replyEditor ?? content.querySelector<HTMLElement>('[data-composer-editor="session"]'))!;
@@ -6586,9 +6594,9 @@ export class CockpitApp {
   ): boolean {
     const doc = log.ownerDocument;
     const { session } = item;
-    const wasEmpty = log.children.length === 0 || (log.children.length === 1 && log.firstElementChild?.hasAttribute('data-session-empty'));
-    const atBottom = wasEmpty || log.scrollHeight - log.clientHeight - log.scrollTop < 60;
-    const scrollTop = log.scrollTop;
+    // 改动前记下滚动状态：跟随最新时改完贴底，否则记下视口顶边处的内容，改完放回原位
+    const scrollKeeper = this.scrollKeeper(log);
+    scrollKeeper.beforeChange();
 
     let existingOlder: HTMLElement | undefined;
     let existingQueued: HTMLElement | undefined;
@@ -6888,13 +6896,8 @@ export class CockpitApp {
 
     if (syncOrderedChildren(log, desired)) mutated = true;
     if (mutated) {
-      if (atBottom) {
-        log.scrollTop = log.scrollHeight;
-        this.syncScrollBottomButton(log, true);
-      } else {
-        log.scrollTop = scrollTop;
-        this.syncScrollBottomButton(log);
-      }
+      scrollKeeper.afterChange();
+      this.syncScrollBottomButton(log);
     }
     return diffCardChanged;
   }
@@ -9575,24 +9578,22 @@ export class CockpitApp {
     (this.diffTrigger?.isConnected ? this.diffTrigger : this.root.querySelector<HTMLElement>('[data-session-overview-toggle]'))?.focus();
   }
 
-  private loadOlderRounds(item: CockpitItem, log?: HTMLElement): void {
+  /**
+   * 加载更早的轮次。插在上方的轮次不会把正在读的内容顶下去：`patchSessionLog` 改动前后按视口顶边的锚点保持位置，
+   * 这里不再按改动前的 scrollTop / scrollHeight 补偿（异步取回时那两个值已经过时，用户期间滚动或底部有新输出都会算错）。
+   */
+  private loadOlderRounds(item: CockpitItem): void {
     const roundKey = `${item.workItem.id}:${item.stage.attempts}`;
     const currentCount = this.visibleRoundCounts.get(roundKey) ?? SESSION_ROUNDS_PER_PAGE;
     const visibleRounds = visibleSessionRounds(item.session.rounds, currentCount);
     if (item.session.history) {
       if (visibleRounds.length < item.session.rounds.length) {
-        const previousHeight = log?.scrollHeight ?? 0;
-        const previousTop = log?.scrollTop ?? 0;
         this.visibleRoundCounts.set(roundKey, currentCount + SESSION_ROUNDS_PER_PAGE);
         this.logKey = ''; this.render();
-        const updatedLog = log && this.root.querySelector<HTMLElement>('[data-session-log]');
-        if (updatedLog) updatedLog.scrollTop = previousTop + updatedLog.scrollHeight - previousHeight;
         return;
       }
       const beforeRound = visibleRounds[0]?.number;
       if (!beforeRound || beforeRound <= 1 || this.historyLoading.has(roundKey)) return;
-      const previousHeight = log?.scrollHeight ?? 0;
-      const previousTop = log?.scrollTop ?? 0;
       this.historyLoading.add(roundKey); this.logKey = ''; this.render();
       void this.client.sessionHistory(item.stage.id, item.stage.attempts, beforeRound, SESSION_ROUNDS_PER_PAGE).then(page => {
         if (this.current?.stage.id !== item.stage.id || this.current.stage.attempts !== item.stage.attempts) return;
@@ -9626,21 +9627,13 @@ export class CockpitApp {
         this.historyLoading.delete(roundKey);
         if (this.current?.stage.id !== item.stage.id || this.current.stage.attempts !== item.stage.attempts) return;
         this.logKey = ''; this.render();
-        const updatedLog = this.root.querySelector<HTMLElement>('[data-session-log]');
-        if (log && updatedLog && updatedLog === log) updatedLog.scrollTop = previousTop + updatedLog.scrollHeight - previousHeight;
       });
       return;
     }
     if (currentCount >= item.session.rounds.length) return;
-    const previousHeight = log?.scrollHeight ?? 0;
-    const previousTop = log?.scrollTop ?? 0;
     this.visibleRoundCounts.set(roundKey, currentCount + SESSION_ROUNDS_PER_PAGE);
     this.logKey = '';
     this.render();
-    if (log) {
-      const updatedLog = this.root.querySelector<HTMLElement>('[data-session-log]');
-      if (updatedLog) updatedLog.scrollTop = previousTop + updatedLog.scrollHeight - previousHeight;
-    }
   }
 
   private async action(work: () => Promise<void>): Promise<void> {
@@ -11146,14 +11139,14 @@ export class CockpitApp {
         const log = this.root.querySelector<HTMLElement>('[data-session-log]');
         if (log) {
           const reduced = typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-          if (typeof log.scrollTo === 'function') log.scrollTo({ top: log.scrollHeight, behavior: reduced ? 'auto' : 'smooth' });
-          else log.scrollTop = log.scrollHeight;
+          // 回到底部即恢复跟随：平滑滚动途中到达的新输出会直接贴底
+          this.scrollKeeper(log).stickToBottom(!reduced);
           this.syncScrollBottomButton(log);
         }
         return;
       }
       if (target.hasAttribute('data-session-load-older') && this.current) {
-        this.loadOlderRounds(this.current, target.closest<HTMLElement>('[data-session-log]') ?? undefined);
+        this.loadOlderRounds(this.current);
       }
       if (target.hasAttribute('data-session-output-expand') && this.current) {
         const stepId = target.dataset.sessionOutputExpand!;
@@ -11598,6 +11591,37 @@ export class CockpitApp {
         this.slashCtrl.syncFromMirrorTextarea(el as HTMLTextAreaElement, el.getAttribute('name') === 'goal' ? 'new' : 'session');
       }
     }, { signal });
+    // 会话日志的滚动意图：滚轮向上与 ↑ / PageUp / Home 立即停止跟随最新输出（不等滚动事件，
+    // 否则下一帧到达的输出会先把视图拽回底部）；在日志里点击 / 回车按下的按钮引起的重绘保持被操作的内容不动
+    const inSessionLog = (target: EventTarget | null): SessionLogScroll | undefined => {
+      const keeper = this.sessionScroll;
+      // 不用 instanceof Node：测试环境（JSDOM）没有全局 Node 构造器
+      const node = target as Node | null;
+      return keeper && typeof node?.nodeType === 'number' && keeper.log.contains(node) ? keeper : undefined;
+    };
+    this.root.addEventListener('wheel', event => {
+      if (event.deltaY >= 0 || event.ctrlKey) return;
+      inSessionLog(event.target)?.noteUpIntent();
+    }, { signal, passive: true, capture: true });
+    this.root.addEventListener('keydown', event => {
+      const keeper = inSessionLog(event.target);
+      if (!keeper || event.isComposing) return;
+      if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey)) keeper.noteUpIntent();
+      else if (event.key === 'Enter' || event.key === ' ') keeper.noteUserAction();
+    }, { signal, capture: true });
+    this.root.addEventListener('click', event => {
+      inSessionLog(event.target)?.noteUserAction();
+    }, { signal, capture: true });
+    // 用户展开 / 收起过程与工具：不自动滚动，按展开后的位置决定是否继续跟随（等其他 toggle 处理挂载完内容再量）
+    this.root.addEventListener('toggle', event => {
+      const keeper = inSessionLog(event.target);
+      if (keeper) queueMicrotask(() => { if (this.sessionScroll === keeper) keeper.onUserLayoutChange(); });
+    }, { signal, capture: true });
+    // 图片加载完会撑高内容：跟随时贴底，往上翻时保持正在读的内容不动
+    this.root.addEventListener('load', event => {
+      if ((event.target as Element | null)?.tagName === 'IMG') inSessionLog(event.target)?.afterChange();
+    }, { signal, capture: true });
+    document.fonts?.addEventListener?.('loadingdone', () => this.sessionScroll?.afterChange(), { signal });
     this.root.addEventListener('scroll', event => {
       const el = event.target as HTMLElement;
       if (this.contextMenu && (el.matches?.('.cockpit-nav-active') || el.matches?.('.cockpit-archive-body'))) {
@@ -11609,7 +11633,8 @@ export class CockpitApp {
       const isLog = Boolean(el.matches?.('[data-session-log]'));
       if (isLog) {
         this.pendingScrollLog = el;
-        if (el.scrollTop <= 12 && this.current) this.loadOlderRounds(this.current, el);
+        if (this.sessionScroll?.log === el) this.sessionScroll.onScroll();
+        if (el.scrollTop <= 12 && this.current) this.loadOlderRounds(this.current);
       }
       const needsPopoverSync = Boolean(
         this.permissionPopover
@@ -12406,7 +12431,7 @@ export class CockpitApp {
         this.error = '';
         this.render();
         const logEl = this.getSessionRefs(scope)?.log ?? this.root.querySelector<HTMLElement>('[data-session-log]');
-        if (logEl) { logEl.scrollTop = logEl.scrollHeight; this.syncScrollBottomButton(logEl); }
+        if (logEl) { this.scrollKeeper(logEl).stickToBottom(); this.syncScrollBottomButton(logEl); }
         void (async () => {
           try {
             const agentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop ?? '';
@@ -13606,6 +13631,14 @@ export class CockpitApp {
     this.saveDismissedSystemEvents();
     this.logKey = '';
     this.render();
+  }
+  /** 当前会话日志元素对应的滚动保持器；会话外壳重建、日志换了新元素时换一个新的 */
+  private scrollKeeper(log: HTMLElement): SessionLogScroll {
+    if (this.sessionScroll?.log !== log) {
+      this.sessionScroll?.dispose();
+      this.sessionScroll = new SessionLogScroll(log);
+    }
+    return this.sessionScroll;
   }
   private syncScrollBottomButton(log: HTMLElement, knownAtBottom?: boolean): void {
     const refs = this.getSessionRefs();
