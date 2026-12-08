@@ -296,6 +296,11 @@
         "name": "Safe-Triangle Menu",
         "body": "桌面端多级菜单必须同时实现开启延时、关闭延时与安全三角区（当前鼠标点与子菜单上下边缘端点连成的三角形内保持子菜单打开，暂缓切换途经菜单项）。",
         "section": "components"
+      },
+      {
+        "name": "Reply Markdown（方案 C）",
+        "body": "会话回复正文按 Codex / ChatGPT 式标准排版：h3/h4 16px/600、粗体 600、`---` 只留空白、引用 1px 中性线、行内代码 surface-hover 胶囊、代码块带语言名与按意图显现的复制按钮、表格 1px 细线网格；回答不随状态变色，「等你回答」只用回复输入框的强调色描边加 4px accent-soft 外圈（聚焦时外圈加深到约 24% 强调色），禁止侧边色条。",
+        "section": "components"
       }
     ],
     "dos": [

@@ -44,6 +44,14 @@ export const COMPOSER_ADD_ICONS = {
   closeTiny: '<svg class="icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="m4.5 4.5 7 7M11.5 4.5l-7 7"/></svg>',
 } as const;
 
+/** Markdown 代码块的复制按钮图标（Reicon 18px/1.5px 规范，纯 currentColor，放进 `.reicon-box` 的 24px 外框）。 */
+export const CODE_BLOCK_ICONS = {
+  // 前后两张叠放的纸
+  copy: goalIcon('<rect x="6.25" y="6.25" width="9" height="9" rx="2"/><path d="M11.75 6.25V4.75a2 2 0 0 0-2-2h-5a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h1.5"/>', 18),
+  // 复制成功后短暂换成对勾
+  check: goalIcon('<path d="m3.75 9.5 3.5 3.5 7-7.5"/>', 18),
+} as const;
+
 /**
  * 各 Agent 执行引擎标识图标（24×24 视框，16×16 展示）。
  * 实心、具象的品牌化标识：主体用 currentColor 随 `.is-engine-*` 的品牌色与亮暗主题变化，

@@ -223,6 +223,14 @@ components:
 ### Dialogs & Popovers
 - 弹窗圆角 `24px`～`40px`，内边距 `36px` 起步（1.5 倍留白）；禁止使用 `window.confirm` / `alert` / `prompt`（WKWebView 不弹系统对话框），确认动作均用界面内可控交互完成。
 
+### Reply Markdown（会话回复正文，方案 C「对话」）
+2026-12-08 用户在三个方案中选定，是 Codex / ChatGPT 式的标准排版。以下几条是相对正文规则的明确例外，后续改版不要改回：
+- 正文 14px、行高 1.6、最宽 74ch；h1 18px/700、h2 18px/600；h3/h4 按小标题处理，16px/600，标题折行用 `text-wrap: balance`；正文里的粗体 600。
+- `---` 不画线，只留空白；引用用 1px `border` 中性线加次要文字色（这不是侧边色条）。
+- 行内代码：`surface-hover` 浅底、8px 圆角、左右 4px。代码块：`surface` 底、12px 圆角，顶部写语言名；复制按钮平时隐藏，悬停或键盘聚焦时出现。
+- 表格：1px `border` 细线网格、12px 圆角外框、表头 `surface` 底；单元格只在一个词放不下时才断开，窄窗时横向滚动。
+- 回答不随状态变色：「等你回答」（问你 / 等你）只体现在回复输入框上，用强调色描边加 4px `accent-soft` 外圈；聚焦时外圈加深到约 24% 的强调色（暗色下只换阴影看不出来）。禁止给结论加红色或强调色的侧边条。
+
 ### Named Rules
 **The Reicon 18/1.5/24 Rule.** 图标统一使用 Reicon（`https://reicon.dev/docs`）：本体 18px、线宽 1.5px、置入 24px × 24px 透明外框。
 **The Intent-Reveal Rule.** 平时隐藏次要操作按钮；仅在鼠标悬停、光标聚焦、滚动靠近或开始操作该区域时显示。
