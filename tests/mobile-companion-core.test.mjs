@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -940,4 +941,204 @@ test('P1-1 production pinned-IP transport sends via verified IP, blocks 3xx redi
   releaseDns?.([{ address: '93.184.216.34', family: 4 }]);
   await new Promise(r => setTimeout(r, 40));
   assert.equal(fetchCalledAfterDnsTimeout, 0, 'late DNS result must not trigger outbound fetch');
+});
+
+test('mobile device switch + collaboration APIs enforce strict contract and push immediate SSE updates', async t => {
+  const { dir, db } = makeTmpDb(t);
+  const store = new TaskStore(db);
+  const ledger = new UsageLedger(db);
+  const tokens = new AdminTokenStore(db);
+  const ch = tokens.createPairingChallenge();
+  const dev = tokens.redeemPairingChallenge({ code: ch.code, deviceName: 'iPhone 16 Pro', platform: 'ios' });
+
+  const project = { id: 'p-mobile', name: 'Armil', workspaceDir: dir, baseRef: 'main', maxConcurrency: 2, models: {} };
+  const sessionItem = store.createWorkItem({
+    projectId: project.id,
+    title: 'Mobile handoff & collab',
+    goal: 'Verify switch and collaboration SSE',
+    template: 'session',
+    workspaceMode: 'local',
+    requestedAgents: { develop: 'local-claude' },
+  });
+  const rawStage = store.listStageTasks(sessionItem.id)[0];
+  const stage = store.claimStage(rawStage.id, 'core-test', 60_000, 'local-claude');
+
+  const listeners = new Set();
+  let pendingSwitch;
+  const fakeExecutor = {
+    dataDir: dir,
+    workspaceContextForWorkItem: () => ({ worktree: dir, branch: 'main', baseRef: 'main', mode: 'local' }),
+    session: () => ({
+      stageId: stage.id,
+      attempt: stage.attempts,
+      state: 'running',
+      permissionMode: 'auto',
+      canAccept: false,
+      approvals: [],
+      pendingInputs: [],
+      ...(pendingSwitch ? { pendingSwitch } : {}),
+      rounds: [{ number: 1, inputs: [{ seq: 1, text: 'Run task', at: '2026-12-08T00:00:00Z', delivered: true }], steps: [], state: 'running' }],
+    }),
+    isParked: () => false,
+    hasLiveCollaborationEnv: () => ({ live: true, hasEnv: true, idle: false }),
+    subscribeSession: (_stageId, listener) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    notifySessionChange: () => {
+      for (const listener of [...listeners]) listener();
+    },
+    requestSwitch: (_stage, request) => {
+      pendingSwitch = {
+        requestId: request.requestId,
+        agentId: request.agentId,
+        fromAgentId: 'local-claude',
+        ...(request.note ? { note: request.note } : {}),
+        requestedAt: request.requestedAt,
+      };
+      return { pending: true };
+    },
+    cancelSwitch: (_stage, requestId) => {
+      if (!pendingSwitch) return false;
+      if (requestId && pendingSwitch.requestId !== requestId) throw new Error('交接请求已变化');
+      pendingSwitch = undefined;
+      return true;
+    },
+  };
+
+  const { baseUrl, req, server } = await startTestServer(t, {
+    store,
+    tokens,
+    projects: [project],
+    ledger,
+    sessionStreamThrottleMs: 10,
+    cockpit: {
+      executor: fakeExecutor,
+      projectId: project.id,
+      projectIds: [project.id],
+      dataDir: dir,
+      agents: [
+        { id: 'local-claude', name: 'Claude', engine: 'claude-code', permissionMode: 'auto' },
+        { id: 'local-codex', name: 'Codex', engine: 'codex', permissionMode: 'auto' },
+      ],
+    },
+  });
+
+  // Subscribe to session SSE stream via workItemId using mobile device token
+  const ac = new AbortController();
+  t.after(() => {
+    ac.abort();
+    server.closeAllConnections?.();
+  });
+  const streamRes = await fetch(`${baseUrl}/api/v1/cockpit/sessions/${sessionItem.id}/stream`, {
+    headers: { authorization: `Bearer ${dev.token}` },
+    signal: ac.signal,
+  });
+  assert.equal(streamRes.status, 200);
+  const reader = streamRes.body.getReader();
+  const decoder = new TextDecoder();
+  let sseBuffer = '';
+  const frames = [];
+  const nextFrame = async (predicate, label) => {
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      const idx = frames.findIndex(predicate);
+      if (idx >= 0) return frames.splice(idx, 1)[0];
+      const readRes = await Promise.race([
+        reader.read(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error(`Timed out waiting for SSE frame: ${label}`)), Math.max(50, deadline - Date.now()))),
+      ]);
+      if (readRes.done) throw new Error(`SSE stream closed while waiting for: ${label}`);
+      sseBuffer += decoder.decode(readRes.value, { stream: true });
+      for (;;) {
+        const sep = sseBuffer.indexOf('\n\n');
+        if (sep < 0) break;
+        const block = sseBuffer.slice(0, sep);
+        sseBuffer = sseBuffer.slice(sep + 2);
+        let event = 'message';
+        const dataLines = [];
+        for (const line of block.split('\n')) {
+          if (line.startsWith('event:')) event = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+        }
+        if (dataLines.length > 0) {
+          frames.push({ event, data: JSON.parse(dataLines.join('\n')) });
+        }
+      }
+    }
+    throw new Error(`Timed out waiting for SSE frame: ${label}`);
+  };
+
+  // Initial snapshot arrives without pendingSwitch or collaboration
+  const initial = await nextFrame(f => f.event === 'session.snapshot', 'initial snapshot');
+  assert.equal(initial.data.item.session.pendingSwitch, undefined);
+  assert.equal(initial.data.item.session.collaboration, undefined);
+
+  // Strict schema rejects unknown keys on /switch and /collaboration
+  const badSwitch = await req('POST', `/api/v1/stages/${stage.id}/switch?attempt=${stage.attempts}`, {
+    token: dev.token,
+    body: { requestId: randomUUID(), agentId: 'local-codex', permissionMode: 'auto' },
+  });
+  assert.equal(badSwitch.status, 400);
+  const badCollab = await req('PATCH', `/api/v1/stages/${stage.id}/collaboration`, {
+    token: dev.token,
+    body: { collaborationEnabled: true },
+  });
+  assert.equal(badCollab.status, 400);
+
+  // Queue handoff switch via mobile token -> immediate SSE snapshot carries session.pendingSwitch
+  const switchRequestId = randomUUID();
+  const switchRes = await req('POST', `/api/v1/stages/${stage.id}/switch?attempt=${stage.attempts}`, {
+    token: dev.token,
+    body: { requestId: switchRequestId, agentId: 'local-codex', note: '请 Codex 接手排查' },
+  });
+  assert.equal(switchRes.status, 202);
+  assert.deepEqual(switchRes.json, { accepted: true, pending: true });
+  const queuedFrame = await nextFrame(
+    f => f.event === 'session.snapshot' && f.data.item?.session?.pendingSwitch?.requestId === switchRequestId,
+    'queued pendingSwitch snapshot',
+  );
+  assert.equal(queuedFrame.data.item.session.pendingSwitch.agentId, 'local-codex');
+  assert.equal(queuedFrame.data.item.session.pendingSwitch.fromAgentId, 'local-claude');
+  assert.equal(queuedFrame.data.item.session.pendingSwitch.note, '请 Codex 接手排查');
+
+  // Cancel queued switch via mobile token -> immediate SSE snapshot clears pendingSwitch
+  const cancelRes = await req('DELETE', `/api/v1/stages/${stage.id}/switch?attempt=${stage.attempts}&requestId=${switchRequestId}`, {
+    token: dev.token,
+  });
+  assert.equal(cancelRes.status, 200);
+  assert.deepEqual(cancelRes.json, { cancelled: true });
+  const clearedFrame = await nextFrame(
+    f => f.event === 'session.snapshot' && f.data.item?.session?.pendingSwitch === undefined,
+    'cleared pendingSwitch snapshot',
+  );
+  assert.equal(clearedFrame.data.item.session.pendingSwitch, undefined);
+
+  // Toggle collaboration on/off via mobile token -> returns nested { collaboration: { policy: { enabled } } } & pushes SSE
+  const collabOn = await req('PATCH', `/api/v1/stages/${stage.id}/collaboration`, {
+    token: dev.token,
+    body: { enabled: true },
+  });
+  assert.equal(collabOn.status, 200);
+  assert.equal(collabOn.json.collaboration?.policy?.enabled, true);
+  const collabOnFrame = await nextFrame(
+    f => (f.event === 'session.patch' && f.data.collaboration?.policy?.enabled === true)
+      || (f.event === 'session.snapshot' && f.data.item?.session?.collaboration?.policy?.enabled === true),
+    'collaboration enabled SSE push',
+  );
+  assert.ok(collabOnFrame);
+
+  const collabOff = await req('PATCH', `/api/v1/stages/${stage.id}/collaboration`, {
+    token: dev.token,
+    body: { enabled: false },
+  });
+  assert.equal(collabOff.status, 200);
+  assert.equal(collabOff.json.collaboration?.policy?.enabled, false);
+  const collabOffFrame = await nextFrame(
+    f => (f.event === 'session.patch' && f.data.collaboration?.policy?.enabled === false)
+      || (f.event === 'session.snapshot' && f.data.item?.session?.collaboration?.policy?.enabled === false),
+    'collaboration disabled SSE push',
+  );
+  assert.ok(collabOffFrame);
+  ac.abort();
 });
