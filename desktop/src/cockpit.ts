@@ -326,6 +326,7 @@ export interface CockpitAccountView {
   lastUsedAt?: string;
   quotaState?: CockpitEngineQuotaState;
   quota?: CockpitAccountPreview['quota'];
+  quotaError?: string;
   modelCount?: number;
   probedAt?: string;
   refreshing?: boolean;
@@ -395,6 +396,7 @@ export interface CockpitEngineStatus {
     spendControlReached?: boolean;
     creditsSummary?: string;
   };
+  quotaError?: string;
   modelCount: number;
   skillCount?: number;
   skillErrorCount?: number;

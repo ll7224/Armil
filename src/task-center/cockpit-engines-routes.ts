@@ -55,6 +55,7 @@ export interface CockpitAccountView extends LocalAccountRecord {
   active: boolean;
   quotaState?: string;
   quota?: import('./session-model.js').CockpitEngineQuota;
+  quotaError?: string;
   modelCount?: number;
   probedAt?: string;
   refreshing?: boolean;
@@ -98,6 +99,7 @@ function buildAccountView(
     active: acct.id === activeAccountId,
     ...(catalog?.quotaState ? { quotaState: catalog.quotaState } : {}),
     ...(catalog?.quota ? { quota: catalog.quota } : {}),
+    ...(!catalog?.quota && catalog?.quotaError ? { quotaError: catalog.quotaError } : {}),
     ...(catalog ? { modelCount: catalog.options.length } : {}),
     ...(catalog?.probedAt ? { probedAt: catalog.probedAt } : {}),
     ...(refreshing ? { refreshing: true } : {}),
@@ -179,7 +181,7 @@ export function enrichCockpitEngineStatus<T extends { engine: SessionModelEngine
     ...status,
     ...(active?.accountLabel ? { accountLabel: active.accountLabel } : {}),
     ...(active?.routeLabel ? { routeLabel: active.routeLabel } : {}),
-    ...(activeCatalog?.quota ? { quota: activeCatalog.quota, quotaState: 'available' as const } : {}),
+    ...(activeCatalog?.quota ? { quota: activeCatalog.quota, quotaState: 'available' as const, quotaError: undefined } : activeCatalog?.quotaError ? { quotaError: activeCatalog.quotaError } : {}),
     ...(activeUsage ? { usageSummary: activeUsage } : {}),
     enabled: rec.enabled,
     installed: Boolean(scan?.installed || rec.lastDetectedPath || rec.customCommand?.length),

@@ -17,6 +17,7 @@ import { parse as parseYaml } from 'yaml';
 import { listDescendantPids, processAlive, processStartedAt, type ProcessDescendant } from '../core/process-identity.js';
 import { resolveCodexCommand } from './codex-bin.js';
 import type { SessionModelEngine } from './session-model.js';
+import { withSystemProxyEnv } from './system-proxy.js';
 
 export type SkillEngine = SessionModelEngine;
 export type SkillScope = 'project' | 'user' | 'plugin' | 'builtin';
@@ -1395,7 +1396,7 @@ function runJsonLineSubprocess<T>(params: {
     try {
       child = spawn(params.bin, params.args, {
         ...(params.cwd && existsSync(params.cwd) ? { cwd: params.cwd } : {}),
-        env: params.env,
+        env: withSystemProxyEnv(params.env),
         detached: process.platform !== 'win32',
         stdio: ['pipe', 'pipe', 'ignore'],
       });

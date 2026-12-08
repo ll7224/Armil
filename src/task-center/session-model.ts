@@ -22,6 +22,7 @@ import {
   type AgyAuthSnapshot,
   type AgyAuthSource,
 } from './agy-auth.js';
+import { withSystemProxyEnv } from './system-proxy.js';
 export { maskEmail };
 
 export type SessionModelEngine = 'claude-code' | 'codex' | 'agy';
@@ -74,6 +75,7 @@ export interface CockpitEngineStatus {
   accountLabel?: string;
   quotaState: CockpitEngineQuotaState;
   quota?: CockpitEngineQuota;
+  quotaError?: string;
   modelCount: number;
   lastRuntimeAlert?: CockpitEngineAlert;
   probedAt?: string;
@@ -101,6 +103,7 @@ export interface CatalogEngineEntry {
   accountLabel?: string;
   quotaState?: CockpitEngineQuotaState;
   quota?: CockpitEngineQuota;
+  quotaError?: string;
   error?: string;
 }
 
@@ -754,6 +757,28 @@ export function parseAgyUsageOutput(rawOutput: string): CockpitEngineQuota | und
   return windows.length ? { windows } : undefined;
 }
 
+/** 从 `agy -p /usage --output-format json` 的错误响应中提取可读原因，避免前端只笼统显示「暂未获取到额度信息」 */
+export function parseAgyUsageError(rawOutput: string): string | undefined {
+  const payload = parseTrailingJsonObject(rawOutput);
+  if (!payload) return undefined;
+  const status = typeof payload.status === 'string' ? payload.status.toUpperCase() : '';
+  const rawErr = typeof payload.error === 'string' ? payload.error.trim() : '';
+  if (!rawErr && status !== 'ERROR') return undefined;
+  const cleanErr = redactSessionErrorDetail(rawErr);
+  if (!cleanErr) return undefined;
+  if (/not eligible.*location|not currently available in your location/i.test(cleanErr)) {
+    return '当前账号所在地区暂不支持 Antigravity 额度查询';
+  }
+  if (/authentication failed|authentication timed out|unauthenticated|login required/i.test(cleanErr)) {
+    return '账号认证已失效，请重新登录';
+  }
+  if (/rate.?limit|too many requests|quota.*exceeded/i.test(cleanErr)) {
+    return '额度接口触发限流，请稍后重试';
+  }
+  const singleLine = cleanErr.replace(/\s+/g, ' ').trim();
+  return singleLine.length > 96 ? `${singleLine.slice(0, 95)}…` : singleLine;
+}
+
 /** 解析 `agy -p /credits --output-format json` 输出（正余额才展示 AI Credits 摘要） */
 export function parseAgyCreditsOutput(rawOutput: string): { remainingCredits: number; creditsSummary?: string } | undefined {
   const payload = parseTrailingJsonObject(rawOutput);
@@ -1034,7 +1059,7 @@ async function probeClaudeInitialize(command: string[], env: NodeJS.ProcessEnv, 
   return new Promise(resolve => {
     const [bin, ...baseArgs] = command;
     if (!bin) { resolve(undefined); return; }
-    const childEnv = { ...process.env, ...env };
+    const childEnv = withSystemProxyEnv({ ...process.env, ...env });
     delete childEnv.CLAUDECODE;
     delete childEnv.CLAUDE_CODE_ENTRYPOINT;
     let settled = false;
@@ -1113,7 +1138,7 @@ async function probeCodexStatusAndModels(command: string[], env: NodeJS.ProcessE
   return new Promise(resolve => {
     const [bin, ...baseArgs] = command;
     if (!bin) { resolve(undefined); return; }
-    const childEnv = { ...process.env, ...env };
+    const childEnv = withSystemProxyEnv({ ...process.env, ...env });
     const codexHome = childEnv.CODEX_HOME || join(childEnv.HOME || homedir(), '.codex');
     try { if (!existsSync(codexHome)) mkdirSync(codexHome, { recursive: true, mode: 0o700 }); } catch {}
     let settled = false;
@@ -1212,11 +1237,11 @@ function agyBaseBinary(command: string[]): { bin: string; prefixArgs: string[] }
 }
 
 function agyProbeChildEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return {
+  return withSystemProxyEnv({
     ...process.env,
     ...env,
     AGY_CLI_DISABLE_AUTO_UPDATE: env.AGY_CLI_DISABLE_AUTO_UPDATE ?? '1',
-  };
+  });
 }
 
 async function probeAgyModelsCli(command: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<ReturnType<typeof parseAgyModelsOutput> | undefined> {
@@ -1360,6 +1385,7 @@ async function probeAgyPrintCommand(
 
 export interface AgyQuotaProbeResult {
   quota?: CockpitEngineQuota;
+  quotaError?: string;
   apiKeyDetected?: boolean;
   creditsChecked?: boolean;
 }
@@ -1385,7 +1411,10 @@ async function probeAgyQuotaCli(
     creditsChecked = creditsRes !== undefined;
   }
   const credits = creditsRes && creditsRes.exitCode !== 2 ? parseAgyCreditsOutput(creditsRes.stdout) : undefined;
-  if (!quota) return undefined;
+  if (!quota) {
+    const quotaError = usageRes ? parseAgyUsageError(usageRes.stdout) : undefined;
+    return quotaError ? { quotaError, creditsChecked } : undefined;
+  }
   return {
     quota: {
       ...quota,
@@ -1450,6 +1479,7 @@ async function probeAgyStatusAndModels(
       ...(!hasApiKey && accountLabel ? { accountLabel } : {}),
       quotaState,
       ...(quota ? { quota } : {}),
+      ...(!hasApiKey && !quota && quotaResult?.quotaError ? { quotaError: quotaResult.quotaError } : {}),
       probedAt: new Date().toISOString(),
     };
   };
@@ -1742,6 +1772,7 @@ export class LocalModelCatalog {
       ...(entry?.accountLabel ? { accountLabel: entry.accountLabel } : {}),
       quotaState: entry?.quotaState ?? fallbackRoute.quotaState,
       ...(entry?.quota ? { quota: entry.quota } : {}),
+      ...(!entry?.quota && entry?.quotaError ? { quotaError: entry.quotaError } : {}),
       modelCount: entry?.options.length ?? 0,
       ...(alert ? { lastRuntimeAlert: alert } : {}),
       ...(entry?.probedAt ? { probedAt: entry.probedAt } : {}),
@@ -1896,8 +1927,15 @@ export class LocalModelCatalog {
         const result = this.options.probeAgyQuota ? await this.options.probeAgyQuota()
           : ctx.isolated ? await probe(env) : await withAgyIsolatedEnv({ baseDir: this.dataDir, command, env, adapter: this.agyAuth,
             enabled: this.options.agyCredentialIsolation ?? true, run: (e, snap) => snap.source === 'error' ? Promise.resolve(undefined) : probe(e) });
-        if (!this.stopped && result?.quota) this.saveAccountEntry('agy', id, { ...latest, options: latest?.options ?? [], quota: result.quota,
-          quotaState: 'available', probedAt: new Date().toISOString() }, this.options.activeAccountId?.('agy') === id);
+        if (!this.stopped && result?.quota) {
+          const nextEntry: CatalogEngineEntry = { ...latest, options: latest?.options ?? [], quota: result.quota, quotaState: 'available', probedAt: new Date().toISOString() };
+          delete nextEntry.quotaError;
+          this.saveAccountEntry('agy', id, nextEntry, this.options.activeAccountId?.('agy') === id);
+        } else if (!this.stopped && result?.quotaError) {
+          const nextEntry: CatalogEngineEntry = { ...latest, options: latest?.options ?? [], quotaState: 'unavailable', quotaError: result.quotaError, probedAt: new Date().toISOString() };
+          delete nextEntry.quota;
+          this.saveAccountEntry('agy', id, nextEntry, this.options.activeAccountId?.('agy') === id);
+        }
       }).catch(() => {});
       this.accountSerialChain.set('agy', run);
       return run;
@@ -1943,6 +1981,7 @@ export class LocalModelCatalog {
             probedAt: new Date().toISOString(),
           };
           delete next.quota;
+          delete next.quotaError;
           this.cache = { ...this.cache, agy: next };
           this.save();
           return;
@@ -1964,6 +2003,20 @@ export class LocalModelCatalog {
             quota: mergedQuota,
             probedAt: new Date().toISOString(),
           };
+          delete next.quotaError;
+          this.cache = { ...this.cache, agy: next };
+          this.save();
+        } else if (res.quotaError) {
+          const next: CatalogEngineEntry = {
+            ...latest,
+            options: latest?.options ?? [],
+            routeKind: latest?.routeKind ?? 'official',
+            routeLabel: latest?.routeLabel ?? 'Antigravity',
+            quotaState: 'unavailable',
+            quotaError: res.quotaError,
+            probedAt: new Date().toISOString(),
+          };
+          delete next.quota;
           this.cache = { ...this.cache, agy: next };
           this.save();
         }
@@ -2054,6 +2107,7 @@ export class LocalModelCatalog {
           if (snap.accountLabel && snap.source !== 'api-key') next.accountLabel = snap.accountLabel;
           else delete next.accountLabel;
           delete next.quota;
+          delete next.quotaError;
           this.cache = { ...this.cache, agy: next };
           this.save();
         }
@@ -2412,15 +2466,20 @@ export class LocalModelCatalog {
           if (!entry.quota && entry.quotaState && entry.quotaState !== 'available') {
             const canPreserveTransientAgyQuota = engine === 'agy'
               && entry.quotaState === 'unavailable'
+              && !entry.quotaError
               && Boolean(prev?.quota?.windows.length)
               && prev?.routeKind === merged.routeKind
               && prev?.accountLabel === merged.accountLabel;
             if (canPreserveTransientAgyQuota && prev?.quota) {
               merged.quota = prev.quota;
               merged.quotaState = 'available';
+              delete merged.quotaError;
             } else {
               delete merged.quota;
+              if (!entry.quotaError) delete merged.quotaError;
             }
+          } else if (entry.quota) {
+            delete merged.quotaError;
           }
           delete merged.error;
           if (activeCtx?.accountId) this.saveAccountEntry(engine, activeCtx.accountId, merged, this.options.activeAccountId?.(engine) === activeCtx.accountId);
