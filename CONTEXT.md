@@ -62,6 +62,7 @@
 - **只读越权检测（Readonly Breach Detection）**：子任务执行前后分别采集工作区 Git tree 快照（`beforeTree` / `afterTree`）；若 `readonly` 子任务产生任何文件改动，记录 `readonlyBreachFiles` 并在主区、右侧分屏及父回传中标红预警。
 - **双向冒泡审批（Bidirectional Bubbling Approval）**：子会话触发原生工具权限审批或显式交互提问时，同时呈现在主对话输入框上方与右侧分屏子会话 Tab，任一侧处理后双侧即时消失，并按 `delegation_approval` / `delegation_question` 记入父会话介入统计。
 - **自动协作记账（`auto_delegation`）**：独立于人工介入的统计类别，记录单链自动委派与回流次数，**不计入**北极星人工介入总数（`called + proactive`）。
+- **自主协作 2.0 弹性粒度与四大安全红线（CD2-01～CD2-05）**：保留完整显式专家/范围/上限控制权的同时，选中「兜底校验 / 双引擎复核」默认仅对本轮生效（`strategyScope: 'turn'`，经 `turnBinding` 消费并在本轮协作闭环后原子还原至 `returnAfterTurn`），显式提供 `仅本轮 | 持续每轮` 切换；主对话流零事后按钮且单轮态不弹漏检噪音；「按需自主」由模型依据重大改动/用户提及/复杂卡点自主介入并自动继承用户底盘专家配置（支持 `--reason` 透出介入契机）；执行底座新增 `delegation-safety.ts` 与子会话审批代理模式（Claude `default` + stdio 代理、Codex `on-request` 代理、`agy` 回调+Prompt+快照纵深防护），穿透 `bypassPermissions` 强制冒泡拦截四大红线（1 破坏本地文件与历史、2 权限与目录越权、4 敏感凭据与隐私、6 自主 `write` 启动前确认 `POST /api/v1/delegations/:id/start-approval` 与同链循环委派熔断 `loop_detected`）。
 
 ## 外围
 

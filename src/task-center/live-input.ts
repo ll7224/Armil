@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import type { ClaudePermissionMode } from './permission.js';
 import { parseClaudeModelsPayload } from './session-model.js';
 import type { AttachmentMeta } from './attachments.js';
+import type { SafetyRedlineHit } from './delegation-safety.js';
 
 /** 容器内控制目录的挂载点 */
 export const CONTROL_MOUNT = '/agent-os/control';
@@ -196,6 +197,8 @@ export interface ApprovalRequest {
   /** 请求已作废（Codex 发来 serverRequest/resolved，或所属的一轮已结束）的时刻与原因；作废后不能再回答 */
   cancelledAt?: string;
   cancelReason?: string;
+  /** CD2-04：命中的协作子任务安全红线（存在时强制禁止自动放行并冒泡高亮） */
+  safetyHits?: SafetyRedlineHit[];
 }
 
 /** Codex app-server 向人提问的服务端请求（0.172 起 EXPERIMENTAL）；只有这种请求按结构化提问处理 */
@@ -271,6 +274,8 @@ export interface ApprovalView {
   questions?: ApprovalQuestion[];
   /** 已提交的回答（isSecret 的问题已打码） */
   answers?: ApprovalAnswers;
+  /** CD2-04：命中的协作子任务安全红线列表 */
+  safetyHits?: SafetyRedlineHit[];
 }
 
 /** 审批请求的 id 会成为文件名：只接受 CLI 实际给出的 UUID 一类字符 */

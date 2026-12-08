@@ -5,12 +5,27 @@
  */
 import type { UnifiedCockpitPermissionMode } from './permission.js';
 import type { ApprovalQuestion } from './live-input.js';
+import type { SafetyRedlineHit } from './delegation-safety.js';
 
 export const DELEGATION_MODES = ['readonly', 'write'] as const;
 export type DelegationMode = (typeof DELEGATION_MODES)[number];
 
 export const COLLABORATION_STRATEGIES = ['auto', 'verify', 'dual_review'] as const;
 export type CollaborationStrategy = (typeof COLLABORATION_STRATEGIES)[number];
+
+export const COLLABORATION_STRATEGY_SCOPES = ['turn', 'session'] as const;
+export type CollaborationStrategyScope = (typeof COLLABORATION_STRATEGY_SCOPES)[number];
+
+export interface CollaborationReturnTarget {
+  enabled: boolean;
+  strategy: CollaborationStrategy;
+}
+
+export interface CollaborationTurnBinding {
+  attempt: number;
+  roundNumber: number;
+  consumedAt: string;
+}
 
 export interface CollaborationReviewerSpec {
   agentId: string;
@@ -54,12 +69,21 @@ export type DelegationBlockedReason =
   | 'limit_reached'
   | 'consecutive_failures'
   | 'rate_limited'
-  | 'stop_unconfirmed';
+  | 'stop_unconfirmed'
+  | 'loop_detected';
+
+export type DelegationStartApprovalStatus = 'pending' | 'approved' | 'denied';
 
 export interface SessionCollaborationPolicy {
   enabled: boolean;
   /** 协作工作流策略：auto=按需自主、verify=单引擎兜底校验、dual_review=双引擎并行复核 */
   strategy: CollaborationStrategy;
+  /** verify / dual_review 生效粒度：turn=仅本轮（默认，用完自动还原 returnAfterTurn）、session=持续每轮锁定 */
+  strategyScope?: CollaborationStrategyScope;
+  /** strategyScope==='turn' 时记录切换前的原始底盘状态，供本轮闭环结束后自动还原 */
+  returnAfterTurn?: CollaborationReturnTarget;
+  /** strategyScope==='turn' 已被某轮用户输入消费注入后的绑定记录（防未发送误回退、支持重启幂等还原） */
+  turnBinding?: CollaborationTurnBinding;
   /** 指定兜底/复核专家清单（Agent + 强模型 + 推理强度）；verify 取首位，dual_review 取前两位 */
   reviewers?: CollaborationReviewerSpec[];
   /** 策略最近一次开启或切换为 verify/dual_review 的时间戳（ISO），用于避免误把策略生效前的历史轮标为漏检 */
@@ -83,6 +107,34 @@ export const DEFAULT_CONSECUTIVE_FAILURE_LIMIT = 2;
 
 export function normalizeCollaborationStrategy(raw?: unknown): CollaborationStrategy {
   return raw === 'verify' || raw === 'dual_review' ? raw : 'auto';
+}
+
+export function normalizeCollaborationStrategyScope(
+  raw?: unknown,
+  fallback: CollaborationStrategyScope = 'session',
+): CollaborationStrategyScope {
+  if (raw === 'turn' || raw === 'session') return raw;
+  return fallback;
+}
+
+function normalizeCollaborationReturnTarget(raw?: unknown): CollaborationReturnTarget | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as { enabled?: unknown; strategy?: unknown };
+  const enabled = Boolean(obj.enabled);
+  const strategy: CollaborationStrategy = enabled ? normalizeCollaborationStrategy(obj.strategy) : 'auto';
+  return { enabled, strategy: enabled && strategy !== 'auto' ? 'auto' : strategy };
+}
+
+function normalizeCollaborationTurnBinding(raw?: unknown): CollaborationTurnBinding | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as { attempt?: unknown; roundNumber?: unknown; consumedAt?: unknown };
+  const attempt = Number(obj.attempt);
+  const roundNumber = Number(obj.roundNumber);
+  const consumedAt = typeof obj.consumedAt === 'string' && obj.consumedAt.trim() ? obj.consumedAt.trim() : '';
+  if (!Number.isInteger(attempt) || attempt < 1 || !Number.isInteger(roundNumber) || roundNumber < 1 || !consumedAt) {
+    return undefined;
+  }
+  return { attempt, roundNumber, consumedAt };
 }
 
 function normalizeOptionalToken(raw?: unknown): string | undefined {
@@ -119,6 +171,7 @@ export function collaborationPolicySignature(policy: SessionCollaborationPolicy)
   return JSON.stringify([
     policy.enabled,
     policy.strategy,
+    policy.strategyScope ?? '',
     policy.reviewers ?? [],
     policy.allowedAgentIds ?? [],
   ]);
@@ -126,6 +179,7 @@ export function collaborationPolicySignature(policy: SessionCollaborationPolicy)
 
 export function normalizeCollaborationPolicy(
   raw?: Partial<SessionCollaborationPolicy> | null,
+  opts: { defaultStrategyScope?: CollaborationStrategyScope } = {},
 ): SessionCollaborationPolicy {
   const maxPerChain = Number.isInteger(raw?.maxDelegationsPerChain)
     ? Math.max(1, Math.min(50, raw!.maxDelegationsPerChain!))
@@ -139,15 +193,29 @@ export function normalizeCollaborationPolicy(
   const allowedAgentIds = Array.isArray(raw?.allowedAgentIds)
     ? [...new Set(raw!.allowedAgentIds.map(id => String(id).trim()).filter(Boolean))]
     : undefined;
+  const enabled = Boolean(raw?.enabled);
   const strategy = normalizeCollaborationStrategy(raw?.strategy);
+  const hasScopedStrategy = enabled && strategy !== 'auto';
+  const strategyScope = hasScopedStrategy
+    ? normalizeCollaborationStrategyScope(raw?.strategyScope, opts.defaultStrategyScope ?? 'session')
+    : undefined;
+  const returnAfterTurn = hasScopedStrategy && strategyScope === 'turn'
+    ? (normalizeCollaborationReturnTarget(raw?.returnAfterTurn) ?? { enabled: true, strategy: 'auto' })
+    : undefined;
+  const turnBinding = hasScopedStrategy && strategyScope === 'turn'
+    ? normalizeCollaborationTurnBinding(raw?.turnBinding)
+    : undefined;
   const reviewers = normalizeCollaborationReviewers(raw?.reviewers);
-  const strategyActivatedAt = Boolean(raw?.enabled) && strategy !== 'auto'
+  const strategyActivatedAt = hasScopedStrategy
     && typeof raw?.strategyActivatedAt === 'string' && raw.strategyActivatedAt.trim()
     ? raw.strategyActivatedAt.trim()
     : undefined;
   return {
-    enabled: Boolean(raw?.enabled),
+    enabled,
     strategy,
+    ...(strategyScope ? { strategyScope } : {}),
+    ...(returnAfterTurn ? { returnAfterTurn } : {}),
+    ...(turnBinding ? { turnBinding } : {}),
     ...(reviewers ? { reviewers } : {}),
     ...(strategyActivatedAt ? { strategyActivatedAt } : {}),
     ...(allowedAgentIds && allowedAgentIds.length > 0 ? { allowedAgentIds } : {}),
@@ -179,6 +247,12 @@ export interface DelegationRecord {
 
   title: string;
   instruction: string;
+  /** 模型按需自主介入时的简短触发原因（--reason） */
+  triggerReason?: string;
+  /** 红线 6：自主 write 委派的启动前用户确认状态 */
+  startApprovalStatus?: DelegationStartApprovalStatus;
+  /** 自主 write 委派启动前审批结果说明（如用户拒绝原因） */
+  startApprovalReason?: string;
   focusFiles?: string[];
   includeParentContext?: boolean;
   continuedFromRun: number;
@@ -228,8 +302,9 @@ export interface DelegationPendingApproval {
   approvalId: string;
   tool: string;
   detail?: string;
-  kind?: 'approval' | 'question';
+  kind?: 'approval' | 'question' | 'write_delegation';
   questions?: ApprovalQuestion[];
+  safetyHits?: SafetyRedlineHit[];
   createdAt: string;
 }
 

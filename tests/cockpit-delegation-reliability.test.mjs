@@ -72,6 +72,8 @@ test('P1 #2: stop failure keeps write delegation lock as stop_unconfirmed and bl
     });
     assert.equal(created.ok, true);
     const dlgId = created.data.delegationId;
+    // CD2-05 红线 6：自主 write 委派先经用户批准后才启动进入运行态
+    await coordinator.resolveStartApproval(dlgId, true, '批准写任务', 'admin');
 
     // 1. Cancel fails stop confirmation -> status becomes stop_unconfirmed, lock stays held
     await assert.rejects(
@@ -161,6 +163,7 @@ test('P1 #2 runtime bridge: ensureStopped failure is not swallowed and child wor
     });
     assert.equal(created.ok, true);
     const dlgId = created.data.delegationId;
+    await coordinator.resolveStartApproval(dlgId, true, '批准写任务', 'admin');
     const childWorkItemId = store.getDelegation(dlgId).childWorkItemId;
 
     await assert.rejects(

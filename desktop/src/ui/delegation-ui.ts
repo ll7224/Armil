@@ -17,6 +17,7 @@ import {
   formatDelegationElapsed,
   formatReviewerBadgeLabel,
   isActiveDelegationStatus,
+  normalizeCollaborationStrategyScopeUi,
   normalizeCollaborationStrategyUi,
   resolveEffectiveReviewers,
   reviewerEffortOptions,
@@ -31,6 +32,7 @@ import {
 import type {
   CollaborationReviewerSpec,
   CollaborationStrategy,
+  CollaborationStrategyScope,
   SessionCollaborationPolicyInput,
   StageApproval,
 } from '../types.js';
@@ -1112,11 +1114,14 @@ export function roundCollaborationStepperHtml(opts: {
   // Case 2: 历史轮（非最新一轮）若 0 委派，绝不往对话流里插入提示，保持历史记录干净
   if (!isLatestRound || dismissed) return '';
 
-  // 仅在「已开启 verify/dual_review 且环境已就绪且最新轮已正常结算」时渲染克制单行补派尾注
+  // 仅在「显式锁定持续每轮（strategyScope === 'session'）且环境已就绪且最新轮已正常结算」时渲染克制单行补派尾注；
+  // 默认「仅本轮（turn）」与「按需自主（auto）」绝不在主对话流插入漏检噪音条（CD2-02）
   const settled = round.state === 'review' || round.state === 'waiting' || round.state === 'question';
+  const effectiveScope = normalizeCollaborationStrategyScopeUi(collab?.policy.strategyScope, 'session');
   if (
     !collab?.policy.enabled
     || (strategy !== 'verify' && strategy !== 'dual_review')
+    || effectiveScope !== 'session'
     || collab.envReady === false
     || !settled
     || isCallbackRound
@@ -1248,6 +1253,9 @@ export function delegationFeedCardsHtml(
       : '';
 
     let bodyHtml = '';
+    if (d.triggerReason?.trim()) {
+      bodyHtml += `<p class="dlg-card-reason" title="${esc(d.triggerReason)}">介入契机：${esc(singleLineExcerpt(d.triggerReason, 120))}</p>`;
+    }
     if (breachCount > 0) {
       bodyHtml += `<div class="dlg-card-breach" role="alert">只读越权：修改了 ${breachCount} 个文件（${esc(d.readonlyBreachFiles!.slice(0, 3).join('、'))}${breachCount > 3 ? '…' : ''}）</div>`;
     }
@@ -1387,6 +1395,9 @@ export function collaborationDockBarHtml(
   if (collab.blockedReason === 'limit_reached') {
     actions.push(`<button type="button" class="collab-dock-btn is-primary" data-collab-extend="6"${busy ? ' disabled' : ''}>追加 6 次并继续</button>`);
   }
+  if (collab.blockedReason === 'loop_detected' && !collab.autoResumePaused) {
+    actions.push(`<button type="button" class="collab-dock-btn is-primary" data-collab-pause="false"${busy ? ' disabled' : ''}>解除循环熔断</button>`);
+  }
   if (collab.autoResumePaused) {
     actions.push(`<button type="button" class="collab-dock-btn is-primary" data-collab-pause="false"${busy ? ' disabled' : ''}>${undelivered.length > 0 ? '交回主 Agent 继续' : '恢复自动续跑'}</button>`);
   } else if (active.length > 0 || collab.waitingForDelegations) {
@@ -1448,12 +1459,36 @@ export function delegationApprovalCardsHtml(
       </div>`;
     }
     const rejectionDraft = opts.rejectionDrafts?.get(item.approvalId) ?? '';
-    return `<div class="dlg-bubble-approval" data-approval-card="${esc(item.approvalId)}" data-dlg-bubble-approval="${esc(item.approvalId)}" data-child-stage-id="${esc(item.childStageId)}" data-child-attempt="${attempt}" data-dlg-id="${esc(item.delegationId)}" role="alert">
+    const safetyHits = item.safetyHits ?? [];
+    const hasSafetyRedline = safetyHits.length > 0;
+    const safetyTagsHtml = hasSafetyRedline
+      ? `<div class="dlg-safety-hits" data-dlg-safety-hits>${safetyHits.map(hit =>
+          `<div class="dlg-safety-hit" data-safety-code="${esc(hit.code)}"><span class="dlg-safety-tag">红线拦截 · ${esc(hit.label)}</span><span class="dlg-safety-reason">${esc(hit.reason)}</span></div>`,
+        ).join('')}</div>`
+      : '';
+    if (item.kind === 'write_delegation') {
+      return `<div class="dlg-bubble-approval is-safety-redline is-write-gate" data-approval-card="${esc(item.approvalId)}" data-dlg-bubble-approval="${esc(item.approvalId)}" data-dlg-write-gate="${esc(item.delegationId)}" data-child-stage-id="${esc(item.childStageId)}" data-child-attempt="${attempt}" data-dlg-id="${esc(item.delegationId)}" role="alert">
+        <div class="dlg-bubble-badge">
+          <span class="agent-engine-mark ${agentEngineClass(info.engine)}" aria-hidden="true">${agentEngineIcon(info.engine)}</span>
+          <span>主 Agent 请求委派 ${esc(info.name)} 直接修改工作区代码 · ${esc(item.title)}</span>
+        </div>
+        ${safetyTagsHtml}
+        ${item.detail ? `<div class="dlg-bubble-body"><code class="dlg-bubble-detail">${esc(item.detail)}</code></div>` : ''}
+        <label class="sr" for="dlg-approval-msg-${esc(item.approvalId)}">拒绝说明</label>
+        <textarea id="dlg-approval-msg-${esc(item.approvalId)}" class="dlg-bubble-note" data-approval-message rows="2" maxlength="2000" placeholder="拒绝时说明原因（如：请你自己修改或改用只读校验）"${disabledAttr}>${esc(rejectionDraft)}</textarea>
+        <div class="dlg-bubble-actions">
+          <button type="button" class="btn-grease" data-dlg-start-approve="allow" data-dlg-id="${esc(item.delegationId)}"${busy ? ' disabled' : ''}>批准并启动修改</button>
+          <button type="button" class="btn-line" data-dlg-start-approve="deny" data-dlg-id="${esc(item.delegationId)}"${busy ? ' disabled' : ''}>拒绝并说明</button>
+        </div>
+      </div>`;
+    }
+    return `<div class="dlg-bubble-approval${hasSafetyRedline ? ' is-safety-redline' : ''}" data-approval-card="${esc(item.approvalId)}" data-dlg-bubble-approval="${esc(item.approvalId)}" data-child-stage-id="${esc(item.childStageId)}" data-child-attempt="${attempt}" data-dlg-id="${esc(item.delegationId)}" role="alert">
       <div class="dlg-bubble-badge">
         <span class="agent-engine-mark ${agentEngineClass(info.engine)}" aria-hidden="true">${agentEngineIcon(info.engine)}</span>
         <span>子任务 ${esc(info.name)} 等你批准 · ${esc(item.title)}</span>
         <button type="button" class="dlg-bubble-inspect" data-dlg-open="${esc(item.delegationId)}">在右侧透视 ›</button>
       </div>
+      ${safetyTagsHtml}
       <div class="dlg-bubble-body">
         <span class="dlg-bubble-tool">${esc(item.tool)}</span>
         ${item.detail ? `<code class="dlg-bubble-detail">${esc(item.detail)}</code>` : ''}
@@ -1606,9 +1641,20 @@ export interface CollaborationToggleMeta {
   title: string;
   iconHtml: string;
   active: boolean;
+  isTurnScoped?: boolean;
 }
 
-/** 计算底部栏单枚协作触发胶囊的紧凑文案、图标与完整悬停说明（零冗余，不再占用输入框内部独立管道行） */
+export function collaborationScopeNoteText(policy: SessionCollaborationPolicyInput): string {
+  const scope = normalizeCollaborationStrategyScopeUi(policy.strategyScope, 'turn');
+  if (scope === 'session') {
+    return '后续每轮实质改动都会触发；小范围修复与纯追问自动跳过';
+  }
+  return policy.returnAfterTurn?.enabled === false
+    ? '仅对本轮生效，校验闭环完成后自动关闭协作'
+    : '仅对本轮生效，校验闭环完成后自动恢复为按需自主';
+}
+
+/** 计算底部栏单枚协作触发胶囊的紧凑文案、图标与完整悬停说明（清晰区分关闭 / 按需自主 / 本轮单次 / 持续锁定） */
 export function collaborationToggleMeta(opts: {
   policy: SessionCollaborationPolicyInput;
   agents: readonly CockpitAgent[];
@@ -1635,26 +1681,31 @@ export function collaborationToggleMeta(opts: {
     };
   }
   const effectiveReviewers = resolveEffectiveReviewers(agents, parentAgentId, strategy, policy.reviewers);
+  const scope = normalizeCollaborationStrategyScopeUi(policy.strategyScope, 'turn');
+  const isTurnScoped = scope === 'turn';
+  const scopePrefix = isTurnScoped ? '本轮' : '持续';
   if (strategy === 'verify' && effectiveReviewers[0]) {
     const spec = effectiveReviewers[0];
     const info = agentDisplay(agents, spec.agentId, '');
     const compactModel = compactReviewerModelName(info.agent?.models ?? [], spec.model);
     const shortTarget = compactModel || info.name;
     return {
-      label: `校验 · ${shortTarget}`,
-      title: `兜底校验：${formatReviewerBadgeLabel(spec, agents)}（点击切换策略、模型与推理强度）`,
+      label: `${scopePrefix}校验 · ${shortTarget}`,
+      title: `${scopePrefix}兜底校验：${formatReviewerBadgeLabel(spec, agents)}（点击切换生效范围、策略与模型）`,
       iconHtml: `<span class="agent-engine-mark ${agentEngineClass(info.engine)}" aria-hidden="true">${agentEngineIcon(info.engine)}</span>`,
       active: true,
+      isTurnScoped,
     };
   }
   if (strategy === 'dual_review' && effectiveReviewers.length > 0) {
     const names = effectiveReviewers.map(r => agentDisplay(agents, r.agentId, '').name).join(' + ');
     const full = effectiveReviewers.map(r => formatReviewerBadgeLabel(r, agents)).join(' + ');
     return {
-      label: `双核 · ${names}`,
-      title: `双引擎复核：${full}（点击切换策略、模型与推理强度）`,
+      label: `${scopePrefix}双核 · ${names}`,
+      title: `${scopePrefix}双引擎复核：${full}（点击切换生效范围、策略与模型）`,
       iconHtml: ICONS.collab,
       active: true,
+      isTurnScoped,
     };
   }
   return {
@@ -1739,6 +1790,10 @@ export function collaborationComposerControlHtml(opts: {
     disabled,
   });
   const showReviewerEditors = Boolean(reviewersHtml);
+  const showScopeBar = enabled && (strategy === 'verify' || strategy === 'dual_review');
+  const strategyScope: CollaborationStrategyScope = normalizeCollaborationStrategyScopeUi(policy.strategyScope, 'turn');
+  const scopeNote = collaborationScopeNoteText(policy);
+  const showClearTurnBtn = Boolean(toggleMeta.isTurnScoped && activeCount === 0);
 
   const strategyCards: Array<{ id: CollaborationStrategy; title: string }> = [
     { id: 'auto', title: '按需自主' },
@@ -1769,6 +1824,17 @@ export function collaborationComposerControlHtml(opts: {
           }).join('')}
         </div>
 
+        <div class="collab-scope-bar" data-collab-scope-bar${showScopeBar ? '' : ' hidden'}>
+          <div class="collab-scope-head">
+            <span class="collab-popover-label">生效范围</span>
+            <div class="collab-scope-seg" role="radiogroup" aria-label="协作生效范围">
+              <button type="button" class="collab-scope-btn${strategyScope === 'turn' ? ' is-selected' : ''}" role="radio" aria-checked="${strategyScope === 'turn' ? 'true' : 'false'}" data-collab-scope-opt="turn" data-collab-scope="${scope}"${disabled ? ' disabled' : ''}>仅本轮</button>
+              <button type="button" class="collab-scope-btn${strategyScope === 'session' ? ' is-selected' : ''}" role="radio" aria-checked="${strategyScope === 'session' ? 'true' : 'false'}" data-collab-scope-opt="session" data-collab-scope="${scope}"${disabled ? ' disabled' : ''}>持续每轮</button>
+            </div>
+          </div>
+          <p class="collab-scope-note" data-collab-scope-note>${esc(scopeNote)}</p>
+        </div>
+
         <div class="collab-reviewers-section" data-collab-reviewers-section data-strategy-tag="${showReviewerEditors ? strategy : ''}"${showReviewerEditors ? '' : ' hidden'}>${reviewersHtml}</div>
 
         <details class="collab-advanced-fold" data-collab-advanced-fold${!showReviewerEditors ? ' open' : ''}>
@@ -1791,11 +1857,12 @@ export function collaborationComposerControlHtml(opts: {
       </div>`
     : '';
 
-  return `<div class="collab-control-wrap" data-collab-control="${scope}">
-    <button type="button" class="composer-pill-btn collab-toggle-btn${toggleMeta.active ? ' is-active' : ''}" data-collab-open-popover="${scope}" aria-expanded="${popoverOpen ? 'true' : 'false'}" aria-haspopup="dialog" title="${esc(toggleMeta.title)}"${disabled ? ' disabled' : ''}>
+  return `<div class="collab-control-wrap${showClearTurnBtn ? ' is-turn-scoped' : ''}" data-collab-control="${scope}">
+    <button type="button" class="composer-pill-btn collab-toggle-btn${toggleMeta.active ? ' is-active' : ''}${toggleMeta.isTurnScoped ? ' is-turn' : ''}" data-collab-open-popover="${scope}" aria-expanded="${popoverOpen ? 'true' : 'false'}" aria-haspopup="dialog" title="${esc(toggleMeta.title)}"${disabled ? ' disabled' : ''}>
       <span class="composer-pill-icon" data-collab-toggle-icon aria-hidden="true">${toggleMeta.iconHtml}</span>
       <span class="collab-toggle-label" data-collab-toggle-label>${esc(toggleMeta.label)}</span>
     </button>
+    <button type="button" class="collab-turn-clear-btn" data-collab-clear-turn="${scope}" aria-label="取消本轮指定" title="取消本轮指定，恢复默认状态"${showClearTurnBtn ? '' : ' hidden'}${disabled ? ' disabled' : ''}>${SVG_CLOSE_SM}</button>
     ${popoverHtml}
   </div>`;
 }

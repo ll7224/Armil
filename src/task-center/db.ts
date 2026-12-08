@@ -1708,6 +1708,16 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
         ON candidate_scores (candidate_id, created_at DESC);
     `,
   },
+  {
+    // v65：自主协作 2.0 增量列（自主可写启动前确认状态/理由 + 按需自主介入原因）（CD2-03 / CD2-05）
+    version: 65,
+    sql: `
+      ALTER TABLE session_delegations ADD COLUMN start_approval_status TEXT
+        CHECK (start_approval_status IS NULL OR start_approval_status IN ('pending', 'approved', 'denied'));
+      ALTER TABLE session_delegations ADD COLUMN start_approval_reason TEXT;
+      ALTER TABLE session_delegations ADD COLUMN trigger_reason TEXT;
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */
