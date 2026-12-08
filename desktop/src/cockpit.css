@@ -978,8 +978,8 @@ summary.session-flow-row:hover .session-flow-chev { color: var(--ink-2); opacity
 @media (prefers-reduced-motion: reduce) { .session-code-copy { transition: none; } }
 /* 表格：细线网格，表头浅底；宽表横向滚动，数字等宽对齐 */
 .session-markdown table { display: block; width: fit-content; max-width: 100%; overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius-md); border-collapse: separate; border-spacing: 0; font-variant-numeric: tabular-nums; }
-/* 单元格只在一个词放不下时才断开（不用正文的 anywhere）：表格按完整的词排出宽度，窄窗时横向滚动，而不是把代码标识符从中间截断 */
-.session-markdown th, .session-markdown td { padding: var(--space-2) var(--space-4); border-bottom: 1px solid var(--border); border-right: 1px solid var(--border); text-align: left; vertical-align: top; overflow-wrap: break-word; }
+/* 单元格只在一个词放不下时才断开（不用正文的 anywhere）：表格按完整的词排出宽度，窄窗时横向滚动，而不是把代码标识符从中间截断；中文没有词间空格，再给每列留 6em 下限，免得窄窗时被挤成一行两个字 */
+.session-markdown th, .session-markdown td { padding: var(--space-2) var(--space-4); border-bottom: 1px solid var(--border); border-right: 1px solid var(--border); text-align: left; vertical-align: top; overflow-wrap: break-word; min-width: 6em; }
 .session-markdown th { background: var(--surface); font-weight: 500; }
 .session-markdown :is(th, td):last-child { border-right: 0; }
 .session-markdown table > :last-child > tr:last-child > :is(th, td) { border-bottom: 0; }

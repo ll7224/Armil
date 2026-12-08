@@ -1173,7 +1173,7 @@ function roundInputsHtml(round: SessionRound, expandedUserMsgs: ReadonlySet<stri
 
 function roundAnswerHtml(round: SessionRound, showSpeaker: boolean, roundSpeaker: string): string {
   return round.conclusion
-    ? `<div class="session-answer${round.state === 'question' || round.state === 'waiting' ? ' is-question' : ''}">${showSpeaker ? `<p class="session-speaker">${esc(roundSpeaker)}</p>` : ''}<div class="session-markdown">${sessionMarkdown(round.conclusion)}</div>${round.intervention ? `<label class="session-intervention">介入 <select data-intervention-category="${round.intervention.id}" data-intervention-subtype="${esc(round.intervention.subtype)}" aria-label="本轮介入分类">${interventionCategories.map(category => `<option value="${category}"${category === round.intervention!.category ? ' selected' : ''}>${interventionLabels[category]}</option>`).join('')}</select></label>` : ''}</div>`
+    ? `<div class="session-answer">${showSpeaker ? `<p class="session-speaker">${esc(roundSpeaker)}</p>` : ''}<div class="session-markdown">${sessionMarkdown(round.conclusion)}</div>${round.intervention ? `<label class="session-intervention">介入 <select data-intervention-category="${round.intervention.id}" data-intervention-subtype="${esc(round.intervention.subtype)}" aria-label="本轮介入分类">${interventionCategories.map(category => `<option value="${category}"${category === round.intervention!.category ? ' selected' : ''}>${interventionLabels[category]}</option>`).join('')}</select></label>` : ''}</div>`
     : '';
 }
 
