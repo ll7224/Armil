@@ -75,12 +75,52 @@ export const POLICY_ACTION_TEXT: Record<PolicyAction['action'], string> = {
   'approve-gate': '批准合并', 'approve-escalation': '批准越界请求', retry: '重试当前阶段', answer: '回答澄清问题',
 };
 
-/** 操作者的显示：桌面端的管理员为「你」，飞书操作者为「<名字>（飞书）」，审批规则为「总管（规则：…）」 */
-const person = (decidedBy?: string) => (!decidedBy || decidedBy === 'admin' ? '你'
-  : decidedBy.startsWith('feishu:') ? `${decidedBy.slice('feishu:'.length)}（飞书）`
-  : decidedBy.startsWith('policy:') ? `总管（规则：${POLICY_RULE_NAMES[decidedBy.slice('policy:'.length) as PolicyAction['rule']] ?? decidedBy.slice('policy:'.length)}）` : decidedBy);
+/** 将 `mobile:<deviceId>` 映射为设备名（「来自 iPhone 16 Pro」），找不到时回退短 ID。 */
+export function formatMobileActor(actor: string, deviceNames?: ReadonlyMap<string, string>): string {
+  if (!actor.startsWith('mobile:')) return actor;
+  const deviceId = actor.slice('mobile:'.length);
+  const name = deviceNames?.get(deviceId) ?? deviceNames?.get(actor);
+  if (name) return `来自 ${name}`;
+  const shortId = deviceId.length > 12 ? `${deviceId.slice(0, 12)}…` : deviceId;
+  return `mobile:${shortId}`;
+}
 
-export function buildTimeline(events: HistoryEvent[]): TimelineEntry[] {
+/** 检测事件序列里是否出现过移动端操作者（用于按需懒加载设备名表）。 */
+export function hasMobileActor(events: readonly HistoryEvent[]): boolean {
+  for (const event of events) {
+    const p = event.payload as Record<string, unknown>;
+    const candidates: unknown[] = [p.actor];
+    if (p.gate && typeof p.gate === 'object') candidates.push((p.gate as { decidedBy?: unknown }).decidedBy);
+    if (p.escalation && typeof p.escalation === 'object') candidates.push((p.escalation as { decidedBy?: unknown }).decidedBy);
+    if (p.artifact && typeof p.artifact === 'object') candidates.push((p.artifact as { answeredBy?: unknown }).answeredBy);
+    if (p.instruction && typeof p.instruction === 'object') {
+      const inst = p.instruction as { actor?: unknown; decidedBy?: unknown };
+      candidates.push(inst.actor, inst.decidedBy);
+    }
+    if (p.relation && typeof p.relation === 'object') {
+      const rel = p.relation as { actor?: unknown; decidedBy?: unknown };
+      candidates.push(rel.actor, rel.decidedBy);
+    }
+    if (p.action && typeof p.action === 'object') candidates.push((p.action as { decidedBy?: unknown }).decidedBy);
+    if (candidates.some(v => typeof v === 'string' && v.startsWith('mobile:'))) return true;
+  }
+  return false;
+}
+
+/** 操作者的显示：桌面端的管理员为「你」，移动端为设备名或短 ID，飞书操作者为「<名字>（飞书）」，审批规则为「总管（规则：…）」 */
+function formatPerson(decidedBy?: string, deviceNames?: ReadonlyMap<string, string>): string {
+  if (!decidedBy || decidedBy === 'admin') return '你';
+  if (decidedBy.startsWith('mobile:')) return formatMobileActor(decidedBy, deviceNames);
+  if (decidedBy.startsWith('feishu:')) return `${decidedBy.slice('feishu:'.length)}（飞书）`;
+  if (decidedBy.startsWith('policy:')) {
+    const rule = decidedBy.slice('policy:'.length);
+    return `总管（规则：${POLICY_RULE_NAMES[rule as PolicyAction['rule']] ?? rule}）`;
+  }
+  return decidedBy;
+}
+
+export function buildTimeline(events: HistoryEvent[], options?: { deviceNames?: ReadonlyMap<string, string> }): TimelineEntry[] {
+  const person = (decidedBy?: string) => formatPerson(decidedBy, options?.deviceNames);
   const entries: TimelineEntry[] = [];
   const stages = new Map<string, StageTask>();
   const gates = new Map<string, GateApproval>();

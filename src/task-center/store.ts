@@ -680,7 +680,7 @@ export type NewEscalation = Pick<Escalation, 'projectId' | 'workItemId' | 'stage
 export type TaskEvent =
   | { seq: number; type: 'coordination.updated'; createdAt: string; payload: { conversationId: string } }
   | { seq: number; type: 'work_item.created'; createdAt: string; payload: { workItem: WorkItem; stages: StageTask[] } }
-  | { seq: number; type: 'work_item.updated'; createdAt: string; payload: { workItem: WorkItem; collaborationOnly?: boolean } }
+  | { seq: number; type: 'work_item.updated'; createdAt: string; payload: { workItem: WorkItem; collaborationOnly?: boolean; actor?: string } }
   | { seq: number; type: 'stage_task.updated'; createdAt: string; payload: { stageTask: StageTask; route?: { provider: string; model: string; engine: string; connectionId?: string } } }
   | { seq: number; type: 'escalation.updated'; createdAt: string; payload: { escalation: Escalation } }
   | { seq: number; type: 'gate.updated'; createdAt: string; payload: { gate: GateApproval } }
@@ -4425,7 +4425,7 @@ export class TaskStore {
   }
 
   /** 更新驾驶舱会话绑定的账号及锁定标记（AP-01 / AP-04） */
-  updateWorkItemAccount(workItemId: string, accountId: string | null, pinned?: boolean): WorkItem | undefined {
+  updateWorkItemAccount(workItemId: string, accountId: string | null, pinned?: boolean, actor?: string): WorkItem | undefined {
     const at = new Date(this.now()).toISOString();
     this.transaction(() => {
       const current = this.getWorkItem(workItemId);
@@ -4434,7 +4434,7 @@ export class TaskStore {
       this.db.prepare('UPDATE work_items SET account_id = ?, account_pinned = ?, updated_at = ? WHERE id = ?')
         .run(accountId, nextPinned, at, workItemId);
       const updated = this.getWorkItem(workItemId);
-      if (updated) this.appendEvent('work_item.updated', { workItem: updated }, at);
+      if (updated) this.appendEvent('work_item.updated', { workItem: updated, ...(actor ? { actor } : {}) }, at);
     });
     return this.getWorkItem(workItemId);
   }
@@ -4695,6 +4695,7 @@ export class TaskStore {
       maxParallelReadonly?: number;
       longRunRemindMinutes?: number;
     },
+    actor?: string,
   ): { previous: SessionCollaborationPolicy; policy: SessionCollaborationPolicy; updated: WorkItem } {
     const at = new Date(this.now()).toISOString();
     let previous!: SessionCollaborationPolicy;
@@ -4736,12 +4737,12 @@ export class TaskStore {
           .run(Math.max(latestChain.used_count, normalized.maxDelegationsPerChain), at, latestChain.chain_id);
       }
       updated = this.getWorkItem(workItemId)!;
-      this.appendEvent('work_item.updated', { workItem: updated, collaborationOnly: true }, at);
+      this.appendEvent('work_item.updated', { workItem: updated, collaborationOnly: true, ...(actor ? { actor } : {}) }, at);
     });
     return { previous, policy: normalized, updated };
   }
 
-  updateWorkItemCollaboration(workItemId: string, policy: SessionCollaborationPolicy): WorkItem {
+  updateWorkItemCollaboration(workItemId: string, policy: SessionCollaborationPolicy, actor?: string): WorkItem {
     const at = new Date(this.now()).toISOString();
     const normalized = normalizeCollaborationPolicy(policy);
     let updated!: WorkItem;
@@ -4762,7 +4763,7 @@ export class TaskStore {
           .run(Math.max(latestChain.used_count, normalized.maxDelegationsPerChain), at, latestChain.chain_id);
       }
       updated = this.getWorkItem(workItemId)!;
-      this.appendEvent('work_item.updated', { workItem: updated, collaborationOnly: true }, at);
+      this.appendEvent('work_item.updated', { workItem: updated, collaborationOnly: true, ...(actor ? { actor } : {}) }, at);
     });
     return updated;
   }
@@ -4837,22 +4838,22 @@ export class TaskStore {
   }
 
   listDelegationsForParent(parentWorkItemId: string): DelegationRecord[] {
-    const rows = this.db.prepare('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.parent_work_item_id = ? ORDER BY d.created_at ASC, d.chain_seq ASC, d.id ASC')
+    const rows = this.db.prepare('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.parent_work_item_id = ? ORDER BY d.parent_round_number ASC, COALESCE(d.started_at, d.finished_at, d.created_at) ASC, d.chain_seq ASC, d.id ASC')
       .all(parentWorkItemId) as Row[];
     return rows.map(row => this.toDelegationRecord(row));
   }
 
   listActiveDelegations(parentWorkItemId?: string): DelegationRecord[] {
     const rows = parentWorkItemId
-      ? this.db.prepare(`SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.parent_work_item_id = ? AND d.status IN ('queued', 'running', 'waiting_approval', 'rate_limited') ORDER BY d.created_at ASC`).all(parentWorkItemId) as Row[]
-      : this.db.prepare(`SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.status IN ('queued', 'running', 'waiting_approval', 'rate_limited') ORDER BY d.created_at ASC`).all() as Row[];
+      ? this.db.prepare(`SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.parent_work_item_id = ? AND d.status IN ('queued', 'running', 'waiting_approval', 'rate_limited') ORDER BY d.parent_round_number ASC, COALESCE(d.started_at, d.created_at) ASC, d.chain_seq ASC, d.id ASC`).all(parentWorkItemId) as Row[]
+      : this.db.prepare(`SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.status IN ('queued', 'running', 'waiting_approval', 'rate_limited') ORDER BY d.parent_round_number ASC, COALESCE(d.started_at, d.created_at) ASC, d.chain_seq ASC, d.id ASC`).all() as Row[];
     return rows.map(row => this.toDelegationRecord(row));
   }
 
   listUndeliveredDelegations(parentWorkItemId?: string): DelegationRecord[] {
     const rows = parentWorkItemId
-      ? this.db.prepare('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.parent_work_item_id = ? AND d.delivered_to_parent = 0 ORDER BY d.created_at ASC, d.chain_seq ASC').all(parentWorkItemId) as Row[]
-      : this.db.prepare('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.delivered_to_parent = 0 ORDER BY d.created_at ASC, d.chain_seq ASC').all() as Row[];
+      ? this.db.prepare('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.parent_work_item_id = ? AND d.delivered_to_parent = 0 ORDER BY d.parent_round_number ASC, COALESCE(d.started_at, d.finished_at, d.created_at) ASC, d.chain_seq ASC, d.id ASC').all(parentWorkItemId) as Row[]
+      : this.db.prepare('SELECT d.*, cw.effort AS target_effort FROM session_delegations d LEFT JOIN work_items cw ON cw.id = d.child_work_item_id WHERE d.delivered_to_parent = 0 ORDER BY d.parent_round_number ASC, COALESCE(d.started_at, d.finished_at, d.created_at) ASC, d.chain_seq ASC, d.id ASC').all() as Row[];
     return rows.map(row => this.toDelegationRecord(row));
   }
 
@@ -5114,6 +5115,7 @@ export class TaskStore {
 
       const nextUsed = chain.usedCount + 1;
       const nextRun = existing.continuedFromRun + 1;
+      const resetFailures = chain.chainId !== existing.chainId ? 0 : existing.consecutiveFailures;
       this.db.prepare('UPDATE session_collaboration_chains SET used_count = ?, updated_at = ? WHERE chain_id = ?')
         .run(nextUsed, at, chain.chainId);
       this.db.prepare(`
@@ -5122,13 +5124,13 @@ export class TaskStore {
             effective_permission_mode = ?, instruction = ?, focus_files_json = ?, continued_from_run = ?,
             status = 'queued', delivered_to_parent = 0, delivered_at = NULL,
             before_tree = ?, after_tree = NULL, changed_files_count = 0, readonly_breach_json = NULL,
-            conclusion = NULL, error = NULL, started_at = NULL, finished_at = NULL, long_run_reminded_at = NULL,
+            conclusion = NULL, error = NULL, consecutive_failures = ?, started_at = NULL, finished_at = NULL, long_run_reminded_at = NULL,
             client_request_id = ?
         WHERE id = ?
       `).run(
         input.parentAttempt, input.parentRoundNumber, chain.chainId, nextUsed,
         nextEffectivePerm, input.instruction, input.focusFiles?.length ? JSON.stringify(input.focusFiles) : existing.focusFiles ? JSON.stringify(existing.focusFiles) : null,
-        nextRun, input.beforeTree ?? null, input.clientRequestId, existing.id,
+        nextRun, input.beforeTree ?? null, resetFailures, input.clientRequestId, existing.id,
       );
 
       const parent = this.getWorkItem(input.parentWorkItemId)!;
@@ -5164,6 +5166,7 @@ export class TaskStore {
     parentWorkItemId: string;
     parentStageId: string;
     parentAttempt: number;
+    parentRoundNumber?: number;
     maxLimit: number;
     maxParallelReadonly: number;
     targetAgentId: string;
@@ -5245,7 +5248,7 @@ export class TaskStore {
           changed_files_count, consecutive_failures, client_request_id, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'queued', 0, ?, 0, 0, ?, ?)
       `).run(
-        input.newDelegationId, input.parentWorkItemId, input.parentStageId, input.parentAttempt, prev.parentRoundNumber,
+        input.newDelegationId, input.parentWorkItemId, input.parentStageId, input.parentAttempt, input.parentRoundNumber ?? prev.parentRoundNumber,
         chain.chainId, prev.chainSeq, childWorkItemId, childStage.id,
         input.targetAgentId, input.targetEngine, input.targetModel ?? null, input.effectivePermissionMode,
         prev.mode, prev.title, prev.instruction,
@@ -5441,7 +5444,7 @@ export class TaskStore {
         WHERE parent_work_item_id = ? AND id IN (${placeholders})
           AND delivered_to_parent = 0
           AND status IN ('completed', 'needs_clarification', 'failed', 'cancelled')
-        ORDER BY created_at ASC, chain_seq ASC
+        ORDER BY parent_round_number ASC, COALESCE(started_at, finished_at, created_at) ASC, chain_seq ASC, id ASC
       `).all(parentWorkItemId, ...delegationIds) as Row[];
       if (rows.length === 0) return;
       const ids = rows.map(r => r.id as string);

@@ -4,6 +4,7 @@ import {
   cloneSessionGoalState,
   cloneSessionRound,
   entryDelivered,
+  inputActor,
   inputAttachments,
   inputSkills,
   mergeSessionContextUsage,
@@ -274,6 +275,7 @@ function toSessionInput(entry: InboxEntry, acked: number): SessionInput {
     delivered: entryDelivered(entry, acked),
     ...inputAttachments(entry),
     ...inputSkills(entry),
+    ...inputActor(entry),
   };
 }
 

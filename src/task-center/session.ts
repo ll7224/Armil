@@ -173,6 +173,8 @@ export interface SessionInput {
   delivered: boolean;
   attachments?: AttachmentMeta[];
   skills?: SessionInputSkill[];
+  /** 仅移动端输入携带（`mobile:<deviceId>`），桌面端默认省略以保持既有快照兼容 */
+  actor?: string;
 }
 export interface SessionSystemEvent {
   id: string;
@@ -282,6 +284,10 @@ export function inputAttachments(entry: Pick<InboxEntry, 'attachments'>): { atta
 }
 export function inputSkills(entry: Pick<InboxEntry, 'skills'>): { skills?: SessionInputSkill[] } {
   return entry.skills?.length ? { skills: entry.skills } : {};
+}
+/** 移动端输入透出操作者标识（`mobile:<deviceId>`），桌面端默认不附加字段 */
+export function inputActor(entry: Pick<InboxEntry, 'actor'>): { actor?: string } {
+  return entry.actor?.startsWith('mobile:') ? { actor: entry.actor } : {};
 }
 export interface SingleRequestMetric {
   outputTokens: number;
@@ -916,7 +922,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
           this.activeCommandName = undefined;
           this.used.add(entryKey);
           const delivered = entryDelivered(entry, acked);
-          ensure().inputs.push({ seq: entry.seq, text: entry.text ?? formatClaudeCommandEnvelope(hookPrompt), at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry) });
+          ensure().inputs.push({ seq: entry.seq, text: entry.text ?? formatClaudeCommandEnvelope(hookPrompt), at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry), ...inputActor(entry) });
           this.pendingHookMatches.push({ kind: 'prompt', entry, entryKey, hookPrompt, openedRound, hadStepsBefore });
           this.lastHookPrompt = undefined;
           continue;
@@ -1063,7 +1069,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
                 this._goalCleared = true;
               }
               const delivered = entryDelivered(entry, acked);
-              ensure().inputs.push({ seq: entry.seq, text: entry.text ?? formatClaudeCommandEnvelope(text), at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry) });
+              ensure().inputs.push({ seq: entry.seq, text: entry.text ?? formatClaudeCommandEnvelope(text), at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry), ...inputActor(entry) });
             } else {
               this.turnHasPrompt = true;
               this.unmatchedUserTexts.add(text);
@@ -1243,7 +1249,7 @@ export function parseSessionRounds(log: string, entries: InboxEntry[], acked: nu
   const inputs = entries.filter(entry => entry.kind === 'prompt' || !entry.kind);
   // 不展开整个条目：line 是写给 CLI 的协议行，带附件时含 base64 图片
   return { rounds, pendingInputs: inputs.filter(entry => !used.has(inputKey(entry))).map(entry => ({ seq: entry.seq,
-    text: entry.text ?? '', at: entry.at, delivered: entryDelivered(entry, acked), ...inputAttachments(entry), ...inputSkills(entry) })),
+    text: entry.text ?? '', at: entry.at, delivered: entryDelivered(entry, acked), ...inputAttachments(entry), ...inputSkills(entry), ...inputActor(entry) })),
     ...(parser.contextUsage ? { contextUsage: parser.contextUsage } : {}),
     ...(parser.goalState ? { goal: parser.goalState } : {}) };
 }

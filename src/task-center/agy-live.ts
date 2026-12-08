@@ -3,7 +3,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ApprovalRequest, AttemptInbox, InboxEntry, InlineImage, TurnSignal } from './live-input.js';
 import { inlineImages, publicAttachment, type DeliveredAttachment } from './attachments.js';
-import { cloneSessionGoalState, cloneSessionRound, entryDelivered, goalCapabilitiesForEngine, inputAttachments, inputSkills, mergeSessionContextUsage, nonNegativeInt, positiveInt, promptCacheFields, selectSingleRequestMetric, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionGoalState, type SessionRound, type SessionState, type SessionStep, type SessionStepKind, type SingleRequestMetric } from './session.js';
+import { cloneSessionGoalState, cloneSessionRound, entryDelivered, goalCapabilitiesForEngine, inputActor, inputAttachments, inputSkills, mergeSessionContextUsage, nonNegativeInt, positiveInt, promptCacheFields, selectSingleRequestMetric, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionGoalState, type SessionRound, type SessionState, type SessionStep, type SessionStepKind, type SingleRequestMetric } from './session.js';
 import type { AgyPermissionMode, CockpitPermissionMode } from './permission.js';
 import { coerceStoredPermissionMode } from './permission.js';
 import { parseAgyConfigOptions, parseAgyThoughtOptions } from './session-model.js';
@@ -1064,7 +1064,7 @@ class AgyReplayParser implements IncrementalReplayParser {
       const totalCreated = this._stableRounds.length + this.openRounds.size;
       const round: SessionRound = {
         number: totalCreated + 1,
-        inputs: [{ seq: entry.seq, text: entry.text ?? text, at: entry.at, delivered: true, ...inputAttachments(entry), ...inputSkills(entry) }],
+        inputs: [{ seq: entry.seq, text: entry.text ?? text, at: entry.at, delivered: true, ...inputAttachments(entry), ...inputSkills(entry), ...inputActor(entry) }],
         steps: [],
         state: 'running',
       };
@@ -1152,7 +1152,7 @@ class AgyReplayParser implements IncrementalReplayParser {
         const { entry } = promptBySeq.get(seq)!;
         const delivered = entryDelivered(entry, acked);
         const totalCreated = this._stableRounds.length + this.openRounds.size;
-        round = { number: totalCreated + 1, inputs: [{ seq, text: entry.text ?? promptBySeq.get(seq)!.text, at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry) }], steps: [], state: 'running' };
+        round = { number: totalCreated + 1, inputs: [{ seq, text: entry.text ?? promptBySeq.get(seq)!.text, at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry), ...inputActor(entry) }], steps: [], state: 'running' };
         this.openRounds.set(seq, round); this.used.add(seq);
         this.trackPromptGoal(entry, promptBySeq.get(seq)!.text);
       }
@@ -1461,7 +1461,7 @@ export function parseAgySessionRounds(log: string, entries: InboxEntry[], acked:
   const prompts = promptEntries(entries);
   return { rounds, pendingInputs: prompts.filter(prompt => !used.has(String(prompt.entry.seq))).map(({ entry, text }) => ({
     seq: entry.seq, text: entry.text ?? text, at: entry.at,
-    delivered: entryDelivered(entry, acked), ...inputAttachments(entry), ...inputSkills(entry),
+    delivered: entryDelivered(entry, acked), ...inputAttachments(entry), ...inputSkills(entry), ...inputActor(entry),
   })), ...(parser.contextUsage ? { contextUsage: parser.contextUsage } : {}), ...(parser.goalState ? { goal: parser.goalState } : {}) };
 }
 

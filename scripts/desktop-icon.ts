@@ -1,11 +1,11 @@
 /**
- * 生成偃师的应用图标（`pnpm desktop:icon`）。
+ * 生成 Armil 桌面端的应用图标（`pnpm desktop:icon`）。
  *
- * 图标「瞬目」的源文件是 desktop/src-tauri/icons/source/icon.svg，典故、配色与外形写在 SVG 开头的注释里。
- * 深色外观 icon-dark.svg 留给以后用 Icon Composer 做 Liquid Glass 分层，现在的 .icns 只有一种外观。
+ * 图标采用「四级几何心榫 · Ⅲ 轴测·枢」，亮色源文件为 desktop/src-tauri/icons/source/icon.svg，
+ * 深色分层源文件 icon-dark.svg 供 macOS Icon Composer / Liquid Glass 适配。
  *
  * 用桌面包里的 Tauri CLI（`tauri icon` 直接读 SVG）在临时目录生成全套图标，只把仓库保留的七个文件拷回
- * desktop/src-tauri/icons/：`tauri icon` 还会生成 Windows 商店与 Android / iOS 的图标，偃师用不到。
+ * desktop/src-tauri/icons/：`tauri icon` 还会生成 Windows 商店与 Android / iOS 的图标，桌面端用不到。
  * 改了 SVG 后重新运行本脚本并提交产物。
  */
 import { execFileSync } from 'node:child_process';

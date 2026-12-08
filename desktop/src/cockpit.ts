@@ -5,7 +5,7 @@ export type SessionState = 'running' | 'question' | 'review' | 'waiting' | 'inte
 /** 会话附件的公开信息（核心 AttachmentSchema）；内容按 id 经 GET /api/v1/attachments/<id> 读取 */
 export interface SessionAttachment { id: string; name: string; mediaType: string; size: number; kind: 'image' | 'file' }
 export interface SessionInputSkill { name: string; displayName?: string; scope?: string }
-export interface SessionInput { seq: number; text: string; at: string; delivered: boolean; attachments?: SessionAttachment[]; skills?: SessionInputSkill[] }
+export interface SessionInput { seq: number; text: string; at: string; delivered: boolean; attachments?: SessionAttachment[]; skills?: SessionInputSkill[]; actor?: string }
 export interface SessionSystemEvent {
   id: string;
   seq: number;
@@ -882,7 +882,7 @@ export interface SessionStreamPatch {
   model?: SessionModelState;
   effort?: SessionEffortState;
   collaboration?: SessionCollaborationState | null;
-  contextUsage?: SessionContextUsage;
+  contextUsage?: SessionContextUsage | null;
   goal?: SessionGoalState | null;
   systemEvents?: SessionSystemEvent[];
   lastActivityAt?: string;
@@ -949,7 +949,10 @@ export function applySessionStreamPatch(item: CockpitItem, patch: SessionStreamP
     if (patch.collaboration === null) delete nextSession.collaboration;
     else nextSession.collaboration = patch.collaboration;
   }
-  if (patch.contextUsage !== undefined) nextSession.contextUsage = patch.contextUsage;
+  if (patch.contextUsage !== undefined) {
+    if (patch.contextUsage === null) delete nextSession.contextUsage;
+    else nextSession.contextUsage = patch.contextUsage;
+  }
   if (patch.goal !== undefined) {
     if (patch.goal === null) delete nextSession.goal;
     else nextSession.goal = patch.goal;
@@ -1588,7 +1591,9 @@ export function parseCollabCallbackSummary(text: string): { headline: string; co
   return { headline, count, items };
 }
 
-export function formatDelegationElapsed(delegation: Pick<DelegationRecord, 'createdAt' | 'startedAt' | 'finishedAt' | 'status'>, nowMs = Date.now()): string {
+export function formatDelegationElapsed(delegation: Pick<DelegationRecord, 'createdAt' | 'startedAt' | 'finishedAt' | 'status'> & { continuedFromRun?: number }, nowMs = Date.now()): string {
+  // 复检（--continue）在尚未进入 running 拿到新一轮 startedAt 前，绝不能回退展示首轮 createdAt 产生的陈旧时长
+  if ((delegation.continuedFromRun ?? 0) > 0 && !delegation.startedAt) return '0s';
   const startIso = delegation.startedAt ?? delegation.createdAt;
   const startMs = Date.parse(startIso);
   if (!Number.isFinite(startMs)) return '0s';
@@ -2221,16 +2226,118 @@ export function normalizeSystemEvents(
 ): DisplaySystemEvent[] {
   const visible = events.filter(ev => !dismissedIds.has(ev.id));
   const result: DisplaySystemEvent[] = [];
+  const lastCompactIndexByRound = new Map<number, number>();
   for (const ev of visible) {
     const stale = ev.afterRound < lastRoundNumber;
-    const prev = result.at(-1);
-    if (prev && prev.afterRound === ev.afterRound && prev.command === 'compact' && ev.command === 'compact') {
-      result[result.length - 1] = { ...ev, stale, supersededCount: prev.supersededCount + 1 };
-    } else {
-      result.push({ ...ev, stale, supersededCount: 0 });
+    if (ev.command === 'compact') {
+      const prevIdx = lastCompactIndexByRound.get(ev.afterRound);
+      if (prevIdx !== undefined) {
+        const prev = result[prevIdx];
+        result[prevIdx] = { ...ev, stale, supersededCount: prev.supersededCount + 1 };
+        continue;
+      }
+      lastCompactIndexByRound.set(ev.afterRound, result.length);
     }
+    result.push({ ...ev, stale, supersededCount: 0 });
   }
   return result;
+}
+
+export interface PartitionedSystemEvents {
+  byAfterRound: Map<number, DisplaySystemEvent[]>;
+  trailing: DisplaySystemEvent[];
+  foldedOlderCount: number;
+}
+
+/**
+ * 将归一化后的系统事件按当前可见轮次窗口分区：
+ * - 更早折叠轮次（afterRound === 0 或 afterRound < firstVisible 且 hasOlder=true）随旧轮次折叠，不泄漏到最底部；
+ * - 落在可见区间空洞里的事件归附到其前最近可见轮次，保持时间线单调。
+ */
+export function partitionSystemEvents(
+  events: readonly DisplaySystemEvent[],
+  visibleRounds: readonly Pick<SessionRound, 'number'>[],
+  hasOlder: boolean,
+): PartitionedSystemEvents {
+  const byAfterRound = new Map<number, DisplaySystemEvent[]>();
+  const trailing: DisplaySystemEvent[] = [];
+  let foldedOlderCount = 0;
+  if (!events.length) return { byAfterRound, trailing, foldedOlderCount };
+
+  const sortedVisibleNums = visibleRounds.map(r => r.number).sort((a, b) => a - b);
+  const roundNumbers = new Set(sortedVisibleNums);
+  const firstVisible = sortedVisibleNums[0] ?? 0;
+  const lastVisible = sortedVisibleNums.at(-1) ?? 0;
+
+  for (const ev of events) {
+    if (ev.afterRound === 0) {
+      if (hasOlder) {
+        foldedOlderCount += 1;
+      } else {
+        const bucket = byAfterRound.get(0) ?? [];
+        bucket.push(ev);
+        byAfterRound.set(0, bucket);
+      }
+      continue;
+    }
+    if (roundNumbers.has(ev.afterRound)) {
+      const bucket = byAfterRound.get(ev.afterRound) ?? [];
+      bucket.push(ev);
+      byAfterRound.set(ev.afterRound, bucket);
+      continue;
+    }
+    if (!sortedVisibleNums.length) {
+      trailing.push(ev);
+      continue;
+    }
+    if (ev.afterRound < firstVisible) {
+      if (hasOlder) {
+        foldedOlderCount += 1;
+      } else {
+        const bucket = byAfterRound.get(0) ?? [];
+        bucket.push(ev);
+        byAfterRound.set(0, bucket);
+      }
+      continue;
+    }
+    if (ev.afterRound > lastVisible) {
+      trailing.push(ev);
+      continue;
+    }
+    let anchor = firstVisible;
+    for (const num of sortedVisibleNums) {
+      if (num <= ev.afterRound) anchor = num;
+      else break;
+    }
+    const bucket = byAfterRound.get(anchor) ?? [];
+    bucket.push(ev);
+    byAfterRound.set(anchor, bucket);
+  }
+  return { byAfterRound, trailing, foldedOlderCount };
+}
+
+/** 按轮次编号合并两批轮次，冲突时永远以 fresher（较新快照/实时流）为准，并按 number 升序返回 */
+export function mergeSessionRoundsByNumber(
+  older: readonly SessionRound[],
+  fresher: readonly SessionRound[],
+): SessionRound[] {
+  const map = new Map<number, SessionRound>();
+  for (const r of older) map.set(r.number, r);
+  for (const r of fresher) map.set(r.number, r);
+  return [...map.values()].sort((a, b) => a.number - b.number);
+}
+
+/** 按最新活跃/完成顺序排序协作子任务（活跃优先，其次按 finishedAt/startedAt/createdAt、parentRoundNumber、chainSeq 降序） */
+export function compareDelegationsByLatestActivity(a: DelegationRecord, b: DelegationRecord): number {
+  const aAct = isActiveDelegationStatus(a.status) ? 0 : 1;
+  const bAct = isActiveDelegationStatus(b.status) ? 0 : 1;
+  if (aAct !== bAct) return aAct - bAct;
+  const aTime = Date.parse(a.finishedAt ?? a.startedAt ?? a.createdAt);
+  const bTime = Date.parse(b.finishedAt ?? b.startedAt ?? b.createdAt);
+  if (Number.isFinite(aTime) && Number.isFinite(bTime) && bTime !== aTime) return bTime - aTime;
+  if (b.parentRoundNumber !== a.parentRoundNumber) return b.parentRoundNumber - a.parentRoundNumber;
+  if (b.chainSeq !== a.chainSeq) return b.chainSeq - a.chainSeq;
+  return b.id.localeCompare(a.id);
 }
 
 /** 拆分文件路径为静音目录前缀与高亮文件名（用于文件变更汇总卡片）。 */
@@ -2247,4 +2354,116 @@ export function diffFileStatusLabel(status: string): string | undefined {
   if (s === 'D') return '删除';
   if (s.startsWith('R')) return '重命名';
   return undefined;
+}
+
+export interface PartitionedSessionDelegations {
+  /** 归属到当前可见轮次（round.number）的协作记录，每个轮次内按时间升序排列 */
+  byRound: Map<number, DelegationRecord[]>;
+  /** 历史轮次已全部展开（hasOlder=false）但仍早于首条可见轮次的协作记录，按 parentRoundNumber 升序拆组，绝不把不同轮次拼成「并行协作」 */
+  leadingGroups: DelegationRecord[][];
+  /** 位于当前可见最新轮次之后，或处于活跃态但所属轮次被折叠的协作记录；按 parentRoundNumber 升序拆组 */
+  trailingGroups: DelegationRecord[][];
+  /** 因属于更早折叠轮次（hasOlder=true 且 parentRoundNumber < firstVisibleRound 且已结束）而随旧轮次一并折叠的数量 */
+  foldedOlderCount: number;
+}
+
+function compareDelegationsChronologically(a: DelegationRecord, b: DelegationRecord): number {
+  if (a.parentRoundNumber !== b.parentRoundNumber) return a.parentRoundNumber - b.parentRoundNumber;
+  const aRunTs = Date.parse(a.startedAt ?? a.finishedAt ?? a.createdAt);
+  const bRunTs = Date.parse(b.startedAt ?? b.finishedAt ?? b.createdAt);
+  if (a.chainId === b.chainId && a.chainSeq !== b.chainSeq) return a.chainSeq - b.chainSeq;
+  if (Number.isFinite(aRunTs) && Number.isFinite(bRunTs) && aRunTs !== bRunTs) return aRunTs - bRunTs;
+  if (a.chainSeq !== b.chainSeq) return a.chainSeq - b.chainSeq;
+  const at = Date.parse(a.createdAt);
+  const bt = Date.parse(b.createdAt);
+  if (Number.isFinite(at) && Number.isFinite(bt) && at !== bt) return at - bt;
+  return a.id.localeCompare(b.id);
+}
+
+function groupDelegationsByRoundAscending(list: readonly DelegationRecord[]): DelegationRecord[][] {
+  if (!list.length) return [];
+  const buckets = new Map<number, DelegationRecord[]>();
+  for (const d of list) {
+    const arr = buckets.get(d.parentRoundNumber) ?? [];
+    arr.push(d);
+    buckets.set(d.parentRoundNumber, arr);
+  }
+  return [...buckets.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, items]) => items);
+}
+
+/**
+ * 将会话的全部协作子任务按时间顺序精准挂载到当前可见轮次窗口（visibleRounds）：
+ * - 已结束的更早轮次协作（parentRoundNumber < firstVisibleRound 且 hasOlder=true）随旧轮次折叠在「加载更早轮次」之后，
+ *   绝不误落到会话最底部、更不会把多个历史单次校验错拼为「并行协作」；
+ * - 真正位于最新可见轮次之后，或尚在运行中的协作才进入 trailingGroups（且仍按 parentRoundNumber 分组）。
+ */
+export function partitionSessionDelegations(
+  delegations: readonly DelegationRecord[],
+  visibleRounds: readonly Pick<SessionRound, 'number'>[],
+  hasOlder: boolean,
+): PartitionedSessionDelegations {
+  const byRound = new Map<number, DelegationRecord[]>();
+  const leading: DelegationRecord[] = [];
+  const trailing: DelegationRecord[] = [];
+  let foldedOlderCount = 0;
+
+  if (!delegations.length) {
+    return { byRound, leadingGroups: [], trailingGroups: [], foldedOlderCount };
+  }
+
+  const ordered = [...delegations].sort(compareDelegationsChronologically);
+  const sortedVisibleNums = visibleRounds.map(r => r.number).sort((a, b) => a - b);
+  const roundNumbers = new Set(sortedVisibleNums);
+  const firstVisible = sortedVisibleNums[0] ?? 0;
+  const lastVisible = sortedVisibleNums.at(-1) ?? 0;
+
+  for (const d of ordered) {
+    if (roundNumbers.has(d.parentRoundNumber)) {
+      const list = byRound.get(d.parentRoundNumber) ?? [];
+      list.push(d);
+      byRound.set(d.parentRoundNumber, list);
+      continue;
+    }
+
+    if (!sortedVisibleNums.length) {
+      trailing.push(d);
+      continue;
+    }
+
+    if (d.parentRoundNumber < firstVisible) {
+      if (isActiveDelegationStatus(d.status)) {
+        // 运行中 / 待审批子任务始终保持可见，不因历史折叠而隐藏
+        trailing.push(d);
+      } else if (hasOlder) {
+        foldedOlderCount += 1;
+      } else {
+        leading.push(d);
+      }
+      continue;
+    }
+
+    if (d.parentRoundNumber > lastVisible) {
+      trailing.push(d);
+      continue;
+    }
+
+    // 落在可见轮次区间内的空洞时，归附到其前最近一个可见轮次，保持时间线单调递增
+    let anchor = firstVisible;
+    for (const num of sortedVisibleNums) {
+      if (num <= d.parentRoundNumber) anchor = num;
+      else break;
+    }
+    const list = byRound.get(anchor) ?? [];
+    list.push(d);
+    byRound.set(anchor, list);
+  }
+
+  return {
+    byRound,
+    leadingGroups: groupDelegationsByRoundAscending(leading),
+    trailingGroups: groupDelegationsByRoundAscending(trailing),
+    foldedOlderCount,
+  };
 }

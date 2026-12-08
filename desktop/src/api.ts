@@ -5,6 +5,82 @@ import { AuthError } from './sse.js';
 import type { HistoryEvent } from './timeline.js';
 import type { ConnectionDiagnosticRequest, ConnectionDiagnosticResult, BoardItem, Discussion, DiscussionMessage, ProjectDiscussion, ProjectPlan, ProjectSuggestion, ProjectDiscussionMessage, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, SetupChange, SetupSnapshot, Snapshot, WorkItemDetail, WorkItem, WorkItemInstruction, WorkItemRelation, Machine, Machines, MachineSettings, JoinCode } from './types.js';
 
+export interface HealthCapabilitiesResponse {
+  ok: boolean;
+  protocolVersion?: number;
+  capabilities?: {
+    mobilePairing?: boolean;
+    keepAwake?: boolean;
+    pushRelay?: boolean;
+  };
+}
+
+export interface MobileDeviceView {
+  deviceId: string;
+  deviceName: string;
+  platform: 'ios' | 'android' | 'other';
+  appVersion: string;
+  actor: string;
+  createdAt: string;
+  lastSeenAt?: string;
+  revokedAt?: string;
+}
+
+export interface PairChallengeResponse {
+  challengeId: string;
+  code: string;
+  expiresAt: string;
+  ttlSeconds: number;
+  endpoint: string;
+  qrPayload: string;
+  tailscale: {
+    installed: boolean;
+    serveUrl?: string;
+    dnsName?: string;
+    warning?: string;
+  };
+}
+
+export interface HostKeepAwakeStatus {
+  supported: boolean;
+  enabled: boolean;
+  active: boolean;
+  pid?: number;
+  acPower: boolean | null;
+}
+
+export type PushRelayProvider = 'none' | 'ntfy' | 'bark' | 'webhook';
+
+export interface PushRelaySettings {
+  provider: PushRelayProvider;
+  serverUrl: string;
+  topic: string;
+  hasSecret: boolean;
+  secretPreview: string;
+  redacted: boolean;
+  suppressWhenDesktopActiveSeconds: number;
+}
+
+export interface PushRelayPatch {
+  provider?: PushRelayProvider;
+  serverUrl?: string;
+  topic?: string;
+  secret?: string;
+  clearSecret?: boolean;
+  redacted?: boolean;
+  confirmFullPreview?: boolean;
+  suppressWhenDesktopActiveSeconds?: number;
+}
+
+export interface PushRelayTestResult {
+  ok: boolean;
+  outcome: 'sent' | 'disabled' | 'duplicate' | 'suppressed_desktop_active' | 'failed';
+  provider: PushRelayProvider;
+  status?: number;
+  latencyMs?: number;
+  error?: string;
+}
+
 /** 待管理员处理的全部事项 */
 export interface PendingDecisions {
   gates: GateApproval[];
@@ -32,7 +108,13 @@ export class CoreClient {
       ...init,
       headers: { authorization: `Bearer ${this.token}`, 'content-type': 'application/json', ...init.headers },
     });
-    if (res.status === 401) throw new AuthError('令牌无效或已被吊销');
+    if (res.status === 401) {
+      const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
+      throw Object.assign(new AuthError(body.error ?? '令牌无效或已被吊销'), {
+        status: 401,
+        ...(body.code ? { code: body.code } : {}),
+      });
+    }
     const body = await res.json().catch(() => ({})) as T & { error?: string; code?: string; activeDelegations?: Array<{ id: string; title: string; targetAgentId: string; status: string }> };
     if (!res.ok) {
       throw Object.assign(new Error(body.error ?? `HTTP ${res.status}`), {
@@ -154,7 +236,13 @@ export class CoreClient {
       headers: { authorization: `Bearer ${this.token}`, 'content-type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    if (res.status === 401) throw new AuthError('令牌无效或已被吊销');
+    if (res.status === 401) {
+      const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
+      throw Object.assign(new AuthError(body.error ?? '令牌无效或已被吊销'), {
+        status: 401,
+        ...(body.code ? { code: body.code } : {}),
+      });
+    }
     const body = await res.json().catch(() => ({})) as import('./cockpit.js').WorktreeFileWriteOutcome & { error?: string; message?: string };
     if (res.status === 409 && 'conflict' in body && body.conflict) return body;
     if (!res.ok) throw Object.assign(new Error(body.error ?? body.message ?? `HTTP ${res.status}`), { status: res.status });
@@ -163,13 +251,25 @@ export class CoreClient {
   /** 会话 worktree 里一张图片的原始字节，用来生成 blob: 预览 */
   async sessionFileBlob(stageId: string, attempt: number, path: string): Promise<Blob> {
     const res = await fetch(`${this.baseUrl}/api/v1/stages/${encodeURIComponent(stageId)}/files/raw?attempt=${attempt}&path=${encodeURIComponent(path)}`, { headers: { authorization: `Bearer ${this.token}` } });
-    if (res.status === 401) throw new AuthError('令牌无效或已被吊销');
+    if (res.status === 401) {
+      const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
+      throw Object.assign(new AuthError(body.error ?? '令牌无效或已被吊销'), {
+        status: 401,
+        ...(body.code ? { code: body.code } : {}),
+      });
+    }
     if (!res.ok) { const body = await res.json().catch(() => ({})) as { error?: string }; throw new Error(body.error ?? `HTTP ${res.status}`); }
     return res.blob();
   }
   async attachmentBlob(id: string): Promise<Blob> {
     const res = await fetch(`${this.baseUrl}/api/v1/attachments/${encodeURIComponent(id)}`, { headers: { authorization: `Bearer ${this.token}` } });
-    if (res.status === 401) throw new AuthError('令牌无效或已被吊销');
+    if (res.status === 401) {
+      const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
+      throw Object.assign(new AuthError(body.error ?? '令牌无效或已被吊销'), {
+        status: 401,
+        ...(body.code ? { code: body.code } : {}),
+      });
+    }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.blob();
   }
@@ -454,7 +554,13 @@ export class CoreClient {
       headers: { authorization: `Bearer ${this.token}`, 'content-type': 'application/json' },
       body: '{}',
     });
-    if (res.status === 401) throw new AuthError('令牌无效或已被吊销');
+    if (res.status === 401) {
+      const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
+      throw Object.assign(new AuthError(body.error ?? '令牌无效或已被吊销'), {
+        status: 401,
+        ...(body.code ? { code: body.code } : {}),
+      });
+    }
     const body = await res.json().catch(() => ({})) as import('./cockpit.js').SessionWorktreeApplyResult & { error?: string };
     if (res.status === 409 && body.conflict) return body;
     if (!res.ok) throw Object.assign(new Error(body.error ?? body.message ?? `HTTP ${res.status}`), { status: res.status });
@@ -713,5 +819,68 @@ export class CoreClient {
   /** 批准或拒绝越界请求 */
   decideEscalation(id: string, action: 'approve' | 'reject' | 'dismiss-loopback', note?: string): Promise<Escalation> {
     return this.request(`/api/v1/escalations/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: JSON.stringify(note ? { note } : {}) });
+  }
+
+  /* ==================== 移动端伴侣配对、设备治理、保活与推送（M-DESK-01 ~ M-DESK-03） ==================== */
+
+  async healthInfo(): Promise<HealthCapabilitiesResponse | null> {
+    try {
+      const res = await fetch(`${this.baseUrl}/api/v1/health`);
+      if (!res.ok) return null;
+      return await res.json() as HealthCapabilitiesResponse;
+    } catch {
+      return null;
+    }
+  }
+
+  createPairingChallenge(input?: { endpointHint?: string; ttlSeconds?: number }): Promise<PairChallengeResponse> {
+    return this.request('/api/v1/auth/pair/challenge', {
+      method: 'POST',
+      body: JSON.stringify(input ?? {}),
+    });
+  }
+
+  mobileDevices(): Promise<{ devices: MobileDeviceView[] }> {
+    return this.request('/api/v1/auth/devices');
+  }
+
+  revokeMobileDevice(deviceId: string): Promise<{ ok: boolean; deviceId: string; alreadyRevoked: boolean }> {
+    return this.request(`/api/v1/auth/devices/${encodeURIComponent(deviceId)}`, { method: 'DELETE' });
+  }
+
+  hostKeepAwake(): Promise<HostKeepAwakeStatus> {
+    return this.request('/api/v1/host/keep-awake');
+  }
+
+  setHostKeepAwake(enabled: boolean): Promise<HostKeepAwakeStatus> {
+    return this.request('/api/v1/host/keep-awake', {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    });
+  }
+
+  pushRelaySettings(): Promise<PushRelaySettings> {
+    return this.request('/api/v1/notifications/push');
+  }
+
+  updatePushRelaySettings(patch: PushRelayPatch): Promise<PushRelaySettings> {
+    return this.request('/api/v1/notifications/push', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+  }
+
+  testPushRelay(): Promise<PushRelayTestResult> {
+    return this.request('/api/v1/notifications/push/test', {
+      method: 'POST',
+      body: '{}',
+    });
+  }
+
+  sendDesktopActivity(): Promise<{ ok: boolean }> {
+    return this.request('/api/v1/desktop/activity', {
+      method: 'POST',
+      body: JSON.stringify({ active: true }),
+    });
   }
 }

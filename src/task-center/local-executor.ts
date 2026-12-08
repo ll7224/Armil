@@ -33,7 +33,7 @@ import {
   type SessionCollaborationState,
 } from './delegation.js';
 import { createCodexReplayParser, parseCodexRolloutContextUsage, parseCodexRolloutRounds, type CodexReplayParser } from './codex-session.js';
-import { buildSessionSystemEventsState, cloneSessionGoalState, CODEX_THREAD_STATUS_PROMPT, createClaudeReplayParser, goalCapabilitiesForEngine, inputAttachments, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionGoalState, type SessionInput, type SessionRound, type SessionRoundHandoff, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
+import { buildSessionSystemEventsState, cloneSessionGoalState, CODEX_THREAD_STATUS_PROMPT, createClaudeReplayParser, goalCapabilitiesForEngine, inputActor, inputAttachments, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionGoalState, type SessionInput, type SessionRound, type SessionRoundHandoff, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode, type UnifiedCockpitPermissionMode } from './permission.js';
 import { adaptEffortForModel, classifyRuntimeAlert, codexConfigFingerprint, codexConfigWatchFiles, isSessionModelEngine, normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog, type SessionModelEngine, type SessionModelOption } from './session-model.js';
 import type { EngineAccountRegistry } from './engine-account-registry.js';
@@ -856,6 +856,8 @@ export class LocalStageExecutor implements StageExecutor {
   private readonly codexRolloutCache = new Map<string, { path?: string; checkedAt: number }>();
 
   /** 订阅指定阶段会话的实时日志与状态变化（供激活会话 SSE 增量流毫秒级推送）；返回取消订阅函数 */
+  private readonly anySessionListeners = new Set<(stageId: string) => void>();
+
   subscribeSession(stageId: string, listener: () => void): () => void {
     let bucket = this.sessionListeners.get(stageId);
     if (!bucket) {
@@ -869,12 +871,26 @@ export class LocalStageExecutor implements StageExecutor {
     };
   }
 
+  /** 订阅任意阶段会话的实时变化（供 Push Relay 等后端观察者消费）；返回取消订阅函数 */
+  subscribeAnySession(listener: (stageId: string) => void): () => void {
+    this.anySessionListeners.add(listener);
+    return () => {
+      this.anySessionListeners.delete(listener);
+    };
+  }
+
   /** 通知指定阶段会话的实时流订阅者检查最新状态 */
   notifySessionChange(stageId: string): void {
     const bucket = this.sessionListeners.get(stageId);
-    if (!bucket?.size) return;
-    for (const listener of [...bucket]) {
-      try { listener(); } catch { /* 订阅方异常不得影响执行主循环 */ }
+    if (bucket?.size) {
+      for (const listener of [...bucket]) {
+        try { listener(); } catch { /* 订阅方异常不得影响执行主循环 */ }
+      }
+    }
+    if (this.anySessionListeners.size) {
+      for (const listener of [...this.anySessionListeners]) {
+        try { listener(stageId); } catch { /* 订阅方异常不得影响执行主循环 */ }
+      }
     }
   }
 
@@ -1887,7 +1903,7 @@ export class LocalStageExecutor implements StageExecutor {
     const pendingInputs = engine === 'codex' && cache.pendingInputs !== undefined
       ? cache.pendingInputs
       : this.inputEntries(entries).filter(entry => !used.has(entry.seq)).map(entry => ({
-          seq: entry.seq, text: entry.text ?? '', at: entry.at, delivered: (entry as InboxEntry & { delivered?: boolean }).delivered ?? entry.seq <= acked, ...inputAttachments(entry), ...inputSkills(entry),
+          seq: entry.seq, text: entry.text ?? '', at: entry.at, delivered: (entry as InboxEntry & { delivered?: boolean }).delivered ?? entry.seq <= acked, ...inputAttachments(entry), ...inputSkills(entry), ...inputActor(entry),
         }));
     const hasOpenWakeup = Boolean(cache.parser?.hasOpenWakeup);
     return {
@@ -3293,7 +3309,7 @@ export class LocalStageExecutor implements StageExecutor {
           sessionState,
           conclusion: lastRound?.conclusion,
         });
-      } else if (record.collaborationEnabled) {
+      } else if (record.collaborationEnabled || this.delegationHooks?.isWaitingForDelegations?.(stage.workItemId)) {
         this.delegationHooks?.onParentRoundSettled(stage.workItemId);
       }
     };
@@ -3524,7 +3540,11 @@ export class LocalStageExecutor implements StageExecutor {
           if (await this.waitForExitReceipt(this.dir(stage))) continue;
           const retried = this.processStates(record, this.dir(stage));
           if (retried.relay !== 'unknown' && retried.cli !== 'unknown') continue;
-          return { output: this.session(stage).rounds.at(-1)?.conclusion ?? '', needsAttention: '无法核实 relay / Agent 进程身份；请先检查运行状态，避免同一会话双写' };
+          const unknownMsg = '无法核实 relay / Agent 进程身份；请先检查运行状态，避免同一会话双写';
+          if (record.isDelegationChild) {
+            this.delegationHooks?.onChildRoundSettled(stage.id, { sessionState: 'failed', error: unknownMsg });
+          }
+          return { output: this.session(stage).rounds.at(-1)?.conclusion ?? '', needsAttention: unknownMsg };
         }
         if (processes.relay === 'dead' || processes.cli === 'dead') {
           // PID inspection can take long enough for the relay to publish its final
@@ -3535,7 +3555,11 @@ export class LocalStageExecutor implements StageExecutor {
           if (readJson<{ exitedAt?: string }>(receiptPath)?.exitedAt) continue;
           if (await this.waitForExitReceipt(this.dir(stage))) continue;
           this.cleanupAgyHome(this.dir(stage));
-          return { output: this.session(stage).rounds.at(-1)?.conclusion ?? '', needsAttention: '本机会话进程已中断，原 worktree 与会话记录已保留' };
+          const deadMsg = '本机会话进程已中断，原 worktree 与会话记录已保留';
+          if (record.isDelegationChild) {
+            this.delegationHooks?.onChildRoundSettled(stage.id, { sessionState: 'failed', error: deadMsg });
+          }
+          return { output: this.session(stage).rounds.at(-1)?.conclusion ?? '', needsAttention: deadMsg };
         }
         await waitTick(this.sessionListeners.has(stage.id) ? 50 : 100);
       }

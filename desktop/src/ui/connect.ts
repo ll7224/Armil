@@ -6,6 +6,7 @@ import { CoreClient } from '../api.js';
 import { inTauri, loadToken, rememberCoreUrl, saveToken, savedCoreUrl } from '../credentials.js';
 import { AuthError } from '../sse.js';
 import { esc } from './dom.js';
+import { ARMIL_PLAN_CORE_ICON } from './icons.js';
 
 function normalizeUrl(url: string): string {
   return url.trim().replace(/\/+$/, '');
@@ -19,8 +20,8 @@ export function renderConnect(root: HTMLElement, onConnected: (client: CoreClien
   root.innerHTML = `<main class="connect-room">
     <form class="connect" novalidate>
       <div class="connect-call">
-        <span class="brand-name">偃师</span>
-        <span class="brand-sub">Agent OS</span>
+        ${ARMIL_PLAN_CORE_ICON}
+        <span class="brand-name">Armil</span>
       </div>
       <div class="connect-body">
         <h1 class="connect-title">连接任务中心</h1>

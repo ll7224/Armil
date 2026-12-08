@@ -49,8 +49,8 @@ const SCOPE_LABEL: Record<SkillScope, string> = {
 
 export function toggleScopeNote(engine: SkillEngine): string {
   if (engine === 'codex') return '全局 CLI 生效（写入 ~/.codex/config.toml）';
-  if (engine === 'claude-code') return '仅偃师会话生效（启动/续接传 --disallowedTools，不改 ~/.claude/settings.json）';
-  return '仅在偃师 / 菜单隐藏（Antigravity 暂无单条原生禁用开关，模型仍可能自动发现）';
+  if (engine === 'claude-code') return '仅 Armil 会话生效（启动/续接传 --disallowedTools，不改 ~/.claude/settings.json）';
+  return '仅在 Armil / 菜单隐藏（Antigravity 暂无单条原生禁用开关，模型仍可能自动发现）';
 }
 
 function isSkillActive(skill: DiscoveredSkill): boolean {

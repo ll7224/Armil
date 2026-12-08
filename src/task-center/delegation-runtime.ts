@@ -70,7 +70,12 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
     }
     if ((executor.isParked(stage) || Boolean(executor.canWakeResume?.(stage))) && deps.controlWorkItem) {
       executor.queueWakeupInput(stage, text, 'core');
-      await deps.controlWorkItem(item.id, 'resume', { stageId: stage.id, attempt: stage.attempts }, 'core');
+      try {
+        await deps.controlWorkItem(item.id, 'resume', { stageId: stage.id, attempt: stage.attempts }, 'core');
+      } catch (error) {
+        executor.cancelWakeup(stage);
+        throw error;
+      }
       store.recordStageInput(stage, 0, text, 'core');
       return;
     }
@@ -88,6 +93,10 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
       const ws = executor.workspaceContextForWorkItem(stage);
       if (!ws) return undefined;
       const session = executor.session(stage);
+      const lastRound = session.rounds.at(-1);
+      const parentRoundNumber = lastRound
+        ? (lastRound.state !== 'running' && session.pendingInputs.length > 0 ? lastRound.number + 1 : lastRound.number)
+        : 1;
       const currentAgents = getAgents();
       const agentId = stage.agentId ?? item.requestedAgents?.develop ?? currentAgents[0]?.id ?? 'unknown';
       const agent = currentAgents.find(a => a.id === agentId);
@@ -101,7 +110,7 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
       return {
         parentStageId: stage.id,
         parentAttempt: Math.max(1, stage.attempts),
-        parentRoundNumber: Math.max(1, session.rounds.at(-1)?.number ?? 1),
+        parentRoundNumber: Math.max(1, parentRoundNumber),
         parentAgentId: agentId,
         parentAgentLabel: agent ? (agent.engine === 'agy' && agent.role.trim().toLowerCase() === 'agy' ? 'Antigravity' : agent.role) : agentId,
         parentPermissionMode: coerceStoredPermissionMode(session.permissionMode ?? item.permissionMode),
@@ -246,16 +255,18 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
       if (!stage) return { alive: false, settled: { sessionState: 'failed', error: '子会话阶段不存在' } };
       if (stage.status === 'ready') return { alive: true };
       const live = await executor.liveState(stage);
-      const view = stage.attempts > 0 ? executor.session(stage) : { state: 'waiting' as const, rounds: [], approvals: [] };
+      const view = stage.attempts > 0 ? executor.session(stage) : { state: 'waiting' as const, rounds: [], approvals: [], pendingInputs: [] };
       if (live.available && (view.state === 'running' || view.approvals.some(a => a.status === 'pending'))) {
         return { alive: true };
       }
-      if (stage.status === 'failed' || (view.rounds.length === 0 && !executor.isParked(stage))) {
+      const expectedMinRounds = delegation.continuedFromRun + 1;
+      const hasUnfinishedPending = view.pendingInputs.length > 0 && !executor.isParked(stage);
+      if (stage.status === 'failed' || hasUnfinishedPending || (view.rounds.length < expectedMinRounds && !executor.isParked(stage))) {
         return {
           alive: false,
           settled: {
             sessionState: 'failed',
-            error: stage.error || '核心重启时子任务进程已意外退出',
+            error: stage.error || (view.rounds.length < expectedMinRounds ? '核心重启时子任务本轮尚未完成即已退出' : '核心重启时子任务进程已意外退出'),
           },
         };
       }

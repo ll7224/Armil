@@ -10,7 +10,7 @@ import { duration } from '../lobby.js';
 import type { BoardItem, Policies, PolicyAction, ProjectSummary, UsageOverview } from '../types.js';
 import { POLICY_ACTION_TEXT, POLICY_RULE_NAMES } from '../timeline.js';
 import { callsign, clock, esc, usd } from './dom.js';
-import { ICONS } from './icons.js';
+import { ARMIL_PLAN_CORE_ICON, ICONS } from './icons.js';
 import { STATUS_NAMES } from './detail.js';
 
 /** 明暗：跟随系统，或固定白天 / 夜间 */
@@ -18,9 +18,9 @@ export type Theme = 'system' | 'light' | 'dark';
 const THEMES: Array<[Theme, string]> = [['system', '跟随系统'], ['light', '白天'], ['dark', '夜间']];
 
 /** 设置页的分页 */
-export type SettingsTab = 'connection' | 'agent' | 'project' | 'worktrees' | 'processes' | 'machines' | 'rules' | 'usage' | 'archive';
+export type SettingsTab = 'connection' | 'agent' | 'project' | 'worktrees' | 'processes' | 'mobile' | 'machines' | 'rules' | 'usage' | 'archive';
 export const SETTINGS_TABS: Array<[SettingsTab, string]> = [
-  ['connection', '供应商'], ['agent', 'Agent'], ['project', '项目配置'], ['worktrees', 'Worktrees'], ['processes', '进程治理'], ['machines', '机器'], ['rules', '审批规则'], ['usage', '用量'], ['archive', '任务归档'],
+  ['connection', '供应商'], ['agent', 'Agent'], ['project', '项目配置'], ['worktrees', 'Worktrees'], ['processes', '进程治理'], ['mobile', '移动端'], ['machines', '机器'], ['rules', '审批规则'], ['usage', '用量'], ['archive', '任务归档'],
 ];
 
 export interface TopBarState {
@@ -41,7 +41,7 @@ export function topBar(state: TopBarState): string {
   const today = state.today?.global;
   const spend = today ? `${usd(today.costUsd)}${today.unpriced.calls ? '+' : ''}` : '—';
   const spendTitle = today ? `本机今天 0 点起，按官方价折算${today.unpriced.calls ? `；另有 ${today.unpriced.calls} 次调用费用未知` : ''}` : '用量还没有取到';
-  return `<div class="brand"><strong>偃师</strong><span>Agent OS</span></div>
+  return `<div class="brand">${ARMIL_PLAN_CORE_ICON}<strong>Armil</strong></div>
     <div class="clock"><small>截至</small><span class="n">${esc(clock(state.now.toISOString(), state.now))}</span></div>
     <div class="board-status">
       <span><i class="lamp run"></i>进行中 <b class="n">${state.running}</b></span>

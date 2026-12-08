@@ -83,7 +83,7 @@ pub fn resolve(worktree: &str, path: &str) -> Result<PathBuf, String> {
     let missing_msg = if path.trim() == "." {
         "目录尚未创建或不存在于本机（首次创建 Worktree 会话后会自动生成；若连接的是远程核心，则无法直接打开本机 Finder）"
     } else {
-        "本机找不到会话的 worktree，请确认核心与偃师在同一台电脑上"
+        "本机找不到会话的 worktree，请确认核心与 Armil 在同一台电脑上"
     };
     resolve_in_root(
         worktree,
@@ -209,7 +209,7 @@ pub fn resolve_project_dir(workspace_dir: &str) -> Result<PathBuf, String> {
         return Err("项目目录路径必须为绝对路径".into());
     }
     if !dir.exists() {
-        return Err("本机找不到该项目目录，请确认目录存在且核心与偃师在同一台电脑上".into());
+        return Err("本机找不到该项目目录，请确认目录存在且核心与 Armil 在同一台电脑上".into());
     }
     if !dir.is_dir() {
         return Err("目标路径不是有效目录".into());
@@ -239,7 +239,7 @@ pub fn reveal_skill_path(root: &str, path: &str) -> Result<&'static str, String>
     let real = resolve_in_root(
         root,
         path,
-        "本机找不到该技能目录，请确认核心与偃师在同一台电脑上",
+        "本机找不到该技能目录，请确认核心与 Armil 在同一台电脑上",
         "路径超出该技能目录范围，已拒绝在 Finder 中显示",
     )?;
     let (arguments, _) = open_arguments(&real, true);

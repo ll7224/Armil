@@ -989,7 +989,7 @@ export const StageActivitySchema = z.object({
     .describe('能否接着这次执行的会话重新执行（PC-07 第五片）：只在阶段受阻、看的是最近一次尝试时给出'),
 }).meta({ id: 'StageActivity' });
 
-const SessionInputSchema = z.object({ seq: z.number().int(), text: z.string(), at: z.string(), delivered: z.boolean(), attachments: z.array(AttachmentSchema).optional(), skills: z.array(SessionInputSkillSchema).optional() });
+const SessionInputSchema = z.object({ seq: z.number().int(), text: z.string(), at: z.string(), delivered: z.boolean(), attachments: z.array(AttachmentSchema).optional(), skills: z.array(SessionInputSkillSchema).optional(), actor: z.string().optional() });
 export const InterventionCategorySchema = z.enum(['called', 'proactive', 'acceptance', 'handoff', 'escape', 'auto_delegation']);
 export const InterventionCorrectionSchema = z.object({ category: InterventionCategorySchema, subtype: z.string().trim().min(1).max(100), reason: z.string().trim().max(2000).optional() }).strict().meta({ id: 'InterventionCorrection' });
 export const SessionEscapeSchema = z.object({ mode: z.enum(['now', 'wait', 'interrupt']) }).strict().meta({ id: 'SessionEscape' });
@@ -1505,7 +1505,7 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
   z.object({ seq:z.number().int(), type:z.literal('cockpit.accounts.updated'), createdAt:z.string(), payload:z.object({action:z.string(),engines:z.array(z.string()),accountIds:z.array(z.string())}) }),
   z.object({ seq:z.number().int(), type:z.literal('coordination.updated'), createdAt:z.string(), payload:z.object({conversationId:z.string()}) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.created'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema, stages: z.array(StageTaskSchema) }) }),
-  z.object({ seq: z.number().int(), type: z.literal('work_item.updated'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema, collaborationOnly: z.boolean().optional() }) }),
+  z.object({ seq: z.number().int(), type: z.literal('work_item.updated'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema, collaborationOnly: z.boolean().optional(), actor: z.string().optional() }) }),
   z.object({ seq: z.number().int(), type: z.literal('stage_task.updated'), createdAt: z.string(), payload: z.object({ stageTask: StageTaskSchema, route: z.object({provider:z.string(),model:z.string(),engine:z.string(),connectionId:z.string().optional()}).optional() }) }),
   z.object({ seq: z.number().int(), type: z.literal('escalation.updated'), createdAt: z.string(), payload: z.object({ escalation: EscalationSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('gate.updated'), createdAt: z.string(), payload: z.object({ gate: GateApprovalSchema }) }),
@@ -1963,8 +1963,130 @@ export const CoordinationSnapshotSchema = z.object({
   main:z.boolean().optional().describe('是否总管对话；有总管对话时其余对话只读'),
   proposals:z.array(CoordinationProposalSchema).optional().describe('总管的提议卡，按提出顺序'),
 }).meta({id:'CoordinationSnapshot'});
+
+/* ==================== 移动端伴侣接入契约（M-CORE-01 ~ M-CORE-05） ==================== */
+export const HealthResponseSchema = z.object({
+  ok: z.boolean(),
+  protocolVersion: z.number().int().positive(),
+  capabilities: z.object({
+    mobilePairing: z.boolean(),
+    keepAwake: z.boolean(),
+    pushRelay: z.boolean(),
+  }),
+}).meta({ id: 'HealthResponse' });
+
+export const AuthWhoAmISchema = z.object({
+  kind: z.enum(['admin', 'device']),
+  actor: z.string(),
+  deviceId: z.string().optional(),
+  deviceName: z.string().optional(),
+  platform: z.enum(['ios', 'android', 'other']).optional(),
+  hostName: z.string(),
+  protocolVersion: z.number().int().positive(),
+}).meta({ id: 'AuthWhoAmI' });
+
+export const PairChallengeRequestSchema = z.object({
+  endpointHint: z.string().trim().max(512).optional(),
+  ttlSeconds: z.number().int().min(30).max(300).optional(),
+}).strict().meta({ id: 'PairChallengeRequest' });
+
+export const PairChallengeResponseSchema = z.object({
+  challengeId: z.string(),
+  code: z.string(),
+  expiresAt: z.string(),
+  ttlSeconds: z.number().int().positive(),
+  endpoint: z.string(),
+  qrPayload: z.string(),
+  tailscale: z.object({
+    installed: z.boolean(),
+    serveUrl: z.string().optional(),
+    dnsName: z.string().optional(),
+    warning: z.string().optional(),
+  }),
+}).meta({ id: 'PairChallengeResponse' });
+
+export const PairRedeemRequestSchema = z.object({
+  code: z.string().trim().min(6, '配对码长度不足').max(40, '配对码过长'),
+  deviceName: z.string().trim().min(1, '设备名不能为空').max(80),
+  platform: z.enum(['ios', 'android', 'other']).default('ios'),
+  appVersion: z.string().trim().max(40).optional(),
+}).strict().meta({ id: 'PairRedeemRequest' });
+
+export const PairRedeemResponseSchema = z.object({
+  deviceId: z.string(),
+  deviceName: z.string(),
+  platform: z.enum(['ios', 'android', 'other']),
+  actor: z.string(),
+  token: z.string(),
+  protocolVersion: z.number().int().positive(),
+}).meta({ id: 'PairRedeemResponse' });
+
+export const DeviceTokenViewSchema = z.object({
+  deviceId: z.string(),
+  deviceName: z.string(),
+  platform: z.enum(['ios', 'android', 'other']),
+  appVersion: z.string(),
+  actor: z.string(),
+  createdAt: z.string(),
+  lastSeenAt: z.string().optional(),
+  revokedAt: z.string().optional(),
+}).meta({ id: 'DeviceTokenView' });
+
+export const DeviceListResponseSchema = z.object({
+  devices: z.array(DeviceTokenViewSchema),
+}).meta({ id: 'DeviceListResponse' });
+
+export const HostKeepAwakeStatusSchema = z.object({
+  supported: z.boolean(),
+  enabled: z.boolean(),
+  active: z.boolean(),
+  pid: z.number().int().positive().optional(),
+  acPower: z.boolean().nullable(),
+}).meta({ id: 'HostKeepAwakeStatus' });
+
+export const HostKeepAwakePatchSchema = z.object({
+  enabled: z.boolean(),
+}).strict().meta({ id: 'HostKeepAwakePatch' });
+
+export const PushRelayProviderSchema = z.enum(['none', 'ntfy', 'bark', 'webhook']);
+
+export const PushRelaySettingsSchema = z.object({
+  provider: PushRelayProviderSchema,
+  serverUrl: z.string(),
+  topic: z.string(),
+  hasSecret: z.boolean(),
+  secretPreview: z.string(),
+  redacted: z.boolean(),
+  suppressWhenDesktopActiveSeconds: z.number().int().min(0).max(600),
+}).meta({ id: 'PushRelaySettings' });
+
+export const PushRelayPatchSchema = z.object({
+  provider: PushRelayProviderSchema.optional(),
+  serverUrl: z.string().max(512).optional(),
+  topic: z.string().max(128).optional(),
+  secret: z.string().max(512).optional(),
+  clearSecret: z.boolean().optional(),
+  redacted: z.boolean().optional(),
+  confirmFullPreview: z.boolean().optional(),
+  suppressWhenDesktopActiveSeconds: z.number().int().min(0).max(600).optional(),
+}).strict().meta({ id: 'PushRelayPatch' });
+
+export const PushRelayTestResultSchema = z.object({
+  ok: z.boolean(),
+  outcome: z.enum(['sent', 'disabled', 'duplicate', 'suppressed_desktop_active', 'failed']),
+  provider: PushRelayProviderSchema,
+  status: z.number().int().optional(),
+  latencyMs: z.number().int().nonnegative().optional(),
+  error: z.string().optional(),
+}).meta({ id: 'PushRelayTestResult' });
+
+export const DesktopActivityRequestSchema = z.object({
+  active: z.boolean().optional(),
+}).strict().meta({ id: 'DesktopActivityRequest' });
+
 /** 写入 components.schemas 的全部结构，顺序即文档中的顺序 */
 const SCHEMAS = [
+  HealthResponseSchema, AuthWhoAmISchema, PairChallengeRequestSchema, PairChallengeResponseSchema, PairRedeemRequestSchema, PairRedeemResponseSchema, DeviceTokenViewSchema, DeviceListResponseSchema, HostKeepAwakeStatusSchema, HostKeepAwakePatchSchema, PushRelaySettingsSchema, PushRelayPatchSchema, PushRelayTestResultSchema, DesktopActivityRequestSchema,
   CoordinationIndexSchema, CoordinationSnapshotSchema, CoordinationProposalSchema, CoordinationAdviceSchema, CoordinationFollowupSchema, CoordinationStatusSchema, CoordinationConversationSchema, CoordinationCreateSchema, CoordinationPostSchema, CoordinationMessageSchema,
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
@@ -1984,7 +2106,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([SessionForkSummarySchema, WorktreeFileWriteSchema, CockpitProjectsAddSchema, CockpitProjectInspectSchema, CockpitProjectPatchSchema, CockpitProjectsOrderSchema, CockpitProjectRemoveSchema, SessionHandoffSchema, StageInputSchema, StageCommandSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageCollaborationPatchSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, DelegationCancelSchema, DelegationReassignSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, ProcessPolicyPatchSchema, SessionParkRequestSchema, SessionDeleteSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([PairChallengeRequestSchema, PairRedeemRequestSchema, HostKeepAwakePatchSchema, PushRelayPatchSchema, DesktopActivityRequestSchema, SessionForkSummarySchema, WorktreeFileWriteSchema, CockpitProjectsAddSchema, CockpitProjectInspectSchema, CockpitProjectPatchSchema, CockpitProjectsOrderSchema, CockpitProjectRemoveSchema, SessionHandoffSchema, StageInputSchema, StageCommandSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageCollaborationPatchSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, DelegationCancelSchema, DelegationReassignSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, ProcessPolicyPatchSchema, SessionParkRequestSchema, SessionDeleteSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -2014,9 +2136,26 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
     security: [{ adminToken: [] }],
     paths: {
       ...accountApiPaths(errors),
+      '/api/v1/health': { get: { summary: '健康探活与移动端协议能力协商（免鉴权）', security: [], responses: { 200: { description: '健康与能力清单', ...json('HealthResponse') } } } },
+      '/api/v1/auth/pair/challenge': { post: { summary: '生成 2 分钟一次性配对码与二维码负载（仅桌面端管理员）', requestBody: { required: false, ...json('PairChallengeRequest') }, responses: { 201: { description: '一次性配对挑战', ...json('PairChallengeResponse') }, ...errors, 403: { description: '仅限桌面端管理员', ...json('Error') } } } },
+      '/api/v1/auth/pair': { post: { summary: '使用一次性配对码换取每设备独立令牌（免鉴权，按来源限流）', security: [], requestBody: { required: true, ...json('PairRedeemRequest') }, responses: { 201: { description: '已签发独立设备令牌（明文仅此一次）', ...json('PairRedeemResponse') }, 400: errors[400], 401: { description: '配对码无效', ...json('Error') }, 409: { description: '配对码已过期或已被使用', ...json('Error') }, 429: { description: '失败次数过多，暂时限流', ...json('Error') } } } },
+      '/api/v1/auth/whoami': { get: { summary: '轻量核验当前 Bearer 令牌身份与有效性（冷启动检测 401 吊销）', responses: { 200: { description: '当前认证主体', ...json('AuthWhoAmI') }, 401: errors[401] } } },
+      '/api/v1/auth/devices': { get: { summary: '列出已配对移动设备与最近 30 天吊销记录（仅桌面端管理员）', responses: { 200: { description: '设备列表', ...json('DeviceListResponse') }, 401: errors[401], 403: { description: '仅限桌面端管理员', ...json('Error') } } } },
+      '/api/v1/auth/devices/me': { delete: { summary: '移动设备主动解除自身配对并吊销当前令牌', responses: { 200: { description: '已吊销', content: { 'application/json': { schema: { type: 'object', properties: { ok: { type: 'boolean' }, deviceId: { type: 'string' } }, required: ['ok', 'deviceId'] } } } }, 401: errors[401], 403: { description: '仅移动设备令牌可自解绑', ...json('Error') } } } },
+      '/api/v1/auth/devices/{deviceId}': { delete: { summary: '吊销指定移动设备令牌（仅桌面端管理员，立即生效）', parameters: [{ name: 'deviceId', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '已吊销', content: { 'application/json': { schema: { type: 'object', properties: { ok: { type: 'boolean' }, deviceId: { type: 'string' }, alreadyRevoked: { type: 'boolean' } }, required: ['ok', 'deviceId', 'alreadyRevoked'] } } } }, 401: errors[401], 403: { description: '仅限桌面端管理员', ...json('Error') }, 404: { description: '设备不存在', ...json('Error') } } } },
+      '/api/v1/desktop/activity': { post: { summary: '桌面端聚焦活跃心跳（驱动 60 秒手机推送静默抑制，仅桌面端管理员）', requestBody: { required: false, ...json('DesktopActivityRequest') }, responses: { 200: { description: '已记录', content: { 'application/json': { schema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] } } } }, 401: errors[401], 403: { description: '仅限桌面端管理员', ...json('Error') } } } },
+      '/api/v1/host/keep-awake': {
+        get: { summary: '查询家机防休眠（caffeinate -i -s）与 AC 供电状态', responses: { 200: { description: '防休眠状态', ...json('HostKeepAwakeStatus') }, 401: errors[401] } },
+        patch: { summary: '开启或关闭家机防休眠（caffeinate -i -s -w <pid>）', requestBody: { required: true, ...json('HostKeepAwakePatch') }, responses: { 200: { description: '最新防休眠状态', ...json('HostKeepAwakeStatus') }, ...errors } },
+      },
+      '/api/v1/notifications/push': {
+        get: { summary: '查询通用 Push Relay 配置（密钥字段脱敏）', responses: { 200: { description: '脱敏推送配置', ...json('PushRelaySettings') }, 401: errors[401] } },
+        patch: { summary: '更新 Push Relay 通道、脱敏开关与 60s 静默窗口', requestBody: { required: true, ...json('PushRelayPatch') }, responses: { 200: { description: '最新推送配置', ...json('PushRelaySettings') }, ...errors } },
+      },
+      '/api/v1/notifications/push/test': { post: { summary: '发送一条脱敏测试推送以验证 Push Relay 可达性', responses: { 200: { description: '发送结果', ...json('PushRelayTestResult') }, ...errors } } },
       '/api/v1/cockpit': { get: { summary: '本机驾驶舱：全部本机项目（按用户排序）、可用 Agent 及其项目、全部项目的按轮会话；history=summary 时只返回每个会话最近一页', parameters: [{ name: 'history', in: 'query', required: false, schema: { type: 'string', enum: ['summary'] } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: '驾驶舱', ...json('Cockpit') }, 401: errors[401] } } },
-      '/api/v1/cockpit/sessions/{stageId}': { get: { summary: '读取单个驾驶舱会话快照（支持 history=summary&limit=1..50）', parameters: [{ name: 'stageId', in: 'path', required: true, schema: { type: 'string' } }, { name: 'history', in: 'query', required: false, schema: { type: 'string', enum: ['summary'] } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: '单个会话视图', ...json('CockpitSessionItem') }, ...errors, 404: { description: '阶段不存在', ...json('Error') }, 409: { description: '未启用本机驾驶舱或非驾驶舱会话', ...json('Error') } } } },
-      '/api/v1/cockpit/sessions/{stageId}/stream': { get: { summary: '按激活会话订阅 SSE 增量流（首帧 session.snapshot，轮内增量 session.patch，结构变化重推 session.snapshot，删除推 session.closed）。session.patch 的 round.steps 只带相对上一帧的变化：same 表示元数据沿用，text / output 给完整值、*Append 只给追加部分（at 为起点）、keep* 表示沿用（见 session-stream.ts）；推送出错时核心关闭这条流，客户端退避重连', parameters: [{ name: 'stageId', in: 'path', required: true, schema: { type: 'string' } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: 'text/event-stream 事件流' }, ...errors, 404: { description: '阶段不存在', ...json('Error') }, 409: { description: '未启用本机驾驶舱或非驾驶舱会话', ...json('Error') } } } },
+      '/api/v1/cockpit/sessions/{id}': { get: { summary: '读取单个驾驶舱会话快照（{id} 同时兼容 stageId 与 workItemId；支持 history=summary&limit=1..50）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'stageId 或 session workItemId' }, { name: 'history', in: 'query', required: false, schema: { type: 'string', enum: ['summary'] } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: '单个会话视图', ...json('CockpitSessionItem') }, ...errors, 404: { description: '阶段或会话不存在', ...json('Error') }, 409: { description: '未启用本机驾驶舱或非驾驶舱会话', ...json('Error') } } } },
+      '/api/v1/cockpit/sessions/{id}/stream': { get: { summary: '按激活会话订阅 SSE 增量流（{id} 同时兼容 stageId 与 workItemId；首帧 session.snapshot，轮内增量 session.patch，结构变化重推 session.snapshot，删除推 session.closed）。session.patch 的 round.steps 只带相对上一帧的变化：same 表示元数据沿用，text / output 给完整值、*Append 只给追加部分（at 为起点）、keep* 表示沿用（见 session-stream.ts）；推送出错时核心关闭这条流，客户端退避重连', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'stageId 或 session workItemId' }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: 'text/event-stream 事件流' }, ...errors, 404: { description: '阶段或会话不存在', ...json('Error') }, 409: { description: '未启用本机驾驶舱或非驾驶舱会话', ...json('Error') } } } },
       '/api/v1/cockpit/projects': { post: { summary: '批量或单个热添加本机文件夹为驾驶舱项目（免重启核心；realpath 去重，曾软移除同路径无损恢复）', requestBody: { required: true, ...json('CockpitProjectsAdd') }, responses: { 200: { description: '逐项添加结果与最新项目列表', ...json('CockpitProjectsAddResponse') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
       '/api/v1/cockpit/projects/inspect': { post: { summary: '预检本机/远端核心主机目录路径与只读 Git 概要（供远端核心与浏览器模式路径输入弹层使用）', requestBody: { required: true, ...json('CockpitProjectInspect') }, responses: { 200: { description: '目录预检结果', ...json('CockpitProjectInspectResult') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
       '/api/v1/cockpit/projects/order': { put: { summary: '持久化驾驶舱侧栏项目拖拽排序（免重启核心）', requestBody: { required: true, ...json('CockpitProjectsOrder') }, responses: { 200: { description: '重排后的项目列表', ...json('CockpitProjectsOrderResponse') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
@@ -2044,7 +2183,7 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/delegations/{id}/cancel': { post: { summary: '中止指定协作子任务，并尝试触发父会话唤醒屏障检查', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: false, ...json('DelegationCancel') }, responses: { 200: { description: '更新后的子任务与父协作状态', ...json('DelegationActionResponse') }, ...errors, 404: { description: '子任务不存在', ...json('Error') }, 409: { description: '未启用本机驾驶舱协作或状态冲突', ...json('Error') } } } },
       '/api/v1/delegations/{id}/reassign': { post: { summary: '当子任务遇到 429 限额或失败时一键改派到另一个已接入引擎/模型', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: true, ...json('DelegationReassign') }, responses: { 200: { description: '新子任务与父协作状态', ...json('DelegationActionResponse') }, ...errors, 404: { description: '子任务不存在', ...json('Error') }, 409: { description: '目标不可用、互斥锁冲突或当前状态不支持改派', ...json('Error') } } } },
       '/api/v1/delegations/{id}/diff': { get: { summary: '读取指定协作子任务执行前后的工作区快照增量 Diff（beforeTree..afterTree）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, { name: 'file', in: 'query', required: false, schema: { type: 'string' } }], responses: { 200: { description: '子任务增量改动与 patch', ...json('LocalDiffResponse') }, ...errors, 404: { description: '子任务或工作区不存在', ...json('Error') }, 409: { description: '未启用本机驾驶舱协作', ...json('Error') } } } },
-      '/api/v1/stages/{id}/session-history': { get: { summary: '按轮次游标读取本机会话较早历史；不改变会话状态', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt, { name: 'beforeRound', in: 'query', required: true, schema: { type: 'integer', minimum: 1 } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: '会话历史页', ...json('SessionHistoryPage') }, ...errors, 409: { description: '不是本机驾驶舱会话或参数已变化', ...json('Error') } } } },
+      '/api/v1/stages/{id}/session-history': { get: { summary: '按轮次游标读取本机会话较早历史；不改变会话状态（attempt 省略时默认取当前最新尝试，传入时校验乐观锁）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, { name: 'attempt', in: 'query', required: false, schema: { type: 'integer', minimum: 1 }, description: '可选乐观锁尝试号；省略时默认当前 stage.attempts' }, { name: 'beforeRound', in: 'query', required: true, schema: { type: 'integer', minimum: 1 } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: '会话历史页', ...json('SessionHistoryPage') }, ...errors, 409: { description: '不是本机驾驶舱会话或参数已变化', ...json('Error') } } } },
       '/api/v1/cockpit/interventions': { get: { summary: '驾驶舱介入记录复盘；to 为不含的上界，北极星平均只包含被叫与主动，并以区间内创建的会话数为分母',
         parameters: [
           { name: 'from', in: 'query', required: false, schema: { type: 'string', format: 'date-time' } },
@@ -2196,7 +2335,6 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/coordination/conversations/{id}/messages/{messageId}/retry': {
         post:{summary:'重试失败消息，沿用已保存动作',parameters:[{name:'id',in:'path',required:true,schema:{type:'string'}},{name:'messageId',in:'path',required:true,schema:{type:'string'}}],responses:{202:{description:'已排队'},...errors,409:{description:'当前不能重试'}}},
       },
-      '/api/v1/health': { get: { summary: '健康检查', security: [], responses: { 200: { description: 'OK' } } } },
       '/api/v1/openapi.json': { get: { summary: '本文档', security: [], responses: { 200: { description: 'OpenAPI 3.1' } } } },
       '/api/v1/auth/rotate': { post: { summary: '轮换管理员令牌（旧令牌立即失效，新令牌只返回这一次）', responses: { 200: { description: '新令牌', ...json('Token') }, 401: errors[401] } } },
       '/api/v1/setup': {

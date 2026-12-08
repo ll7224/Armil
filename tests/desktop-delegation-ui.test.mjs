@@ -19,7 +19,15 @@ import {
   sidebarChildDelegationsHtml,
   stripMarkdownForExcerpt,
 } from '../desktop/src/ui/delegation-ui.ts';
-import { parseCollabCallbackSummary } from '../desktop/src/cockpit.ts';
+import {
+  formatDelegationElapsed,
+  mergeSessionRoundsByNumber,
+  normalizeSystemEvents,
+  parseCollabCallbackSummary,
+  partitionSessionDelegations,
+  partitionSystemEvents,
+} from '../desktop/src/cockpit.ts';
+import { cockpitNotificationCandidate } from '../desktop/src/notifications.ts';
 import { processesDialogHtml } from '../desktop/src/ui/processes-settings.ts';
 import { CoreClient } from '../desktop/src/api.ts';
 
@@ -82,7 +90,7 @@ test('CD-05 pure renderers: feed single/parallel cards, dock bar, bubbling appro
   const parallelHtml = delegationFeedCardsHtml([d1, d2], AGENTS);
   assert.match(parallelHtml, /data-dlg-parallel-group/);
   assert.match(parallelHtml, /并行协作 · 1\/2 已完成/);
-  assert.match(parallelHtml, /复检 #2/);
+  assert.match(parallelHtml, /复检 #1/);
   assert.match(parallelHtml, /只读越权：修改了 1 个文件/);
 
   // Dock bar: zero output when inactive, rich controls when active / paused / limit_reached
@@ -1697,4 +1705,504 @@ test('Feed card & subtask workbench redesign: stripped markdown verdicts, hairli
   });
   assert.match(ovDiffOnly, /session-ov-trigger is-diff/);
   assert.match(ovDiffOnly, /\+9.*−3/);
+});
+
+test('Delegation ordering regression: folded historical rounds never leak to bottom or merge into bogus parallel group', () => {
+  const claude1 = makeDelegation({
+    id: 'd_claude_1',
+    parentRoundNumber: 2,
+    chainSeq: 1,
+    targetAgentId: 'claude',
+    targetEngine: 'claude-code',
+    status: 'completed',
+    continuedFromRun: 2,
+    createdAt: '2026-12-07T08:00:00.000Z',
+    finishedAt: '2026-12-07T08:09:17.000Z',
+    conclusion: '复检 #2 结论：没有阻塞缺陷',
+  });
+  const claude2 = makeDelegation({
+    id: 'd_claude_2',
+    parentRoundNumber: 5,
+    chainSeq: 2,
+    targetAgentId: 'claude',
+    targetEngine: 'claude-code',
+    status: 'completed',
+    continuedFromRun: 2,
+    createdAt: '2026-12-07T09:00:00.000Z',
+    finishedAt: '2026-12-07T09:03:39.000Z',
+    conclusion: '终验结论：可以交给用户拍板',
+  });
+  const claude3 = makeDelegation({
+    id: 'd_claude_3',
+    parentRoundNumber: 8,
+    chainSeq: 3,
+    targetAgentId: 'claude',
+    targetEngine: 'claude-code',
+    status: 'completed',
+    continuedFromRun: 1,
+    createdAt: '2026-12-07T10:00:00.000Z',
+    finishedAt: '2026-12-07T10:16:13.000Z',
+    conclusion: '复检结论：10 项都已闭环',
+  });
+  const codexLatest = makeDelegation({
+    id: 'd_codex_latest',
+    parentRoundNumber: 19,
+    chainSeq: 4,
+    targetAgentId: 'codex',
+    targetEngine: 'codex',
+    status: 'completed',
+    continuedFromRun: 2,
+    createdAt: '2026-12-08T03:00:00.000Z',
+    finishedAt: '2026-12-08T03:54:00.000Z',
+    conclusion: '最终终验：通过',
+  });
+
+  // 1. Paginated view (rounds 11..20 visible, hasOlder=true): historical Claude records stay folded, NOT dumped at bottom
+  const paginatedRounds = Array.from({ length: 10 }, (_, idx) => ({ number: 11 + idx }));
+  const paged = partitionSessionDelegations([claude3, codexLatest, claude1, claude2], paginatedRounds, true);
+  assert.equal(paged.foldedOlderCount, 3);
+  assert.deepEqual(paged.leadingGroups, []);
+  assert.deepEqual(paged.trailingGroups, []);
+  assert.deepEqual(paged.byRound.get(19)?.map(d => d.id), ['d_codex_latest']);
+  assert.equal(paged.byRound.size, 1);
+
+  // 2. Expanded view (rounds 1..20 visible, hasOlder=false): each delegation attaches chronologically under its own round
+  const allRounds = Array.from({ length: 20 }, (_, idx) => ({ number: idx + 1 }));
+  const expanded = partitionSessionDelegations([claude3, codexLatest, claude1, claude2], allRounds, false);
+  assert.equal(expanded.foldedOlderCount, 0);
+  assert.deepEqual(expanded.leadingGroups, []);
+  assert.deepEqual(expanded.trailingGroups, []);
+  assert.deepEqual(expanded.byRound.get(2)?.map(d => d.id), ['d_claude_1']);
+  assert.deepEqual(expanded.byRound.get(5)?.map(d => d.id), ['d_claude_2']);
+  assert.deepEqual(expanded.byRound.get(8)?.map(d => d.id), ['d_claude_3']);
+  assert.deepEqual(expanded.byRound.get(19)?.map(d => d.id), ['d_codex_latest']);
+
+  // 3. Same-round parallel delegations still group together; cross-round delegations never merge into 并行协作
+  const codexParallel = makeDelegation({
+    id: 'd_codex_parallel',
+    parentRoundNumber: 19,
+    chainSeq: 5,
+    targetAgentId: 'claude',
+    targetEngine: 'claude-code',
+    status: 'completed',
+    createdAt: '2026-12-08T03:00:05.000Z',
+    finishedAt: '2026-12-08T03:54:10.000Z',
+  });
+  const withParallel = partitionSessionDelegations([codexLatest, codexParallel], paginatedRounds, true);
+  assert.deepEqual(withParallel.byRound.get(19)?.map(d => d.id), ['d_codex_latest', 'd_codex_parallel']);
+  const crossRoundHtml = delegationFeedCardsHtml([claude1, claude2, claude3], AGENTS);
+  assert.doesNotMatch(crossRoundHtml, /data-dlg-parallel-group/);
+  const sameRoundHtml = delegationFeedCardsHtml([codexLatest, codexParallel], AGENTS);
+  assert.match(sameRoundHtml, /data-dlg-parallel-group/);
+
+  // 4. Active delegation from a folded round remains visible in trailingGroups (split by parentRoundNumber)
+  const activeOld = makeDelegation({
+    id: 'd_old_running',
+    parentRoundNumber: 4,
+    chainSeq: 6,
+    status: 'running',
+  });
+  const withActiveOld = partitionSessionDelegations([claude1, activeOld, codexLatest], paginatedRounds, true);
+  assert.equal(withActiveOld.foldedOlderCount, 1);
+  assert.deepEqual(withActiveOld.trailingGroups.map(g => g.map(d => d.id)), [['d_old_running']]);
+
+  // 5. Session overview popover sorts most recently finished/continued delegation first (Codex ahead of older Claude)
+  const ovHtml = sessionOverviewAnchorHtml({
+    open: true,
+    collab: {
+      policy: { enabled: true, maxDelegationsPerChain: 6, maxParallelReadonly: 3 },
+      activeChainId: 'ch_1',
+      activeChainUsed: 4,
+      activeChainLimit: 6,
+      delegations: [claude1, claude2, claude3, codexLatest],
+      pendingApprovals: [],
+    },
+    agents: AGENTS,
+    isGitRepo: true,
+    workspaceMode: 'worktree',
+    diffDisabled: false,
+    diffLabel: '改动',
+    diffTitle: '改动',
+    wbDiffOpen: false,
+    wbCollabOpen: false,
+  });
+  const codexIdx = ovHtml.indexOf('data-dlg-open="d_codex_latest"');
+  const claudeIdx = ovHtml.indexOf('data-dlg-open="d_claude_3"');
+  assert.ok(codexIdx > 0 && claudeIdx > 0 && codexIdx < claudeIdx, 'overview popover must list latest Codex delegation ahead of older Claude delegations');
+});
+
+test('CockpitApp DOM regression: paginated session hides older completed delegations until older rounds load, then restores strict chronological order', async t => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://127.0.0.1:7420/' });
+  const originals = new Map();
+  const patchGlobal = (key, val) => { originals.set(key, globalThis[key]); globalThis[key] = val; };
+  patchGlobal('window', dom.window);
+  patchGlobal('document', dom.window.document);
+  patchGlobal('Element', dom.window.Element);
+  patchGlobal('HTMLElement', dom.window.HTMLElement);
+  patchGlobal('FormData', dom.window.FormData);
+  patchGlobal('AbortController', dom.window.AbortController);
+  patchGlobal('AbortSignal', dom.window.AbortSignal);
+  patchGlobal('HTMLTextAreaElement', dom.window.HTMLTextAreaElement);
+  patchGlobal('HTMLInputElement', dom.window.HTMLInputElement);
+  patchGlobal('HTMLSelectElement', dom.window.HTMLSelectElement);
+  patchGlobal('HTMLButtonElement', dom.window.HTMLButtonElement);
+  patchGlobal('HTMLDetailsElement', dom.window.HTMLDetailsElement);
+  patchGlobal('Node', dom.window.Node);
+  patchGlobal('localStorage', dom.window.localStorage);
+  patchGlobal('EventSource', undefined);
+  patchGlobal('requestAnimationFrame', cb => setTimeout(() => cb(Date.now()), 0));
+  patchGlobal('cancelAnimationFrame', id => clearTimeout(id));
+  patchGlobal('fetch', globalThis.fetch);
+
+  const makeRound = (num, text = `第 ${num} 轮回复`) => ({
+    number: num,
+    inputs: [{ seq: num, text: `用户第 ${num} 轮指令`, delivered: true }],
+    steps: [],
+    state: 'review',
+    conclusion: text,
+  });
+  const all20Rounds = Array.from({ length: 20 }, (_, i) => makeRound(i + 1));
+  const claude1 = makeDelegation({
+    id: 'd_claude_1',
+    parentRoundNumber: 2,
+    chainSeq: 1,
+    targetAgentId: 'claude',
+    targetEngine: 'claude-code',
+    status: 'completed',
+    continuedFromRun: 2,
+    createdAt: '2026-12-07T08:00:00.000Z',
+    finishedAt: '2026-12-07T08:09:17.000Z',
+    conclusion: '复检 #2 结论：没有阻塞缺陷',
+  });
+  const claude2 = makeDelegation({
+    id: 'd_claude_2',
+    parentRoundNumber: 5,
+    chainSeq: 2,
+    targetAgentId: 'claude',
+    targetEngine: 'claude-code',
+    status: 'completed',
+    continuedFromRun: 2,
+    createdAt: '2026-12-07T09:00:00.000Z',
+    finishedAt: '2026-12-07T09:03:39.000Z',
+    conclusion: '终验结论：可以交给用户拍板',
+  });
+  const claude3 = makeDelegation({
+    id: 'd_claude_3',
+    parentRoundNumber: 8,
+    chainSeq: 3,
+    targetAgentId: 'claude',
+    targetEngine: 'claude-code',
+    status: 'completed',
+    continuedFromRun: 1,
+    createdAt: '2026-12-07T10:00:00.000Z',
+    finishedAt: '2026-12-07T10:16:13.000Z',
+    conclusion: '复检结论：10 项都已闭环',
+  });
+  const codexLatest = makeDelegation({
+    id: 'd_codex_latest',
+    parentRoundNumber: 19,
+    chainSeq: 4,
+    targetAgentId: 'codex',
+    targetEngine: 'codex',
+    status: 'completed',
+    continuedFromRun: 2,
+    createdAt: '2026-12-08T03:00:00.000Z',
+    finishedAt: '2026-12-08T03:54:00.000Z',
+    conclusion: '最终终验：通过',
+  });
+
+  const parentItem = {
+    workItem: {
+      id: 'wi-p1',
+      projectId: 'p1',
+      template: 'session',
+      title: 'Armil 协作排序复现',
+      goal: '测试分页历史轮次中的协作排序',
+      createdAt: '2026-12-07T08:00:00.000Z',
+      updatedAt: '2026-12-08T03:55:00.000Z',
+      collaboration: { enabled: true, strategy: 'single_review', maxDelegationsPerChain: 6, maxParallelReadonly: 3 },
+    },
+    stage: { id: 'st-p1', workItemId: 'wi-p1', stage: 'develop', agentId: 'agy', status: 'needs_attention', attempts: 1 },
+    session: {
+      state: 'review',
+      worktree: '/repo/wt',
+      permissionMode: 'auto',
+      rounds: all20Rounds.slice(10), // rounds 11..20 only (paginated default)
+      history: { totalRounds: 20, hasEarlier: true, nextBeforeRound: 11 },
+      systemEvents: [
+        { id: 'ev_old_3', kind: 'compact', title: '已压缩旧上下文', state: 'done', afterRound: 3 },
+      ],
+      pendingInputs: [],
+      approvals: [],
+      collaboration: {
+        policy: { enabled: true, strategy: 'single_review', maxDelegationsPerChain: 6, maxParallelReadonly: 3 },
+        envReady: true,
+        activeChainId: 'ch_1',
+        activeChainUsed: 4,
+        activeChainLimit: 6,
+        delegations: [claude1, claude2, claude3, codexLatest],
+        pendingApprovals: [],
+      },
+    },
+  };
+  const snap = {
+    seq: 1,
+    projects: [{ id: 'p1', name: 'agent-os', repoPath: '/repo', defaultBranch: 'main' }],
+    agents: AGENTS,
+    engines: [],
+    items: [parentItem],
+    archivedCount: 0,
+    processSettings: { idleTimeoutMinutes: 30, delegationLongRunRemindMinutes: 30 },
+  };
+
+  const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    if (parsed.pathname === '/api/v1/cockpit') return json(snap);
+    if (parsed.pathname === '/api/v1/snapshot') return json({ seq: 0, workItems: [] });
+    if (parsed.pathname === '/api/v1/events') {
+      return new Response(new ReadableStream({
+        start(c) {
+          init.signal?.addEventListener('abort', () => { try { c.close(); } catch {} }, { once: true });
+        },
+      }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }
+    if (parsed.pathname === '/api/v1/cockpit/slash-catalog') return json({ engine: 'agy', skills: [], commands: [], catalogVersion: 'v1' });
+    if (parsed.pathname === '/api/v1/stages/st-p1/session-history') {
+      return json({
+        attempt: 1,
+        totalRounds: 20,
+        rounds: all20Rounds.slice(0, 10), // rounds 1..10
+        hasEarlier: false,
+      });
+    }
+    return json({});
+  };
+
+  const { CockpitApp } = await import('../desktop/src/ui/cockpit.ts');
+  const root = dom.window.document.getElementById('root');
+  const client = new CoreClient('http://127.0.0.1:7420', 'tok');
+  const app = new CockpitApp(client, root, () => {}, () => {}, snap);
+  t.after(() => {
+    app.stop();
+    for (const [k, v] of originals) {
+      if (v === undefined) delete globalThis[k];
+      else globalThis[k] = v;
+    }
+    dom.window.close();
+  });
+
+  const flush = () => new Promise(r => setTimeout(r, 40));
+  await app.start();
+  root.querySelector('[data-session="wi-p1"]').click();
+  await flush();
+
+  const logEl = root.querySelector('[data-session-log]');
+  // Paginated state: older Claude delegations MUST NOT leak to the bottom or merge into 并行协作
+  assert.equal(logEl.querySelector('[data-delegations-slot^="trailing"]'), null, 'no historical delegation may leak to trailing slot');
+  assert.equal(logEl.querySelector('[data-dlg-parallel-group]'), null, 'historical single delegations must never merge into 并行协作');
+  assert.equal(logEl.querySelector('[data-dlg-card="d_claude_1"]'), null, 'folded round 2 delegation stays hidden behind 加载更早轮次');
+  assert.equal(logEl.querySelector('[data-dlg-card="d_claude_2"]'), null, 'folded round 5 delegation stays hidden behind 加载更早轮次');
+  assert.equal(logEl.querySelector('[data-dlg-card="d_claude_3"]'), null, 'folded round 8 delegation stays hidden behind 加载更早轮次');
+  assert.equal(logEl.querySelector('[data-system-strip="trailing"]'), null, 'folded historical system event must not leak to bottom');
+  assert.ok(logEl.querySelector('[data-delegations-slot="19"] [data-dlg-card="d_codex_latest"]'), 'latest Codex delegation renders under round 19');
+
+  // Click 加载更早轮次 to expand rounds 1..10
+  const loadOlderBtn = logEl.querySelector('[data-session-load-older]');
+  assert.ok(loadOlderBtn, '加载更早轮次 button is visible when hasOlder=true');
+  loadOlderBtn.click();
+  await flush();
+
+  // Expanded state: strict chronological order in DOM, still zero bogus 并行协作 card
+  assert.equal(logEl.querySelector('[data-dlg-parallel-group]'), null, 'distinct historical rounds still render as separate single cards');
+  assert.equal(logEl.querySelector('[data-delegations-slot^="trailing"]'), null, 'still nothing in trailing slot after loading older rounds');
+  const renderedCards = [...logEl.querySelectorAll('[data-dlg-card]')].map(el => el.getAttribute('data-dlg-card'));
+  assert.deepEqual(renderedCards, ['d_claude_1', 'd_claude_2', 'd_claude_3', 'd_codex_latest']);
+  const slotOrder = [...logEl.querySelectorAll('[data-delegations-slot]')].map(el => el.getAttribute('data-delegations-slot'));
+  assert.deepEqual(slotOrder, ['2', '5', '8', '19']);
+});
+
+test('Full sweep regressions: round merge freshness, systemEvents partitioning, --continue elapsed/recheck alignment, sidebar/outline/header/notifier ordering', () => {
+  // 1. mergeSessionRoundsByNumber: fresher server/SSE round always overwrites stale cached/older round
+  const staleRound15 = { number: 15, inputs: [{ seq: 15, text: 'hi', delivered: true }], steps: [], state: 'running' };
+  const freshRound15 = { number: 15, inputs: [{ seq: 15, text: 'hi', delivered: true }], steps: [], state: 'review', conclusion: '已完成' };
+  const mergedRounds = mergeSessionRoundsByNumber([
+    { number: 1, inputs: [], steps: [], state: 'review', conclusion: 'r1' },
+    staleRound15,
+  ], [freshRound15]);
+  assert.deepEqual(mergedRounds.map(r => r.number), [1, 15]);
+  assert.equal(mergedRounds[1].state, 'review');
+  assert.equal(mergedRounds[1].conclusion, '已完成');
+
+  // 2. normalizeSystemEvents collapses interleaved compact commands at same afterRound; partitionSystemEvents folds older & anchors mid-gaps
+  const normEvents = normalizeSystemEvents([
+    { id: 'c1', command: 'compact', title: '压缩失败', state: 'failed', afterRound: 12 },
+    { id: 's1', command: 'status', title: '状态查询', state: 'done', afterRound: 12 },
+    { id: 'c2', command: 'compact', title: '已压缩', state: 'done', afterRound: 12 },
+    { id: 'old3', command: 'compact', title: '历史压缩', state: 'done', afterRound: 3 },
+    { id: 'gap13', command: 'status', title: '中间轮事件', state: 'done', afterRound: 13 },
+  ], 15);
+  assert.equal(normEvents.filter(e => e.afterRound === 12 && e.command === 'compact').length, 1);
+  assert.equal(normEvents.find(e => e.afterRound === 12 && e.command === 'compact')?.id, 'c2');
+  assert.equal(normEvents.find(e => e.afterRound === 12 && e.command === 'compact')?.supersededCount, 1);
+
+  const partEv = partitionSystemEvents(normEvents, [{ number: 11 }, { number: 12 }, { number: 14 }, { number: 15 }], true);
+  assert.equal(partEv.foldedOlderCount, 1);
+  assert.deepEqual(partEv.trailing, []);
+  assert.ok(partEv.byAfterRound.get(12)?.some(e => e.id === 'gap13'), 'mid-range gap event anchors to preceding visible round 12');
+
+  // 3. formatDelegationElapsed does NOT show Run 1 createdAt age while --continue is queued without startedAt
+  const queuedContinue = makeDelegation({
+    id: 'd_cont_q',
+    status: 'queued',
+    continuedFromRun: 2,
+    createdAt: '2026-12-07T08:00:00.000Z',
+    startedAt: undefined,
+    finishedAt: undefined,
+  });
+  assert.equal(formatDelegationElapsed(queuedContinue, Date.parse('2026-12-07T08:25:00.000Z')), '0s');
+
+  // 4. Cross-chain delegations on the same round do NOT falsely merge into 并行协作
+  const ch1 = makeDelegation({ id: 'd_ch1', parentRoundNumber: 5, chainId: 'ch_1', status: 'completed' });
+  const ch2 = makeDelegation({ id: 'd_ch2', parentRoundNumber: 5, chainId: 'ch_2', status: 'completed' });
+  assert.doesNotMatch(delegationFeedCardsHtml([ch1, ch2], AGENTS), /data-dlg-parallel-group/);
+
+  // 5. Delivered historical readonly breach does NOT lock header pill/overview into needs-me or mask active running delegation
+  const deliveredBreach = makeDelegation({
+    id: 'd_old_breach',
+    parentRoundNumber: 1,
+    status: 'completed',
+    deliveredToParent: true,
+    readonlyBreachFiles: ['old.ts'],
+    createdAt: '2026-12-07T08:00:00.000Z',
+    finishedAt: '2026-12-07T08:01:00.000Z',
+  });
+  const liveCodex = makeDelegation({
+    id: 'd_live_codex',
+    parentRoundNumber: 5,
+    targetAgentId: 'codex',
+    targetEngine: 'codex',
+    status: 'running',
+    createdAt: '2026-12-07T09:00:00.000Z',
+    startedAt: '2026-12-07T09:00:01.000Z',
+  });
+  const pillHtml = sessionCollabHeaderPillHtml({
+    collab: {
+      policy: { enabled: true, maxDelegationsPerChain: 6, maxParallelReadonly: 3 },
+      activeChainId: 'ch_2',
+      activeChainUsed: 2,
+      activeChainLimit: 6,
+      delegations: [deliveredBreach, liveCodex],
+      pendingApprovals: [],
+    },
+    agents: AGENTS,
+    sessionRunning: false,
+    timelineOpen: false,
+  });
+  assert.match(pillHtml, /is-running/);
+  assert.doesNotMatch(pillHtml, /协作等你处理/);
+
+  // 6. sidebarChildDelegationsHtml matches needsMe agent name & labels readonly breach accurately
+  const undeliveredClaudeBreach = makeDelegation({
+    id: 'd_claude_breach',
+    targetAgentId: 'claude',
+    targetEngine: 'claude-code',
+    status: 'completed',
+    deliveredToParent: false,
+    readonlyBreachFiles: ['leak.ts'],
+  });
+  const sidebarHtml = sidebarChildDelegationsHtml('wi-p1', {
+    policy: { enabled: true, maxDelegationsPerChain: 6, maxParallelReadonly: 3 },
+    activeChainId: 'ch_2',
+    activeChainUsed: 2,
+    activeChainLimit: 6,
+    delegations: [liveCodex, undeliveredClaudeBreach],
+    pendingApprovals: [],
+  }, AGENTS, false);
+  assert.match(sidebarHtml, /↗ Claude 只读越权/);
+
+  // 7. Subtask outline sibling list shows 5 MOST RECENT delegations, not 5 oldest
+  const manySiblings = Array.from({ length: 7 }, (_, i) => makeDelegation({
+    id: `d_sib_${i + 1}`,
+    parentRoundNumber: i + 1,
+    title: `子任务 #${i + 1}`,
+    status: 'completed',
+    createdAt: `2026-12-07T08:0${i}:00.000Z`,
+    finishedAt: `2026-12-07T08:0${i}:30.000Z`,
+  }));
+  const wbHtml = delegationWorkbenchHtml({
+    tab: {
+      kind: 'delegation',
+      id: 'delegation:d_cur',
+      delegationId: 'd_cur',
+      childWorkItemId: 'wi-c-cur',
+      childStageId: 'st-c-cur',
+      parentWorkItemId: 'wi-p1',
+      title: '当前子任务',
+      targetAgentId: 'codex',
+      targetEngine: 'codex',
+      mode: 'readonly',
+      delegation: makeDelegation({ id: 'd_cur', continuedFromRun: 2, status: 'completed' }),
+      item: undefined,
+      loading: false,
+    },
+    agents: AGENTS,
+    roundsHtml: '',
+    renderApprovalCard: () => '',
+    outlineOpen: true,
+    siblingDelegations: manySiblings,
+  });
+  assert.match(wbHtml, /第 2 次复检/);
+  assert.match(wbHtml, /data-dlg-open="d_sib_7"/);
+  assert.doesNotMatch(wbHtml, /data-dlg-open="d_sib_1"/);
+
+  // 8. cockpitNotificationCandidate picks latest rate_limited delegation on blockedReason='rate_limited' and separates repeat --continue breach keys
+  const oldFailed = makeDelegation({
+    id: 'd_old_fail',
+    parentRoundNumber: 2,
+    status: 'failed',
+    createdAt: '2026-12-07T08:00:00.000Z',
+    finishedAt: '2026-12-07T08:01:00.000Z',
+  });
+  const newRateLimited = makeDelegation({
+    id: 'd_new_429',
+    parentRoundNumber: 8,
+    status: 'rate_limited',
+    createdAt: '2026-12-07T09:00:00.000Z',
+    startedAt: '2026-12-07T09:00:05.000Z',
+  });
+  const makeItemForNotify = (delegations, blockedReason) => ({
+    workItem: { id: 'wi-p1', projectId: 'p1', template: 'session', title: 't', goal: 'g', createdAt: '2026-12-07T08:00:00.000Z', updatedAt: '2026-12-07T09:00:00.000Z' },
+    stage: { id: 'st-p1', workItemId: 'wi-p1', stage: 'develop', agentId: 'agy', status: 'claimed', attempts: 1 },
+    session: {
+      state: 'waiting',
+      rounds: [],
+      pendingInputs: [],
+      approvals: [],
+      collaboration: {
+        policy: { enabled: true, maxDelegationsPerChain: 6, maxParallelReadonly: 3 },
+        activeChainId: 'ch_1',
+        activeChainUsed: 2,
+        activeChainLimit: 6,
+        ...(blockedReason ? { blockedReason, blockedDetail: '429' } : {}),
+        delegations,
+        pendingApprovals: [],
+      },
+    },
+  });
+  const rateLimitedCand = cockpitNotificationCandidate(makeItemForNotify([oldFailed, newRateLimited], 'rate_limited'));
+  assert.equal(rateLimitedCand?.delegationId, 'd_new_429', 'rate_limited notification must open latest rate_limited delegation, not old failed one');
+
+  const breachRun0 = makeDelegation({
+    id: 'd_breach_1',
+    status: 'completed',
+    continuedFromRun: 0,
+    deliveredToParent: false,
+    readonlyBreachFiles: ['a.ts'],
+    finishedAt: '2026-12-07T08:05:00.000Z',
+  });
+  const breachRun1 = { ...breachRun0, continuedFromRun: 1, finishedAt: '2026-12-07T08:15:00.000Z' };
+  const c0 = cockpitNotificationCandidate(makeItemForNotify([breachRun0]));
+  const c1 = cockpitNotificationCandidate(makeItemForNotify([breachRun1]));
+  assert.ok(c0?.key && c1?.key && c0.key !== c1.key, 'repeat readonly breach after --continue must produce distinct notification key');
 });

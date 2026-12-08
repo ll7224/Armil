@@ -2,7 +2,7 @@ import { invoke, type PluginListener } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { onAction as tauriOnAction } from '@tauri-apps/plugin-notification';
 import { inTauri } from './credentials.js';
-import { goalStatusLabel, isActiveDelegationStatus, type CockpitItem, type CockpitSnapshot, type SessionState } from './cockpit.js';
+import { compareDelegationsByLatestActivity, goalStatusLabel, isActiveDelegationStatus, type CockpitItem, type CockpitSnapshot, type SessionState } from './cockpit.js';
 import { callsign } from './ui/dom.js';
 
 export type CockpitNotificationKind =
@@ -111,10 +111,12 @@ export function cockpitNotificationCandidate(item: CockpitItem, agentName = 'Cla
         kind: 'delegation_approval',
       };
     }
-    const breach = collab.delegations.find(d => d.readonlyBreachFiles && d.readonlyBreachFiles.length > 0 && !d.deliveredToParent);
+    const breach = [...collab.delegations]
+      .filter(d => d.readonlyBreachFiles && d.readonlyBreachFiles.length > 0 && !d.deliveredToParent)
+      .sort(compareDelegationsByLatestActivity)[0];
     if (breach) {
       return {
-        key: `${item.workItem.id}:delegation:${breach.id}:readonly_breach`,
+        key: `${item.workItem.id}:delegation:${breach.id}:readonly_breach:${breach.continuedFromRun}:${breach.finishedAt ?? ''}`,
         workItemId: item.workItem.id,
         delegationId: breach.id,
         title: `#${callsign(item.workItem.id)} 只读子任务修改了工作区`,
@@ -128,7 +130,17 @@ export function cockpitNotificationCandidate(item: CockpitItem, agentName = 'Cla
         : collab.blockedReason === 'consecutive_failures'
           ? '协作子任务连续失败，等你处理'
           : '协作链已达上限，可追加继续';
-      const targetDel = collab.delegations.find(d => d.status === 'rate_limited' || d.status === 'failed');
+      const preferredStatus = collab.blockedReason === 'rate_limited'
+        ? 'rate_limited'
+        : collab.blockedReason === 'consecutive_failures'
+          ? 'failed'
+          : undefined;
+      const targetDel = [...collab.delegations]
+        .filter(d => preferredStatus ? d.status === preferredStatus : (d.status === 'rate_limited' || d.status === 'failed'))
+        .sort(compareDelegationsByLatestActivity)[0]
+        ?? [...collab.delegations]
+          .filter(d => d.status === 'rate_limited' || d.status === 'failed')
+          .sort(compareDelegationsByLatestActivity)[0];
       return {
         key: `${item.workItem.id}:delegation:${collab.activeChainId ?? 'chain'}:${collab.blockedReason}:${collab.activeChainUsed}:${targetDel?.id ?? ''}`,
         workItemId: item.workItem.id,

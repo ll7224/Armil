@@ -219,7 +219,7 @@ function repositoryUrl(repository: SetupProject['repository']): string {
 function projectFields(p?: SetupProject): string {
   const repo = repositoryUrl(p?.repository ?? null);
   const gitlab = p?.repository?.platform === 'gitlab' ? p.repository : undefined;
-  const tokenState = p?.gitlabTokenConfigured ? `已配置（${p.gitlabTokenSource === 'managed' ? '偃师保存' : `环境变量 ${gitlab?.tokenEnv ?? ''}`}），留空则沿用` : '尚未配置';
+  const tokenState = p?.gitlabTokenConfigured ? `已配置（${p.gitlabTokenSource === 'managed' ? 'Armil 保存' : `环境变量 ${gitlab?.tokenEnv ?? ''}`}），留空则沿用` : '尚未配置';
   const cockpitNote = p?.origin === 'cockpit'
     ? `<p class="setup-note" data-setup-cockpit-origin>这是在驾驶舱添加的本机项目${p.detectedRemote ? `（本地仓库远端 ${esc(p.detectedRemote)}）` : ''}。驾驶舱里使用不需要填仓库；要用 PR、CI、Issue 收录等自动化时再补仓库地址。</p>`
     : '';

@@ -80,13 +80,13 @@ export function desktopOpener(): NativeOpener {
   return {
     canOpenPaths: false,
     url: async url => { window.open(url, '_blank', 'noopener,noreferrer'); },
-    path: async () => { throw new Error('只有偃师 App 里才能打开本机文件'); },
-    openWithApp: async () => { throw new Error('只有偃师 App 里才能用外部应用打开本机文件'); },
+    path: async () => { throw new Error('只有 Armil App 里才能打开本机文件'); },
+    openWithApp: async () => { throw new Error('只有 Armil App 里才能用外部应用打开本机文件'); },
     availableApps: async () => [],
-    revealSkillPath: async () => { throw new Error('只有偃师 App 里才能在 Finder 中显示'); },
-    pickFolders: async () => { throw new Error('只有偃师 App 里才能调用系统文件夹选择器'); },
-    openProjectInFinder: async () => { throw new Error('只有偃师 App 里才能在 Finder 中打开项目'); },
-    openProjectInTerminal: async () => { throw new Error('只有偃师 App 里才能在终端中打开项目'); },
+    revealSkillPath: async () => { throw new Error('只有 Armil App 里才能在 Finder 中显示'); },
+    pickFolders: async () => { throw new Error('只有 Armil App 里才能调用系统文件夹选择器'); },
+    openProjectInFinder: async () => { throw new Error('只有 Armil App 里才能在 Finder 中打开项目'); },
+    openProjectInTerminal: async () => { throw new Error('只有 Armil App 里才能在终端中打开项目'); },
   };
 }
 
