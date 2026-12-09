@@ -23,6 +23,13 @@ import { SESSION_EFFORT_PATTERN, SESSION_MODEL_PATTERN } from './session-model.j
 export const ErrorSchema = z.object({
   error: z.string(),
   code: z.string().optional(),
+  managedBy: z.enum(['launchd', 'systemd', 'sidecar', 'docker', 'manual']).optional(),
+  runningSessions: z.array(z.object({
+    workItemId: z.string(),
+    title: z.string(),
+    agentId: z.string(),
+    activeDelegations: z.number().int().nonnegative().optional(),
+  })).optional(),
   activeDelegations: z.array(z.object({
     id: z.string(),
     title: z.string(),
@@ -2080,7 +2087,34 @@ export const CoordinationSnapshotSchema = z.object({
   proposals:z.array(CoordinationProposalSchema).optional().describe('总管的提议卡，按提出顺序'),
 }).meta({id:'CoordinationSnapshot'});
 
-/* ==================== 移动端伴侣接入契约（M-CORE-01 ~ M-CORE-05） ==================== */
+/* ==================== 移动端伴侣接入与核心运行时控制契约（M-CORE-01 ~ M-CORE-05 / CR-01） ==================== */
+export const CoreManagedBySchema = z.enum(['launchd', 'systemd', 'sidecar', 'docker', 'manual']).meta({ id: 'CoreManagedBy' });
+
+export const CoreRuntimeMetaSchema = z.object({
+  coreVersion: z.string(),
+  schemaVersion: z.number().int().positive(),
+  buildCommit: z.string().optional(),
+  startedAt: z.string(),
+  pid: z.number().int().positive(),
+  managedBy: CoreManagedBySchema,
+  canSelfRestart: z.boolean(),
+  configRestartRequired: z.boolean(),
+  codeUpdatePending: z.boolean(),
+  diskCommit: z.string().optional(),
+}).meta({ id: 'CoreRuntimeMeta' });
+
+export const CoreRestartRequestSchema = z.object({
+  force: z.boolean().optional(),
+  reason: z.string().trim().max(120).optional(),
+}).strict().meta({ id: 'CoreRestartRequest' });
+
+export const CoreRestartResponseSchema = z.object({
+  restarting: z.boolean(),
+  previousPid: z.number().int().positive(),
+  previousStartedAt: z.string(),
+  managedBy: CoreManagedBySchema,
+}).meta({ id: 'CoreRestartResponse' });
+
 export const HealthResponseSchema = z.object({
   ok: z.boolean(),
   protocolVersion: z.number().int().positive(),
@@ -2088,7 +2122,10 @@ export const HealthResponseSchema = z.object({
     mobilePairing: z.boolean(),
     keepAwake: z.boolean(),
     pushRelay: z.boolean(),
+    collaborationV2: z.boolean().optional(),
+    coreRestart: z.boolean().optional(),
   }),
+  runtime: CoreRuntimeMetaSchema.optional(),
 }).meta({ id: 'HealthResponse' });
 
 export const AuthWhoAmISchema = z.object({
@@ -2202,6 +2239,7 @@ export const DesktopActivityRequestSchema = z.object({
 
 /** 写入 components.schemas 的全部结构，顺序即文档中的顺序 */
 const SCHEMAS = [
+  CoreManagedBySchema, CoreRuntimeMetaSchema, CoreRestartRequestSchema, CoreRestartResponseSchema,
   HealthResponseSchema, AuthWhoAmISchema, PairChallengeRequestSchema, PairChallengeResponseSchema, PairRedeemRequestSchema, PairRedeemResponseSchema, DeviceTokenViewSchema, DeviceListResponseSchema, HostKeepAwakeStatusSchema, HostKeepAwakePatchSchema, PushRelaySettingsSchema, PushRelayPatchSchema, PushRelayTestResultSchema, DesktopActivityRequestSchema,
   CoordinationIndexSchema, CoordinationSnapshotSchema, CoordinationProposalSchema, CoordinationAdviceSchema, CoordinationFollowupSchema, CoordinationStatusSchema, CoordinationConversationSchema, CoordinationCreateSchema, CoordinationPostSchema, CoordinationMessageSchema,
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
@@ -2222,7 +2260,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([PairChallengeRequestSchema, PairRedeemRequestSchema, HostKeepAwakePatchSchema, PushRelayPatchSchema, DesktopActivityRequestSchema, SessionForkSummarySchema, WorktreeFileWriteSchema, CockpitProjectsAddSchema, CockpitProjectInspectSchema, CockpitProjectPatchSchema, CockpitProjectsOrderSchema, CockpitProjectRemoveSchema, SessionHandoffSchema, StageInputSchema, StageCommandSchema, StageRetryInputSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageCollaborationPatchSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, ProcessPolicyPatchSchema, SessionParkRequestSchema, SessionDeleteSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([CoreRestartRequestSchema, PairChallengeRequestSchema, PairRedeemRequestSchema, HostKeepAwakePatchSchema, PushRelayPatchSchema, DesktopActivityRequestSchema, SessionForkSummarySchema, WorktreeFileWriteSchema, CockpitProjectsAddSchema, CockpitProjectInspectSchema, CockpitProjectPatchSchema, CockpitProjectsOrderSchema, CockpitProjectRemoveSchema, SessionHandoffSchema, StageInputSchema, StageCommandSchema, StageRetryInputSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageCollaborationPatchSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, ProcessPolicyPatchSchema, SessionParkRequestSchema, SessionDeleteSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -2252,7 +2290,8 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
     security: [{ adminToken: [] }],
     paths: {
       ...accountApiPaths(errors),
-      '/api/v1/health': { get: { summary: '健康探活与移动端协议能力协商（免鉴权）', security: [], responses: { 200: { description: '健康与能力清单', ...json('HealthResponse') } } } },
+      '/api/v1/health': { get: { summary: '健康探活、核心运行时自省与协议能力协商（免鉴权）', security: [], responses: { 200: { description: '健康、能力清单与运行时元信息', ...json('HealthResponse') } } } },
+      '/api/v1/core/restart': { post: { summary: '请求核心优雅退出并由托管进程自动拉起新版本（仅桌面端管理员；运行中会话需 force 确认）', requestBody: { required: false, ...json('CoreRestartRequest') }, responses: { 202: { description: '已受理重启请求，响应完成后立即优雅停机', ...json('CoreRestartResponse') }, ...errors, 403: { description: '仅限桌面端管理员', ...json('Error') }, 409: { description: '存在运行中会话未确认（ACTIVE_SESSIONS_RUNNING）或非托管模式无法自重启（CORE_MANUAL_MANAGED）', ...json('Error') } } } },
       '/api/v1/auth/pair/challenge': { post: { summary: '生成 2 分钟一次性配对码与二维码负载（仅桌面端管理员）', requestBody: { required: false, ...json('PairChallengeRequest') }, responses: { 201: { description: '一次性配对挑战', ...json('PairChallengeResponse') }, ...errors, 403: { description: '仅限桌面端管理员', ...json('Error') } } } },
       '/api/v1/auth/pair': { post: { summary: '使用一次性配对码换取每设备独立令牌（免鉴权，按来源限流）', security: [], requestBody: { required: true, ...json('PairRedeemRequest') }, responses: { 201: { description: '已签发独立设备令牌（明文仅此一次）', ...json('PairRedeemResponse') }, 400: errors[400], 401: { description: '配对码无效', ...json('Error') }, 409: { description: '配对码已过期或已被使用', ...json('Error') }, 429: { description: '失败次数过多，暂时限流', ...json('Error') } } } },
       '/api/v1/auth/whoami': { get: { summary: '轻量核验当前 Bearer 令牌身份与有效性（冷启动检测 401 吊销）', responses: { 200: { description: '当前认证主体', ...json('AuthWhoAmI') }, 401: errors[401] } } },

@@ -12,6 +12,7 @@
 import { CoordinationUi, historyHtml } from './coordination.js';
 import { ConnectionDiagnosticsUi, readConnectionForm } from '../connection-diagnostics.js';
 import { CoreClient, type PendingDecisions } from '../api.js';
+import { restartAndWaitForCore } from '../core-sync.js';
 import { defaultPermissionModeForEngine, permissionGroupForEngine, type ProcessInventoryResponse, type WorktreeCleanupTarget, type WorktreeInventoryResponse } from '../cockpit.js';
 import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, worktreesInventoryHtml, worktreesSettingsHtml, type WorktreePolicyDraft } from './worktrees-settings.js';
 import { processesSettingsHtml, type ProcessPolicyDraft } from './processes-settings.js';
@@ -35,7 +36,7 @@ import { INSTRUCTION_STATUS_LABELS, newInstructionDraft } from '../instructions.
 import { callsign, clock, esc } from './dom.js';
 import { ICONS } from './icons.js';
 import { usagePanel } from './usage.js';
-import { ordersHtml, pendingPolicyHtml, progressHtml, rulesHtml, settingsHtml, taskRow, topBar, type BatchState, type SettingsTab, type Theme } from './lobby.js';
+import { ordersHtml, pendingPolicyHtml, progressHtml, rulesHtml, settingsHtml, taskRow, topBar, type BatchState, type SettingsRestartUiState, type SettingsTab, type Theme } from './lobby.js';
 import { boundMachineLabel, machineChoiceHtml, machineList, machineSheet, readMachineForm } from './machines.js';
 import { archivableIn, splitArchived } from '../archive.js';
 import { isGitlabUrl, modelRefOptions, setupList, setupSheet, suggestProviderName, type SetupKind } from './setup.js';
@@ -161,6 +162,8 @@ export class App {
   private live?: LiveBoard;
   private readonly root: HTMLElement;
   private setupData?: SetupSnapshot;
+  /** 设置页「立即重启核心」按钮状态（CR-02） */
+  private coreRestartUi?: SettingsRestartUiState;
   /** 各项目发布时可选的执行 Agent；进入新建任务时按需读取，配置在核心重启后才变化 */
   private readonly agentOptions = new Map<string, PublishAgentOptions['options']>();
   private setupError?: string;
@@ -1169,7 +1172,7 @@ export class App {
         if (existingHost && this.mobileSettingsCtrl) return;
         this.mobileSettingsCtrl?.destroy();
         this.mobileSettingsCtrl = undefined;
-        desk.innerHTML = settingsHtml(this.settingsTab, '<div data-mob-tab-host></div>', Boolean(this.setupData?.restartRequired));
+        desk.innerHTML = settingsHtml(this.settingsTab, '<div data-mob-tab-host></div>', Boolean(this.setupData?.restartRequired), this.coreRestartUi);
         const host = desk.querySelector<HTMLElement>('[data-mob-tab-host]');
         if (host) {
           this.mobileSettingsCtrl = new MobileSettingsController({
@@ -1184,7 +1187,7 @@ export class App {
         this.mobileSettingsCtrl.destroy();
         this.mobileSettingsCtrl = undefined;
       }
-      desk.innerHTML = settingsHtml(this.settingsTab, this.settingsContent(), Boolean(this.setupData?.restartRequired));
+      desk.innerHTML = settingsHtml(this.settingsTab, this.settingsContent(), Boolean(this.setupData?.restartRequired), this.coreRestartUi);
       if (wtFocusedName) {
         const restored = [...desk.querySelectorAll<HTMLInputElement>('[data-wt-settings-form] [name]')]
           .find(el => el.name === wtFocusedName);
@@ -1772,10 +1775,51 @@ export class App {
     if (checkbox) checkbox.checked = false;
   }
 
+  private async restartCoreFromSettings(force: boolean): Promise<void> {
+    if (this.coreRestartUi?.restarting || this.lifetime.signal.aborted) return;
+    this.coreRestartUi = { restarting: true };
+    this.renderDesk();
+    const previousHealth = typeof this.client.healthInfo === 'function' ? await this.client.healthInfo() : null;
+    if (this.lifetime.signal.aborted) return;
+    const result = await restartAndWaitForCore({
+      client: this.client,
+      force,
+      reason: 'DESKTOP_SETTINGS_RESTART',
+      previousHealth,
+      signal: this.lifetime.signal,
+    });
+    if (this.lifetime.signal.aborted) return;
+    if (result.outcome === 'restarted') {
+      this.coreRestartUi = { notice: { tone: 'ok', message: '核心已重启并就绪' } };
+      this.renderDesk();
+      await this.loadSetup().catch(() => undefined);
+      this.renderDesk();
+      return;
+    }
+    if (result.outcome === 'active_sessions') {
+      this.coreRestartUi = { confirmMessage: result.message };
+    } else if (result.outcome === 'manual_managed') {
+      this.coreRestartUi = { notice: { tone: 'warn', message: result.message, command: result.command } };
+    } else if (result.outcome === 'remote_legacy') {
+      this.coreRestartUi = { notice: { tone: 'warn', message: result.message } };
+    } else if (result.outcome === 'timeout' || result.outcome === 'error') {
+      this.coreRestartUi = { notice: { tone: 'error', message: result.message } };
+    } else {
+      this.coreRestartUi = undefined;
+    }
+    this.renderDesk();
+  }
+
   private async onClick(event: Event): Promise<void> {
     const target = event.target as HTMLElement;
     const hit = <T extends HTMLElement>(selector: string) => target.closest<T>(selector);
     if (hit('[data-switch-core]')) return this.onSignOut();
+    if (hit('[data-restart-core]')) return this.restartCoreFromSettings(false);
+    if (hit('[data-core-restart-confirm-force]')) return this.restartCoreFromSettings(true);
+    if (hit('[data-core-restart-cancel]')) {
+      this.coreRestartUi = undefined;
+      return this.renderDesk();
+    }
     if (hit('[data-close]')) return this.closeDrawer();
     if (hit('[data-open-rules]')) { this.settingsTab = 'rules'; return this.setView('settings'); }
     const revokePolicy = hit<HTMLButtonElement>('[data-policy-revoke]');

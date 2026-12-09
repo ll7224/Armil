@@ -137,7 +137,13 @@ test('M-CORE-02: pairing challenge, redeem, single-use replay, expiry, rate limi
   assert.equal(health.status, 200);
   assert.equal(health.json.ok, true);
   assert.equal(health.json.protocolVersion, 1);
-  assert.deepEqual(health.json.capabilities, { mobilePairing: true, keepAwake: true, pushRelay: true });
+  assert.deepEqual(health.json.capabilities, {
+    mobilePairing: true,
+    keepAwake: true,
+    pushRelay: true,
+    collaborationV2: true,
+    coreRestart: true,
+  });
 
   // 2. Mint first challenge, then mint second -> first becomes expired immediately
   const ch1 = await req('POST', '/api/v1/auth/pair/challenge', { token: adminToken });

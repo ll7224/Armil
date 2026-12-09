@@ -49,6 +49,7 @@ import { createEgressProxyServer } from './egress-proxy.js';
 import { ensureGateway } from './gateway.js';
 import { codeHostEnvironment, corePublicUrl, loadTaskCenterConfig, modelEnvironment, workerEntryUrl } from './config.js';
 import { CoreLock } from './core-lock.js';
+import { createCoreRuntimeInspector } from './core-runtime.js';
 import { openDatabase } from './db.js';
 import { ProjectRegistry } from './project-registry.js';
 import { createMockExecutor, RoutingExecutor } from './executor.js';
@@ -419,9 +420,14 @@ const stopPushSubscription = localCli instanceof LocalStageExecutor && nativeLoc
     }
   })
   : undefined;
+const coreRuntime = createCoreRuntimeInspector({
+  isConfigRestartRequired: () => setup.view().restartRequired,
+});
 const server = createTaskCenterServer({
   store, tokens, projects: config.projects, projectRegistry, ledger,
   setup,
+  coreRuntime,
+  requestCoreRestart: reason => { void shutdown(reason); },
   connectionDiagnostics,
   controls: scheduler,
   releaseRecovery: coreSteps.release,

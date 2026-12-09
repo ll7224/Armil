@@ -1644,7 +1644,13 @@ export interface CollaborationToggleMeta {
   isTurnScoped?: boolean;
 }
 
-export function collaborationScopeNoteText(policy: SessionCollaborationPolicyInput): string {
+export function collaborationScopeNoteText(
+  policy: SessionCollaborationPolicyInput,
+  legacyCollabMode = false,
+): string {
+  if (legacyCollabMode) {
+    return '当前核心未升级，暂按持续每轮生效；点顶栏「重启核心」即可支持仅本轮';
+  }
   const scope = normalizeCollaborationStrategyScopeUi(policy.strategyScope, 'turn');
   if (scope === 'session') {
     return '后续每轮实质改动都会触发；小范围修复与纯追问自动跳过';
@@ -1660,8 +1666,9 @@ export function collaborationToggleMeta(opts: {
   agents: readonly CockpitAgent[];
   parentAgentId?: string;
   activeCount?: number;
+  legacyCollabMode?: boolean;
 }): CollaborationToggleMeta {
-  const { policy, agents, parentAgentId, activeCount = 0 } = opts;
+  const { policy, agents, parentAgentId, activeCount = 0, legacyCollabMode = false } = opts;
   const enabled = Boolean(policy.enabled);
   const strategy = normalizeCollaborationStrategyUi(policy.strategy);
   if (!enabled) {
@@ -1681,8 +1688,8 @@ export function collaborationToggleMeta(opts: {
     };
   }
   const effectiveReviewers = resolveEffectiveReviewers(agents, parentAgentId, strategy, policy.reviewers);
-  const scope = normalizeCollaborationStrategyScopeUi(policy.strategyScope, 'turn');
-  const isTurnScoped = scope === 'turn';
+  const scope = legacyCollabMode ? 'session' : normalizeCollaborationStrategyScopeUi(policy.strategyScope, 'turn');
+  const isTurnScoped = !legacyCollabMode && scope === 'turn';
   const scopePrefix = isTurnScoped ? '本轮' : '持续';
   if (strategy === 'verify' && effectiveReviewers[0]) {
     const spec = effectiveReviewers[0];
@@ -1755,6 +1762,7 @@ export function collaborationComposerControlHtml(opts: {
   pendingRestartNotice?: string;
   disabled?: boolean;
   activeCount?: number;
+  legacyCollabMode?: boolean;
 }): string {
   const {
     scope,
@@ -1767,13 +1775,14 @@ export function collaborationComposerControlHtml(opts: {
     pendingRestartNotice,
     disabled = false,
     activeCount = 0,
+    legacyCollabMode = false,
   } = opts;
   const enabled = Boolean(policy.enabled);
   const strategy = normalizeCollaborationStrategyUi(policy.strategy);
   const maxPerChain = policy.maxDelegationsPerChain ?? 6;
   const allowedSet = policy.allowedAgentIds?.length ? new Set(policy.allowedAgentIds) : undefined;
   const checkedCount = agents.filter(a => !allowedSet || allowedSet.has(a.id)).length;
-  const toggleMeta = collaborationToggleMeta({ policy, agents, parentAgentId, activeCount });
+  const toggleMeta = collaborationToggleMeta({ policy, agents, parentAgentId, activeCount, legacyCollabMode });
 
   const readinessText = !enabled
     ? '未开启'
@@ -1791,8 +1800,11 @@ export function collaborationComposerControlHtml(opts: {
   });
   const showReviewerEditors = Boolean(reviewersHtml);
   const showScopeBar = enabled && (strategy === 'verify' || strategy === 'dual_review');
-  const strategyScope: CollaborationStrategyScope = normalizeCollaborationStrategyScopeUi(policy.strategyScope, 'turn');
-  const scopeNote = collaborationScopeNoteText(policy);
+  const strategyScope: CollaborationStrategyScope = legacyCollabMode
+    ? 'session'
+    : normalizeCollaborationStrategyScopeUi(policy.strategyScope, 'turn');
+  const scopeNote = collaborationScopeNoteText(policy, legacyCollabMode);
+  const scopeDisabledAttr = disabled || legacyCollabMode ? ' disabled' : '';
   const showClearTurnBtn = Boolean(toggleMeta.isTurnScoped && activeCount === 0);
 
   const strategyCards: Array<{ id: CollaborationStrategy; title: string }> = [
@@ -1828,8 +1840,8 @@ export function collaborationComposerControlHtml(opts: {
           <div class="collab-scope-head">
             <span class="collab-popover-label">生效范围</span>
             <div class="collab-scope-seg" role="radiogroup" aria-label="协作生效范围">
-              <button type="button" class="collab-scope-btn${strategyScope === 'turn' ? ' is-selected' : ''}" role="radio" aria-checked="${strategyScope === 'turn' ? 'true' : 'false'}" data-collab-scope-opt="turn" data-collab-scope="${scope}"${disabled ? ' disabled' : ''}>仅本轮</button>
-              <button type="button" class="collab-scope-btn${strategyScope === 'session' ? ' is-selected' : ''}" role="radio" aria-checked="${strategyScope === 'session' ? 'true' : 'false'}" data-collab-scope-opt="session" data-collab-scope="${scope}"${disabled ? ' disabled' : ''}>持续每轮</button>
+              <button type="button" class="collab-scope-btn${strategyScope === 'turn' ? ' is-selected' : ''}" role="radio" aria-checked="${strategyScope === 'turn' ? 'true' : 'false'}" data-collab-scope-opt="turn" data-collab-scope="${scope}"${scopeDisabledAttr}>仅本轮</button>
+              <button type="button" class="collab-scope-btn${strategyScope === 'session' ? ' is-selected' : ''}" role="radio" aria-checked="${strategyScope === 'session' ? 'true' : 'false'}" data-collab-scope-opt="session" data-collab-scope="${scope}"${scopeDisabledAttr}>持续每轮</button>
             </div>
           </div>
           <p class="collab-scope-note" data-collab-scope-note>${esc(scopeNote)}</p>

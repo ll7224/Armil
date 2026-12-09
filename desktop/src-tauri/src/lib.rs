@@ -10,6 +10,8 @@ use tauri_plugin_dialog::DialogExt;
 
 /// 钥匙串条目的服务名；账户名为核心地址，连接不同核心各存各的令牌
 const KEYCHAIN_SERVICE: &str = "agent-os.task-center";
+/// 本机 macOS LaunchAgent 固定服务标签（CR-03 窄白名单兜底重启，绝不接受前端参数）
+const LAUNCHD_CORE_LABEL: &str = "local.agent-os.core";
 
 mod local_cli;
 mod notifications;
@@ -182,6 +184,70 @@ async fn keychain_task<T: Send + 'static>(operation: impl FnOnce() -> Result<T, 
     tauri::async_runtime::spawn_blocking(operation).await.map_err(|_| "钥匙串操作已中断，请重试".to_string())?
 }
 
+fn launchd_core_plist_path(home: &Path) -> PathBuf {
+    home.join("Library")
+        .join("LaunchAgents")
+        .join(format!("{LAUNCHD_CORE_LABEL}.plist"))
+}
+
+#[cfg(target_os = "macos")]
+fn restart_local_launchd_core_in_home(home: &Path) -> Result<String, String> {
+    let plist = launchd_core_plist_path(home);
+    if !plist.is_file() {
+        return Err(format!(
+            "LAUNCHD_PLIST_NOT_FOUND: 未找到本机核心服务配置 {}",
+            plist.display()
+        ));
+    }
+    let uid_out = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map_err(|e| format!("LAUNCHD_RESTART_FAILED: 无法读取当前用户 UID（{e}）"))?;
+    if !uid_out.status.success() {
+        return Err("LAUNCHD_RESTART_FAILED: 获取当前用户 UID 失败".to_string());
+    }
+    let uid = String::from_utf8_lossy(&uid_out.stdout).trim().to_string();
+    if uid.is_empty() || !uid.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!("LAUNCHD_RESTART_FAILED: 非法用户 UID（{uid}）"));
+    }
+    let target = format!("gui/{uid}/{LAUNCHD_CORE_LABEL}");
+    let out = std::process::Command::new("launchctl")
+        .args(["kickstart", "-k", &target])
+        .output()
+        .map_err(|e| format!("LAUNCHD_RESTART_FAILED: 执行 launchctl 失败（{e}）"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!(
+            "LAUNCHD_RESTART_FAILED: launchctl kickstart 失败（{}）",
+            if stderr.is_empty() {
+                format!("exit {}", out.status)
+            } else {
+                stderr
+            }
+        ));
+    }
+    Ok(LAUNCHD_CORE_LABEL.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn restart_local_launchd_core_in_home(_home: &Path) -> Result<String, String> {
+    Err("UNSUPPORTED_PLATFORM: 仅 macOS 支持 LaunchAgent 核心兜底重启".to_string())
+}
+
+/// 首次从旧核心升级时的窄白名单兜底命令（CR-03）：
+/// 严格零参数化，仅允许在确认 ~/Library/LaunchAgents/local.agent-os.core.plist 存在后重启固定标签服务。
+#[tauri::command]
+async fn restart_local_launchd_core() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "LAUNCHD_PLIST_NOT_FOUND: 未设置 HOME 环境变量".to_string())?;
+        restart_local_launchd_core_in_home(&home)
+    })
+    .await
+    .map_err(|_| "LAUNCHD_RESTART_FAILED: 重启任务已中断".to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -208,6 +274,7 @@ pub fn run() {
             open_worktree_path_with_app,
             available_external_apps,
             reveal_skill_path,
+            restart_local_launchd_core,
             notifications::notification_permission_state,
             notifications::request_notification_permission,
             notifications::send_native_notification,
@@ -301,5 +368,28 @@ mod tests {
         );
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn launchd_restart_guard_rejects_missing_plist_without_spawning_launchctl() {
+        let fake_home = std::env::temp_dir().join(format!(
+            "agent-os-launchd-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&fake_home).unwrap();
+        let expected_plist = fake_home
+            .join("Library")
+            .join("LaunchAgents")
+            .join("local.agent-os.core.plist");
+        assert_eq!(launchd_core_plist_path(&fake_home), expected_plist);
+
+        let err = restart_local_launchd_core_in_home(&fake_home).unwrap_err();
+        #[cfg(target_os = "macos")]
+        assert!(err.contains("LAUNCHD_PLIST_NOT_FOUND"), "unexpected err: {err}");
+        #[cfg(not(target_os = "macos"))]
+        assert!(err.contains("UNSUPPORTED_PLATFORM"), "unexpected err: {err}");
+
+        std::fs::remove_dir_all(fake_home).unwrap();
     }
 }

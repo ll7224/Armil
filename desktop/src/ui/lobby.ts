@@ -166,10 +166,32 @@ export function taskRow(item: BoardItem, projectName: string): string {
   return `<button type="button" class="setup-row task-row" data-task="${esc(item.id)}"><span class="setup-row-name"><span class="n">${esc(callsign(item.id))}</span> ${esc(item.title)}</span><span class="setup-row-detail">${esc(projectName)} · ${esc(STATUS_NAMES[item.status])}${item.stoppedAt ? ' · 已停止' : ''} · ${esc(clock(item.updatedAt))}</span></button>`;
 }
 
+export interface SettingsRestartUiState {
+  restarting?: boolean;
+  confirmMessage?: string;
+  notice?: { tone: 'ok' | 'warn' | 'error'; message: string; command?: string };
+}
+
 /** 设置页：分页按钮 + 内容 */
-export function settingsHtml(tab: SettingsTab, content: string, restartRequired: boolean): string {
+export function settingsHtml(
+  tab: SettingsTab,
+  content: string,
+  restartRequired: boolean,
+  restartUi?: SettingsRestartUiState,
+): string {
+  let restartBanner = '';
+  if (restartUi?.restarting) {
+    restartBanner = '<span class="setup-pending is-restarting" role="status">核心重启中，等待新进程就绪…</span>';
+  } else if (restartUi?.confirmMessage) {
+    restartBanner = `<span class="setup-pending is-confirm" role="alert">${esc(restartUi.confirmMessage)} <button type="button" class="setup-restart-btn is-primary" data-core-restart-confirm-force>立即重启核心</button> <button type="button" class="setup-restart-btn" data-core-restart-cancel>稍后再说</button></span>`;
+  } else if (restartUi?.notice) {
+    const cmdHtml = restartUi.notice.command ? ` <code>${esc(restartUi.notice.command)}</code>` : '';
+    restartBanner = `<span class="setup-pending is-${restartUi.notice.tone}" role="status">${esc(restartUi.notice.message)}${cmdHtml}</span>`;
+  } else if (restartRequired) {
+    restartBanner = '<span class="setup-pending">配置已保存，待重启核心生效 <button type="button" class="setup-restart-btn is-primary" data-restart-core>立即重启核心</button></span>';
+  }
   return `<section class="settings" aria-labelledby="settings-title">
-    <div class="desk-head"><h2 id="settings-title">设置${restartRequired ? '<span class="setup-pending">配置已保存，待重启核心生效</span>' : ''}</h2></div>
+    <div class="desk-head"><h2 id="settings-title">设置${restartBanner}</h2></div>
     <nav class="tabs" aria-label="设置分页">${SETTINGS_TABS.map(([key, label]) => `<button type="button" data-settings-tab="${key}" aria-current="${tab === key ? 'page' : 'false'}">${label}</button>`).join('')}</nav>
     <div class="settings-body">${content}</div>
   </section>`;
