@@ -737,7 +737,10 @@ test('P2-1, P2-2, P2-3, P2-4 & P3-1: handoff priority, paste/attach guard, focus
   await until(() => Boolean(root.querySelector('[data-composer-add-toggle="session"]')), 3000, 'session rendered');
 
   // P2-1: Active goal + armed handoff disables goal row and does NOT expand Dock
-  root.querySelector('[data-session-switch-agent="local-codex"]').click();
+  root.querySelector('[data-session-switch-toggle]').click();
+  await until(() => Boolean(root.querySelector('[data-handoff-agent="local-codex"]')), 3000, 'handoff palette opened');
+  root.querySelector('[data-handoff-agent="local-codex"]').click();
+  root.querySelector('[data-handoff-arm]').click();
   await until(() => Boolean(root.querySelector('[data-session-switch-cancel]')), 3000, 'handoff armed');
   root.querySelector('[data-composer-add-toggle="session"]').click();
   await until(() => root.querySelector('[data-composer-add-popover="session"]')?.hidden === false, 3000, 'popover opened during handoff');

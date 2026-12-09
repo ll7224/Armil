@@ -218,7 +218,7 @@ export interface SessionRound { number: number; inputs: SessionInput[]; steps: S
   /** 本会话交接后目标 Agent 的第一轮：在它上方画交接分隔 */
   handoff?: SessionRoundHandoff }
 /** 交接分隔：谁交给谁、你的交接要求，以及是否接回了目标 Agent 以前的会话 */
-export interface SessionRoundHandoff { fromAgentId?: string; toAgentId: string; fromAttempt: number; note?: string; at: string; resumedNative?: boolean; fresh?: boolean }
+export interface SessionRoundHandoff { fromAgentId?: string; toAgentId: string; fromAttempt: number; model?: string; effort?: string; note?: string; at: string; resumedNative?: boolean; fresh?: boolean }
 export type SessionModelOptionSource = 'default' | 'config' | 'cli' | 'builtin';
 export interface SessionServiceTierOption {
   id: string;
@@ -772,6 +772,14 @@ export interface ParkIdleProcessesResult {
   skipped: Array<{ workItemId: string; stageId: string; title: string; engine: string; reason: string }>;
 }
 
+export interface SessionNativeAgentInfo {
+  attempt: number;
+  engine?: string;
+  lastRound?: number;
+  model?: string;
+  effort?: string;
+}
+
 export interface Session {
   stageId: string; attempt: number; state: SessionState; rounds: SessionRound[]; systemEvents?: SessionSystemEvent[]; pendingInputs: SessionInput[];
   sessionId?: string; worktree?: string; branch?: string; workspace?: SessionWorkspace; waitingSince?: string; lastActivityAt?: string; permissionMode: PermissionMode; canAccept: boolean; approvals: StageApproval[];
@@ -793,7 +801,9 @@ export interface Session {
   account?: { id: string; label: string; accountLabel?: string; routeLabel?: string; pinned?: boolean };
   rotationNotice?: { fromAccount?: string; toAccount?: string; targetAccountId?: string; reason: string; hadSideEffects: boolean };
   /** 已登记、等这一轮结束后执行的本会话交接；blocked 为这一轮已结束、但 worktree 状态不允许交接（如 rebase 做到一半）的原因，处理好后核心自动交接 */
-  pendingSwitch?: { requestId: string; agentId: string; fromAgentId?: string; note?: string; requestedAt: string; blocked?: string; fresh?: boolean };
+  pendingSwitch?: { requestId: string; agentId: string; fromAgentId?: string; model?: string; effort?: string; note?: string; requestedAt: string; blocked?: string; fresh?: boolean };
+  /** 本会话尝试链上各参与过且保留原生会话的 Agent 最近一次记录（含上次使用的模型与推理强度） */
+  nativeAgents?: Record<string, SessionNativeAgentInfo>;
   /** true 表示当前为侧栏轻量摘要，点开会话时按需拉取完整详情 */
   summaryOnly?: boolean;
   fault?: SessionFault;
@@ -972,6 +982,7 @@ export interface SessionStreamPatch {
   serviceTier?: SessionServiceTierState;
   collaboration?: SessionCollaborationState | null;
   fault?: SessionFault | null;
+  nativeAgents?: Record<string, SessionNativeAgentInfo> | null;
   nativeSubagents?: NativeSubagentRecord[] | null;
   contextUsage?: SessionContextUsage | null;
   goal?: SessionGoalState | null;
@@ -1051,6 +1062,10 @@ export function applySessionStreamPatch(item: CockpitItem, patch: SessionStreamP
   if (patch.collaboration !== undefined) {
     if (patch.collaboration === null) delete nextSession.collaboration;
     else nextSession.collaboration = patch.collaboration;
+  }
+  if (patch.nativeAgents !== undefined) {
+    if (patch.nativeAgents === null) delete nextSession.nativeAgents;
+    else nextSession.nativeAgents = patch.nativeAgents;
   }
   if (patch.fault !== undefined) {
     if (patch.fault === null) delete nextSession.fault;

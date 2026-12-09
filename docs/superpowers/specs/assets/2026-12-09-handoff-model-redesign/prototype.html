@@ -1,0 +1,2328 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Armil · 交接与模型选择界面改版原型（版本 A / 版本 B）</title>
+<style>
+@font-face { font-family: "Geist"; font-weight: 400; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-400.woff2") format("woff2"); }
+@font-face { font-family: "Geist"; font-weight: 500; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-500.woff2") format("woff2"); }
+@font-face { font-family: "Geist"; font-weight: 600; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-600.woff2") format("woff2"); }
+@font-face { font-family: "Geist"; font-weight: 700; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-700.woff2") format("woff2"); }
+@font-face { font-family: "Geist Mono"; font-weight: 400; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-mono-400.woff2") format("woff2"); }
+@font-face { font-family: "Geist Mono"; font-weight: 500; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-mono-500.woff2") format("woff2"); }
+
+:root {
+  --ui: "Geist", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif;
+  --mono: "Geist Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 24px;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  font-family: var(--ui);
+  background: #0c0c0d;
+  color: #f5f5f7;
+  -webkit-font-smoothing: antialiased;
+  font-feature-settings: "tnum" 1;
+}
+::selection { background: rgba(110, 178, 255, 0.24); }
+button, input, textarea { font-family: inherit; }
+
+/* Theme scopes: strict desktop/DESIGN.md 90/10 Neutral + Single Accent */
+.theme-dark {
+  --stage: #0d0d0e;
+  --canvas: #111112;
+  --composer: #18181a;
+  --surface: #1c1c1e;
+  --surface-hover: #262629;
+  --border: #2c2c2e;
+  --border-strong: #3d3d42;
+  --text-primary: #f5f5f7;
+  --text-secondary: #a1a1a6;
+  --text-inverse: #111112;
+  --accent: #6eb2ff;
+  --accent-soft: rgba(110, 178, 255, 0.12);
+  --accent-border: rgba(110, 178, 255, 0.38);
+  --on-accent: #111112;
+  --popover-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+  --composer-shadow: 0 2px 12px rgba(0, 0, 0, 0.28);
+  --seg-active: #2c2c30;
+  --seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.36);
+  --eng-claude: #e48a6b;
+  --eng-codex: #848bff;
+  --eng-agy: #729cff;
+  color-scheme: dark;
+}
+
+.theme-light {
+  --stage: #f0f0f2;
+  --canvas: #ffffff;
+  --composer: #ffffff;
+  --surface: #f5f5f7;
+  --surface-hover: #ececef;
+  --border: #e5e5e7;
+  --border-strong: #d2d2d7;
+  --text-primary: #181818;
+  --text-secondary: #6a6a6a;
+  --text-inverse: #ffffff;
+  --accent: #1f5fae;
+  --accent-soft: rgba(31, 95, 174, 0.08);
+  --accent-border: rgba(31, 95, 174, 0.34);
+  --on-accent: #ffffff;
+  --popover-shadow: 0 10px 28px rgba(24, 24, 24, 0.10);
+  --composer-shadow: 0 2px 12px rgba(24, 24, 24, 0.05);
+  --seg-active: #ffffff;
+  --seg-shadow: 0 1px 2px rgba(24, 24, 24, 0.08);
+  --eng-claude: #c86442;
+  --eng-codex: #4e56d6;
+  --eng-agy: #2c5ee0;
+  color-scheme: light;
+}
+
+.is-engine-claude { color: var(--eng-claude); }
+.is-engine-codex { color: var(--eng-codex); }
+.is-engine-agy { color: var(--eng-agy); }
+
+/* ==================== PLAYGROUND CHROME ==================== */
+.pg-bar {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 24px;
+  background: #141416;
+  border-bottom: 1px solid #262629;
+}
+.pg-left { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.pg-title { font-size: 14px; font-weight: 600; color: #f5f5f7; letter-spacing: -0.01em; }
+.pg-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 10px;
+  background: #1c1c1e;
+  border: 1px solid #2c2c2e;
+}
+.pg-btn {
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #a1a1a6;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms var(--ease), color 140ms var(--ease);
+}
+.pg-btn:hover { color: #f5f5f7; }
+.pg-btn.is-active { background: #2c2c30; color: #f5f5f7; }
+.pg-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.pg-stage {
+  min-height: calc(100vh - 57px);
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+.pg-caption {
+  width: 100%;
+  max-width: 960px;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  color: #a1a1a6;
+  font-size: 13px;
+}
+.pg-caption strong { color: #f5f5f7; font-size: 15px; font-weight: 600; }
+
+/* ==================== SHOT BOARD MODE ==================== */
+body.is-shot {
+  width: 1400px;
+  height: 860px;
+  overflow: hidden;
+  background: #0a0a0b;
+}
+body.is-shot *, body.is-shot *::before, body.is-shot *::after {
+  animation: none !important;
+  transition: none !important;
+}
+.shot-board {
+  width: 1400px;
+  height: 860px;
+  padding: 24px 28px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  background: #0a0a0b;
+}
+.shot-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 24px;
+}
+.shot-title {
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: #f5f5f7;
+  letter-spacing: -0.02em;
+}
+.shot-meta {
+  font-size: 13px;
+  color: #a1a1a6;
+}
+.shot-grid {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 20px;
+}
+.shot-panel {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  overflow: hidden;
+  border: 1px solid #262629;
+  background: var(--canvas);
+}
+.shot-panel.theme-light { border-color: #d6d6dc; }
+.shot-panel-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 16px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+.shot-panel-bar code {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-primary);
+}
+.shot-panel-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--canvas);
+}
+
+/* ==================== COCKPIT WINDOW FRAME ==================== */
+.cockpit-window {
+  width: 100%;
+  max-width: 960px;
+  height: 700px;
+  border-radius: 16px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.32);
+  transition: max-width 200ms var(--ease);
+}
+.cockpit-window.is-narrow { max-width: 600px; }
+.shot-panel .cockpit-window {
+  max-width: none;
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.session-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 24px 12px;
+  background: var(--canvas);
+  border-bottom: 1px solid var(--border);
+}
+.session-head-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.session-title {
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.session-branch {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-secondary);
+  padding: 2px 8px;
+  border-radius: 8px;
+  background: var(--surface);
+}
+.session-status-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+.session-status-pill.is-running {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+/* Chat Timeline */
+.session-log {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px 24px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.shot-panel .session-log { padding: 16px 20px 8px; gap: 12px; }
+.turn-block { display: flex; flex-direction: column; gap: 6px; max-width: 74ch; }
+.turn-speaker {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.turn-speaker-model {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+.turn-body {
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--text-primary);
+}
+.turn-body code {
+  font-family: var(--mono);
+  font-size: 13px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--surface-hover);
+}
+.turn-running-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--accent);
+}
+@keyframes pulse-dot { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+.turn-running-line .status-dot { animation: pulse-dot 1.2s ease-in-out infinite; }
+
+.handoff-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  margin: 4px 0;
+}
+.handoff-divider::before, .handoff-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+.handoff-divider strong { color: var(--text-primary); font-weight: 600; }
+.handoff-divider code {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--accent);
+}
+
+.fork-toast {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-radius: 12px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+.fork-toast code { font-family: var(--mono); font-size: 12px; color: var(--accent); }
+.fork-toast button {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* ==================== COMPOSER SHELL ==================== */
+.session-compose-wrap {
+  flex: none;
+  position: relative;
+  padding: 8px 24px 20px;
+  background: var(--canvas);
+}
+.shot-panel .session-compose-wrap { padding: 8px 20px 16px; }
+.cockpit-window.is-narrow .session-compose-wrap { padding: 8px 12px 14px; }
+
+.cockpit-composer {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  background: var(--composer);
+  box-shadow: var(--composer-shadow);
+  transition: border-color 150ms var(--ease), box-shadow 150ms var(--ease);
+}
+.cockpit-composer.is-handoff-active {
+  border-color: var(--accent-border);
+}
+
+.composer-input-area {
+  width: 100%;
+  min-height: 60px;
+  max-height: 132px;
+  padding: 12px 16px 8px;
+  border: 0;
+  resize: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.55;
+  outline: none;
+  caret-color: var(--accent);
+}
+.composer-input-area::placeholder { color: var(--text-secondary); }
+
+.composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px 12px;
+  min-width: 0;
+}
+.composer-left {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.composer-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.icon-btn-28 {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  flex: none;
+  transition: background 140ms var(--ease), color 140ms var(--ease);
+}
+.icon-btn-28:hover { background: var(--surface-hover); color: var(--text-primary); }
+
+/* Handoff trigger chip */
+.handoff-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px 0 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);
+}
+.handoff-chip:hover { background: var(--surface-hover); color: var(--text-primary); }
+.handoff-chip.is-open, .handoff-chip.is-armed {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--text-primary);
+}
+.handoff-chip-who { font-weight: 600; color: var(--text-primary); }
+.handoff-chip-sep { width: 1px; height: 12px; background: var(--border-strong); }
+.handoff-chip-cta { color: var(--accent); font-weight: 600; display: inline-flex; align-items: center; gap: 4px; }
+
+.collab-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.collab-chip:hover { background: var(--surface-hover); color: var(--text-primary); }
+
+/* Existing right-side current model pill */
+.current-me-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 8px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.current-me-pill[hidden] { display: none; }
+.current-me-effort { font-family: var(--mono); font-size: 11.5px; color: var(--text-secondary); }
+
+.me-ticks { display: inline-flex; align-items: flex-end; gap: 2px; height: 11px; }
+.me-tick { width: 2px; border-radius: 1px; background: var(--border-strong); }
+.me-tick:nth-child(1) { height: 4px; }
+.me-tick:nth-child(2) { height: 6px; }
+.me-tick:nth-child(3) { height: 8px; }
+.me-tick:nth-child(4) { height: 10px; }
+.me-tick.is-on { background: var(--text-secondary); }
+.is-accent-ticks .me-tick.is-on { background: var(--accent); }
+
+/* Round / Action primary submit */
+.round-submit-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: 0;
+  background: var(--text-primary);
+  color: var(--text-inverse);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  flex: none;
+  transition: opacity 140ms var(--ease), background 140ms var(--ease);
+}
+.round-submit-btn:disabled { opacity: 0.25; cursor: default; }
+.round-submit-btn.is-handoff {
+  width: auto;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.round-submit-btn.is-handoff:hover { opacity: 0.9; }
+
+/* Queued switch bar (shared by both versions after queueing a switch while running) */
+.queued-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--accent-soft);
+  border-radius: var(--radius-xl) var(--radius-xl) 0 0;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+.queued-bar-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.queued-bar code { font-family: var(--mono); font-size: 12px; color: var(--accent); }
+.queued-cancel-btn {
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--canvas);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  flex: none;
+}
+.queued-cancel-btn:hover { background: var(--surface-hover); }
+
+/* ==================== VERSION A: INLINE COMPOSER HANDOFF DOCK ==================== */
+@keyframes dock-enter {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.va-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 20px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  border-radius: var(--radius-xl) var(--radius-xl) 0 0;
+  animation: dock-enter 160ms var(--ease);
+}
+.cockpit-window.is-narrow .va-dock { padding: 14px 16px; gap: 10px; }
+
+.va-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.va-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.va-head-sub {
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+.va-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.va-grid {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr);
+  column-gap: 12px;
+  row-gap: 10px;
+  align-items: center;
+}
+.va-grid-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.va-grid-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.va-agent-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 140ms var(--ease), background 140ms var(--ease);
+}
+.va-agent-pill:hover { background: var(--surface-hover); }
+.va-agent-pill.is-selected {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  font-weight: 600;
+}
+.va-agent-meta {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+.va-agent-pill.is-selected .va-agent-meta { color: var(--accent); }
+
+.mode-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  height: 32px;
+  border-radius: 10px;
+  background: var(--surface-hover);
+}
+.mode-seg-btn {
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms var(--ease), color 140ms var(--ease);
+}
+.mode-seg-btn:hover:not(:disabled) { color: var(--text-primary); }
+.mode-seg-btn.is-active {
+  background: var(--seg-active);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: var(--seg-shadow);
+}
+.mode-seg-btn:disabled { opacity: 0.42; cursor: not-allowed; }
+
+.va-close {
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+}
+.va-close:hover { background: var(--surface-hover); color: var(--text-primary); }
+
+/* Tier 2: Inline Model + Effort bar (zero nested card!) */
+.va-row-config {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  flex-wrap: wrap;
+}
+.va-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.va-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  flex: none;
+}
+.va-models {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  position: relative;
+}
+.va-model-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease);
+}
+.va-model-btn:hover { background: var(--surface-hover); color: var(--text-primary); }
+.va-model-btn.is-selected {
+  background: var(--canvas);
+  border-color: var(--accent-border);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.va-model-sub {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+.va-model-btn.is-selected .va-model-sub { color: var(--accent); }
+
+.va-custom-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 4px 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--accent);
+  background: var(--canvas);
+}
+.va-custom-inline input {
+  width: 132px;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--mono);
+  font-size: 12px;
+  outline: none;
+}
+.va-custom-inline button {
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+}
+.va-custom-inline button:hover { background: var(--surface-hover); color: var(--text-primary); }
+
+/* Overflow model popover for Version A when agent has >4 models */
+.va-more-wrap { position: relative; display: inline-flex; }
+.va-more-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  z-index: 40;
+  width: 256px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  box-shadow: var(--popover-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* Effort inline strip for Version A */
+.va-effort-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--surface-hover);
+}
+.va-effort-btn {
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms var(--ease), color 140ms var(--ease);
+}
+.va-effort-btn:hover { color: var(--text-primary); }
+.va-effort-btn.is-selected {
+  background: var(--canvas);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: var(--seg-shadow);
+}
+.va-fixed-pill {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  padding: 0 8px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 8px;
+  background: var(--surface-hover);
+}
+
+.va-whisper {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.va-whisper-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+
+/* ==================== VERSION B: MASTER-DETAIL SPLIT PALETTE + SAFE TRIANGLE ==================== */
+@keyframes palette-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.988); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.vb-anchor { position: relative; display: inline-flex; }
+
+.vb-palette {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 10px);
+  z-index: 40;
+  width: 568px;
+  max-width: 100%;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  box-shadow: var(--popover-shadow);
+  display: grid;
+  grid-template-columns: 224px 1fr;
+  overflow: hidden;
+  transform-origin: bottom left;
+  animation: palette-in 150ms var(--ease);
+}
+.cockpit-window.is-narrow .vb-palette {
+  left: 0;
+  right: 0;
+  width: auto;
+  max-width: none;
+  grid-template-columns: 1fr;
+}
+
+/* Left column: Target & Mode */
+.vb-left {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+}
+.cockpit-window.is-narrow .vb-left {
+  border-right: 0;
+  border-bottom: 1px solid var(--border);
+  padding: 12px 16px;
+  gap: 10px;
+}
+
+.vb-mode-seg {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+  padding: 3px;
+  height: 32px;
+  border-radius: 10px;
+  background: var(--surface-hover);
+}
+.vb-mode-btn {
+  height: 26px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms var(--ease), color 140ms var(--ease);
+}
+.vb-mode-btn:hover:not(:disabled) { color: var(--text-primary); }
+.vb-mode-btn.is-active {
+  background: var(--seg-active);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: var(--seg-shadow);
+}
+.vb-mode-btn:disabled { opacity: 0.42; cursor: not-allowed; }
+
+.vb-source-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.vb-agents {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.cockpit-window.is-narrow .vb-agents {
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.vb-agent-row {
+  position: relative;
+  width: 100%;
+  display: grid;
+  grid-template-columns: 20px 1fr auto;
+  align-items: center;
+  column-gap: 8px;
+  row-gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background 140ms var(--ease), border-color 140ms var(--ease);
+}
+.cockpit-window.is-narrow .vb-agent-row {
+  width: auto;
+  flex: 1 1 160px;
+  padding: 8px 12px;
+}
+.vb-agent-row:hover { background: var(--surface-hover); }
+.vb-agent-row.is-active {
+  background: var(--canvas);
+  border-color: var(--accent-border);
+}
+.vb-agent-icon {
+  grid-row: span 2;
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+}
+.vb-agent-name { font-size: 13.5px; font-weight: 600; color: var(--text-primary); }
+.vb-agent-chev {
+  grid-row: span 2;
+  color: var(--text-secondary);
+  opacity: 0.55;
+  display: inline-grid;
+  place-items: center;
+}
+.vb-agent-row.is-active .vb-agent-chev { color: var(--accent); opacity: 1; }
+.vb-agent-sub {
+  grid-column: 2;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vb-left-foot {
+  margin-top: auto;
+  padding: 8px 8px 2px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.cockpit-window.is-narrow .vb-left-foot { display: none; }
+
+/* Safe-Triangle visual indicator (only drawn in Shot Board demo to illustrate geometry) */
+.safe-triangle-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 12;
+}
+
+/* Right column: Model directory + Armil Caliper + Dual-Speed Footer */
+.vb-right {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--canvas);
+}
+.vb-right-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 14px 16px 10px;
+}
+.vb-right-agent {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.vb-right-tag {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+.vb-reset-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  padding: 4px 8px;
+  border-radius: 8px;
+}
+.vb-reset-btn:hover:not(:disabled) { background: var(--surface-hover); color: var(--text-primary); }
+.vb-reset-btn:disabled { opacity: 0.35; cursor: default; }
+
+.vb-models-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 10px 10px;
+  max-height: 212px;
+  overflow-y: auto;
+}
+.cockpit-window.is-narrow .vb-models-list { max-height: 168px; }
+
+.vb-model-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 36px;
+  padding: 8px 12px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13.5px;
+  font-weight: 400;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms var(--ease), border-color 120ms var(--ease);
+}
+.vb-model-row:hover { background: var(--surface-hover); }
+.vb-model-row.is-selected {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  font-weight: 600;
+}
+.vb-model-row-left {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.vb-model-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vb-model-hint {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vb-model-row-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.cap-dots { display: inline-flex; gap: 3px; align-items: center; }
+.cap-dots i { width: 3.5px; height: 3.5px; border-radius: 50%; background: var(--text-secondary); opacity: 0.55; }
+.vb-model-row.is-selected .cap-dots i { background: var(--accent); opacity: 1; }
+.cap-fixed { font-size: 11.5px; color: var(--text-secondary); }
+.check-icon { color: var(--accent); display: inline-grid; place-items: center; }
+
+.vb-custom-wrap { padding: 4px 10px 8px; }
+.vb-custom-trigger {
+  width: 100%;
+  height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.vb-custom-trigger:hover { background: var(--surface-hover); color: var(--text-primary); }
+.vb-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.vb-custom-row input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--accent);
+  background: var(--canvas);
+  color: var(--text-primary);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  outline: none;
+}
+.vb-custom-row button {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-primary);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+}
+.vb-custom-row button:hover { background: var(--surface-hover); }
+
+/* Precision Caliper Track (same Armil grammar as Model-Effort Option A) */
+.vb-caliper {
+  padding: 12px 16px 14px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.vb-caliper-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+}
+.vb-caliper-label { color: var(--text-secondary); font-weight: 500; }
+.vb-caliper-val { font-family: var(--mono); font-weight: 600; color: var(--accent); }
+.vb-caliper-fixed { font-family: var(--mono); color: var(--text-secondary); }
+
+.caliper-track {
+  position: relative;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  user-select: none;
+}
+.caliper-rail {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--border-strong);
+}
+.caliper-fill {
+  position: absolute;
+  left: 6px;
+  width: calc((100% - 12px) * var(--effort-p, 0));
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  transition: width 140ms var(--ease);
+}
+.caliper-stops {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  height: 100%;
+}
+.caliper-dot {
+  position: absolute;
+  top: 50%;
+  left: calc(var(--stop-p) * 100%);
+  width: 2px;
+  height: 8px;
+  border-radius: 1px;
+  background: var(--border-strong);
+  transform: translate(-50%, -50%);
+}
+.caliper-dot.is-filled { background: var(--accent); }
+.caliper-thumb {
+  position: absolute;
+  top: 50%;
+  left: calc(6px + (100% - 12px) * var(--effort-p, 0));
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--canvas);
+  border: 2.5px solid var(--accent);
+  transform: translate(-50%, -50%);
+  transition: left 140ms var(--ease);
+}
+.caliper-labels {
+  position: relative;
+  height: 18px;
+  margin: 0 2px;
+}
+.caliper-labels button {
+  position: absolute;
+  top: 0;
+  left: calc(var(--stop-p) * 100%);
+  transform: translateX(-50%);
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--mono);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0 4px;
+}
+.caliper-labels button:first-child { transform: translateX(0); }
+.caliper-labels button:last-child { transform: translateX(-100%); }
+.caliper-labels button.is-current { color: var(--accent); font-weight: 600; }
+
+/* Action Footer in Version B */
+.vb-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--canvas);
+}
+.vb-btn-secondary {
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms var(--ease);
+}
+.vb-btn-secondary:hover { background: var(--surface-hover); }
+.vb-btn-primary {
+  flex: 1;
+  height: 34px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition: opacity 140ms var(--ease);
+}
+.vb-btn-primary:hover { opacity: 0.9; }
+
+/* Version B Armed Strip (after clicking "写交接要求…") */
+.vb-armed-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--accent-soft);
+  border-radius: var(--radius-xl) var(--radius-xl) 0 0;
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+.vb-armed-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.vb-armed-left code { font-family: var(--mono); font-size: 12px; color: var(--accent); }
+.vb-armed-actions { display: flex; align-items: center; gap: 4px; flex: none; }
+.vb-strip-btn {
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.vb-strip-btn:hover { background: var(--surface-hover); color: var(--text-primary); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script>
+const ENGINE_ICONS = {
+  'claude-code': '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true"><path d="M11.45 11.96L11.39 3.54A1.2 1.2 0 0 1 13.78 3.7L12.55 12.04ZM11.54 11.69L14.98 5.44A1.2 1.2 0 0 1 16.97 6.78L12.46 12.31ZM11.76 11.51L18.75 7.37A1.2 1.2 0 0 1 19.81 9.53L12.24 12.49ZM12.04 11.45L18.87 11.28A1.2 1.2 0 0 1 18.7 13.67L11.96 12.55ZM12.31 11.54L19.8 15.81A1.2 1.2 0 0 1 18.46 17.8L11.69 12.46ZM12.49 11.76L16.28 18.04A1.2 1.2 0 0 1 14.12 19.09L11.51 12.24ZM12.55 12.04L12.63 20.26A1.2 1.2 0 0 1 10.23 20.1L11.45 11.96ZM12.46 12.31L9.14 18.39A1.2 1.2 0 0 1 7.15 17.05L11.54 11.69ZM12.24 12.49L4.98 16.76A1.2 1.2 0 0 1 3.92 14.6L11.76 11.51ZM11.96 12.55L4.43 12.67A1.2 1.2 0 0 1 4.6 10.28L12.04 11.45ZM11.69 12.46L4.78 8.58A1.2 1.2 0 0 1 6.12 6.59L12.31 11.54ZM11.51 12.24L7.81 6.14A1.2 1.2 0 0 1 9.97 5.09L12.49 11.76Z" fill="currentColor"/><circle cx="12" cy="12" r="1.9" fill="currentColor"/></svg>',
+  'codex': '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true"><g fill="currentColor"><circle cx="12" cy="12" r="6.4"/><circle cx="12" cy="6.70" r="4.2"/><circle cx="16.59" cy="9.35" r="4.2"/><circle cx="16.59" cy="14.65" r="4.2"/><circle cx="12" cy="17.30" r="4.2"/><circle cx="7.41" cy="14.65" r="4.2"/><circle cx="7.41" cy="9.35" r="4.2"/></g><path d="M8.4 9.5 10.8 12l-2.4 2.5M12.6 14.7h3.3" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  'agy': '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true"><path d="M3.9 20.2C6 11.6 9 3.6 12 3.6s6 8 8.1 16.6c-2.7-3.7-5.3-5.5-8.1-5.5s-5.4 1.8-8.1 5.5Z" fill="currentColor"/><path d="M12 3.6c1.6 0 3.3 2.4 4.8 6-1.6-1-3.1-1.4-4.8-1.4s-3.2.4-4.8 1.4c1.5-3.6 3.2-6 4.8-6Z" fill="#fff" opacity=".28"/></svg>',
+};
+
+const SVG = {
+  handoff: '<svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 6.2h10.5m0 0-2.6-2.5m2.6 2.5-2.6 2.5M14.5 11.8H4m0 0 2.6-2.5M4 11.8l2.6 2.5"/></svg>',
+  arrowRight: '<svg viewBox="0 0 18 18" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9h10m0 0-3.5-3.5M14 9l-3.5 3.5"/></svg>',
+  chevRight: '<svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 5 4 4-4 4"/></svg>',
+  chevDown: '<svg viewBox="0 0 18 18" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 7 4 4 4-4"/></svg>',
+  check: '<svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.2 9.4 3.1 3.1 6.5-6.8"/></svg>',
+  close: '<svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m5 5 8 8M13 5l-8 8"/></svg>',
+  plus: '<svg viewBox="0 0 18 18" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M9 3.75v10.5M3.75 9h10.5"/></svg>',
+  send: '<svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14V4.5m0 0L5.2 8.3M9 4.5l3.8 3.8"/></svg>',
+  fork: '<svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 13.5 13.5 5m0 0H7.5m6 0v6"/></svg>',
+  clock: '<svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="6"/><path d="M9 6v3.2l2.1 1.4"/></svg>',
+  collab: '<svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="9" r="2"/><circle cx="13" cy="5.5" r="2"/><circle cx="13" cy="12.5" r="2"/><path d="M6.9 8.2 11.1 6.3M6.9 9.8l4.2 1.9"/></svg>',
+  cube: '<svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2.6 14.6 5.8v6.4L9 15.4 3.4 12.2V5.8L9 2.6Z"/><path d="M3.4 5.8 9 9l5.6-3.2M9 9v6.4"/></svg>',
+};
+
+const BASE_AGENTS = {
+  agy: {
+    id: 'agy',
+    name: 'Antigravity',
+    engine: 'agy',
+    engineClass: 'is-engine-agy',
+    allowCustom: false,
+    defaultModel: 'gemini-4-neon',
+    models: [
+      { value: 'gemini-4-neon', label: 'Gemini 4 Neon', short: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
+      { value: 'gemini-4-argon', label: 'Gemini 4 Argon', short: 'Gemini 4 Argon', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+      { value: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', short: 'Sonnet 4.6', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+      { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', short: '3.8 Flash', efforts: [], defaultEffort: '' },
+    ],
+  },
+  claude: {
+    id: 'claude',
+    name: 'Claude',
+    engine: 'claude-code',
+    engineClass: 'is-engine-claude',
+    allowCustom: true,
+    defaultModel: 'claude-sonnet-4-6',
+    models: [
+      { value: 'claude-opus-4-6', label: 'Claude Opus 4.6', short: 'Opus 4.6', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high' },
+      { value: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', short: 'Sonnet 4.6', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+      { value: 'claude-haiku-4-5', label: 'Claude Haiku 4.5', short: 'Haiku 4.5', efforts: [], defaultEffort: '' },
+    ],
+  },
+  codex: {
+    id: 'codex',
+    name: 'Codex',
+    engine: 'codex',
+    engineClass: 'is-engine-codex',
+    allowCustom: true,
+    defaultModel: 'gpt-5.4',
+    models: [
+      { value: 'gpt-5.4', label: 'GPT-5.4', short: 'GPT-5.4', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
+      { value: 'gpt-5.3-codex', label: 'GPT-5.3 Codex', short: 'GPT-5.3 Codex', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
+      { value: 'o3', label: 'o3', short: 'o3', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+      { value: 'gpt-5.3-mini', label: 'GPT-5.3 Mini', short: '5.3 Mini', efforts: ['low', 'medium'], defaultEffort: 'medium' },
+    ],
+    extraModels: [
+      { value: 'gpt-5.2-codex', label: 'GPT-5.2 Codex', short: '5.2 Codex', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+      { value: 'o4-mini', label: 'o4-mini', short: 'o4-mini', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+      { value: 'gpt-5.1-preview', label: 'GPT-5.1 Preview', short: '5.1 Preview', efforts: ['low', 'medium', 'high'], defaultEffort: 'high' },
+      { value: 'gpt-4.1', label: 'GPT-4.1', short: 'GPT-4.1', efforts: [], defaultEffort: '' },
+    ],
+  },
+};
+
+const EFFORT_RANK = { low: 0, medium: 1, high: 2, xhigh: 3, max: 4 };
+
+function adaptEffort(current, supported, fallback) {
+  if (!current || current === 'default') return { effort: fallback || 'default', adapted: false };
+  if (!supported || !supported.length) return { effort: 'default', adapted: true, from: current, to: '固定推理' };
+  if (supported.includes(current)) return { effort: current, adapted: false };
+  const rank = EFFORT_RANK[current];
+  let chosen = supported[0];
+  if (rank !== undefined) {
+    for (let i = supported.length - 1; i >= 0; i--) {
+      if ((EFFORT_RANK[supported[i]] ?? 99) <= rank) { chosen = supported[i]; break; }
+    }
+  } else {
+    chosen = fallback || supported[0];
+  }
+  return { effort: chosen, adapted: true, from: current, to: chosen };
+}
+
+function getAgentModels(agentId, longList) {
+  const a = BASE_AGENTS[agentId];
+  return longList && a.extraModels ? [...a.models, ...a.extraModels] : [...a.models];
+}
+
+function findModelOption(agentId, value, longList) {
+  const list = getAgentModels(agentId, longList);
+  const found = list.find(m => m.value === value);
+  if (found) return found;
+  if (value && value !== 'default') {
+    return { value, label: value, short: value, efforts: ['low', 'medium', 'high'], defaultEffort: 'high' };
+  }
+  const def = list.find(m => m.value === BASE_AGENTS[agentId].defaultModel) || list[0];
+  return def;
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function renderTicks(levels, active, accent) {
+  if (!levels || levels.length <= 1) return '';
+  const idx = Math.max(0, levels.indexOf(active));
+  return `<span class="me-ticks${accent ? ' is-accent-ticks' : ''}" aria-hidden="true">${levels.map((_, i) => `<span class="me-tick${i <= idx ? ' is-on' : ''}"></span>`).join('')}</span>`;
+}
+
+function createInstanceState(overrides = {}) {
+  return {
+    version: 'a',
+    theme: 'dark',
+    narrow: false,
+    running: false,
+    longList: false,
+    currentAgent: 'agy',
+    currentModel: 'gemini-4-neon',
+    currentEffort: 'xhigh',
+    nativeHistory: {
+      claude: { round: 1, model: 'claude-opus-4-6', effort: 'max' },
+      agy: { round: 2, model: 'gemini-4-neon', effort: 'xhigh' },
+    },
+    handoffOpen: true,
+    armedInComposer: false,
+    mode: 'inplace', // 'inplace' | 'fork'
+    targetAgent: 'codex',
+    selectedModel: 'gpt-5.4',
+    selectedEffort: 'xhigh',
+    customOpen: false,
+    customDraft: '',
+    moreOpen: false,
+    adaptNote: '',
+    draftNote: '',
+    queuedSwitch: null,
+    forkToast: null,
+    showSafeTriangleHint: false,
+    timeline: [
+      {
+        kind: 'round',
+        number: 1,
+        agent: 'claude',
+        model: 'claude-opus-4-6',
+        effort: 'max',
+        body: '已完成 <code>SettlementLock</code> 粒度拆分设计，把全局互斥锁改为按商户分片的读写锁，并给出死锁回归用例清单。',
+      },
+      {
+        kind: 'divider',
+        from: 'claude',
+        to: 'agy',
+        model: 'gemini-4-neon',
+        effort: 'xhigh',
+        round: 2,
+      },
+      {
+        kind: 'round',
+        number: 2,
+        agent: 'agy',
+        model: 'gemini-4-neon',
+        effort: 'xhigh',
+        body: '已在 <code>src/settlement/lock.ts</code> 落地分片锁与超时回滚，14 项并发回归测试全部通过。',
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function getOtherAgents(st) {
+  return ['claude', 'codex', 'agy'].filter(id => id !== st.currentAgent);
+}
+
+function getTargetNative(st, agentId) {
+  return st.mode === 'inplace' ? st.nativeHistory[agentId] : null;
+}
+
+function selectTargetAgent(st, agentId) {
+  st.targetAgent = agentId;
+  st.customOpen = false;
+  st.customDraft = '';
+  st.moreOpen = false;
+  st.adaptNote = '';
+  const native = getTargetNative(st, agentId);
+  if (native) {
+    st.selectedModel = native.model;
+    st.selectedEffort = native.effort;
+  } else {
+    const def = findModelOption(agentId, BASE_AGENTS[agentId].defaultModel, st.longList);
+    st.selectedModel = def.value;
+    st.selectedEffort = def.defaultEffort || 'default';
+  }
+}
+
+function selectTargetModel(st, modelValue) {
+  const prevEffort = st.selectedEffort;
+  st.selectedModel = modelValue;
+  st.customOpen = false;
+  st.moreOpen = false;
+  const opt = findModelOption(st.targetAgent, modelValue, st.longList);
+  const res = adaptEffort(prevEffort, opt.efforts, opt.defaultEffort);
+  st.selectedEffort = res.effort;
+  st.adaptNote = res.adapted ? `原 ${res.from} 已就近适配至 ${res.to}` : '';
+}
+
+function renderTimelineHtml(st) {
+  const items = st.timeline.map(entry => {
+    if (entry.kind === 'divider') {
+      const fromA = BASE_AGENTS[entry.from];
+      const toA = BASE_AGENTS[entry.to];
+      const spec = [entry.model, entry.effort && entry.effort !== 'default' ? entry.effort : ''].filter(Boolean).join(' · ');
+      return `<div class="handoff-divider"><span>⇄ 交接 · <strong>${esc(fromA.name)} → ${esc(toA.name)}</strong>${spec ? ` <code>${esc(spec)}</code>` : ''} · 第 ${entry.round} 轮起${entry.note ? ` · ${esc(entry.note)}` : ''}</span></div>`;
+    }
+    const a = BASE_AGENTS[entry.agent];
+    const spec = [entry.model, entry.effort && entry.effort !== 'default' ? entry.effort : ''].filter(Boolean).join(' · ');
+    return `<div class="turn-block"><div class="turn-speaker"><span class="${a.engineClass}">${ENGINE_ICONS[a.engine]}</span><span>${esc(a.name)}</span><span class="turn-speaker-model">${esc(spec)}</span></div><div class="turn-body">${entry.body}</div></div>`;
+  }).join('');
+  const runningHtml = st.running
+    ? `<div class="turn-running-line"><span class="status-dot"></span><span>${esc(BASE_AGENTS[st.currentAgent].name)} 正在执行第 ${st.timeline.filter(e => e.kind === 'round').length + 1} 轮测试校验…</span></div>`
+    : '';
+  const toastHtml = st.forkToast
+    ? `<div class="fork-toast"><span>已基于第 2 轮快照另开会话 → <strong>${esc(st.forkToast.agentName)}</strong> <code>${esc(st.forkToast.spec)}</code>${st.forkToast.note ? ` · ${esc(st.forkToast.note)}` : ''}</span><button type="button" data-act="dismiss-toast">关闭</button></div>`
+    : '';
+  return `${items}${runningHtml}${toastHtml}`;
+}
+
+function renderVersionADock(st) {
+  if (!st.handoffOpen || st.queuedSwitch) return '';
+  const others = getOtherAgents(st);
+  const src = BASE_AGENTS[st.currentAgent];
+  const tgt = BASE_AGENTS[st.targetAgent];
+  const models = getAgentModels(st.targetAgent, st.longList);
+  const native = getTargetNative(st, st.targetAgent);
+  const currentOpt = findModelOption(st.targetAgent, st.selectedModel, st.longList);
+  const levels = currentOpt.efforts || [];
+
+  const visibleInline = models.slice(0, 4);
+  const overflowModels = models.slice(4);
+  const selectedInOverflow = overflowModels.find(m => m.value === st.selectedModel);
+  const isCustomSelected = !models.some(m => m.value === st.selectedModel);
+
+  const agentPills = others.map(id => {
+    const a = BASE_AGENTS[id];
+    const nat = getTargetNative(st, id);
+    const meta = st.mode === 'fork'
+      ? '独立快照'
+      : nat ? `接回第 ${nat.round} 轮` : '新接手';
+    const sel = id === st.targetAgent;
+    return `<button type="button" class="va-agent-pill${sel ? ' is-selected' : ''}" data-act="va-agent" data-val="${id}">
+      <span class="${a.engineClass}">${ENGINE_ICONS[a.engine]}</span>
+      <span>${esc(a.name)}</span>
+      <span class="va-agent-meta">${esc(meta)}</span>
+    </button>`;
+  }).join('');
+
+  const modelButtons = visibleInline.map(m => {
+    const sel = st.selectedModel === m.value;
+    const isNativeLast = native && native.model === m.value;
+    const isDef = !native && m.value === tgt.defaultModel;
+    const sub = isNativeLast ? '上次' : isDef ? '默认' : '';
+    return `<button type="button" class="va-model-btn${sel ? ' is-selected' : ''}" data-act="va-model" data-val="${esc(m.value)}">
+      <span>${esc(m.short)}</span>${sub ? `<span class="va-model-sub">${sub}</span>` : ''}
+    </button>`;
+  }).join('');
+
+  const customChip = isCustomSelected
+    ? `<button type="button" class="va-model-btn is-selected" data-act="va-open-custom"><span class="va-model-sub">${esc(st.selectedModel)}</span></button>`
+    : '';
+
+  const moreBtn = overflowModels.length
+    ? `<div class="va-more-wrap">
+        <button type="button" class="va-model-btn${selectedInOverflow ? ' is-selected' : ''}" data-act="va-toggle-more">
+          <span>${selectedInOverflow ? esc(selectedInOverflow.short) : `更多 +${overflowModels.length}`}</span>${SVG.chevDown}
+        </button>
+        ${st.moreOpen ? `<div class="va-more-popover" role="listbox">${overflowModels.map(m => {
+          const sel = st.selectedModel === m.value;
+          return `<button type="button" class="vb-model-row${sel ? ' is-selected' : ''}" data-act="va-model" data-val="${esc(m.value)}">
+            <span class="vb-model-name">${esc(m.label)}</span>
+            <span class="vb-model-row-right">${m.efforts.length ? `<span class="cap-dots">${m.efforts.map(() => '<i></i>').join('')}</span>` : '<span class="cap-fixed">固定</span>'}${sel ? `<span class="check-icon">${SVG.check}</span>` : ''}</span>
+          </button>`;
+        }).join('')}</div>` : ''}
+      </div>`
+    : '';
+
+  const customBtn = tgt.allowCustom
+    ? (st.customOpen
+      ? `<span class="va-custom-inline"><input type="text" data-custom-input value="${esc(st.customDraft)}" placeholder="输入模型 ID" maxlength="160"><button type="button" data-act="custom-apply" aria-label="确认">${SVG.check}</button><button type="button" data-act="custom-cancel" aria-label="取消">${SVG.close}</button></span>`
+      : `<button type="button" class="va-model-btn" data-act="va-open-custom">+ 自定义</button>`)
+    : '';
+
+  const effortHtml = levels.length > 1
+    ? `${renderTicks(levels, st.selectedEffort, true)}<div class="va-effort-seg" role="radiogroup" aria-label="推理强度">${levels.map(lv =>
+        `<button type="button" class="va-effort-btn${st.selectedEffort === lv ? ' is-selected' : ''}" data-act="va-effort" data-val="${esc(lv)}">${esc(lv)}</button>`
+      ).join('')}</div>`
+    : `<span class="va-fixed-pill">固定推理</span>`;
+
+  const whispers = [];
+  if (st.running && st.mode === 'inplace') whispers.push('当前轮仍在运行，将在本轮结束后自动交接');
+  if (st.mode === 'fork') whispers.push('基于第 2 轮快照创建独立 Worktree，当前会话保持不动');
+  if (st.adaptNote) whispers.push(st.adaptNote);
+
+  return `<div class="va-dock" data-va-dock>
+    <div class="va-head">
+      <div class="va-head-left">
+        <span class="${src.engineClass}">${ENGINE_ICONS[src.engine]}</span>
+        <span>${esc(src.name)}</span>
+        <span class="va-head-sub">交接</span>
+      </div>
+      <div class="va-head-right">
+        <div class="mode-seg" role="radiogroup" aria-label="交接方式">
+          <button type="button" class="mode-seg-btn${st.mode === 'inplace' ? ' is-active' : ''}" data-act="set-mode" data-val="inplace">本会话接力</button>
+          <button type="button" class="mode-seg-btn${st.mode === 'fork' ? ' is-active' : ''}" data-act="set-mode" data-val="fork"${st.running ? ' disabled title="需等当前轮结束"' : ''}>另开会话</button>
+        </div>
+        <button type="button" class="va-close" data-act="close-handoff" aria-label="退出交接" title="退出交接（Esc）">${SVG.close}</button>
+      </div>
+    </div>
+    <div class="va-grid">
+      <span class="va-grid-label">对象</span>
+      <div class="va-grid-row">${agentPills}</div>
+      <span class="va-grid-label">模型</span>
+      <div class="va-grid-row"><div class="va-models">${modelButtons}${customChip}${moreBtn}${customBtn}</div></div>
+      <span class="va-grid-label">推理</span>
+      <div class="va-grid-row">${effortHtml}${whispers.length ? `<span class="va-whisper" style="margin-left:8px"><span class="va-whisper-dot" aria-hidden="true"></span><span>${esc(whispers.join(' · '))}</span></span>` : ''}</div>
+    </div>
+  </div>`;
+}
+
+function renderVersionBPalette(st) {
+  if (!st.handoffOpen || st.queuedSwitch) return '';
+  const others = getOtherAgents(st);
+  const src = BASE_AGENTS[st.currentAgent];
+  const tgt = BASE_AGENTS[st.targetAgent];
+  const models = getAgentModels(st.targetAgent, st.longList);
+  const native = getTargetNative(st, st.targetAgent);
+  const currentOpt = findModelOption(st.targetAgent, st.selectedModel, st.longList);
+  const levels = currentOpt.efforts || [];
+  const activeIdx = levels.length > 1 ? Math.max(0, levels.indexOf(st.selectedEffort)) : 0;
+  const progress = levels.length > 1 ? activeIdx / (levels.length - 1) : 0;
+
+  const isDefaultState = native
+    ? (st.selectedModel === native.model && st.selectedEffort === native.effort)
+    : (st.selectedModel === tgt.defaultModel && st.selectedEffort === (findModelOption(st.targetAgent, tgt.defaultModel, st.longList).defaultEffort || 'default'));
+
+  const agentRows = others.map(id => {
+    const a = BASE_AGENTS[id];
+    const nat = getTargetNative(st, id);
+    const active = id === st.targetAgent;
+    const sub = st.mode === 'fork'
+      ? `独立快照 · 第 2 轮`
+      : nat
+        ? `接回第 ${nat.round} 轮 · ${findModelOption(id, nat.model, st.longList).short}`
+        : `新接手 · 默认 ${findModelOption(id, a.defaultModel, st.longList).short}`;
+    return `<button type="button" class="vb-agent-row${active ? ' is-active' : ''}" data-act="vb-agent" data-val="${id}" data-vb-agent-row="${id}">
+      <span class="vb-agent-icon ${a.engineClass}">${ENGINE_ICONS[a.engine]}</span>
+      <span class="vb-agent-name">${esc(a.name)}</span>
+      <span class="vb-agent-chev">${SVG.chevRight}</span>
+      <span class="vb-agent-sub">${esc(sub)}</span>
+    </button>`;
+  }).join('');
+
+  const defaultRowModel = native ? native.model : tgt.defaultModel;
+  const defaultRowTitle = native ? '沿用上次' : '默认';
+  const defaultRowOpt = findModelOption(st.targetAgent, defaultRowModel, st.longList);
+  const isCustomSelected = !models.some(m => m.value === st.selectedModel);
+
+  const modelRows = [
+    `<button type="button" class="vb-model-row${st.selectedModel === defaultRowModel ? ' is-selected' : ''}" data-act="vb-model" data-val="${esc(defaultRowModel)}">
+      <span class="vb-model-row-left"><span class="vb-model-name">${defaultRowTitle}</span><span class="vb-model-hint">${esc(defaultRowModel)}</span></span>
+      <span class="vb-model-row-right">${defaultRowOpt.efforts.length ? `<span class="cap-dots">${defaultRowOpt.efforts.map(() => '<i></i>').join('')}</span>` : '<span class="cap-fixed">固定</span>'}${st.selectedModel === defaultRowModel ? `<span class="check-icon">${SVG.check}</span>` : ''}</span>
+    </button>`,
+    ...models.filter(m => m.value !== defaultRowModel).map(m => {
+      const sel = st.selectedModel === m.value;
+      return `<button type="button" class="vb-model-row${sel ? ' is-selected' : ''}" data-act="vb-model" data-val="${esc(m.value)}">
+        <span class="vb-model-row-left"><span class="vb-model-name">${esc(m.label)}</span></span>
+        <span class="vb-model-row-right">${m.efforts.length ? `<span class="cap-dots">${m.efforts.map(() => '<i></i>').join('')}</span>` : '<span class="cap-fixed">固定</span>'}${sel ? `<span class="check-icon">${SVG.check}</span>` : ''}</span>
+      </button>`;
+    }),
+    ...(isCustomSelected ? [`<button type="button" class="vb-model-row is-selected" data-act="vb-model" data-val="${esc(st.selectedModel)}">
+      <span class="vb-model-row-left"><span class="vb-model-name">${esc(st.selectedModel)}</span><span class="vb-model-hint">自定义</span></span>
+      <span class="vb-model-row-right"><span class="check-icon">${SVG.check}</span></span>
+    </button>`] : []),
+  ].join('');
+
+  const customFoot = tgt.allowCustom
+    ? `<div class="vb-custom-wrap">${st.customOpen
+        ? `<div class="vb-custom-row"><input type="text" data-custom-input value="${esc(st.customDraft)}" placeholder="输入模型 ID（如 opus / gpt-5.4）" maxlength="160"><button type="button" data-act="custom-apply" aria-label="确认">${SVG.check}</button><button type="button" data-act="custom-cancel" aria-label="取消">${SVG.close}</button></div>`
+        : `<button type="button" class="vb-custom-trigger" data-act="vb-open-custom">+ 自定义模型…</button>`
+      }</div>`
+    : '';
+
+  const caliperHtml = levels.length > 1
+    ? `<div class="vb-caliper">
+        <div class="vb-caliper-head"><span class="vb-caliper-label">推理强度</span><span class="vb-caliper-val">${esc(st.selectedEffort)}</span></div>
+        <div class="caliper-track" data-caliper-track style="--effort-p:${progress.toFixed(4)}">
+          <div class="caliper-rail"></div>
+          <div class="caliper-fill"></div>
+          <div class="caliper-stops">${levels.map((lv, i) => `<span class="caliper-dot${i <= activeIdx ? ' is-filled' : ''}" style="--stop-p:${(i / (levels.length - 1)).toFixed(4)}"></span>`).join('')}</div>
+          <div class="caliper-thumb"></div>
+        </div>
+        <div class="caliper-labels">${levels.map((lv, i) => `<button type="button" class="${i === activeIdx ? 'is-current' : ''}" style="--stop-p:${(i / (levels.length - 1)).toFixed(4)}" data-act="vb-effort" data-val="${esc(lv)}">${esc(lv)}</button>`).join('')}</div>
+        ${st.adaptNote ? `<div class="va-whisper"><span class="va-whisper-dot"></span><span>${esc(st.adaptNote)}</span></div>` : ''}
+      </div>`
+    : `<div class="vb-caliper"><div class="vb-caliper-head"><span class="vb-caliper-label">推理强度</span><span class="vb-caliper-fixed">固定推理</span></div>${st.adaptNote ? `<div class="va-whisper"><span class="va-whisper-dot"></span><span>${esc(st.adaptNote)}</span></div>` : ''}</div>`;
+
+  const primaryLabel = st.mode === 'fork'
+    ? (st.draftNote.trim() ? '带说明另开会话' : '立即另开会话')
+    : st.running
+      ? '本轮后交接'
+      : (st.draftNote.trim() ? '带说明交接' : '立即交接');
+  const primaryIcon = st.mode === 'fork' ? SVG.fork : st.running ? SVG.clock : SVG.handoff;
+
+  const safeTriangleOverlay = st.showSafeTriangleHint && !st.narrow
+    ? `<svg class="safe-triangle-svg" viewBox="0 0 568 416" preserveAspectRatio="none" aria-hidden="true">
+        <polygon points="168,180 224,14 224,402" fill="var(--accent)" fill-opacity="0.07" stroke="var(--accent)" stroke-opacity="0.38" stroke-width="1" stroke-dasharray="4 4"/>
+        <circle cx="168" cy="180" r="3.5" fill="var(--accent)"/>
+      </svg>`
+    : '';
+
+  return `<div class="vb-palette" data-vb-palette role="dialog" aria-label="交接与模型配置">
+    ${safeTriangleOverlay}
+    <div class="vb-left" data-vb-left>
+      <div class="vb-mode-seg" role="radiogroup" aria-label="交接方式">
+        <button type="button" class="vb-mode-btn${st.mode === 'inplace' ? ' is-active' : ''}" data-act="set-mode" data-val="inplace">本会话</button>
+        <button type="button" class="vb-mode-btn${st.mode === 'fork' ? ' is-active' : ''}" data-act="set-mode" data-val="fork"${st.running ? ' disabled title="需等当前轮结束"' : ''}>另开会话</button>
+      </div>
+      <div class="vb-source-line"><span>当前 ·</span><span class="${src.engineClass}">${ENGINE_ICONS[src.engine]}</span><span>${esc(src.name)}</span></div>
+      <div class="vb-agents">${agentRows}</div>
+      <div class="vb-left-foot">${st.running ? `${SVG.clock}<span>本轮结束后自动交接</span>` : `<span>${st.mode === 'fork' ? '不改动当前会话' : '沿用当前权限档位'}</span>`}</div>
+    </div>
+    <div class="vb-right" data-vb-right>
+      <div class="vb-right-head">
+        <span class="vb-right-agent"><span class="${tgt.engineClass}">${ENGINE_ICONS[tgt.engine]}</span><span>${esc(tgt.name)}</span><span class="vb-right-tag">· ${st.mode === 'fork' ? '独立快照' : native ? `接回第 ${native.round} 轮` : '新接手'}</span></span>
+        <button type="button" class="vb-reset-btn" data-act="vb-reset"${isDefaultState ? ' disabled' : ''}>恢复默认</button>
+      </div>
+      <div class="vb-models-list" role="listbox">${modelRows}</div>
+      ${customFoot}
+      ${caliperHtml}
+      <div class="vb-footer">
+        <button type="button" class="vb-btn-secondary" data-act="vb-arm-note">写交接要求…</button>
+        <button type="button" class="vb-btn-primary" data-act="commit-handoff">${primaryIcon}<span>${primaryLabel}</span></button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function renderVersionBArmedStrip(st) {
+  if (st.version !== 'b' || !st.armedInComposer || st.queuedSwitch) return '';
+  const tgt = BASE_AGENTS[st.targetAgent];
+  const opt = findModelOption(st.targetAgent, st.selectedModel, st.longList);
+  const spec = [opt.short, st.selectedEffort && st.selectedEffort !== 'default' ? st.selectedEffort : ''].filter(Boolean).join(' · ');
+  const prefix = st.mode === 'fork' ? '另开会话给' : st.running ? '本轮后交给' : '交给';
+  return `<div class="vb-armed-strip">
+    <div class="vb-armed-left">
+      <span class="${tgt.engineClass}">${ENGINE_ICONS[tgt.engine]}</span>
+      <span>${prefix} <strong>${esc(tgt.name)}</strong></span>
+      <code>${esc(spec)}</code>
+    </div>
+    <div class="vb-armed-actions">
+      <button type="button" class="vb-strip-btn" data-act="toggle-handoff">改模型</button>
+      <button type="button" class="vb-strip-btn" data-act="close-handoff">取消</button>
+    </div>
+  </div>`;
+}
+
+function renderQueuedBar(st) {
+  if (!st.queuedSwitch) return '';
+  const q = st.queuedSwitch;
+  const tgt = BASE_AGENTS[q.agentId];
+  const spec = [q.model, q.effort && q.effort !== 'default' ? q.effort : ''].filter(Boolean).join(' · ');
+  return `<div class="queued-bar">
+    <div class="queued-bar-left">
+      ${SVG.clock}
+      <span>本轮结束后交给 <strong>${esc(tgt.name)}</strong></span>
+      <code>${esc(spec)}</code>
+      ${q.note ? `<span>· ${esc(q.note)}</span>` : ''}
+    </div>
+    <button type="button" class="queued-cancel-btn" data-act="cancel-queue">取消交接</button>
+  </div>`;
+}
+
+function renderCockpitHtml(st) {
+  const src = BASE_AGENTS[st.currentAgent];
+  const tgt = BASE_AGENTS[st.targetAgent];
+  const tgtOpt = findModelOption(st.targetAgent, st.selectedModel, st.longList);
+  const tgtSpec = [tgtOpt.short, st.selectedEffort && st.selectedEffort !== 'default' ? st.selectedEffort : ''].filter(Boolean).join(' · ');
+  const curOpt = findModelOption(st.currentAgent, st.currentModel, st.longList);
+
+  const isHandoffCommitReady = !st.queuedSwitch && ((st.version === 'a' && st.handoffOpen) || (st.version === 'b' && st.armedInComposer));
+  const placeholder = isHandoffCommitReady
+    ? (st.mode === 'fork'
+      ? `写给 ${tgt.name}（${tgtSpec}）的独立核对要求（可选）`
+      : `写给 ${tgt.name}（${tgtSpec}）的交接要求（可选）`)
+    : '输入指令、补充上下文，或点左下角交接给其他 Agent…';
+
+  const chipContent = st.queuedSwitch
+    ? `<span class="${src.engineClass}">${ENGINE_ICONS[src.engine]}</span><span class="handoff-chip-who">${esc(src.name)}</span><span>→</span><span class="${BASE_AGENTS[st.queuedSwitch.agentId].engineClass}">${ENGINE_ICONS[BASE_AGENTS[st.queuedSwitch.agentId].engine]}</span><span class="handoff-chip-cta">本轮后接手</span>`
+    : isHandoffCommitReady
+      ? `<span class="${src.engineClass}">${ENGINE_ICONS[src.engine]}</span><span class="handoff-chip-who">${esc(src.name)}</span><span>→</span><span class="${tgt.engineClass}">${ENGINE_ICONS[tgt.engine]}</span><span class="handoff-chip-who">${esc(tgt.name)}</span>`
+      : `<span class="${src.engineClass}">${ENGINE_ICONS[src.engine]}</span><span class="handoff-chip-who">${esc(src.name)} 在做</span><span class="handoff-chip-sep"></span><span class="handoff-chip-cta">${SVG.handoff}<span>交接</span></span>`;
+
+  const submitHtml = isHandoffCommitReady
+    ? `<button type="button" class="round-submit-btn is-handoff" data-act="commit-handoff">${st.mode === 'fork' ? SVG.fork : st.running ? SVG.clock : SVG.handoff}<span>${st.mode === 'fork' ? `另开会话给 ${esc(tgt.name)}` : st.running ? `本轮后交给 ${esc(tgt.name)}` : `交给 ${esc(tgt.name)}`}</span></button>`
+    : `<button type="button" class="round-submit-btn"${st.draftNote.trim() ? '' : ' disabled'} aria-label="发送">${SVG.send}</button>`;
+
+  const hideCurrentModel = isHandoffCommitReady || Boolean(st.queuedSwitch);
+
+  return `<div class="cockpit-window theme-${st.theme}${st.narrow ? ' is-narrow' : ''}" data-cockpit>
+    <header class="session-head">
+      <div class="session-head-left">
+        <span class="session-title">重构结算模块并发锁并补齐单测</span>
+        <span class="session-branch">worktree · main</span>
+      </div>
+      <span class="session-status-pill${st.running ? ' is-running' : ''}"><span class="status-dot"></span><span>${st.running ? '运行中' : '待验收'}</span></span>
+    </header>
+    <div class="session-log">${renderTimelineHtml(st)}</div>
+    <div class="session-compose-wrap">
+      <div class="cockpit-composer${isHandoffCommitReady ? ' is-handoff-active' : ''}">
+        ${st.version === 'b' ? renderVersionBPalette(st) : ''}
+        ${renderQueuedBar(st)}
+        ${st.version === 'a' ? renderVersionADock(st) : renderVersionBArmedStrip(st)}
+        <textarea class="composer-input-area" data-note-input rows="2" placeholder="${esc(placeholder)}">${esc(st.draftNote)}</textarea>
+        <div class="composer-bar">
+          <div class="composer-left">
+            <button type="button" class="icon-btn-28" aria-label="添加附件">${SVG.plus}</button>
+            <div class="vb-anchor">
+              <button type="button" class="handoff-chip${st.handoffOpen ? ' is-open' : ''}${st.armedInComposer ? ' is-armed' : ''}" data-act="toggle-handoff">${chipContent}</button>
+            </div>
+            <button type="button" class="collab-chip" type="button">${SVG.collab}<span>协作</span></button>
+          </div>
+          <div class="composer-right">
+            <span class="current-me-pill"${hideCurrentModel ? ' hidden' : ''}>${SVG.cube}<span>${esc(curOpt.short)}</span>${renderTicks(curOpt.efforts, st.currentEffort, false)}${curOpt.efforts.length > 1 ? `<span class="current-me-effort">${esc(st.currentEffort)}</span>` : ''}</span>
+            ${submitHtml}
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
+/* ==================== SAFE TRIANGLE GEOMETRY (VERSION B) ==================== */
+function pointInTriangle(p, a, b, c) {
+  const sign = (p1, p2, p3) => (p1.x - p3.x) * (p2.y - p3.y) - (p2.x - p3.x) * (p1.y - p3.y);
+  const d1 = sign(p, a, b), d2 = sign(p, b, c), d3 = sign(p, c, a);
+  const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+  const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+  return !(hasNeg && hasPos);
+}
+
+/* ==================== INTERACTIVE PLAYGROUND vs SHOT MODE ==================== */
+const params = new URLSearchParams(location.search);
+const shotMode = params.get('shot');
+const root = document.getElementById('root');
+
+if (shotMode) {
+  document.body.classList.add('is-shot');
+  if (shotMode === 'a') {
+    const darkSt = createInstanceState({
+      version: 'a', theme: 'dark', mode: 'inplace', targetAgent: 'codex',
+      selectedModel: 'gpt-5.4', selectedEffort: 'xhigh', handoffOpen: true,
+      draftNote: '请重点检查高并发下读写锁降级与超时回滚边界。',
+    });
+    const lightSt = createInstanceState({
+      version: 'a', theme: 'light', mode: 'inplace', targetAgent: 'claude',
+      selectedModel: 'claude-opus-4-6', selectedEffort: 'max', handoffOpen: true,
+      draftNote: '',
+    });
+    root.innerHTML = `<main class="shot-board">
+      <header class="shot-head">
+        <h1 class="shot-title">版本 A · 接力舱（内联编排工作台）</h1>
+        <span class="shot-meta">取消小浮层 · 全宽内联接力舱 · 零遮挡对话流 · 模型胶囊与行内推理刻度直选</span>
+      </header>
+      <div class="shot-grid">
+        <section class="shot-panel theme-dark">
+          <div class="shot-panel-bar"><span>暗色模式 · 本会话接力新接手</span><code>Antigravity → Codex · GPT-5.4 · xhigh</code></div>
+          <div class="shot-panel-body">${renderCockpitHtml(darkSt)}</div>
+        </section>
+        <section class="shot-panel theme-light">
+          <div class="shot-panel-bar"><span>亮色模式 · 接回原会话并自动预选上次模型</span><code>Antigravity → Claude · Opus 4.6 · max</code></div>
+          <div class="shot-panel-body">${renderCockpitHtml(lightSt)}</div>
+        </section>
+      </div>
+    </main>`;
+  } else if (shotMode === 'b') {
+    const darkSt = createInstanceState({
+      version: 'b', theme: 'dark', mode: 'inplace', targetAgent: 'codex',
+      selectedModel: 'gpt-5.4', selectedEffort: 'xhigh', handoffOpen: true,
+      showSafeTriangleHint: true,
+    });
+    const lightSt = createInstanceState({
+      version: 'b', theme: 'light', mode: 'fork', targetAgent: 'claude',
+      selectedModel: 'claude-opus-4-6', selectedEffort: 'max', handoffOpen: true,
+    });
+    root.innerHTML = `<main class="shot-board">
+      <header class="shot-head">
+        <h1 class="shot-title">版本 B · 双栏安全三角交接台（Master-Detail Split Palette）</h1>
+        <span class="shot-meta">568px 主从双栏 · 安全三角悬停预演 · 复用游标卡尺 · 支持立即交接或写交接要求</span>
+      </header>
+      <div class="shot-grid">
+        <section class="shot-panel theme-dark">
+          <div class="shot-panel-bar"><span>暗色模式 · 安全三角悬停预演 + 游标卡尺</span><code>本会话 · Codex · GPT-5.4 · xhigh</code></div>
+          <div class="shot-panel-body">${renderCockpitHtml(darkSt)}</div>
+        </section>
+        <section class="shot-panel theme-light">
+          <div class="shot-panel-bar"><span>亮色模式 · 另开会话模式 + 双速操作底栏</span><code>另开会话 · Claude · Opus 4.6 · max</code></div>
+          <div class="shot-panel-body">${renderCockpitHtml(lightSt)}</div>
+        </section>
+      </div>
+    </main>`;
+  } else if (shotMode === 'narrow') {
+    const narrowA = createInstanceState({
+      version: 'a', theme: 'light', narrow: true, mode: 'inplace', targetAgent: 'codex',
+      selectedModel: 'o3', selectedEffort: 'high', adaptNote: '原 xhigh 已就近适配至 high', handoffOpen: true,
+    });
+    const narrowB = createInstanceState({
+      version: 'b', theme: 'dark', narrow: true, mode: 'inplace', targetAgent: 'claude',
+      selectedModel: 'claude-opus-4-6', selectedEffort: 'max', handoffOpen: true,
+    });
+    root.innerHTML = `<main class="shot-board">
+      <header class="shot-head">
+        <h1 class="shot-title">600px 窄窗响应式对照（版本 A vs 版本 B）</h1>
+        <span class="shot-meta">无横向溢出 · 无边界裁切 · 就近适配提示清晰</span>
+      </header>
+      <div class="shot-grid" style="grid-template-columns: 600px 600px; justify-content: center;">
+        <section class="shot-panel theme-light">
+          <div class="shot-panel-bar"><span>版本 A · 600px 亮色 · 切换至 o3 就近降档</span><code>Codex · o3 · high</code></div>
+          <div class="shot-panel-body">${renderCockpitHtml(narrowA)}</div>
+        </section>
+        <section class="shot-panel theme-dark">
+          <div class="shot-panel-bar"><span>版本 B · 600px 暗色 · 自动单栏折叠</span><code>Claude · Opus 4.6 · max</code></div>
+          <div class="shot-panel-body">${renderCockpitHtml(narrowB)}</div>
+        </section>
+      </div>
+    </main>`;
+  }
+} else {
+  // Interactive Playground Mode
+  const state = createInstanceState({
+    version: params.get('v') === 'b' ? 'b' : 'a',
+    theme: params.get('theme') === 'light' ? 'light' : 'dark',
+  });
+
+  let hoverTimer = null;
+  let pointerTrail = [];
+
+  function commitHandoff() {
+    const tgt = BASE_AGENTS[state.targetAgent];
+    const opt = findModelOption(state.targetAgent, state.selectedModel, state.longList);
+    const spec = [opt.short, state.selectedEffort && state.selectedEffort !== 'default' ? state.selectedEffort : ''].filter(Boolean).join(' · ');
+    const note = state.draftNote.trim();
+    if (state.mode === 'fork') {
+      state.forkToast = { agentName: tgt.name, spec, note };
+      state.handoffOpen = false;
+      state.armedInComposer = false;
+      state.draftNote = '';
+      render();
+      return;
+    }
+    if (state.running) {
+      state.queuedSwitch = { agentId: state.targetAgent, model: opt.short, effort: state.selectedEffort, note };
+      state.handoffOpen = false;
+      state.armedInComposer = false;
+      state.draftNote = '';
+      render();
+      return;
+    }
+    const nextRound = state.timeline.filter(e => e.kind === 'round').length + 1;
+    state.timeline.push({
+      kind: 'divider',
+      from: state.currentAgent,
+      to: state.targetAgent,
+      model: state.selectedModel,
+      effort: state.selectedEffort,
+      round: nextRound,
+      note,
+    });
+    state.timeline.push({
+      kind: 'round',
+      number: nextRound,
+      agent: state.targetAgent,
+      model: state.selectedModel,
+      effort: state.selectedEffort,
+      body: note
+        ? `已接手并按你的要求开始处理：「${esc(note)}」。当前运行模型为 <code>${esc(state.selectedModel)}</code>${state.selectedEffort && state.selectedEffort !== 'default' ? `（推理强度 <code>${esc(state.selectedEffort)}</code>）` : ''}。`
+        : `已接手本会话，当前运行模型为 <code>${esc(state.selectedModel)}</code>${state.selectedEffort && state.selectedEffort !== 'default' ? `（推理强度 <code>${esc(state.selectedEffort)}</code>）` : ''}。`,
+    });
+    state.nativeHistory[state.targetAgent] = { round: nextRound, model: state.selectedModel, effort: state.selectedEffort };
+    state.currentAgent = state.targetAgent;
+    state.currentModel = state.selectedModel;
+    state.currentEffort = state.selectedEffort;
+    const nextOthers = getOtherAgents(state);
+    selectTargetAgent(state, nextOthers[0]);
+    state.handoffOpen = false;
+    state.armedInComposer = false;
+    state.draftNote = '';
+    render();
+    const log = root.querySelector('.session-log');
+    if (log) log.scrollTop = log.scrollHeight;
+  }
+
+  function render() {
+    const captionTitle = state.version === 'a'
+      ? '版本 A · 接力舱（内联编排工作台）'
+      : '版本 B · 双栏安全三角交接台（Master-Detail Split Palette）';
+    const captionDesc = state.version === 'a'
+      ? '取消小浮层，点「交接」后在输入区上方平铺展开接力舱，一边选模型/推理强度一边写交接要求，零遮挡对话。'
+      : '568px 桌面双栏浮层（左 216px 去向 + 右 344px 完整目录与游标卡尺），支持安全三角悬停预演与「立即交接 / 写要求」双速操作。';
+
+    root.innerHTML = `<header class="pg-bar">
+      <div class="pg-left">
+        <span class="pg-title">Armil · 交接选模改版原型</span>
+        <div class="pg-seg" role="tablist">
+          <button type="button" class="pg-btn${state.version === 'a' ? ' is-active' : ''}" data-pg="v-a">版本 A · 接力舱</button>
+          <button type="button" class="pg-btn${state.version === 'b' ? ' is-active' : ''}" data-pg="v-b">版本 B · 双栏安全三角台</button>
+        </div>
+      </div>
+      <div class="pg-right">
+        <div class="pg-seg">
+          <button type="button" class="pg-btn${state.theme === 'dark' ? ' is-active' : ''}" data-pg="t-dark">暗色</button>
+          <button type="button" class="pg-btn${state.theme === 'light' ? ' is-active' : ''}" data-pg="t-light">亮色</button>
+        </div>
+        <div class="pg-seg">
+          <button type="button" class="pg-btn${!state.running ? ' is-active' : ''}" data-pg="s-idle">空闲</button>
+          <button type="button" class="pg-btn${state.running ? ' is-active' : ''}" data-pg="s-running">运行中</button>
+        </div>
+        <div class="pg-seg">
+          <button type="button" class="pg-btn${!state.longList ? ' is-active' : ''}" data-pg="m-normal">常规模型</button>
+          <button type="button" class="pg-btn${state.longList ? ' is-active' : ''}" data-pg="m-long">多模型 (8)</button>
+        </div>
+        <div class="pg-seg">
+          <button type="button" class="pg-btn${!state.narrow ? ' is-active' : ''}" data-pg="w-desk">常规窗</button>
+          <button type="button" class="pg-btn${state.narrow ? ' is-active' : ''}" data-pg="w-narrow">600px 窄窗</button>
+        </div>
+      </div>
+    </header>
+    <main class="pg-stage">
+      <div class="pg-caption"><strong>${captionTitle}</strong><span>${captionDesc}</span></div>
+      ${renderCockpitHtml(state)}
+    </main>`;
+
+    if (state.customOpen) {
+      const inp = root.querySelector('[data-custom-input]');
+      if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+    }
+  }
+
+  root.addEventListener('click', e => {
+    const pgBtn = e.target.closest('[data-pg]');
+    if (pgBtn) {
+      const k = pgBtn.dataset.pg;
+      if (k === 'v-a') { state.version = 'a'; state.handoffOpen = true; state.armedInComposer = false; }
+      if (k === 'v-b') { state.version = 'b'; state.handoffOpen = true; state.armedInComposer = false; }
+      if (k === 't-dark') state.theme = 'dark';
+      if (k === 't-light') state.theme = 'light';
+      if (k === 's-idle') { state.running = false; }
+      if (k === 's-running') { state.running = true; if (state.mode === 'fork') state.mode = 'inplace'; }
+      if (k === 'm-normal') { state.longList = false; state.moreOpen = false; }
+      if (k === 'm-long') { state.longList = true; selectTargetAgent(state, 'codex'); }
+      if (k === 'w-desk') state.narrow = false;
+      if (k === 'w-narrow') state.narrow = true;
+      render();
+      return;
+    }
+
+    const track = e.target.closest('[data-caliper-track]');
+    if (track) {
+      const rect = track.getBoundingClientRect();
+      const opt = findModelOption(state.targetAgent, state.selectedModel, state.longList);
+      const levels = opt.efforts || [];
+      if (levels.length > 1) {
+        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left - 6) / Math.max(1, rect.width - 12)));
+        const idx = Math.round(ratio * (levels.length - 1));
+        state.selectedEffort = levels[idx];
+        state.adaptNote = '';
+        render();
+      }
+      return;
+    }
+
+    const btn = e.target.closest('[data-act]');
+    if (!btn) return;
+    const act = btn.dataset.act;
+    const val = btn.dataset.val;
+    if (act === 'toggle-handoff') {
+      if (state.queuedSwitch) return;
+      state.handoffOpen = !state.handoffOpen;
+      if (state.handoffOpen) state.armedInComposer = false;
+      state.moreOpen = false;
+      render();
+    } else if (act === 'close-handoff') {
+      state.handoffOpen = false;
+      state.armedInComposer = false;
+      state.customOpen = false;
+      state.moreOpen = false;
+      render();
+    } else if (act === 'set-mode') {
+      if (val === 'fork' && state.running) return;
+      state.mode = val;
+      selectTargetAgent(state, state.targetAgent);
+      render();
+    } else if (act === 'va-agent' || act === 'vb-agent') {
+      selectTargetAgent(state, val);
+      render();
+    } else if (act === 'va-model' || act === 'vb-model') {
+      selectTargetModel(state, val);
+      render();
+    } else if (act === 'va-effort' || act === 'vb-effort') {
+      state.selectedEffort = val;
+      state.adaptNote = '';
+      render();
+    } else if (act === 'va-toggle-more') {
+      state.moreOpen = !state.moreOpen;
+      render();
+    } else if (act === 'va-open-custom' || act === 'vb-open-custom') {
+      state.customOpen = true;
+      state.customDraft = !getAgentModels(state.targetAgent, state.longList).some(m => m.value === state.selectedModel) ? state.selectedModel : '';
+      render();
+    } else if (act === 'custom-apply') {
+      const inp = root.querySelector('[data-custom-input]');
+      const v = inp ? inp.value.trim() : state.customDraft.trim();
+      if (v) selectTargetModel(state, v);
+      else state.customOpen = false;
+      render();
+    } else if (act === 'custom-cancel') {
+      state.customOpen = false;
+      render();
+    } else if (act === 'vb-reset') {
+      selectTargetAgent(state, state.targetAgent);
+      render();
+    } else if (act === 'vb-arm-note') {
+      state.handoffOpen = false;
+      state.armedInComposer = true;
+      render();
+      root.querySelector('[data-note-input]')?.focus();
+    } else if (act === 'commit-handoff') {
+      commitHandoff();
+    } else if (act === 'cancel-queue') {
+      state.queuedSwitch = null;
+      render();
+    } else if (act === 'dismiss-toast') {
+      state.forkToast = null;
+      render();
+    }
+  });
+
+  // Safe Triangle hover preview for Version B desktop left column
+  root.addEventListener('mousemove', e => {
+    if (state.version !== 'b' || !state.handoffOpen || state.narrow) return;
+    pointerTrail.push({ x: e.clientX, y: e.clientY });
+    if (pointerTrail.length > 4) pointerTrail.shift();
+    const row = e.target.closest('[data-vb-agent-row]');
+    if (!row) return;
+    const id = row.dataset.vbAgentRow;
+    if (!id || id === state.targetAgent) return;
+    const rightPane = root.querySelector('[data-vb-right]');
+    if (!rightPane) return;
+    const rect = rightPane.getBoundingClientRect();
+    const prev = pointerTrail[0];
+    const curr = { x: e.clientX, y: e.clientY };
+    const topCorner = { x: rect.left, y: rect.top };
+    const botCorner = { x: rect.left, y: rect.bottom };
+    const inSafe = prev && curr.x > prev.x && pointInTriangle(curr, prev, topCorner, botCorner);
+    clearTimeout(hoverTimer);
+    hoverTimer = setTimeout(() => {
+      if (state.version === 'b' && state.handoffOpen && state.targetAgent !== id) {
+        selectTargetAgent(state, id);
+        render();
+      }
+    }, inSafe ? 220 : 100);
+  });
+
+  root.addEventListener('input', e => {
+    if (e.target.matches('[data-note-input]')) {
+      state.draftNote = e.target.value;
+      const sendBtn = root.querySelector('.round-submit-btn:not(.is-handoff)');
+      if (sendBtn) sendBtn.disabled = !state.draftNote.trim();
+    }
+    if (e.target.matches('[data-custom-input]')) {
+      state.customDraft = e.target.value;
+    }
+  });
+
+  root.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && (state.handoffOpen || state.armedInComposer)) {
+      if (state.customOpen) { state.customOpen = false; render(); return; }
+      state.handoffOpen = false;
+      state.armedInComposer = false;
+      render();
+    }
+    if (e.key === 'Enter' && e.target.matches('[data-custom-input]')) {
+      e.preventDefault();
+      const v = e.target.value.trim();
+      if (v) selectTargetModel(state, v);
+      else state.customOpen = false;
+      render();
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && ((state.version === 'a' && state.handoffOpen) || (state.version === 'b' && state.armedInComposer))) {
+      e.preventDefault();
+      commitHandoff();
+    }
+  });
+
+  render();
+}
+</script>
+</body>
+</html>

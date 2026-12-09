@@ -50,6 +50,8 @@ export interface SessionModelOption {
 
 export interface AgentModelCatalog {
   defaultModel: string;
+  /** 本机 CLI 配置或运行时探测到的真实默认模型 ID（供恢复默认时作为明确目标） */
+  resolvedDefaultModel?: string;
   options: SessionModelOption[];
   allowCustom: boolean;
   probedAt?: string;
@@ -506,11 +508,11 @@ function resolveCodexConfigPathValue(rawPath: string, codexHome: string, homeDir
   return isAbsolute(trimmed) ? trimmed : resolve(codexHome, trimmed);
 }
 
-function readCodexTopLevelConfig(env: NodeJS.ProcessEnv = process.env): { model?: string; modelProvider?: string; baseUrl?: string; modelCatalogJson?: string; serviceTier?: string } {
+function readCodexTopLevelConfig(env: NodeJS.ProcessEnv = process.env): { model?: string; reasoningEffort?: string; modelProvider?: string; baseUrl?: string; modelCatalogJson?: string; serviceTier?: string } {
   const homeDir = env.HOME || homedir();
   const home = env.CODEX_HOME || join(homeDir, '.codex');
   const file = join(home, 'config.toml');
-  const result: { model?: string; modelProvider?: string; baseUrl?: string; modelCatalogJson?: string; serviceTier?: string } = {};
+  const result: { model?: string; reasoningEffort?: string; modelProvider?: string; baseUrl?: string; modelCatalogJson?: string; serviceTier?: string } = {};
   try {
     const lines = readFileSync(file, 'utf8').split(/\r?\n/);
     let section = '';
@@ -527,6 +529,11 @@ function readCodexTopLevelConfig(env: NodeJS.ProcessEnv = process.env): { model?
         if (modelMatch) {
           const val = (modelMatch[1] ?? modelMatch[2])?.trim();
           if (val && val !== 'default') result.model = val;
+        }
+        const effortMatch = /^model_reasoning_effort\s*=\s*(?:"([^"]+)"|'([^']+)')\s*$/.exec(stripped);
+        if (effortMatch) {
+          const val = (effortMatch[1] ?? effortMatch[2])?.trim().toLowerCase();
+          if (val && val !== 'default') result.reasoningEffort = val;
         }
         const providerMatch = /^model_provider\s*=\s*(?:"([^"]+)"|'([^']+)')\s*$/.exec(stripped);
         if (providerMatch) {
@@ -562,6 +569,11 @@ function readCodexTopLevelConfig(env: NodeJS.ProcessEnv = process.env): { model?
 /** 轻量读取 ~/.codex/config.toml 顶层 model = "..."（仅看首个 [section] 之前的顶层键） */
 export function readCodexConfiguredDefault(env: NodeJS.ProcessEnv = process.env): string | undefined {
   return readCodexTopLevelConfig(env).model;
+}
+
+/** 轻量读取 ~/.codex/config.toml 顶层 model_reasoning_effort = "..." */
+export function readCodexConfiguredEffort(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  return readCodexTopLevelConfig(env).reasoningEffort;
 }
 
 export function parseClaudeModelsPayload(models: unknown): {
@@ -1158,6 +1170,7 @@ export function mergeAgentModelCatalog(params: {
   }
   return {
     defaultModel,
+    ...(effectiveDefaultHint ? { resolvedDefaultModel: effectiveDefaultHint } : {}),
     options,
     allowCustom: params.engine !== 'agy',
     ...(params.cliEntry?.probedAt ? { probedAt: params.cliEntry.probedAt } : {}),

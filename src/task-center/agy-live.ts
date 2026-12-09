@@ -21,6 +21,8 @@ interface AgyState {
   permissionMode: AgyPermissionMode;
   requestedModel?: string;
   initialModel?: string;
+  resetModelToDefault?: boolean;
+  defaultModelHint?: string;
   model?: string;
   modelConfigId?: string;
   modelOptions?: Array<{ value: string; name?: string }>;
@@ -29,6 +31,9 @@ interface AgyState {
   modelSettledSeq?: number;
   requestedEffort?: string;
   initialEffort?: string;
+  resetEffortToDefault?: boolean;
+  defaultEffortHint?: string;
+  defaultEffortModel?: string;
   effort?: string;
   effortConfigId?: string;
   effortOptions?: string[];
@@ -268,11 +273,20 @@ const CONTROL_DIR_STATE = 'agy.json';
 export class AgyDriver {
   private state: AgyState;
   private readonly file: string;
+  private modelChangedDuringInit = false;
 
   constructor(private readonly inbox: AttemptInbox, controlDir: string, initial: AgyState) {
     this.file = join(controlDir, CONTROL_DIR_STATE);
     const stored = readState(this.file);
     this.state = stored ? { ...stored, permissionMode: coerceStoredPermissionMode(stored.permissionMode as CockpitPermissionMode) } : initial;
+    if (this.state.defaultModelHint && !this.state.initialModel) this.state.initialModel = this.state.defaultModelHint;
+    if (
+      this.state.defaultEffortHint
+      && !this.state.initialEffort
+      && (!this.state.defaultEffortModel || this.state.defaultEffortModel === this.state.initialModel)
+    ) {
+      this.state.initialEffort = this.state.defaultEffortHint;
+    }
     if (!existsSync(this.file)) this.save(this.state);
   }
 
@@ -332,6 +346,7 @@ export class AgyDriver {
         delete this.state.modelError;
         delete this.state.modelErrorSeq;
         this.state.modelSettledSeq = entry.seq;
+        if (!this.state.ready) this.modelChangedDuringInit = true;
       }
       if (!this.state.ready) this.setConfigEffortOrReady();
       this.save(this.state);
@@ -406,36 +421,66 @@ export class AgyDriver {
   }
 
   private setConfigModelOrReady(): void {
+    const known = this.state.modelOptions ?? [];
     const requested = this.state.requestedModel?.trim();
-    if (!requested || requested === 'default' || requested === this.state.model) {
+    const isExplicit = Boolean(requested && requested !== 'default');
+    let target: string | undefined;
+    if (isExplicit) {
+      target = requested;
+    } else if (this.state.resetModelToDefault) {
+      const hint = this.state.defaultModelHint?.trim();
+      target = hint && (!known.length || known.some(option => option.value === hint))
+        ? hint
+        : known[0]?.value;
+    }
+    if (!target || target === this.state.model) {
       this.setConfigEffortOrReady();
       return;
     }
-    const known = this.state.modelOptions ?? [];
-    if (this.state.modelConfigId && (!known.length || known.some(option => option.value === requested))) {
-      this.queueOnce('session/set_config_option', { sessionId: this.state.sessionId, configId: this.state.modelConfigId, value: requested }, requested);
+    if (this.state.modelConfigId && (!known.length || known.some(option => option.value === target))) {
+      this.queueOnce('session/set_config_option', { sessionId: this.state.sessionId, configId: this.state.modelConfigId, value: target }, target);
       return;
     }
-    this.state.modelError = `agy ACP 当前不支持模型 ${requested}，已使用默认模型${this.state.model ? ` ${this.state.model}` : ''}`;
-    this.state.modelErrorSeq = 0;
-    this.state.requestedModel = this.state.model ?? this.state.initialModel ?? 'default';
+    if (isExplicit) {
+      this.state.modelError = `agy ACP 当前不支持模型 ${target}，已使用默认模型${this.state.model ? ` ${this.state.model}` : ''}`;
+      this.state.modelErrorSeq = 0;
+      this.state.requestedModel = this.state.model ?? this.state.initialModel ?? 'default';
+    }
     this.setConfigEffortOrReady();
   }
 
   private setConfigEffortOrReady(): void {
+    const known = this.state.effortOptions ?? [];
     const requested = this.state.requestedEffort?.trim().toLowerCase();
-    if (!requested || requested === 'default' || requested === this.state.effort) {
+    const isExplicit = Boolean(requested && requested !== 'default');
+    let target: string | undefined;
+    if (isExplicit) {
+      target = requested;
+    } else if (this.state.resetEffortToDefault) {
+      const hint = this.state.defaultEffortHint?.trim().toLowerCase();
+      if (hint && (!known.length || known.includes(hint))) {
+        target = hint;
+      } else if (!this.modelChangedDuringInit) {
+        target = known.includes('high')
+          ? 'high'
+          : known.includes('medium')
+            ? 'medium'
+            : known[0];
+      }
+    }
+    if (!target || target === this.state.effort) {
       this.setModeOrReady();
       return;
     }
-    const known = this.state.effortOptions ?? [];
-    if (this.state.effortConfigId && (!known.length || known.includes(requested))) {
-      this.queueOnce('session/set_config_option', { sessionId: this.state.sessionId, configId: this.state.effortConfigId, value: requested }, requested);
+    if (this.state.effortConfigId && (!known.length || known.includes(target))) {
+      this.queueOnce('session/set_config_option', { sessionId: this.state.sessionId, configId: this.state.effortConfigId, value: target }, target);
       return;
     }
-    this.state.effortError = `agy ACP 当前不支持思考强度 ${requested}，已使用默认档${this.state.effort ? ` ${this.state.effort}` : ''}`;
-    this.state.effortErrorSeq = 0;
-    this.state.requestedEffort = this.state.effort ?? this.state.initialEffort ?? 'default';
+    if (isExplicit) {
+      this.state.effortError = `agy ACP 当前不支持思考强度 ${target}，已使用默认档${this.state.effort ? ` ${this.state.effort}` : ''}`;
+      this.state.effortErrorSeq = 0;
+      this.state.requestedEffort = this.state.effort ?? this.state.initialEffort ?? 'default';
+    }
     this.setModeOrReady();
   }
 
@@ -538,7 +583,9 @@ export class AgyDriver {
         if (typeof value === 'string' && value.trim()) {
           const clean = value.trim().toLowerCase();
           this.state.effort = clean;
-          if (!this.state.initialEffort) this.state.initialEffort = clean;
+          if (!this.state.initialEffort && !this.state.resumeSessionId && !this.state.defaultEffortHint) {
+            this.state.initialEffort = clean;
+          }
         } else delete this.state.effort;
         if (configId) this.state.effortConfigId = configId;
         this.save(this.state);
@@ -548,7 +595,9 @@ export class AgyDriver {
       const value = update.value ?? update.currentValue;
       if (typeof value === 'string' && value.trim()) {
         this.state.model = value.trim();
-        if (!this.state.initialModel) this.state.initialModel = value.trim();
+        if (!this.state.initialModel && !this.state.resumeSessionId && !this.state.defaultModelHint) {
+          this.state.initialModel = value.trim();
+        }
       } else delete this.state.model;
       if (configId) this.state.modelConfigId = configId;
       this.save(this.state);
@@ -566,7 +615,10 @@ export class AgyDriver {
     if (parsed.options.length) this.state.modelOptions = parsed.options;
     if (parsed.currentValue) {
       this.state.model = parsed.currentValue;
-      if (!this.state.initialModel) this.state.initialModel = parsed.currentValue;
+      // session/load 返回的是旧会话最后停留的模型，不应用它污染新建会话时的默认模型基准
+      if (!this.state.initialModel && !this.state.resumeSessionId && !this.state.defaultModelHint) {
+        this.state.initialModel = parsed.currentValue;
+      }
     } else if (Array.isArray(rawOptions) && !parsed.configId) {
       delete this.state.model;
     }
@@ -584,7 +636,9 @@ export class AgyDriver {
     }
     if (thought.currentValue) {
       this.state.effort = thought.currentValue;
-      if (!this.state.initialEffort) this.state.initialEffort = thought.currentValue;
+      if (!this.state.initialEffort && !this.state.resumeSessionId && !this.state.defaultEffortHint) {
+        this.state.initialEffort = thought.currentValue;
+      }
     } else if (Array.isArray(rawOptions)) {
       delete this.state.effort;
     }

@@ -518,6 +518,8 @@ export class CoreClient {
       requestId: string;
       agentId: string;
       round: number;
+      model?: string;
+      effort?: string;
       note?: string;
       workspaceMode?: 'worktree';
       includeLocalDirty?: boolean;
@@ -529,12 +531,12 @@ export class CoreClient {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/handoff?attempt=${attempt}${extra}`, { method: 'POST', body: JSON.stringify(input) });
   }
   /** 本会话交接：同一会话换成 agentId 接着做；这一轮还在跑时 pending 为 true，结束后才交接 */
-  switchSession(stageId: string, attempt: number, input: { requestId: string; agentId: string; note?: string; attachments?: string[] }, options?: { stopActiveDelegations?: boolean }): Promise<{ accepted: boolean; pending: boolean }> {
+  switchSession(stageId: string, attempt: number, input: { requestId: string; agentId: string; model?: string; effort?: string; note?: string; attachments?: string[] }, options?: { stopActiveDelegations?: boolean }): Promise<{ accepted: boolean; pending: boolean }> {
     const extra = options?.stopActiveDelegations ? '&stopActiveDelegations=1' : '';
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/switch?attempt=${attempt}${extra}`, { method: 'POST', body: JSON.stringify(input) });
   }
   /** 带摘要新开会话（NX-04）：这一轮结束后，同一个 Agent 在同一 worktree 开新的原生会话，第一条输入是本会话摘要 */
-  forkSessionSummary(stageId: string, attempt: number, input: { requestId: string; note?: string }, options?: { stopActiveDelegations?: boolean }): Promise<{ accepted: boolean; pending: boolean }> {
+  forkSessionSummary(stageId: string, attempt: number, input: { requestId: string; model?: string; effort?: string; note?: string }, options?: { stopActiveDelegations?: boolean }): Promise<{ accepted: boolean; pending: boolean }> {
     const extra = options?.stopActiveDelegations ? '&stopActiveDelegations=1' : '';
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/fork-summary?attempt=${attempt}${extra}`, { method: 'POST', body: JSON.stringify(input) });
   }

@@ -135,6 +135,10 @@ export interface SessionSwitch {
   actor: string;
   /** 交接前正在做的 Agent */
   fromAgentId?: string;
+  /** 本次交接显式指定的目标模型（缺省时沿用目标原会话或 Agent 默认） */
+  model?: string;
+  /** 本次交接显式指定的目标思考强度（缺省时沿用目标原会话或跟随新模型默认） */
+  effort?: string;
   note?: string;
   /** 随交接送达的附件 */
   attachments?: AttachmentMeta[];

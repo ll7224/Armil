@@ -366,7 +366,10 @@ test('Goal Dock Bar DOM: Codex / Claude / agy capabilities, inline confirm, defa
   assert.match(root.querySelector('[data-composer-editor="session"]').dataset.placeholder, /输入目标与验收标准/);
 
   // Arming handoff clears armed goal draft and disables goal option in '+' menu
-  root.querySelector('[data-session-switch-agent="local-claude"]').click();
+  root.querySelector('[data-session-switch-toggle]').click();
+  await until(() => Boolean(root.querySelector('[data-handoff-agent="local-claude"]')), 3000, 'handoff palette opened');
+  root.querySelector('[data-handoff-agent="local-claude"]').click();
+  root.querySelector('[data-handoff-arm]').click();
   await until(() => root.querySelector('[data-session-goal-chip]').hidden === true, 3000, 'handoff clears armed session goal');
   root.querySelector('[data-composer-add-toggle="session"]').click();
   await until(() => root.querySelector('[data-composer-add-popover="session"]')?.hidden === false, 3000, 'session add popover opened during handoff');

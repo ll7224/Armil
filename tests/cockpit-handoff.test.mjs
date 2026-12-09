@@ -246,3 +246,42 @@ test('interrupted handoff also carries unconsumed pending inputs and their attac
   assert.match(reply.body.workItem.goal, /\[附件：queued\.png（image\/png/);
   assert.deepEqual(reply.body.workItem.attachments.map(item => item.name), ['queued.png']);
 });
+
+test('handoff supports explicit target model and effort with validation and idempotency checks', async t => {
+  const h = await harness(t);
+  await until(() => h.session().canAccept);
+  assert.equal((await h.handoff({ requestId: randomUUID(), agentId: 'codex', round: 1, model: 'bad model' })).status, 400);
+  assert.equal((await h.handoff({ requestId: randomUUID(), agentId: 'codex', round: 1, effort: 'invalid!' })).status, 400);
+
+  const reqId = randomUUID();
+  const body = { requestId: reqId, agentId: 'codex', round: 1, model: 'gpt-5.4', effort: 'xhigh', note: '独立核对并验证边界' };
+  const created = await h.handoff(body);
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  SessionHandoffResponseSchema.parse(created.body);
+  assert.equal(created.body.workItem.model, 'gpt-5.4');
+  assert.equal(created.body.workItem.effort, 'xhigh');
+
+  // 相同 requestId + 相同模型/强度（含空白与大小写差异）重试返回 200 幂等结果
+  const retrySame = await h.handoff({ ...body, model: ' gpt-5.4 ', effort: ' XHIGH ' });
+  assert.equal(retrySame.status, 200);
+  assert.equal(retrySame.body.workItem.id, created.body.workItem.id);
+
+  // 相同 requestId 但改了模型或强度返回 409
+  assert.equal((await h.handoff({ ...body, model: 'o3' })).status, 409);
+  assert.equal((await h.handoff({ ...body, effort: 'high' })).status, 409);
+  assert.equal((await h.handoff({ ...body, model: 'default' })).status, 409);
+
+  // 显式 default 同样走幂等校验，且与缺省 model 区分
+  const defId = randomUUID();
+  const defCreated = await h.handoff({ requestId: defId, agentId: 'codex', round: 1, model: ' default ' });
+  assert.equal(defCreated.status, 201, JSON.stringify(defCreated.body));
+  assert.equal(defCreated.body.workItem.model, 'default');
+  assert.equal((await h.handoff({ requestId: defId, agentId: 'codex', round: 1, model: 'default' })).status, 200);
+  assert.equal((await h.handoff({ requestId: defId, agentId: 'codex', round: 1 })).status, 409);
+
+  const targetStage = () => h.store.listStageTasks(created.body.workItem.id)[0];
+  await until(() => h.local.session(targetStage()).canAccept);
+  const transferred = h.local.session(targetStage());
+  assert.equal(transferred.model?.requested, 'gpt-5.4');
+  assert.equal(transferred.effort?.requested, 'xhigh');
+});

@@ -1725,6 +1725,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const sideFingerprint = (sess: ReturnType<typeof sessionForWorkItem>) => JSON.stringify([
         sess.state, sess.rounds.length, sess.pendingInputs, sess.approvals,
         sess.model ?? null, sess.effort ?? null, sess.serviceTier ?? null,
+        sess.nativeAgents ?? null,
         sess.fault ?? null,
         sess.nativeSubagents ?? null,
         sess.contextUsage, sess.goal ?? null, sess.systemEvents, sess.lastActivityAt, sess.waitingSince,
@@ -1827,6 +1828,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
             ...(fastFull.serviceTier ? { serviceTier: fastFull.serviceTier } : {}),
             ...(collabChanged ? { collaboration: fastFull.collaboration ?? null } : {}),
             fault: fastFull.fault ?? null,
+            nativeAgents: fastFull.nativeAgents ?? null,
             nativeSubagents: fastFull.nativeSubagents ?? null,
             contextUsage: fastFull.contextUsage ?? null,
             goal: fastFull.goal ?? null,
@@ -3070,6 +3072,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '转交请求无效');
       const { requestId, agentId, round, workspaceMode: targetWorkspaceMode, includeLocalDirty, allowSameAgent } = parsed.data;
       const instruction = parsed.data.note ?? '';
+      const normalizedReqModel = parsed.data.model !== undefined ? normalizeRequestedModel(parsed.data.model) : undefined;
+      const normalizedReqEffort = parsed.data.effort !== undefined ? normalizeRequestedEffort(parsed.data.effort) : undefined;
       const attempt = url.searchParams.get('attempt');
       const sourceSession = sessionForWorkItem(cockpit, item, stage);
       const sourceMode = sourceSession.workspace?.mode ?? item.workspaceMode ?? 'worktree';
@@ -3091,6 +3095,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           || source.workspaceMode !== expectedWorkspaceMode
           || source.includeLocalDirty !== expectedIncludeLocalDirty
           || existing.requestedAgents?.develop !== agentId
+          || existing.model !== normalizedReqModel
+          || existing.effort !== normalizedReqEffort
         ) {
           throw new HttpError(409, '转交请求标识已用于另一项操作，请刷新后重试');
         }
@@ -3105,12 +3111,31 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!deps.controls) throw new HttpError(503, '该核心未启用调度，无法转交');
       const reason = deps.controls.requestedAgentsReason(item.projectId, { develop: agentId });
       if (reason) throw new HttpError(400, reason);
+      let validatedModel: string | undefined;
+      let validatedEffort: string | undefined;
+      try {
+        if (parsed.data.model !== undefined) {
+          validatedModel = validateSessionModel(agent.engine, parsed.data.model, cockpit.modelCatalog?.knownAgyModelValues());
+        }
+        if (parsed.data.effort !== undefined) {
+          const targetModel = normalizeRequestedModel(validatedModel ?? agent.model);
+          const catalog = cockpit.modelCatalog?.catalogForAgent({ engine: agent.engine, model: agent.model, models: agent.models });
+          const matchedOpt = targetModel === 'default'
+            ? catalog?.options.find(opt => opt.value === 'default')
+            : catalog?.options.find(opt => opt.value === targetModel);
+          validatedEffort = validateSessionEffort(parsed.data.effort, matchedOpt?.supportedEfforts);
+        }
+      } catch (error) {
+        throw new HttpError(400, (error as Error).message);
+      }
       const project = findActiveProject(item.projectId)!;
       try {
         const sourceAgent = sourceAgentId ? cockpit.agents.find(candidate => candidate.id === sourceAgentId) : undefined;
         const prepared = cockpit.executor.prepareSessionHandoff(item, stage, project, round, requestId, agentId, instruction, {
           sourceAgent,
           ...(isLocalToWorktree ? { workspaceMode: 'worktree' as const, includeLocalDirty: Boolean(includeLocalDirty) } : {}),
+          ...(validatedModel !== undefined ? { model: validatedModel } : {}),
+          ...(validatedEffort !== undefined ? { effort: validatedEffort } : {}),
         });
         const titlePrefix = isLocalToWorktree ? `Worktree 接自 #${item.id.slice(0, 6).toUpperCase()}` : `接自 #${item.id.slice(0, 6).toUpperCase()}`;
         const result = store.createSessionHandoff(
@@ -3121,6 +3146,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
             goal: prepared.goal,
             requestedAgents: { develop: agentId },
             permissionMode: normalizePermissionMode(agent.engine, agent.permissionMode ?? 'auto'),
+            ...(validatedModel !== undefined ? { model: validatedModel } : {}),
+            ...(validatedEffort !== undefined ? { effort: validatedEffort } : {}),
             workspaceMode: 'worktree',
             ...(prepared.attachments.length ? { attachments: prepared.attachments } : {}),
           },
@@ -3199,11 +3226,31 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const target = deps.cockpit.agents.find(candidate => candidate.id === parsed.data.agentId);
       if (!target) throw new HttpError(409, '目标 Agent 未接入驾驶舱');
       if (!cockpitAgentProjects(target.id).includes(item.projectId)) throw new HttpError(409, `目标 Agent 不能用于项目 ${item.projectId}`);
+      let validatedModel: string | undefined;
+      let validatedEffort: string | undefined;
+      try {
+        if (parsed.data.model !== undefined) {
+          validatedModel = validateSessionModel(target.engine, parsed.data.model, deps.cockpit.modelCatalog?.knownAgyModelValues());
+        }
+        if (parsed.data.effort !== undefined) {
+          const priorNativeModel = deps.cockpit.executor.nativeSessionModelFor(stage, target);
+          const targetModel = normalizeRequestedModel(validatedModel ?? priorNativeModel ?? target.model);
+          const catalog = deps.cockpit.modelCatalog?.catalogForAgent({ engine: target.engine, model: target.model, models: target.models });
+          const matchedOpt = targetModel === 'default'
+            ? catalog?.options.find(opt => opt.value === 'default')
+            : catalog?.options.find(opt => opt.value === targetModel);
+          validatedEffort = validateSessionEffort(parsed.data.effort, matchedOpt?.supportedEfforts);
+        }
+      } catch (error) {
+        throw new HttpError(400, (error as Error).message);
+      }
       const attachments = resolveAttachments(deps.attachments, parsed.data.attachments);
       const switchReq = {
         requestId: parsed.data.requestId,
         agentId: target.id,
         actor,
+        ...(validatedModel !== undefined ? { model: validatedModel } : {}),
+        ...(validatedEffort !== undefined ? { effort: validatedEffort } : {}),
         ...(parsed.data.note ? { note: parsed.data.note } : {}),
         ...(attachments.length ? { attachments } : {}),
         requestedAt: new Date().toISOString(),
@@ -3257,12 +3304,33 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const parsed = SessionForkSummarySchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '请求无效');
       const agentId = stage.agentId ?? item.requestedAgents?.develop;
-      if (!agentId || !deps.cockpit.agents.some(candidate => candidate.id === agentId)) throw new HttpError(409, '当前 Agent 未接入驾驶舱');
+      const forkAgent = agentId ? deps.cockpit.agents.find(candidate => candidate.id === agentId) : undefined;
+      if (!agentId || !forkAgent) throw new HttpError(409, '当前 Agent 未接入驾驶舱');
+      let validatedModel: string | undefined;
+      let validatedEffort: string | undefined;
+      try {
+        if (parsed.data.model !== undefined) {
+          validatedModel = validateSessionModel(forkAgent.engine, parsed.data.model, deps.cockpit.modelCatalog?.knownAgyModelValues());
+        }
+        if (parsed.data.effort !== undefined) {
+          const currentModel = sessionForWorkItem(deps.cockpit, item, stage).model?.requested;
+          const targetModel = normalizeRequestedModel(validatedModel ?? currentModel ?? forkAgent.model);
+          const catalog = deps.cockpit.modelCatalog?.catalogForAgent({ engine: forkAgent.engine, model: forkAgent.model, models: forkAgent.models });
+          const matchedOpt = targetModel === 'default'
+            ? catalog?.options.find(opt => opt.value === 'default')
+            : catalog?.options.find(opt => opt.value === targetModel);
+          validatedEffort = validateSessionEffort(parsed.data.effort, matchedOpt?.supportedEfforts);
+        }
+      } catch (error) {
+        throw new HttpError(400, (error as Error).message);
+      }
       const forkReq = {
         requestId: parsed.data.requestId,
         agentId,
         actor,
         fresh: true,
+        ...(validatedModel !== undefined ? { model: validatedModel } : {}),
+        ...(validatedEffort !== undefined ? { effort: validatedEffort } : {}),
         ...(parsed.data.note ? { note: parsed.data.note } : {}),
         requestedAt: new Date().toISOString(),
       };

@@ -557,6 +557,10 @@ export interface SessionRoundHandoff {
   fromAgentId?: string;
   toAgentId: string;
   fromAttempt: number;
+  /** 本次交接显式指定的目标模型 */
+  model?: string;
+  /** 本次交接显式指定的目标推理强度 */
+  effort?: string;
   note?: string;
   at: string;
   /** 目标 Agent 接回了它自己以前的原生会话（2A），而不是开新会话 */
