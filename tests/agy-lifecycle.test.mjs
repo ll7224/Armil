@@ -1,7 +1,7 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { JSDOM } from 'jsdom';
@@ -435,8 +435,9 @@ test('agy idle hibernation isolates credentials, wipes agy-home, supports parked
   assert.equal(cockpitRes.status, 200);
   CockpitSchema.parse(cockpitRes.body);
 
-  // Verify credential isolation + oauth-personal authMethod + no raw secrets persisted + agy-home wiped
+  // Verify credential isolation + oauth-personal authMethod + no raw secrets persisted + stage-scoped agy-home wiped
   const controlDir1 = join(h.config.dataDir, 'control', `${stage1Id}-a1`);
+  const stageAgyHome1 = join(h.config.dataDir, 'control', `agy-home-${stage1Id}`);
   const record1Text = readFileSync(join(controlDir1, 'local.json'), 'utf8');
   const record1 = JSON.parse(record1Text);
   assert.equal(record1.credentialIsolated, true);
@@ -444,16 +445,24 @@ test('agy idle hibernation isolates credentials, wipes agy-home, supports parked
   assert.ok(record1.authAccountKey?.startsWith('sub:'));
   assert.equal(record1Text.includes('SECRET-ACCESS-TOKEN-A'), false, 'never persist raw access token');
   assert.equal(record1Text.includes('SECRET-REFRESH-TOKEN-A'), false, 'never persist raw refresh token');
-  assert.equal(existsSync(join(controlDir1, 'agy-home')), false, 'isolated agy-home is wiped on park');
+  assert.equal(existsSync(stageAgyHome1), false, 'isolated stage agy-home is wiped on park');
+  assert.equal(existsSync(join(controlDir1, 'agy-home')), false, 'no legacy attempt-scoped agy-home left behind');
   assert.equal(processAlive(record1.relayPid), false, 'parked relay process exited');
 
   const spy = h.readSpy();
   const spawnInfo = spy.find(entry => entry.home);
-  assert.equal(spawnInfo.home, join(controlDir1, 'agy-home'));
+  assert.equal(spawnInfo.home, stageAgyHome1);
   assert.equal(spawnInfo.forceFile, 'true');
   assert.ok(spawnInfo.sshConn);
   assert.equal(spawnInfo.tokenContent, tokenA);
   assert.equal(spy.find(entry => entry.authMethod)?.authMethod, 'oauth-personal');
+
+  // Simulate an uploaded image persisted under real brain dir during attempt 1 (referenced via stageAgyHome1 path)
+  const uploadedRel = join('.gemini', 'antigravity-cli', 'brain', 'agy-fixture-session', '.user_uploaded', 'uploaded_media_test.png');
+  const realUploadedFile = join(h.home, uploadedRel);
+  mkdirSync(join(h.home, '.gemini', 'antigravity-cli', 'brain', 'agy-fixture-session', '.user_uploaded'), { recursive: true });
+  writeFileSync(realUploadedFile, 'png-bytes');
+  const persistedAttempt1MediaPath = join(stageAgyHome1, uploadedRel);
 
   // Transparently wake up by sending a regular reply via HTTP /input (no manual resume click!)
   const sendRes = await h.api(`/api/v1/stages/${stage1Id}/input`, { method: 'POST', body: JSON.stringify({ body: '休眠后的第二轮' }) });
@@ -467,6 +476,10 @@ test('agy idle hibernation isolates credentials, wipes agy-home, supports parked
   const wokenSession = h.local.session(h.store.getStageTask(stage1Id));
   assert.equal(wokenSession.rounds[1].inputs[0].text, '休眠后的第二轮');
   assert.equal(wokenSession.sessionId, 'agy-fixture-session');
+  // Attempt 2 reuses the exact same stage-scoped HOME path, so Attempt 1's persisted media path resolves without ENOENT
+  const attempt2Spawns = h.readSpy().filter(entry => entry.home);
+  assert.equal(attempt2Spawns.at(-1).home, stageAgyHome1, 'attempt 2 must keep the same stage-scoped agy-home path');
+  assert.equal(readFileSync(persistedAttempt1MediaPath, 'utf8'), 'png-bytes', 'persisted attempt-1 media path remains readable during attempt 2');
 
   // Wait for attempt 2 to hibernate again, then test parked /compact command wakeup
   await until(() => h.store.getStageTask(stage1Id).status === 'needs_attention' && h.local.isParked(h.store.getStageTask(stage1Id)));
@@ -545,7 +558,7 @@ test('agy account switch immediately evicts idle workers, defers running workers
   });
   const idleRecord1 = JSON.parse(readFileSync(join(h.config.dataDir, 'control', `${stageIdleId}-a1`, 'local.json'), 'utf8'));
   assert.equal(processAlive(idleRecord1.relayPid), false);
-  assert.equal(existsSync(join(h.config.dataDir, 'control', `${stageIdleId}-a1`, 'agy-home')), false);
+  assert.equal(existsSync(join(h.config.dataDir, 'control', `agy-home-${stageIdleId}`)), false);
 
   // Busy session 2 is NOT killed mid-turn, instead surfaces retireAfterTurn = true
   await until(() => h.local.session(h.store.getStageTask(stageBusyId)).retireAfterTurn === true);
@@ -557,7 +570,7 @@ test('agy account switch immediately evicts idle workers, defers running workers
     const st = h.store.getStageTask(stageBusyId);
     return st.status === 'needs_attention' && h.local.session(st).hibernated?.reason === 'account_changed';
   });
-  assert.equal(existsSync(join(h.config.dataDir, 'control', `${stageBusyId}-a1`, 'agy-home')), false);
+  assert.equal(existsSync(join(h.config.dataDir, 'control', `agy-home-${stageBusyId}`)), false);
 
   // Sending a message to evicted session 1 wakes it up transparently under Account B's isolated token!
   const wakeRes = await h.api(`/api/v1/stages/${stageIdleId}/input`, { method: 'POST', body: JSON.stringify({ body: '用新账号继续' }) });
@@ -719,6 +732,108 @@ test('reconcileOrphans sweeps crashed agy-probe-homes without touching real HOME
   assert.equal(cleanupOrphanAgyProbeHomes(dataDir), 1);
   assert.equal(existsSync(staleProbe), false);
   assert.equal(readFileSync(join(realHome, '.gemini', 'antigravity-cli', 'conversations', 'keep.db'), 'utf8'), 'keep-me');
+});
+
+test('reconcileOrphans preserves active stage-scoped agy-home while sweeping orphaned stage-scoped agy-home', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-stage-orphan-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+  const realHome = join(root, 'real-home');
+  const dataDir = join(root, 'data');
+  const controlRoot = join(dataDir, 'control');
+  mkdirSync(join(realHome, '.gemini', 'antigravity-cli', 'conversations'), { recursive: true });
+  mkdirSync(controlRoot, { recursive: true });
+
+  const { db } = openDatabase(join(root, 'core.db'));
+  t.after(() => db.close());
+  const store = new TaskStore(db);
+  const wi = store.createWorkItem({ projectId: 'p', template: 'session', title: '活跃会话', goal: '运行中', requestedAgents: { develop: 'agy' } });
+  const activeStage = store.listStageTasks(wi.id)[0];
+  // Advance stage to claimed attempt 2 so attempt 1 dir is historical while stage is still active
+  db.prepare("UPDATE stage_tasks SET attempts = 2, status = 'claimed' WHERE id = ?").run(activeStage.id);
+
+  // Historical attempt-1 dir + active stage-scoped agy-home
+  mkdirSync(join(controlRoot, `${activeStage.id}-a1`), { recursive: true });
+  const activeStageHome = join(controlRoot, `agy-home-${activeStage.id}`);
+  prepareAgyIsolatedHome({
+    realHome,
+    targetHome: activeStageHome,
+    allowedParentDir: controlRoot,
+    rawTokenJson: fakeStoredToken({ sub: 'active', email: 'active@example.com' }),
+  });
+
+  // Orphaned dead stage-scoped agy-home
+  const orphanStageHome = join(controlRoot, 'agy-home-dead-stage-1');
+  prepareAgyIsolatedHome({
+    realHome,
+    targetHome: orphanStageHome,
+    allowedParentDir: controlRoot,
+    rawTokenJson: fakeStoredToken({ sub: 'orphan', email: 'orphan@example.com' }),
+  });
+
+  const local = new LocalStageExecutor({ dataDir, worktreeDir: join(root, 'worktrees'), env: { HOME: realHome } });
+  await local.reconcileOrphans(store);
+
+  assert.equal(existsSync(activeStageHome), true, 'reconcileOrphans must NOT wipe active stage agy-home when sweeping historical -a1 attempt dir');
+  assert.equal(existsSync(orphanStageHome), false, 'reconcileOrphans must sweep orphaned stage-scoped agy-home');
+
+  // Symlinked agy-home-<id> pointing to realHome must NEVER unlink realHome's OAuth token
+  const realTokenPath = agyOAuthTokenPath(realHome);
+  mkdirSync(join(realHome, '.gemini', 'antigravity-cli'), { recursive: true });
+  writeFileSync(realTokenPath, 'REAL-HOST-TOKEN-KEEP', { mode: 0o600 });
+  const symlinkedHome = join(controlRoot, 'agy-home-symlink-escape');
+  symlinkSync(realHome, symlinkedHome);
+  cleanupAgyIsolatedHome(symlinkedHome, controlRoot);
+  assert.equal(existsSync(symlinkedHome), false, 'symlink entry itself should be unlinked');
+  assert.equal(readFileSync(realTokenPath, 'utf8'), 'REAL-HOST-TOKEN-KEEP', 'cleanupAgyIsolatedHome must never traverse symlinked agy-home to delete real host token');
+
+  // Attempt ownership guard: stale or missing owner marker must NOT delete when expectedAttempt is specified
+  const hostOwnerSentinel = join(realHome, '.agent-os-agy-home-owner.json');
+  writeFileSync(hostOwnerSentinel, 'HOST-OWNER-SENTINEL', { mode: 0o600 });
+  const guardedHome = join(controlRoot, 'agy-home-stage-guard');
+  prepareAgyIsolatedHome({
+    realHome,
+    targetHome: guardedHome,
+    allowedParentDir: controlRoot,
+    rawTokenJson: fakeStoredToken({ sub: 'a2', email: 'a2@example.com' }),
+  });
+  assert.equal(existsSync(join(guardedHome, '.agent-os-agy-home-owner.json')), false, 'prepareAgyIsolatedHome must never symlink reserved owner file from real HOME');
+  // Missing owner marker -> expectedAttempt cleanup refuses to delete
+  local.cleanupAgyHome(join(controlRoot, 'stage-guard-a1'), 'stage-guard', 1);
+  assert.equal(existsSync(guardedHome), true, 'missing owner marker must not be deleted by attempt-scoped cleanup');
+  local.writeStageAgyHomeOwner('stage-guard', 2);
+  assert.equal(readFileSync(hostOwnerSentinel, 'utf8'), 'HOST-OWNER-SENTINEL', 'writing stage owner marker must never modify host file');
+  local.cleanupAgyHome(join(controlRoot, 'stage-guard-a1'), 'stage-guard', 1);
+  assert.equal(existsSync(guardedHome), true, 'stale attempt 1 cleanup must not delete attempt 2 agy-home');
+  local.cleanupAgyHome(join(controlRoot, 'stage-guard-a2'), 'stage-guard', 2);
+  assert.equal(existsSync(guardedHome), false, 'matching attempt 2 cleanup deletes its own agy-home');
+});
+
+test('start() failure between prepareAgyIsolatedHome and spawn cleans up raw OAuth token', async t => {
+  const tokenA = fakeStoredToken({ sub: 'fail-sub', email: 'fail@example.com', accessToken: 'SECRET-FAIL-TOKEN' });
+  const h = await createHttpHarness(t, { agyIdleTimeoutMs: 60_000, initialToken: tokenA });
+  const item = h.store.createWorkItem({
+    projectId: 'p',
+    template: 'session',
+    title: '启动前异常清理令牌',
+    goal: '测试清理',
+    requestedAgents: { develop: 'agy' },
+    collaboration: { enabled: true, mode: 'autonomous' },
+  });
+  const stage = h.store.listStageTasks(item.id)[0];
+  h.local.setDelegationHooks({
+    attachParentSession: () => { throw new Error('simulated pre-local-json failure'); },
+    detachParentSession: () => {},
+    onChildRoundSettled: () => {},
+    onChildApprovalChanged: () => {},
+  });
+  const agent = h.config.agents[0];
+  const project = h.config.projects[0];
+  await assert.rejects(
+    () => h.local.run({ workItem: item, stage: { ...stage, attempts: 1, status: 'claimed' }, agent, project }, new AbortController().signal),
+    /simulated pre-local-json failure/,
+  );
+  const stageAgyHome = join(h.config.dataDir, 'control', `agy-home-${stage.id}`);
+  assert.equal(existsSync(stageAgyHome), false, 'raw OAuth token dir must be wiped when start fails before local.json/spawn');
 });
 
 test('archived parked sessions cannot be woken or accepted, API-key sessions ignore OAuth switches, and failed wakeup preserves pending prompt', async t => {

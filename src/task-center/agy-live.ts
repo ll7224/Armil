@@ -768,11 +768,59 @@ function isRetryWarningOnlyText(text: string): boolean {
  */
 const AGY_TERMINAL_WARNING_LINE = /^⚠\s*(?:Individual quota reached\b|[A-Z][A-Z_]+ \(code \d{3}\))/;
 
-function hasAgyTerminalWarning(text: string): boolean {
-  return text.split('\n').some(line => {
-    const trimmed = line.trim();
-    return !API_RETRY_WARNING_LINE.test(trimmed) && AGY_TERMINAL_WARNING_LINE.test(trimmed);
-  });
+/**
+ * 仅提取位于正文最末尾（跳过尾部空行与 `⚠ API error` 重试行）且不在 Markdown 代码围栏或引用块中的 agy 终态告警行。
+ * 这样既支持告警被拆在多个流式 chunk 中的拼接识别，也避免模型在代码块/正文里引用 404 告警并正常答复结束时被误判为失败。
+ */
+function extractTrailingAgyTerminalWarning(text: string): string | undefined {
+  if (!text) return undefined;
+  const lines = text.split('\n');
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+  let lastLine: string | undefined;
+  let lastInFence = false;
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    const fenceMatch = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      const rest = fenceMatch[2];
+      if (!inFence) {
+        inFence = true;
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+        lastLine = trimmed;
+        lastInFence = true;
+        continue;
+      }
+      if (marker[0] === fenceChar && marker.length >= fenceLen && rest.trim() === '') {
+        inFence = false;
+        fenceChar = '';
+        fenceLen = 0;
+        lastLine = trimmed;
+        lastInFence = true;
+        continue;
+      }
+    }
+    if (!trimmed) continue;
+    if (!inFence && API_RETRY_WARNING_LINE.test(trimmed)) continue;
+    lastLine = trimmed;
+    lastInFence = inFence;
+  }
+  if (!lastLine || lastInFence || lastLine.startsWith('>')) return undefined;
+  return AGY_TERMINAL_WARNING_LINE.test(lastLine) ? lastLine : undefined;
+}
+
+function agyTerminalWarningGoalTransition(warningText: string): { status: 'usageLimited' | 'paused'; statusDetail: string } {
+  const fault = classifySessionFault(warningText);
+  if (fault?.kind === 'quota' || fault?.kind === 'auth') {
+    return { status: 'usageLimited', statusDetail: '模型额度受限或鉴权异常，本轮已停止' };
+  }
+  return {
+    status: 'paused',
+    statusDetail: fault ? `${fault.summary}，本轮已停止` : '上游接口返回异常，本轮已停止',
+  };
 }
 
 /** 核心记下了发出时日志位置、且已送达 agy 的 session/cancel，按序号排列 */
@@ -796,6 +844,9 @@ function separateAgyRetryWarnings(round: SessionRound): void {
       continue;
     }
     const kept: string[] = [];
+    let inFence = false;
+    let fenceChar = '';
+    let fenceLen = 0;
     const flushText = () => {
       const text = kept.join('\n').trim();
       kept.length = 0;
@@ -803,7 +854,23 @@ function separateAgyRetryWarnings(round: SessionRound): void {
     };
     for (const line of step.text.split('\n')) {
       const trimmed = line.trim();
-      if (API_RETRY_WARNING_LINE.test(trimmed)) {
+      const fenceMatch = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (fenceMatch) {
+        const marker = fenceMatch[1];
+        const rest = fenceMatch[2];
+        if (!inFence) {
+          inFence = true;
+          fenceChar = marker[0];
+          fenceLen = marker.length;
+        } else if (marker[0] === fenceChar && marker.length >= fenceLen && rest.trim() === '') {
+          inFence = false;
+          fenceChar = '';
+          fenceLen = 0;
+        }
+        kept.push(line);
+        continue;
+      }
+      if (!inFence && API_RETRY_WARNING_LINE.test(trimmed)) {
         flushText();
         next.push({ kind: 'other', id: `${step.id}-retry-${warnIndex++}`, name: '接口重试', status: 'failed', output: trimmed });
       } else {
@@ -813,6 +880,19 @@ function separateAgyRetryWarnings(round: SessionRound): void {
     flushText();
   }
   round.steps = next;
+}
+
+/** 对轮次当前未拆分的末尾正文判定是否存在真实 agy 终态告警（供目标模式与轮次落定共用同一份判定结果）。 */
+function detectRoundTrailingTerminalWarning(round: Pick<SessionRound, 'steps'>, options: { ignorePreWakeup?: boolean } = {}): string | undefined {
+  const trailingIndex = findTrailingConclusionIndex(round.steps);
+  if (trailingIndex < 0) return undefined;
+  const trailingStep = round.steps[trailingIndex];
+  if (options.ignorePreWakeup && trailingStep.id.startsWith('agy-pre-wakeup-')) return undefined;
+  const rawText = trailingStep.text ?? '';
+  if (!rawText) return undefined;
+  const cleaned = AGY_GOAL_MARKER_TEST.test(rawText) ? stripAgyGoalMarkers(rawText) : rawText;
+  if (sessionConclusion(cleaned).state !== 'waiting') return undefined;
+  return extractTrailingAgyTerminalWarning(cleaned);
 }
 
 function findTrailingConclusionIndex(steps: readonly SessionStep[]): number {
@@ -844,8 +924,10 @@ function settleRoundConclusion(
   round: SessionRound,
   stopReason?: unknown,
   errorMessage?: string,
-  options: { clearAllNonDaemon?: boolean } = {},
+  options: { clearAllNonDaemon?: boolean; terminalWarning?: string } = {},
 ): void {
+  // 在拆分重试步骤之前先基于完整原文判定终态告警，保证围栏上下文与目标模式判定完全一致
+  const preSplitTerminalWarning = options.terminalWarning ?? detectRoundTrailingTerminalWarning(round);
   separateAgyRetryWarnings(round);
   stripRoundAgyGoalMarkers(round);
   const conclusionIndex = findTrailingConclusionIndex(round.steps);
@@ -865,12 +947,16 @@ function settleRoundConclusion(
     }
   } else {
     clearStaleRunningSteps(round.steps, { keepAsync: !options.clearAllNonDaemon });
-    if (round.conclusion && hasAgyTerminalWarning(round.conclusion)) {
-      const fault = classifySessionFault(round.conclusion);
-      if (fault) {
-        round.error = buildRoundError(round, round.conclusion);
-        round.conclusion = redactSessionSecrets(round.conclusion);
-      }
+    const terminalWarning = conclusion.state === 'waiting' ? preSplitTerminalWarning : undefined;
+    if (terminalWarning) {
+      const fault = classifySessionFault(terminalWarning);
+      round.error = fault
+        ? buildRoundError(round, terminalWarning)
+        : buildRoundError(round, terminalWarning, {
+            fallbackKind: 'process_fatal',
+            fallbackSummary: '上游接口返回异常，本轮已停止',
+          });
+      round.conclusion = redactSessionSecrets(round.conclusion ?? terminalWarning);
     } else {
       delete round.error;
     }
@@ -889,7 +975,6 @@ class AgyReplayParser implements IncrementalReplayParser {
   private completedCommands = new Set<number>();
   private activeCommandText = new Map<number, string>();
   private roundGoalMarker = new Map<number, 'complete' | 'cancelled'>();
-  private roundTerminalWarning = new Set<number>();
   private used = new Set<number>();
   private tools = new Map<string, SessionStep>();
   private lastSettledSeq?: number;
@@ -906,9 +991,36 @@ class AgyReplayParser implements IncrementalReplayParser {
   get stableOffset(): number { return this._stableOffset; }
   get stableRounds(): SessionRound[] { return this._stableRounds; }
   get contextUsage(): SessionContextUsage | undefined { return this._contextUsage ? { ...this._contextUsage } : undefined; }
-  get goalState(): SessionGoalState | undefined { return cloneSessionGoalState(this._goalState); }
+  get goalState(): SessionGoalState | undefined {
+    const base = cloneSessionGoalState(this._goalState);
+    if (base?.status === 'active') {
+      for (const seq of this.wakeupSeqs) {
+        const openRound = this.openRounds.get(seq);
+        if (!openRound || this.retryOnlyReopened.has(seq)) continue;
+        const warning = detectRoundTrailingTerminalWarning(openRound, { ignorePreWakeup: true });
+        if (warning) {
+          const transition = agyTerminalWarningGoalTransition(warning);
+          return {
+            ...base,
+            status: transition.status,
+            needsCancelMarker: true,
+            statusDetail: transition.statusDetail,
+          };
+        }
+      }
+    }
+    return base;
+  }
   get goalCleared(): boolean { return this._goalCleared; }
-  get hasOpenWakeup(): boolean { return this.wakeupSeqs.size > 0; }
+  get hasOpenWakeup(): boolean {
+    for (const seq of this.wakeupSeqs) {
+      const openRound = this.openRounds.get(seq);
+      if (!openRound) continue;
+      if (this.retryOnlyReopened.has(seq)) return true;
+      if (!detectRoundTrailingTerminalWarning(openRound, { ignorePreWakeup: true })) return true;
+    }
+    return false;
+  }
   usedKeys(): ReadonlySet<string> { return new Set([...this.used].map(seq => String(seq))); }
 
   private trackPromptGoal(entry: InboxEntry, rawText: string): void {
@@ -972,7 +1084,6 @@ class AgyReplayParser implements IncrementalReplayParser {
     copy.completedCommands = new Set(this.completedCommands);
     copy.activeCommandText = new Map(this.activeCommandText);
     copy.roundGoalMarker = new Map(this.roundGoalMarker);
-    copy.roundTerminalWarning = new Set(this.roundTerminalWarning);
     copy.used = new Set(this.used);
     copy.lastSettledSeq = this.lastSettledSeq;
     copy.wakeupSeqs = new Set(this.wakeupSeqs);
@@ -1007,6 +1118,13 @@ class AgyReplayParser implements IncrementalReplayParser {
         if (retryMeta) {
           cloned.state = retryMeta.state;
           cloned.conclusion = retryMeta.conclusion;
+          return cloned;
+        }
+        const preSplitWakeupWarning = this.wakeupSeqs.has(seq) && cloned.state !== 'interrupted'
+          ? detectRoundTrailingTerminalWarning(cloned, { ignorePreWakeup: true })
+          : undefined;
+        if (preSplitWakeupWarning) {
+          settleRoundConclusion(cloned, 'end_turn', undefined, { clearAllNonDaemon: true, terminalWarning: preSplitWakeupWarning });
           return cloned;
         }
         separateAgyRetryWarnings(cloned);
@@ -1328,15 +1446,20 @@ class AgyReplayParser implements IncrementalReplayParser {
         if (!round) {
           // Post-end_turn wakeup from a background tool or reactive notification arrives
           // on stdout without a new session/prompt; continue the latest settled round.
-          const isPureRetry = kind === 'agent_message_chunk'
+          const chunkText = kind === 'agent_message_chunk'
             && typeof (update.content as Record<string, unknown> | undefined)?.text === 'string'
-            && isRetryWarningOnlyText(String((update.content as Record<string, unknown>).text));
+            ? String((update.content as Record<string, unknown>).text)
+            : undefined;
+          const isPureRetry = chunkText !== undefined && isRetryWarningOnlyText(chunkText);
           const existingReopenedSeq = this.lastSettledSeq !== undefined && this.openRounds.has(this.lastSettledSeq)
             ? this.lastSettledSeq : undefined;
           if (existingReopenedSeq !== undefined) {
             activeSeq = existingReopenedSeq;
             round = this.openRounds.get(existingReopenedSeq);
             if (round && this.retryOnlyReopened.has(existingReopenedSeq) && !isPureRetry) promoteWakeup(existingReopenedSeq, round);
+          } else if (chunkText !== undefined && !chunkText.trim()) {
+            // 纯空白续块（如已落定告警后的尾随 \n）不得重开已收尾的轮次，避免覆盖刚落定的 round.error
+            continue;
           } else {
             const reopened = reopenLastSettled(!isPureRetry);
             if (reopened) { activeSeq = reopened.seq; round = reopened.round; }
@@ -1361,21 +1484,29 @@ class AgyReplayParser implements IncrementalReplayParser {
                 }
               }
             }
-            if (hasAgyTerminalWarning(content.text)) {
-              if (activeSeq !== undefined) this.roundTerminalWarning.add(activeSeq);
-              if (this._goalState?.status === 'active') {
-                this._goalState = {
-                  ...this._goalState,
-                  status: 'usageLimited',
-                  needsCancelMarker: true,
-                  updatedAt: new Date().toISOString(),
-                  statusDetail: '模型额度受限或鉴权异常，本轮已停止',
-                };
+            // 唤醒里的模型调用因额度用尽、鉴权或上游终态报错而终止：没有 prompt 可回 end_turn，agy 之后也不再发任何东西，就此收尾。
+            // 仅当告警行已以 LF (`\n`) 结束时立即落盘（避免在 `)` 或 `\r` 后拆块提前收尾）；无末尾换行时由 tailRounds / hasOpenWakeup / goalState 保持一致投影。
+            if (activeSeq !== undefined && this.completed.has(activeSeq) && this.wakeupSeqs.has(activeSeq)) {
+              const latestStep = round.steps.at(-1);
+              const latestStepText = latestStep?.kind === 'text' && !latestStep.id.startsWith('agy-pre-wakeup-')
+                ? (latestStep.text ?? '')
+                : '';
+              const wakeupTerminalWarning = latestStepText.endsWith('\n')
+                ? extractTrailingAgyTerminalWarning(latestStepText)
+                : undefined;
+              if (wakeupTerminalWarning) {
+                if (this._goalState?.status === 'active') {
+                  const transition = agyTerminalWarningGoalTransition(wakeupTerminalWarning);
+                  this._goalState = {
+                    ...this._goalState,
+                    status: transition.status,
+                    needsCancelMarker: true,
+                    updatedAt: new Date().toISOString(),
+                    statusDetail: transition.statusDetail,
+                  };
+                }
+                this.settleWakeup(activeSeq, round, 'end_turn');
               }
-            }
-            // 唤醒里的模型调用因额度用尽或鉴权失败而终止：没有 prompt 可回 end_turn，agy 之后也不再发任何东西，就此收尾
-            if (activeSeq !== undefined && this.completed.has(activeSeq) && this.wakeupSeqs.has(activeSeq) && hasAgyTerminalWarning(content.text)) {
-              this.settleWakeup(activeSeq, round, 'end_turn');
             }
           }
         } else if (kind === 'tool_call' || kind === 'tool_call_update') {
@@ -1440,7 +1571,7 @@ class AgyReplayParser implements IncrementalReplayParser {
       if (resultDurationMs !== undefined) round.durationMs = resultDurationMs;
       this.completed.add(seq);
       const marker = this.roundGoalMarker.get(seq);
-      const hadTerminalWarning = this.roundTerminalWarning.has(seq);
+      const terminalWarning = detectRoundTrailingTerminalWarning(round);
       const stopReason = message.result?.stopReason;
       const errMsg = message.error ? String(message.error.message ?? '') : undefined;
       if (this._goalState?.status === 'active') {
@@ -1453,8 +1584,9 @@ class AgyReplayParser implements IncrementalReplayParser {
           delete next.needsCancelMarker;
           delete next.statusDetail;
           this._goalState = next;
-        } else if (hadTerminalWarning) {
-          this._goalState = { ...this._goalState, status: 'usageLimited', needsCancelMarker: true, updatedAt: now, statusDetail: '模型额度受限或鉴权异常，本轮已停止' };
+        } else if (terminalWarning) {
+          const transition = agyTerminalWarningGoalTransition(terminalWarning);
+          this._goalState = { ...this._goalState, status: transition.status, needsCancelMarker: true, updatedAt: now, statusDetail: transition.statusDetail };
         } else if (errMsg || stopReason === 'cancelled') {
           this._goalState = {
             ...this._goalState,
@@ -1471,8 +1603,7 @@ class AgyReplayParser implements IncrementalReplayParser {
         }
       }
       this.roundGoalMarker.delete(seq);
-      this.roundTerminalWarning.delete(seq);
-      settleRoundConclusion(round, stopReason, errMsg);
+      settleRoundConclusion(round, stopReason, errMsg, { terminalWarning });
       this.tools.clear();
       for (const prompt of prompts) {
         const candidateSeq = prompt.entry.seq;

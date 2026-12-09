@@ -438,7 +438,17 @@ export interface ClassifiedSessionFault {
 
 const SESSION_ALERT_AUTH_RE = /\b401\b|\b403\b|api[_ -]?key[_ -]?expired|invalid[_ -]?api[_ -]?key|authentication[_ -]?error|unauthorized|unauthenticated|forbidden|token[_ -]?expired|oauth.*expired|authenticate\s*失败|no browser is available|agy\s+acp\s+--login|sign-in redirect|invalid[_ -]?credentials|account.*expired|未登录|凭据已失效|凭据或额度曾报错|没有处于就绪状态的账号|暂无可用账号|已停用|认证失败|鉴权失败|登录失效|密钥无效|api\s*key\s*(?:无效|错误|缺失)/i;
 const SESSION_ALERT_QUOTA_RE = /\b429\b|rate[_ -]?limit|too many requests|insufficient[_ -]?quota|quota[_ -]?exceeded|individual\s+quota\s+reached|quota\s+reached|billing|credit\s+balance|spend[_ -]?limit|usage[_ -]?limit|限额冷却|余额不足|额度不足|额度已用尽|欠费/i;
+const SESSION_STRUCTURED_STATUS_RE = /\b[A-Z][A-Z_]+\s*\(\s*code\s*(\d{3})\s*\)|transport error\s*\(\s*[A-Za-z]+\s*,\s*HTTP\s*(\d{3})\s*\)/i;
 const SESSION_ALERT_NETWORK_RE = /\b(?:econnreset|etimedout|enotfound|eai_again|econnrefused|enetunreach|ehostunreach|epipe|esockettimedout|err_network|err_connection_\w+|err_socket_\w+|und_err_\w+|abort_err)\b|\b(?:502|503|504|529)\b|fetch failed|network\s*(?:error|is unreachable|unreachable|lost|down|timeout|disconnected)|socket\s*(?:hang up|closed|ended|disconnected|timeout)|stream\s*(?:disconnected|interrupted|closed|error|ended unexpectedly)|connection\s*(?:reset|refused|closed|lost|error|timed?\s*out|terminated|dropped|failed)|timed?\s*out|request timeout|bad gateway|service unavailable|gateway timeout|overloaded|upstream\s*(?:connect|error|timeout|reset|closed)|broken pipe|tls\s*handshake|ssl\s*error|unable to verify|proxy\s*(?:error|connection)|disconnected from|lost connection|网络(?:中断|异常|错误|不可用|超时|断开)|连接(?:断开|超时|失败|重置|中断|被拒绝)|无法连接|上游响应超时/i;
+
+/** 提取结构化上游 HTTP 状态码（如 `NOT_FOUND (code 404)`、`UNIMPLEMENTED (code 501)`、`transport error (NotFound, HTTP 404)`）。 */
+export function extractStructuredUpstreamHttpCode(rawText?: string | null): number | undefined {
+  if (typeof rawText !== 'string' || !rawText.trim()) return undefined;
+  const match = SESSION_STRUCTURED_STATUS_RE.exec(rawText);
+  if (!match) return undefined;
+  const code = Number(match[1] ?? match[2]);
+  return Number.isInteger(code) ? code : undefined;
+}
 
 /** 脱敏错误正文中的 Digest/Bearer/Basic/Token、Authorization 头、常见 API 密钥及键值对/JSON 敏感字段（支持转义引号，不截断以保留错误码分类） */
 export function redactSessionSecrets(raw: string): string {
@@ -468,6 +478,34 @@ export function redactSessionErrorDetail(raw: string): string {
 export function classifySessionFault(rawText?: string | null): ClassifiedSessionFault | undefined {
   if (typeof rawText !== 'string' || !rawText.trim()) return undefined;
   const detail = redactSessionErrorDetail(rawText);
+  // 优先按结构化上游状态码分类（如 `NOT_FOUND (code 404)`、`UNIMPLEMENTED (code 501)`、`transport error (..., HTTP 404)`），
+  // 避免报错正文里的普通词语（如 billing/token）反客为主覆盖真实状态码。
+  const structuredCode = extractStructuredUpstreamHttpCode(rawText);
+  if (structuredCode !== undefined) {
+    if (structuredCode === 401) {
+      return { kind: 'auth', summary: '账号认证失败或凭据已失效', detail, recoverable: true };
+    }
+    if (structuredCode === 403) {
+      const explicitAuth = /api[_ -]?key[_ -]?expired|invalid[_ -]?api[_ -]?key|authentication[_ -]?error|unauthorized|unauthenticated|token[_ -]?expired|oauth.*expired|invalid[_ -]?credentials/i.test(rawText);
+      if (!explicitAuth && SESSION_ALERT_QUOTA_RE.test(rawText)) {
+        return { kind: 'quota', summary: '触发模型限额或频率限制', detail, recoverable: true };
+      }
+      return { kind: 'auth', summary: '账号认证失败或凭据已失效', detail, recoverable: true };
+    }
+    if (structuredCode === 429) {
+      return { kind: 'quota', summary: '触发模型限额或频率限制', detail, recoverable: true };
+    }
+    if (structuredCode === 404) {
+      return { kind: 'network', summary: '上游接口返回 404（实体未找到）', detail, recoverable: true };
+    }
+    if (structuredCode >= 500 && structuredCode <= 599) {
+      const summary = structuredCode === 502 || structuredCode === 503 || structuredCode === 504 || structuredCode === 529
+        ? '网络连接中断'
+        : '上游服务内部异常';
+      return { kind: 'network', summary, detail, recoverable: true };
+    }
+    return undefined;
+  }
   if (SESSION_ALERT_AUTH_RE.test(rawText)) {
     return { kind: 'auth', summary: '账号认证失败或凭据已失效', detail, recoverable: true };
   }

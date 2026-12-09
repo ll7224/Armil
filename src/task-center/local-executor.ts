@@ -1,10 +1,10 @@
 /** 本机可信仓库执行器：工作项与 PC-07 输入协议不变，传输改为独立 relay + 日志文件。 */
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createRequire } from 'node:module';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -72,6 +72,7 @@ import {
 } from './local-worktrees.js';
 import {
   activeAgyProbeHomeNames,
+  AGY_ISOLATED_HOME_OWNER_FILE,
   cleanupAgyIsolatedHome,
   cleanupOrphanAgyProbeHomes,
   createDefaultAgyAuthAdapter,
@@ -878,6 +879,7 @@ export class LocalStageExecutor implements StageExecutor {
   private readonly agyAuth: AgyAuthAdapter;
   private readonly activeRuns = new Map<string, ActiveLocalRun>();
   private readonly activeSubagentLogPaths = new Map<string, string[]>();
+  private readonly activeAgyHomeStarts = new Set<string>();
   private readonly pendingRetireKeys = new Set<string>();
   private processPrefsCache?: { version: string | undefined; value: ProcessPolicySettings; hasIdleOverride: boolean };
   private processGovernanceTimer?: ReturnType<typeof setInterval>;
@@ -1085,10 +1087,67 @@ export class LocalStageExecutor implements StageExecutor {
     return this.worktrees.validateBaseRef(workspaceDir, baseRef);
   }
 
-  private cleanupAgyHome(controlDir: string): void {
+  /**
+   * 宿主默认 agy 凭证隔离目录按 stage 固定为 `<dataDir>/control/agy-home-<stageId>`：
+   * 休眠/退出时仍会彻底清除令牌与软链，但在后续 attempt 唤醒重建时保持同一 `$HOME` 绝对路径，
+   * 避免 agy 写入会话记录的历史上传图片路径（`$HOME/.gemini/antigravity-cli/brain/.../.user_uploaded/...`）
+   * 因旧 `-a<N>/agy-home` 软链失效而持续触发 `dropping media`。
+   */
+  private agyStageHome(stageId: string): string {
+    if (!stageId || /[\\/]/.test(stageId) || stageId === '.' || stageId === '..') {
+      throw new Error(`非法 agy 阶段隔离目录标识：${stageId}`);
+    }
+    return join(this.options.dataDir, 'control', `agy-home-${stageId}`);
+  }
+
+  private stageIdFromControlDir(controlDir: string): string | undefined {
+    const match = /^(.+)-a\d+$/.exec(basename(controlDir));
+    return match?.[1];
+  }
+
+  private readStageAgyHomeOwner(stageId: string): { stageId: string; attempt: number } | undefined {
+    try {
+      const stageHome = this.agyStageHome(stageId);
+      const homeStat = lstatSync(stageHome);
+      if (homeStat.isSymbolicLink() || !homeStat.isDirectory()) return undefined;
+      const ownerPath = join(stageHome, AGY_ISOLATED_HOME_OWNER_FILE);
+      const ownerStat = lstatSync(ownerPath);
+      if (ownerStat.isSymbolicLink() || !ownerStat.isFile()) return undefined;
+      const parsed = JSON.parse(readFileSync(ownerPath, 'utf8')) as { stageId?: unknown; attempt?: unknown };
+      if (typeof parsed.stageId === 'string' && typeof parsed.attempt === 'number' && Number.isSafeInteger(parsed.attempt)) {
+        return { stageId: parsed.stageId, attempt: parsed.attempt };
+      }
+    } catch { /* absent or unreadable */ }
+    return undefined;
+  }
+
+  private writeStageAgyHomeOwner(stageId: string, attempt: number): void {
+    const ownerPath = join(this.agyStageHome(stageId), AGY_ISOLATED_HOME_OWNER_FILE);
+    // 排他创建（wx）：绝不跟随任何同名软链或覆写外部文件
+    writeFileSync(ownerPath, JSON.stringify({ stageId, attempt, createdAt: new Date().toISOString() }), { mode: 0o600, flag: 'wx' });
+  }
+
+  private cleanupLegacyAttemptAgyHome(controlDir: string): void {
     try {
       cleanupAgyIsolatedHome(join(controlDir, 'agy-home'), controlDir);
-    } catch { /* best-effort isolated home cleanup */ }
+    } catch { /* best-effort legacy attempt-scoped isolated home cleanup */ }
+  }
+
+  private cleanupStageAgyHome(stageId: string, expectedAttempt?: number): void {
+    try {
+      if (expectedAttempt !== undefined) {
+        const owner = this.readStageAgyHomeOwner(stageId);
+        // 按 attempt 回收时必须明确匹配属主标记；缺失、损坏或不匹配一律拒绝误删
+        if (!owner || owner.stageId !== stageId || owner.attempt !== expectedAttempt) return;
+      }
+      const controlRoot = join(this.options.dataDir, 'control');
+      cleanupAgyIsolatedHome(this.agyStageHome(stageId), controlRoot);
+    } catch { /* best-effort stage-scoped isolated home cleanup */ }
+  }
+
+  private cleanupAgyHome(controlDir: string, stageId?: string, expectedAttempt?: number): void {
+    this.cleanupLegacyAttemptAgyHome(controlDir);
+    if (stageId) this.cleanupStageAgyHome(stageId, expectedAttempt);
   }
 
   private isParkedRecord(stage: StageTask, record?: LocalRecord): boolean {
@@ -2595,20 +2654,40 @@ export class LocalStageExecutor implements StageExecutor {
     const agyUsesApiKey = agent.engine === 'agy' ? detectAgyUsesApiKey(command, accountMergedEnv) : false;
     const authMethod = agyUsesApiKey ? 'gemini-api-key' : 'oauth-personal';
     const agyIsolationEnabled = this.options.agyCredentialIsolation ?? true;
-    // 若已由多账号池构造持久化隔离目录，直接使用该隔离目录；否则对宿主默认 agy 沿用原有每尝试临时隔离 HOME 防反写钥匙串
+    // 若已由多账号池构造持久化隔离目录，直接使用该隔离目录；否则对宿主默认 agy 使用按 stage 固定路径的隔离 HOME 防反写钥匙串并保持跨 attempt 附件路径稳定
     const agyAuthSnap = agent.engine === 'agy' && !agyUsesApiKey && !accountIsolated
       ? await this.agyAuth.readActiveAuth({ env: accountMergedEnv, includeRawToken: agyIsolationEnabled })
       : undefined;
     let isolatedAgyEnv: Record<string, string> | undefined;
+    let preparedStageAgyHome = false;
+    let agyStartTracked = false;
     if (agent.engine === 'agy' && agyIsolationEnabled && !agyUsesApiKey && !accountIsolated && agyAuthSnap?.rawTokenJson) {
-      const prepared = prepareAgyIsolatedHome({
-        realHome: accountMergedEnv.HOME || homedir(),
-        targetHome: join(dir, 'agy-home'),
-        allowedParentDir: dir,
-        rawTokenJson: agyAuthSnap.rawTokenJson,
-      });
-      isolatedAgyEnv = prepared.envOverrides;
+      this.activeAgyHomeStarts.add(stage.id);
+      agyStartTracked = true;
+      try {
+        const controlRoot = join(this.options.dataDir, 'control');
+        mkdirSync(controlRoot, { recursive: true, mode: 0o700 });
+        const prepared = prepareAgyIsolatedHome({
+          realHome: accountMergedEnv.HOME || homedir(),
+          targetHome: this.agyStageHome(stage.id),
+          allowedParentDir: controlRoot,
+          rawTokenJson: agyAuthSnap.rawTokenJson,
+        });
+        this.writeStageAgyHomeOwner(stage.id, stage.attempts);
+        preparedStageAgyHome = true;
+        isolatedAgyEnv = prepared.envOverrides;
+      } catch (error) {
+        // 属主标记尚未写入前本 attempt 刚建好的半成品目录可直接无条件回收
+        this.cleanupStageAgyHome(stage.id);
+        this.cleanupLegacyAttemptAgyHome(dir);
+        this.activeAgyHomeStarts.delete(stage.id);
+        throw error;
+      }
     }
+    let record: LocalRecord | undefined;
+    let stdout: number | undefined;
+    let stderr: number | undefined;
+    try {
     const carriedWorkspace = preparedWorkspace.rehydratedRecord ?? previous;
     const codexBinaryInfo = agent.engine === 'codex' ? this.detectInstalledCodexVersion() : undefined;
     const cliBinaryPath = agent.engine === 'codex'
@@ -2705,7 +2784,7 @@ export class LocalStageExecutor implements StageExecutor {
               ? { ...cloneSessionGoalState(previous.goal)!, status: 'cancelling', pendingAction: 'clear', updatedAt: nowIso }
               : cloneSessionGoalState(previous.goal))
           : undefined;
-    const record: LocalRecord = {
+    record = {
       engine: agent.engine,
       ...(sessionId ? { sessionId } : {}),
       workspaceMode,
@@ -2766,9 +2845,6 @@ export class LocalStageExecutor implements StageExecutor {
       } : {}),
     };
     writeJson(join(dir, 'local.json'), record);
-    let stdout: number | undefined;
-    let stderr: number | undefined;
-    try {
       // 开会话时带的附件与显式引用 Skill：接着会话时不再发提示词，也就不再送达
       // 交接时送达的是交接请求带的附件
       const delivered = switching ? this.attachments.deliver(workItem.id, switchRequest!.attachments ?? [])
@@ -2977,9 +3053,20 @@ export class LocalStageExecutor implements StageExecutor {
       writeJson(join(dir, 'local.json'), record);
       relayProcess.unref();
     } catch (error) {
-      this.cleanupAgyHome(dir);
+      let safeToCleanHome = true;
+      if (record?.relayPid) {
+        try {
+          await this.stopRecord(record, dir);
+        } catch {
+          safeToCleanHome = false;
+        }
+      }
+      if (safeToCleanHome) {
+        if (preparedStageAgyHome) this.cleanupAgyHome(dir, stage.id, stage.attempts);
+        else this.cleanupLegacyAttemptAgyHome(dir);
+      }
       const receiptPath = join(dir, 'receipts', 'state.json');
-      if (!record.relayPid && !existsSync(receiptPath)) {
+      if (record && !record.relayPid && !existsSync(receiptPath)) {
         mkdirSync(join(dir, 'receipts'), { recursive: true, mode: 0o700 });
         writeJson(receiptPath, {
           command: command[0],
@@ -2993,6 +3080,7 @@ export class LocalStageExecutor implements StageExecutor {
       }
       throw error;
     } finally {
+      if (agyStartTracked) this.activeAgyHomeStarts.delete(stage.id);
       if (stdout !== undefined) closeSync(stdout);
       if (stderr !== undefined) closeSync(stderr);
     }
@@ -3044,7 +3132,7 @@ export class LocalStageExecutor implements StageExecutor {
         };
       }
     }
-    this.cleanupAgyHome(dir);
+    this.cleanupAgyHome(dir, stage.id, stage.attempts);
     const latest = this.record(stage) ?? record;
     if (latest.acceptedAt) {
       this.sessionCache.delete(stage.id);
@@ -3785,7 +3873,7 @@ export class LocalStageExecutor implements StageExecutor {
         if (signal.aborted) {
           if (!isShutdown(signal)) {
             await this.ensureStopped(stage);
-            this.cleanupAgyHome(this.dir(stage));
+            this.cleanupAgyHome(this.dir(stage), stage.id, stage.attempts);
           }
           throw signal.reason ?? new Error('本机会话已中断');
         }
@@ -3892,7 +3980,7 @@ export class LocalStageExecutor implements StageExecutor {
             // Do not publish "elsewhere" until both relay and CLI have been verified dead.
             // A terminal resume must never race a still-running cockpit writer.
             await this.stopRecord(record, this.dir(stage));
-            this.cleanupAgyHome(this.dir(stage));
+            this.cleanupAgyHome(this.dir(stage), stage.id, stage.attempts);
             const stopped = this.record(stage) ?? record;
             const handedOff = { ...stopped, handoffTranscriptStep: this.transcriptStep(stopped), handedOffAt: new Date().toISOString(), handedOffBy: handoffRequest.actor, handoffMode: handoffRequest.mode };
             delete handedOff.parkedAt; delete handedOff.parkedReason; delete handedOff.parkedMessage; delete handedOff.retireAfterTurn; delete handedOff.retireReason;
@@ -3928,7 +4016,7 @@ export class LocalStageExecutor implements StageExecutor {
           }
           if (ready) {
             await this.stopRecord(record, this.dir(stage));
-            this.cleanupAgyHome(this.dir(stage));
+            this.cleanupAgyHome(this.dir(stage), stage.id, stage.attempts);
             const stopped = this.record(stage) ?? record;
             const switched: LocalRecord = { ...stopped, ...(stopped.agentId ?? stage.agentId ? { agentId: stopped.agentId ?? stage.agentId } : {}), switchedAt: new Date().toISOString() };
             delete switched.parkedAt; delete switched.parkedReason; delete switched.parkedMessage; delete switched.retireAfterTurn; delete switched.retireReason;
@@ -3978,7 +4066,7 @@ export class LocalStageExecutor implements StageExecutor {
         const state = readJson<{ exitedAt?: string; exitCode?: number; error?: string }>(join(this.dir(stage), 'receipts', 'state.json'));
         if (state?.exitedAt) {
           await readOutput();
-          this.cleanupAgyHome(this.dir(stage));
+          this.cleanupAgyHome(this.dir(stage), stage.id, stage.attempts);
           const view = this.session(stage);
           if (this.record(stage)?.acceptedAt && state.exitCode === 0) {
             const output = view.rounds.at(-1)?.conclusion ?? '';
@@ -4044,7 +4132,7 @@ export class LocalStageExecutor implements StageExecutor {
           if (processes.relay === 'alive' || processes.cli === 'alive' || processes.cli === 'starting') await this.stopRecord(record, this.dir(stage));
           if (readJson<{ exitedAt?: string }>(receiptPath)?.exitedAt) continue;
           if (await this.waitForExitReceipt(this.dir(stage))) continue;
-          this.cleanupAgyHome(this.dir(stage));
+          this.cleanupAgyHome(this.dir(stage), stage.id, stage.attempts);
           const deadMsg = '本机会话进程已中断，原 worktree 与会话记录已保留';
           if (record.isDelegationChild) {
             this.delegationHooks?.onChildRoundSettled(stage.id, { sessionState: 'failed', error: deadMsg });
@@ -4910,6 +4998,10 @@ export class LocalStageExecutor implements StageExecutor {
     const roots = new Set<string>();
     roots.add(join(this.agyHome(), '.gemini', 'antigravity-cli', 'brain'));
     roots.add(join(record.controlDir, 'agy-home', '.gemini', 'antigravity-cli', 'brain'));
+    const stageId = this.stageIdFromControlDir(record.controlDir);
+    if (stageId) {
+      roots.add(join(this.agyStageHome(stageId), '.gemini', 'antigravity-cli', 'brain'));
+    }
     if (record.accountId && this.options.engineAccounts) {
       const acctEnv = this.options.engineAccounts.runtimeEngineEnv('agy');
       if (acctEnv?.HOME) roots.add(join(acctEnv.HOME, '.gemini', 'antigravity-cli', 'brain'));
@@ -6844,7 +6936,7 @@ export class LocalStageExecutor implements StageExecutor {
     const command = this.handoffCommand(record);
     if (!turnRunning) {
       await this.stopRecord(record, this.dir(stage));
-      this.cleanupAgyHome(this.dir(stage));
+      this.cleanupAgyHome(this.dir(stage), stage.id, stage.attempts);
       const stopped = this.record(stage) ?? record;
       const handedOff: LocalRecord = { ...stopped, handoffTranscriptStep: this.transcriptStep(stopped), handedOffAt: new Date().toISOString(), handedOffBy: actor, handoffMode: mode, handoffCommand: command };
       delete handedOff.parkedAt; delete handedOff.parkedReason; delete handedOff.parkedMessage; delete handedOff.retireAfterTurn; delete handedOff.retireReason;
@@ -8670,7 +8762,7 @@ export class LocalStageExecutor implements StageExecutor {
     const record = this.record(stage);
     if (!record) return;
     await this.stopRecord(record, this.dir(stage));
-    this.cleanupAgyHome(this.dir(stage));
+    this.cleanupAgyHome(this.dir(stage), stage.id, stage.attempts);
   }
 
   private mergeWorkspaceIntoRecord(latest: LocalRecord, ws: LocalWorkspaceRecord): LocalRecord {
@@ -9351,7 +9443,7 @@ export class LocalStageExecutor implements StageExecutor {
       if (effectiveDir && effectiveDir !== this.dir(stage)) {
         try { unlinkSync(join(effectiveDir, 'pending-wakeup.json')); } catch { /* ignore */ }
       }
-      this.cleanupAgyHome(this.dir(stage));
+      this.cleanupAgyHome(this.dir(stage), stage.id, stage.attempts);
     }
     this.delegationHooks?.detachParentSession?.(stage.id);
     this.sessionCache.delete(stage.id);
@@ -9510,10 +9602,11 @@ export class LocalStageExecutor implements StageExecutor {
       for (const name of readdirSync(controlRoot)) {
         if (name.startsWith(prefix) && /^\d+$/.test(name.slice(prefix.length))) {
           const attemptDir = join(controlRoot, name);
-          this.cleanupAgyHome(attemptDir);
+          this.cleanupLegacyAttemptAgyHome(attemptDir);
           rmSync(attemptDir, { recursive: true, force: true });
         }
       }
+      this.cleanupStageAgyHome(stage.id);
     }
     rmSync(join(this.options.dataDir, 'logs', stage.id), { recursive: true, force: true });
     rmSync(this.attachments.workItemDir(workItem.id), { recursive: true, force: true });
@@ -9544,7 +9637,7 @@ export class LocalStageExecutor implements StageExecutor {
     }
     // Read after process inspection / orphan cleanup: a relay may publish its
     // final receipt while those operations are in progress, or while core is down.
-    this.cleanupAgyHome(record.controlDir);
+    this.cleanupAgyHome(record.controlDir, stage.id, stage.attempts);
     const receipt = readJson<{ exitedAt?: string; exitCode?: number }>(join(record.controlDir, 'receipts', 'state.json'));
     if (this.record(stage)?.acceptedAt && receipt?.exitedAt && receipt.exitCode === 0) {
       const output = this.session(stage).rounds.at(-1)?.conclusion ?? '';
@@ -9587,32 +9680,53 @@ export class LocalStageExecutor implements StageExecutor {
     cleanupOrphanAgyProbeHomes(this.options.dataDir, activeAgyProbeHomeNames());
     const root = join(this.options.dataDir, 'control');
     if (!existsSync(root)) return 0;
-    const active = new Set(store.listWorkItems({ includeChildren: true }).flatMap(item => item.template === 'session'
-      ? store.listStageTasks(item.id).filter(stage => stage.status === 'claimed').map(stage => `${stage.id}-a${stage.attempts}`) : []));
+    const claimedStages = store.listWorkItems({ includeChildren: true }).flatMap(item => item.template === 'session'
+      ? store.listStageTasks(item.id).filter(stage => stage.status === 'claimed') : []);
+    const active = new Set(claimedStages.map(stage => `${stage.id}-a${stage.attempts}`));
+    const survivingStages = new Set<string>();
     let cleaned = 0;
-    for (const name of readdirSync(root)) {
+    const entries = readdirSync(root);
+    for (const name of entries) {
       if (!/-a\d+$/.test(name) || active.has(name)) continue;
       const dir = join(root, name);
       const record = readJson<LocalRecord>(join(dir, 'local.json'));
       if (!record) {
-        this.cleanupAgyHome(dir);
+        this.cleanupLegacyAttemptAgyHome(dir);
         continue;
       }
       const processes = this.processStates(record, dir);
       if (processes.relay === 'dead' && processes.cli === 'dead') {
-        this.cleanupAgyHome(dir);
+        this.cleanupLegacyAttemptAgyHome(dir);
         continue;
       }
       const event = { at: new Date().toISOString(), attempt: name, relayPid: record.relayPid, relay: processes.relay,
         cliPid: record.cliPid, cli: processes.cli, outcome: 'detected' as string };
       try {
         await this.stopRecord(record, dir);
-        this.cleanupAgyHome(dir);
+        this.cleanupLegacyAttemptAgyHome(dir);
         event.outcome = 'stopped';
-      } catch (error) { event.outcome = `not stopped: ${(error as Error).message}`; }
+      } catch (error) {
+        const orphanStageId = this.stageIdFromControlDir(dir);
+        if (orphanStageId) survivingStages.add(orphanStageId);
+        event.outcome = `not stopped: ${(error as Error).message}`;
+      }
       appendFileSync(join(this.options.dataDir, 'local-orphans.jsonl'), `${JSON.stringify(event)}\n`, { mode: 0o600 });
       console.warn(`[task-center] 本机会话孤儿 ${name}：${event.outcome}`);
       cleaned++;
+    }
+    // 经过异步 stopRecord 后重新查询认领状态与目录，并核对 agy-home 归属 attempt 与启动中标记，防止误删刚被唤醒的新 attempt 令牌目录
+    const freshActiveStages = new Set(store.listWorkItems({ includeChildren: true }).flatMap(item => item.template === 'session'
+      ? store.listStageTasks(item.id).filter(stage => stage.status === 'claimed').map(stage => stage.id) : []));
+    for (const name of readdirSync(root)) {
+      if (!name.startsWith('agy-home-')) continue;
+      const stageId = name.slice('agy-home-'.length);
+      if (!stageId || freshActiveStages.has(stageId) || survivingStages.has(stageId) || this.activeAgyHomeStarts.has(stageId)) continue;
+      const owner = this.readStageAgyHomeOwner(stageId);
+      const currentStage = (() => {
+        try { return store.getStageTask(stageId); } catch { return undefined; }
+      })();
+      if (currentStage?.status === 'claimed') continue;
+      this.cleanupStageAgyHome(stageId, owner?.attempt);
     }
     return cleaned;
   }

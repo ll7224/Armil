@@ -214,6 +214,45 @@ test('agy wakeup that only hits a quota / auth error settles instead of running 
   assert.equal(unauthenticated.rounds[0].state, 'waiting');
   assert.match(unauthenticated.rounds[0].conclusion ?? '', /UNAUTHENTICATED \(code 401\)/);
 
+  // Cross-chunk split NOT_FOUND (code 404) during wakeup — including split right after `)` — must settle cleanly with network error
+  const split404Wakeup = parseAgySessionRounds(
+    `${promptLog}${lateToolDone}${agyText('\n⚠ NOT_')}\n${agyText('FOUND (code 404): Requested entity was not found.\n')}\n`,
+    [agyPrompt1],
+    1,
+  );
+  assert.equal(split404Wakeup.rounds[0].state, 'waiting');
+  assert.equal(split404Wakeup.rounds[0].error?.kind, 'network');
+  assert.match(split404Wakeup.rounds[0].error?.summary ?? '', /404/);
+
+  const splitAfterParenWakeup = parseAgySessionRounds(
+    `${promptLog}${lateToolDone}${agyText('\n⚠ NOT_FOUND (code 404)')}\n${agyText(': missing\n')}\n`,
+    [agyPrompt1],
+    1,
+  );
+  assert.equal(splitAfterParenWakeup.rounds[0].state, 'waiting');
+  assert.equal(splitAfterParenWakeup.rounds[0].error?.kind, 'network');
+  assert.equal(splitAfterParenWakeup.rounds[0].error?.detail, '⚠ NOT_FOUND (code 404): missing');
+
+  // Split between \r and \n, plus extra trailing whitespace chunk after settlement, must never reopen or drop error
+  const splitCrLfWakeup = parseAgySessionRounds(
+    `${promptLog}${lateToolDone}${agyText('\n⚠ NOT_FOUND (code 404): missing\r')}\n${agyText('\n')}\n${agyText('  \n')}\n`,
+    [agyPrompt1],
+    1,
+  );
+  assert.equal(splitCrLfWakeup.rounds[0].state, 'waiting');
+  assert.equal(splitCrLfWakeup.rounds[0].error?.kind, 'network');
+  assert.equal(splitCrLfWakeup.rounds[0].error?.detail, '⚠ NOT_FOUND (code 404): missing');
+
+  // Complete terminal warning without any trailing newline must still project settled waiting/network and not block hibernation
+  const noTrailingNewlineLog = `${promptLog}${lateToolDone}${agyText('\n⚠ NOT_FOUND (code 404)')}\n${agyText(': missing')}\n`;
+  const noNewlineParser = createAgyReplayParser();
+  noNewlineParser.feedLines(noTrailingNewlineLog.split('\n'), [agyPrompt1], 1);
+  assert.equal(noNewlineParser.hasOpenWakeup, false);
+  const noNewlineParsed = parseAgySessionRounds(noTrailingNewlineLog, [agyPrompt1], 1);
+  assert.equal(noNewlineParsed.rounds[0].state, 'waiting');
+  assert.equal(noNewlineParsed.rounds[0].error?.kind, 'network');
+  assert.equal(noNewlineParsed.rounds[0].error?.detail, '⚠ NOT_FOUND (code 404): missing');
+
   // 会自动重试的告警、流被打断后模型会接着输出：都不算唤醒结束
   for (const text of ['\n⚠ API error (attempt 2): 503 Service Unavailable\n', '\n⚠ The stream was interrupted. Please continue the task you were working on.\n']) {
     const notTerminal = parseAgySessionRounds(`${promptLog}${lateToolDone}${agyText(text)}\n`, [agyPrompt1], 1);
