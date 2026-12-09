@@ -1,5 +1,62 @@
-/* 驾驶舱：最左侧 56px 图标栏 + 顶栏非阻断核心状态条 + 会话收件箱 + 居中一体命令台 + 底部折叠归档。 */
-.cockpit { height: 100%; display: grid; grid-template-columns: 56px minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+/* 驾驶舱：方案 A 双栏精修 + 深墨锚轨（Ink Rail）——60px 浮轨槽（内嵌 12px 圆角深炭墨轨）+ 清朗中性灰侧栏 + 纯净主工作区 */
+.cockpit {
+  --cockpit-chrome-bg: #f2f2f3;
+  --cockpit-rail-bg: #1b1c1f;
+  --cockpit-rail-active-bg: #2e3036;
+  --cockpit-rail-ink: rgba(245, 245, 247, 0.56);
+  --cockpit-rail-ink-hover: rgba(245, 245, 247, 0.92);
+  --cockpit-rail-ink-active: #ffffff;
+  --cockpit-rail-ring: rgba(255, 255, 255, 0.08);
+  --cockpit-rail-shadow: 0 2px 8px rgba(18, 18, 22, 0.16), inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --cockpit-nav-hover: rgba(24, 24, 27, 0.058);
+  --cockpit-nav-card: #ffffff;
+  --cockpit-nav-border: rgba(24, 24, 27, 0.08);
+  --cockpit-nav-border-strong: rgba(24, 24, 27, 0.14);
+  --cockpit-nav-muted: #8a8b92;
+  --cockpit-nav-pill-shadow: 0 1px 2px rgba(24, 24, 27, 0.07), inset 0 0 0 1px rgba(24, 24, 27, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --cockpit-nav-pill-shadow-hover: 0 2px 6px rgba(24, 24, 27, 0.10), inset 0 0 0 1px rgba(24, 24, 27, 0.14);
+  height: 100%;
+  display: grid;
+  grid-template-columns: 60px minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  background: var(--cockpit-chrome-bg);
+}
+:root[data-theme="dark"] .cockpit {
+  --cockpit-chrome-bg: #1b1b1f;
+  --cockpit-rail-bg: #0e0e11;
+  --cockpit-rail-active-bg: #24252b;
+  --cockpit-rail-ink: rgba(245, 245, 247, 0.52);
+  --cockpit-rail-ink-hover: rgba(245, 245, 247, 0.92);
+  --cockpit-rail-ink-active: #f5f5f7;
+  --cockpit-rail-ring: rgba(255, 255, 255, 0.07);
+  --cockpit-rail-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --cockpit-nav-hover: rgba(255, 255, 255, 0.065);
+  --cockpit-nav-card: #28282e;
+  --cockpit-nav-border: rgba(255, 255, 255, 0.08);
+  --cockpit-nav-border-strong: rgba(255, 255, 255, 0.15);
+  --cockpit-nav-muted: #71717a;
+  --cockpit-nav-pill-shadow: 0 1px 3px rgba(0, 0, 0, 0.42), inset 0 0 0 1px rgba(255, 255, 255, 0.085), inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
+  --cockpit-nav-pill-shadow-hover: 0 2px 6px rgba(0, 0, 0, 0.50), inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .cockpit {
+    --cockpit-chrome-bg: #1b1b1f;
+    --cockpit-rail-bg: #0e0e11;
+    --cockpit-rail-active-bg: #24252b;
+    --cockpit-rail-ink: rgba(245, 245, 247, 0.52);
+    --cockpit-rail-ink-hover: rgba(245, 245, 247, 0.92);
+    --cockpit-rail-ink-active: #f5f5f7;
+    --cockpit-rail-ring: rgba(255, 255, 255, 0.07);
+    --cockpit-rail-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+    --cockpit-nav-hover: rgba(255, 255, 255, 0.065);
+    --cockpit-nav-card: #28282e;
+    --cockpit-nav-border: rgba(255, 255, 255, 0.08);
+    --cockpit-nav-border-strong: rgba(255, 255, 255, 0.15);
+    --cockpit-nav-muted: #71717a;
+    --cockpit-nav-pill-shadow: 0 1px 3px rgba(0, 0, 0, 0.42), inset 0 0 0 1px rgba(255, 255, 255, 0.085), inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
+    --cockpit-nav-pill-shadow-hover: 0 2px 6px rgba(0, 0, 0, 0.50), inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+  }
+}
 .cockpit .btn-ink kbd { background: transparent; border-color: currentColor; }
 .cockpit-body { grid-column: 2; grid-row: 2; position: relative; display: grid; grid-template-columns: var(--nav-w, 300px) 0px minmax(0, 1fr); min-width: 0; min-height: 0; }
 .cockpit-body.is-nav-resizing { user-select: none; -webkit-user-select: none; cursor: col-resize; }
@@ -22,26 +79,92 @@
 .cockpit-nav-resize:focus-visible::before,
 .cockpit-body.is-nav-resizing .cockpit-nav-resize::before { transform: scaleX(1); background: var(--accent); }
 .cockpit-skills-host,
-.cockpit-engines-host { min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.cockpit-engines-host { min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; background: var(--canvas); }
 .cockpit-skills-host[hidden],
 .cockpit-engines-host[hidden] { display: none; }
 
-/* 最左侧图标导航栏（收纳会话/工厂与底部引擎状态/外观/核心连接） */
-.cockpit-rail { grid-column: 1; grid-row: 1 / -1; position: relative; z-index: 20; display: flex; flex-direction: column; align-items: center; padding: var(--space-3) 0; background: var(--surface); border-right: 1px solid var(--border); user-select: none; }
-.cockpit-rail-brand { width: 36px; height: 36px; display: grid; place-items: center; margin-bottom: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--canvas); color: var(--text-primary); font: 700 18px/1 var(--ui); }
-.cockpit-rail-group { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); width: 100%; }
+/* 最左侧深墨锚轨（内嵌 12px 圆角深炭浮轨，彻底消除白框堆砌与红框噪音） */
+.cockpit-rail {
+  grid-column: 1;
+  grid-row: 1 / -1;
+  position: relative;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin: 8px 4px 8px 8px;
+  padding: 10px 0 8px;
+  border-radius: var(--radius-md);
+  background: var(--cockpit-rail-bg);
+  box-shadow: var(--cockpit-rail-shadow);
+  user-select: none;
+}
+.cockpit-rail-brand {
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  margin-bottom: 10px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: #f5f5f7;
+  --accent: #6eb2ff;
+}
+.cockpit-rail-brand .armil-core-mark { width: 18px; height: 18px; display: block; }
+.cockpit-rail-group { display: flex; flex-direction: column; align-items: center; gap: 6px; width: 100%; }
 .cockpit-rail-spacer { flex: 1; }
-.cockpit-rail-divider { width: 24px; height: 1px; margin: var(--space-2) 0; background: var(--border); }
+.cockpit-rail-divider { display: none; }
 .cockpit-rail-item { position: relative; display: flex; justify-content: center; width: 100%; }
-.cockpit-rail-btn { position: relative; display: inline-grid; place-items: center; width: 36px; height: 36px; padding: 0; border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; color: var(--text-secondary); transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease); }
-.cockpit-rail-btn:hover { background: var(--surface-hover); color: var(--text-primary); }
-.cockpit-rail-btn.is-active { background: var(--canvas); border-color: var(--border); color: var(--text-primary); }
-.cockpit-rail-btn.is-open { background: var(--canvas); border-color: var(--accent); color: var(--accent); }
-.cockpit-rail-btn.has-alert { background: var(--stop-soft); border-color: var(--stop); color: var(--stop); }
-.cockpit-rail-badge { position: absolute; top: 4px; right: 4px; width: 8px; height: 8px; border: 1.5px solid var(--surface); border-radius: 50%; background: var(--text-secondary); }
-.cockpit-rail-badge.is-run { background: var(--accent); }
-.cockpit-rail-badge.is-warn { background: var(--warn, #d97706); }
-.cockpit-rail-badge.is-stop { background: var(--stop); }
+.cockpit-rail-btn {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--cockpit-rail-ink);
+  transition: background-color 140ms var(--ease), color 140ms var(--ease), box-shadow 140ms var(--ease);
+}
+.cockpit-rail-btn:hover { background: rgba(255, 255, 255, 0.08); color: var(--cockpit-rail-ink-hover); }
+.cockpit-rail-btn.is-active {
+  background: var(--cockpit-rail-active-bg);
+  color: var(--cockpit-rail-ink-active);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.32), inset 0 0 0 1px rgba(255, 255, 255, 0.10), inset 0 0.5px 0 rgba(255, 255, 255, 0.14);
+}
+.cockpit-rail-btn.is-open {
+  background: var(--cockpit-rail-active-bg);
+  color: #7cb6ff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.32), inset 0 0 0 1px rgba(124, 182, 255, 0.28);
+}
+/* 告警态不再整格变红框：保留按钮静默克制，交由右上角 6px 告警微点清晰示意 */
+.cockpit-rail-btn.has-alert { background: transparent; color: var(--cockpit-rail-ink-hover); }
+.cockpit-rail-btn.has-alert:hover { background: rgba(255, 255, 255, 0.08); color: var(--cockpit-rail-ink-active); }
+.cockpit-rail-btn.has-alert.is-active {
+  background: var(--cockpit-rail-active-bg);
+  color: var(--cockpit-rail-ink-active);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.32), inset 0 0 0 1px rgba(255, 255, 255, 0.10), inset 0 0.5px 0 rgba(255, 255, 255, 0.14);
+}
+.cockpit-rail-badge {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(245, 245, 247, 0.5);
+  box-shadow: 0 0 0 2px var(--cockpit-rail-bg);
+}
+.cockpit-rail-btn.is-active .cockpit-rail-badge,
+.cockpit-rail-btn.is-open .cockpit-rail-badge { box-shadow: 0 0 0 2px var(--cockpit-rail-active-bg); }
+.cockpit-rail-badge.is-run { background: #6eb2ff; }
+[data-rail-core-badge].is-run { background: #34d399; }
+.cockpit-rail-badge.is-warn { background: #f59e0b; }
+.cockpit-rail-badge.is-stop { background: #ff7866; }
 
 /* 顶栏非阻断核心版本同步 / 一键重启提示条（CR-02） */
 .cockpit-core-banner {
@@ -428,20 +551,77 @@
 .cockpit-engine-strip-btn { display: inline-flex; align-items: center; gap: 5px; padding: 2px 4px; border: 0; border-radius: 4px; background: transparent; color: var(--run); font-size: 11.5px; }
 .cockpit-engine-strip-btn:hover:not(:disabled) { background: var(--run-soft); }
 
-/* 左侧会话导航：顶部新建入口 + 中部活跃列表 + 底部折叠已归档 */
-.cockpit-nav { display: flex; flex-direction: column; min-height: 0; background: var(--surface); border-right: 1px solid var(--border); overflow: hidden; contain: layout style; }
-.cockpit-nav-head { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-3); border-bottom: 1px solid var(--border); flex: none; }
-.cockpit-nav-new { flex: 1; height: 36px; display: flex; align-items: center; gap: var(--space-2); padding: 0 var(--space-3); border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; color: var(--text-primary); font-size: 14px; font-weight: 500; text-align: left; transition: background-color 150ms var(--ease), border-color 150ms var(--ease); }
-.cockpit-nav-new:hover { background: var(--surface-hover); }
-.cockpit-nav-new.is-selected { background: var(--canvas); border-color: var(--border); font-weight: 600; }
-.cockpit-nav-new kbd { margin-left: auto; padding: 0 var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--text-secondary); background: transparent; }
-.cockpit-nav-jump { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; padding: 0; border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; color: var(--text-secondary); transition: background-color 150ms var(--ease), color 150ms var(--ease); }
-.cockpit-nav-jump:hover { background: var(--surface-hover); color: var(--text-primary); }
-.cockpit-nav-active { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--space-3) 0 var(--space-4); }
-.cockpit-projects-label { display: flex; align-items: center; justify-content: space-between; padding: var(--space-1) var(--space-4) var(--space-2); font-size: 14px; font-weight: 500; color: var(--text-secondary); user-select: none; }
-/* Projects 旁的「添加本地项目」常驻可见；项目行的「+」按意图显现（悬停或键盘聚焦时才出现） */
-.cockpit-projects-add { display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text-secondary); cursor: pointer; transition: background-color 120ms var(--ease), color 120ms var(--ease); }
-.cockpit-projects-add:hover:not(:disabled) { background: var(--border); color: var(--text-primary); }
+/* 左侧会话导航：顶部微浮新建入口 + 中部光学对齐项目树 + 底部静默归档 */
+.cockpit-nav { display: flex; flex-direction: column; min-height: 0; background: var(--cockpit-chrome-bg); border-right: 1px solid var(--cockpit-nav-border); overflow: hidden; contain: layout style; }
+.cockpit-nav-head { display: flex; align-items: center; gap: var(--space-2); padding: 10px var(--space-3) 6px; border-bottom: 0; flex: none; }
+.cockpit-nav-new {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: 10px;
+  background: var(--cockpit-nav-card);
+  color: var(--text-primary);
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  box-shadow: var(--cockpit-nav-pill-shadow);
+  transition: background-color 140ms var(--ease), box-shadow 140ms var(--ease), color 140ms var(--ease);
+}
+.cockpit-nav-new svg { color: var(--text-secondary); transition: color 140ms var(--ease); }
+.cockpit-nav-new:hover { box-shadow: var(--cockpit-nav-pill-shadow-hover); }
+.cockpit-nav-new:hover svg,
+.cockpit-nav-new.is-selected svg { color: var(--text-primary); }
+.cockpit-nav-new.is-selected {
+  background: var(--cockpit-nav-card);
+  box-shadow: var(--cockpit-nav-pill-shadow), inset 0 0 0 1.5px var(--accent);
+  font-weight: 600;
+}
+.cockpit-nav-new kbd {
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--cockpit-nav-muted);
+  background: transparent;
+}
+.cockpit-nav-jump {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-secondary);
+  transition: background-color 140ms var(--ease), color 140ms var(--ease);
+}
+.cockpit-nav-jump:hover { background: var(--cockpit-nav-hover); color: var(--text-primary); }
+.cockpit-nav-active { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--space-2) 0 var(--space-4); }
+.cockpit-projects-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px var(--space-4) var(--space-2);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--cockpit-nav-muted);
+  user-select: none;
+}
+/* 「项目」旁的添加按钮常驻柔和可见；项目行内的 + 与 ⋯ 按意图渐进显现 */
+.cockpit-projects-add { display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--cockpit-nav-muted); cursor: pointer; transition: background-color 120ms var(--ease), color 120ms var(--ease); }
+.cockpit-projects-add:hover:not(:disabled) { background: var(--cockpit-nav-hover); color: var(--text-primary); }
 .cockpit-projects-add:focus-visible { outline: 2px solid var(--accent); outline-offset: 0; }
 .cockpit-projects-add:disabled { opacity: .4; cursor: default; }
 .cockpit-projects-notice { margin: 0 var(--space-4) var(--space-2); font-size: 13px; line-height: 1.5; color: var(--text-secondary); }
@@ -449,9 +629,11 @@
 .cockpit-projects-empty { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-3); padding: var(--space-2) var(--space-4) var(--space-4); color: var(--text-secondary); font-size: 14px; }
 .cockpit-new-empty .btn-ink { align-self: flex-start; }
 /* 目录不在磁盘上：名字淡出，行尾写明 */
-.cockpit-project-row.is-missing .cockpit-project-name, .cockpit-project-row.is-missing .cockpit-project-folder { color: var(--text-secondary); }
-.cockpit-project-missing { flex: none; font-size: 12px; font-weight: 400; color: var(--text-secondary); }
-.cockpit-project-row.is-missing .cockpit-project-more { margin-left: 0; }
+.cockpit-project-row.is-missing .cockpit-project-name, .cockpit-project-row.is-missing .cockpit-project-folder { color: var(--cockpit-nav-muted); }
+.cockpit-project-missing { flex: none; font-size: 12px; font-weight: 400; color: var(--cockpit-nav-muted); }
+.cockpit-project-row.is-missing:hover .cockpit-project-missing,
+.cockpit-project-row.is-missing:focus-within .cockpit-project-missing,
+.cockpit-project-row.is-missing.is-menu-open .cockpit-project-missing { padding-right: 28px; }
 /* 刚加入 / 已在列表中：短暂高亮一次 */
 .cockpit-project-row.is-flash { background: var(--accent-soft); }
 /* 拖拽排序：被拖的半透明，目标行上 / 下画插入线 */
@@ -468,39 +650,174 @@
 .cockpit-path-preview-muted { color: var(--ink-2); }
 .cockpit-path-preview-path { font-family: var(--mono); font-size: 12px; color: var(--ink-3); word-break: break-all; }
 .cockpit-picker-add { justify-content: flex-start; margin-top: 4px; color: var(--ink-2); }
-.cockpit-project-add { margin-left: auto; display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text-secondary); cursor: pointer; opacity: 0; transition: opacity 120ms var(--ease), background-color 120ms var(--ease), color 120ms var(--ease); }
-.cockpit-project-row:hover .cockpit-project-add, .cockpit-project-row:focus-within .cockpit-project-add, .cockpit-project-add:focus-visible { opacity: 1; }
-.cockpit-project-add:hover { background: var(--border); color: var(--text-primary); }
-.cockpit-project-add + .cockpit-project-more { margin-left: 0; }
 .cockpit-project-group + .cockpit-project-group { margin-top: var(--space-1); }
 /* 多项目时空项目只占一行，组间不再额外留白 */
-.cockpit-project-group.is-empty + .cockpit-project-group { margin-top: 0; }
-.cockpit-project-row { display: flex; align-items: center; gap: var(--space-3); width: calc(100% - 16px); height: 36px; margin: 2px var(--space-2); padding: 0 var(--space-3); border-radius: var(--radius-sm); color: var(--text-primary); font-size: 14px; font-weight: 500; cursor: pointer; list-style: none; user-select: none; transition: background-color 140ms var(--ease); }
+.cockpit-project-group.is-empty + .cockpit-project-group { margin-top: 2px; }
+.cockpit-project-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: calc(100% - 16px);
+  height: 32px;
+  margin: 1px var(--space-2);
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: -0.008em;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  transition: background-color 130ms var(--ease);
+}
 .cockpit-project-row::-webkit-details-marker { display: none; }
-.cockpit-project-row:hover { background: var(--surface-hover); }
+.cockpit-project-row:hover,
+.cockpit-project-row.is-menu-open { background: var(--cockpit-nav-hover); }
 .cockpit-project-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.cockpit-project-more {
-  margin-left: auto;
+
+/* 折叠箭头收敛在左缘，不把文件夹向右推，保证与上方「项目」标题左缘严格对齐 */
+.cockpit-project-chevron {
+  position: absolute;
+  left: -4px;
+  top: 50%;
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  color: var(--cockpit-nav-muted);
+  opacity: 0;
+  transform: translateY(-50%) rotate(0deg);
+  transition: transform 160ms var(--ease), opacity 140ms var(--ease), color 140ms var(--ease);
+}
+.cockpit-project-group[open] > .cockpit-project-row .cockpit-project-chevron { transform: translateY(-50%) rotate(90deg); }
+.cockpit-project-row:hover .cockpit-project-chevron,
+.cockpit-project-group:not([open]):not(.is-empty) > .cockpit-project-row .cockpit-project-chevron { opacity: 1; }
+.cockpit-project-group.is-empty > .cockpit-project-row .cockpit-project-chevron { opacity: 0 !important; }
+
+.cockpit-project-folder { flex: none; display: inline-grid; place-items: center; width: 20px; height: 20px; color: var(--text-secondary); transition: color 130ms var(--ease); }
+.cockpit-project-folder svg { width: 16px; height: 16px; display: block; }
+.cockpit-project-group.is-empty > .cockpit-project-row .cockpit-project-folder { color: var(--cockpit-nav-muted); }
+.cockpit-project-row:hover .cockpit-project-folder { color: var(--text-primary); }
+
+.cockpit-project-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: padding-right 130ms var(--ease);
+}
+.cockpit-project-row:not(.is-missing):hover .cockpit-project-name,
+.cockpit-project-row:not(.is-missing):focus-within .cockpit-project-name,
+.cockpit-project-row:not(.is-missing).is-menu-open .cockpit-project-name { padding-right: 52px; }
+.cockpit-project-group.is-empty > .cockpit-project-row .cockpit-project-name { color: var(--text-secondary); font-weight: 450; }
+.cockpit-project-group.is-empty > .cockpit-project-row:hover .cockpit-project-name { color: var(--text-primary); }
+
+.cockpit-project-count {
+  flex: none;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--cockpit-nav-muted);
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--cockpit-nav-hover);
+}
+.cockpit-project-row:hover .cockpit-project-count,
+.cockpit-project-row:focus-within .cockpit-project-count,
+.cockpit-project-row.is-menu-open .cockpit-project-count { display: none; }
+
+/* 操作按钮组绝对定位在右缘，平时零占位，绝不挤压项目名 */
+.cockpit-project-actions {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
   display: inline-flex;
   align-items: center;
-  gap: var(--space-1);
+  gap: 2px;
+}
+.cockpit-project-add {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
   height: 24px;
-  padding: 0 var(--space-2);
+  padding: 0;
   border: 0;
-  border-radius: var(--radius-sm);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms var(--ease), background-color 120ms var(--ease), color 120ms var(--ease);
+}
+.cockpit-project-row:hover .cockpit-project-add,
+.cockpit-project-row:focus-within .cockpit-project-add,
+.cockpit-project-row.is-menu-open .cockpit-project-add,
+.cockpit-project-add:focus-visible { opacity: 1; pointer-events: auto; }
+.cockpit-project-add:hover { background: var(--cockpit-nav-border); color: var(--text-primary); }
+
+.cockpit-project-more {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
   background: transparent;
   color: var(--text-secondary);
   font-size: 14px;
   cursor: pointer;
   opacity: 0;
+  pointer-events: none;
   transition: opacity 120ms var(--ease), background-color 120ms var(--ease), color 120ms var(--ease);
 }
 .cockpit-project-row:hover .cockpit-project-more,
 .cockpit-project-row:focus-within .cockpit-project-more,
+.cockpit-project-row.is-menu-open .cockpit-project-more,
 .cockpit-project-more:focus-visible,
 .cockpit-project-more.is-open,
-.cockpit-project-more.has-legacy { opacity: 1; }
-.cockpit-project-more:hover { background: var(--border); color: var(--text-primary); }
+.cockpit-project-more.has-legacy { opacity: 1; pointer-events: auto; }
+.cockpit-project-more:hover,
+.cockpit-project-more.is-open { background: var(--cockpit-nav-border); color: var(--text-primary); }
+
+/* 侧栏行内的遗留清理徽标：平时收敛为一颗贴右缘的 5px 中性静默微点（不误导成未读蓝徽标），悬停展开 ⋯ 时化为右上角强调微点 */
+.cockpit-project-row .cockpit-project-more.has-legacy > span:last-child { display: none; }
+.cockpit-project-row:hover .cockpit-project-more.has-legacy > span:last-child,
+.cockpit-project-row:focus-within .cockpit-project-more.has-legacy > span:last-child,
+.cockpit-project-row.is-menu-open .cockpit-project-more.has-legacy > span:last-child,
+.cockpit-project-row .cockpit-project-more.has-legacy.is-open > span:last-child { display: inline; }
+.cockpit-project-row .cockpit-project-legacy-badge {
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  min-width: 5px;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--cockpit-nav-muted);
+  color: transparent;
+  font-size: 0;
+  line-height: 0;
+  overflow: hidden;
+  opacity: 0.72;
+}
+.cockpit-project-row:hover .cockpit-project-legacy-badge,
+.cockpit-project-row:focus-within .cockpit-project-legacy-badge,
+.cockpit-project-row.is-menu-open .cockpit-project-legacy-badge,
+.cockpit-project-row .cockpit-project-more.is-open .cockpit-project-legacy-badge {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  background: var(--accent);
+  opacity: 1;
+}
+
+/* 项目弹出菜单里的清理计数保留清晰可读的数字胶囊 */
 .cockpit-project-legacy-badge {
   display: inline-flex;
   align-items: center;
@@ -515,80 +832,119 @@
   font-weight: 600;
   font-family: var(--mono);
 }
-.cockpit-project-folder { flex: none; display: inline-grid; place-items: center; width: 20px; height: 20px; color: var(--text-secondary); }
-.cockpit-project-folder svg { width: 18px; height: 18px; display: block; }
-.cockpit-project-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cockpit-project-sessions { display: flex; flex-direction: column; gap: 2px; margin-top: 2px; }
-.cockpit-project-sessions .cockpit-session { padding-left: 32px; }
-.cockpit-nav-empty { padding: var(--space-3) var(--space-4) var(--space-3) 36px; color: var(--text-secondary); }
+
+.cockpit-project-sessions { display: flex; flex-direction: column; gap: 2px; margin-top: 2px; margin-bottom: 4px; }
+.cockpit-project-sessions .cockpit-session { padding-left: 34px; }
+.cockpit-nav-empty { padding: var(--space-3) var(--space-4) var(--space-3) 34px; color: var(--text-secondary); }
 .cockpit-nav-empty p:first-child { font-weight: 500; margin-bottom: var(--space-1); }
 
-.cockpit-group-empty { padding: var(--space-2) var(--space-4); color: var(--text-secondary); font-size: 14px; }
+.cockpit-group-empty { padding: var(--space-2) var(--space-4); color: var(--text-secondary); font-size: 13px; }
 
-.cockpit-session { display: flex; align-items: center; gap: var(--space-3); width: calc(100% - 16px); height: 36px; margin: 2px var(--space-2); padding: 0 var(--space-3); text-align: left; border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; contain: layout style; transition: background-color 140ms var(--ease), border-color 140ms var(--ease); }
-.cockpit-session:hover { background: var(--surface-hover); }
-.cockpit-session.is-selected { background: var(--surface-hover); }
-.cockpit-session.is-context-target { background: var(--surface-hover); border-color: var(--accent); }
-.cockpit-session-icon { flex: none; display: inline-grid; place-items: center; width: 20px; height: 20px; color: var(--text-secondary); }
-.cockpit-session-icon svg { width: 18px; height: 18px; display: block; }
-.cockpit-session-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 400; color: var(--text-primary); line-height: 1.5; }
-.cockpit-session.is-selected .cockpit-session-title { font-weight: 600; }
-.cockpit-session-dot { position: relative; flex: none; width: 7px; height: 7px; margin-left: 4px; border-radius: 50%; background: var(--ink-3); }
-.cockpit-session-dot.is-running { background: #22c55e; }
-.cockpit-session-dot.is-running::after { content: ''; position: absolute; inset: -3.5px; border-radius: 50%; background: rgba(34, 197, 94, 0.28); animation: cockpit-dot-pulse 1.9s ease-in-out infinite; pointer-events: none; will-change: transform, opacity; }
-.cockpit-session-dot.is-done { background: #2563eb; box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.16); }
-.cockpit-session-dot.is-error { background: #ef4444; box-shadow: 0 0 0 3.5px rgba(239, 68, 68, 0.22); }
-.cockpit-session-dot.is-elsewhere { background: var(--ink-3); opacity: 0.65; }
+.cockpit-session {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: calc(100% - 16px);
+  height: 34px;
+  margin: 1px var(--space-2);
+  padding: 0 var(--space-2);
+  text-align: left;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  contain: layout style;
+  transition: background-color 130ms var(--ease), box-shadow 130ms var(--ease);
+}
+.cockpit-session:hover { background: var(--cockpit-nav-hover); }
+.cockpit-session.is-selected {
+  background: var(--cockpit-nav-card);
+  box-shadow: var(--cockpit-nav-pill-shadow);
+}
+.cockpit-session.is-context-target {
+  background: var(--cockpit-nav-hover);
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+.cockpit-session-icon { flex: none; display: inline-grid; place-items: center; width: 18px; height: 18px; color: var(--text-secondary); opacity: 0.88; transition: opacity 130ms var(--ease); }
+.cockpit-session-icon svg { width: 14px; height: 14px; display: block; }
+.cockpit-session:hover .cockpit-session-icon,
+.cockpit-session.is-selected .cockpit-session-icon { opacity: 1; }
+.cockpit-session-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; font-weight: 400; letter-spacing: -0.006em; color: var(--text-primary); line-height: 1.5; }
+.cockpit-session.is-selected .cockpit-session-title { font-weight: 500; }
+.cockpit-session-dot { position: relative; flex: none; width: 6px; height: 6px; margin-left: 2px; border-radius: 50%; background: var(--cockpit-nav-muted); }
+.cockpit-session-dot.is-running { background: #16a34a; }
+.cockpit-session-dot.is-running::after { content: ''; position: absolute; inset: -3px; border-radius: 50%; background: rgba(22, 163, 74, 0.22); animation: cockpit-dot-pulse 2.2s ease-in-out infinite; pointer-events: none; will-change: transform, opacity; }
+.cockpit-session-dot.is-done { background: var(--accent); box-shadow: 0 0 0 2.5px rgba(31, 95, 174, 0.18); }
+.cockpit-session-dot.is-error { background: var(--stop); box-shadow: 0 0 0 2.5px rgba(201, 54, 44, 0.18); }
+.cockpit-session-dot.is-elsewhere { background: var(--cockpit-nav-muted); opacity: 0.65; }
 @keyframes cockpit-dot-pulse {
-  0%, 100% { transform: scale(1); opacity: 0.85; }
-  50% { transform: scale(1.28); opacity: 0.3; }
+  0%, 100% { transform: scale(0.95); opacity: 0.9; }
+  50% { transform: scale(1.32); opacity: 0.25; }
 }
-:root[data-theme="dark"] .cockpit-session-dot.is-running { background: #4ade80; }
-:root[data-theme="dark"] .cockpit-session-dot.is-running::after { background: rgba(74, 222, 128, 0.3); }
-:root[data-theme="dark"] .cockpit-session-dot.is-done { background: #60a5fa; box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.2); }
-:root[data-theme="dark"] .cockpit-session-dot.is-error { background: #f87171; box-shadow: 0 0 0 3.5px rgba(248, 113, 113, 0.24); }
+@media (prefers-reduced-motion: reduce) {
+  .cockpit-session-dot.is-running::after { animation: none; }
+}
+:root[data-theme="dark"] .cockpit-session-dot.is-running { background: #34d399; }
+:root[data-theme="dark"] .cockpit-session-dot.is-running::after { background: rgba(52, 211, 153, 0.24); }
+:root[data-theme="dark"] .cockpit-session-dot.is-done { background: var(--accent); box-shadow: 0 0 0 2.5px rgba(110, 178, 255, 0.22); }
+:root[data-theme="dark"] .cockpit-session-dot.is-error { background: var(--stop); box-shadow: 0 0 0 2.5px rgba(255, 120, 102, 0.24); }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .cockpit-session-dot.is-running { background: #4ade80; }
-  :root:not([data-theme="light"]) .cockpit-session-dot.is-running::after { background: rgba(74, 222, 128, 0.3); }
-  :root:not([data-theme="light"]) .cockpit-session-dot.is-done { background: #60a5fa; box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.2); }
-  :root:not([data-theme="light"]) .cockpit-session-dot.is-error { background: #f87171; box-shadow: 0 0 0 3.5px rgba(248, 113, 113, 0.24); }
+  :root:not([data-theme="light"]) .cockpit-session-dot.is-running { background: #34d399; }
+  :root:not([data-theme="light"]) .cockpit-session-dot.is-running::after { background: rgba(52, 211, 153, 0.24); }
+  :root:not([data-theme="light"]) .cockpit-session-dot.is-done { background: var(--accent); box-shadow: 0 0 0 2.5px rgba(110, 178, 255, 0.22); }
+  :root:not([data-theme="light"]) .cockpit-session-dot.is-error { background: var(--stop); box-shadow: 0 0 0 2.5px rgba(255, 120, 102, 0.24); }
 }
 
-/* 引擎品牌色（仅用于 Agent 图标辨识，适配亮暗主题） */
-.is-engine-claude { color: #d97757; }
-.is-engine-codex { color: #5b63f0; }
-.is-engine-agy { color: #3f6ff2; }
+/* 引擎品牌色（克制明度，适配亮暗主题） */
+.is-engine-claude { color: #c86442; }
+.is-engine-codex { color: #4e56d6; }
+.is-engine-agy { color: #2c5ee0; }
 .is-engine-gemini { color: var(--run); }
 .is-engine-default { color: var(--ink-2); }
-:root[data-theme="dark"] .is-engine-claude { color: #e89072; }
-:root[data-theme="dark"] .is-engine-codex { color: #7c83ff; }
-:root[data-theme="dark"] .is-engine-agy { color: #6d93ff; }
+:root[data-theme="dark"] .is-engine-claude { color: #e48a6b; }
+:root[data-theme="dark"] .is-engine-codex { color: #848bff; }
+:root[data-theme="dark"] .is-engine-agy { color: #729cff; }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .is-engine-claude { color: #e89072; }
-  :root:not([data-theme="light"]) .is-engine-codex { color: #7c83ff; }
-  :root:not([data-theme="light"]) .is-engine-agy { color: #6d93ff; }
+  :root:not([data-theme="light"]) .is-engine-claude { color: #e48a6b; }
+  :root:not([data-theme="light"]) .is-engine-codex { color: #848bff; }
+  :root:not([data-theme="light"]) .is-engine-agy { color: #729cff; }
 }
 
-/* 底部折叠归档区：默认收起，不占活跃收件箱空间 */
-.cockpit-archive { flex: none; margin-top: 0; border-top: 1px solid var(--border); background: var(--surface); }
-.cockpit-archive-toggle { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-3) var(--space-4); font-size: 14px; font-weight: 500; color: var(--text-secondary); cursor: pointer; list-style: none; user-select: none; transition: background-color 150ms var(--ease), color 150ms var(--ease); }
+/* 底部折叠归档区：与侧栏同材质自然衔接，不生硬切割 */
+.cockpit-archive { flex: none; margin-top: 0; border-top: 1px solid var(--cockpit-nav-border); background: transparent; }
+.cockpit-archive-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: 40px;
+  padding: 0 var(--space-4);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  transition: background-color 140ms var(--ease), color 140ms var(--ease);
+}
 .cockpit-archive-toggle::-webkit-details-marker { display: none; }
-.cockpit-archive-toggle:hover { background: var(--surface-hover); color: var(--text-primary); }
-.cockpit-archive-toggle .n { margin-left: auto; font-size: 14px; font-weight: 500; color: var(--text-secondary); }
-.cockpit-archive-chevron { flex: none; color: var(--text-secondary); transition: transform 150ms var(--ease); }
+.cockpit-archive-toggle:hover { background: var(--cockpit-nav-hover); color: var(--text-primary); }
+.cockpit-archive-toggle .n { margin-left: auto; font-size: 12px; font-weight: 500; color: var(--cockpit-nav-muted); }
+.cockpit-archive-chevron { flex: none; color: var(--cockpit-nav-muted); transition: transform 160ms var(--ease); }
+.cockpit-archive-icon { flex: none; display: inline-grid; place-items: center; width: 18px; height: 18px; color: var(--cockpit-nav-muted); transition: color 140ms var(--ease); }
+.cockpit-archive-toggle:hover .cockpit-archive-icon { color: var(--text-primary); }
 .cockpit-archive[open] > .cockpit-archive-toggle .cockpit-archive-chevron { transform: rotate(90deg); }
-.cockpit-archive-body { max-height: 40vh; overflow-y: auto; overscroll-behavior: contain; padding: var(--space-1) 0 var(--space-3); border-top: 1px solid var(--border); }
-.cockpit-ended-search { display: block; padding: var(--space-2) var(--space-3); }
-.cockpit-ended-search input { width: 100%; height: 32px; padding: 0 var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--canvas); color: var(--text-primary); font-size: 14px; }
-.cockpit-ended-search input::placeholder { color: var(--text-secondary); opacity: 1; }
+.cockpit-archive-body { max-height: 40vh; overflow-y: auto; overscroll-behavior: contain; padding: 0 0 var(--space-3); border-top: 0; }
+.cockpit-ended-search { display: block; padding: 2px var(--space-3) var(--space-2); }
+.cockpit-ended-search input { width: 100%; height: 30px; padding: 0 var(--space-3); border: 1px solid var(--cockpit-nav-border); border-radius: var(--radius-sm); background: var(--canvas); color: var(--text-primary); font-size: 12.5px; }
+.cockpit-ended-search input::placeholder { color: var(--cockpit-nav-muted); opacity: 1; }
+.cockpit-archive .cockpit-session { height: 32px; padding-left: 10px; }
 .cockpit-archive .cockpit-session-title { color: var(--text-secondary); font-weight: 400; }
 /* 已归档抽屉与 ⌘K 不按项目分组，多项目时在行尾标出项目 */
-.cockpit-session-project, .cockpit .palette-item-project { flex: none; max-width: 112px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); font-size: 12px; }
+.cockpit-session-project, .cockpit .palette-item-project { flex: none; max-width: 112px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--cockpit-nav-muted); font-size: 11.5px; }
 .cockpit .palette-item-project { display: inline-block; margin-left: var(--space-2); vertical-align: middle; }
-.cockpit-archive .cockpit-session.is-selected .cockpit-session-title { color: var(--text-primary); font-weight: 600; }
+.cockpit-archive .cockpit-session.is-selected .cockpit-session-title { color: var(--text-primary); font-weight: 500; }
 
 /* 右侧内容与贴底新建命令台（与已有会话底部对齐、同宽） */
-.cockpit-content { position: relative; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.cockpit-content { position: relative; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--canvas); }
 .cockpit-new { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100%; overflow: hidden; background: var(--canvas); }
 .cockpit-new-empty { padding: var(--space-12) var(--space-9) 8vh; overflow-y: auto; }
 .cockpit-new-empty .cockpit-new-inner { max-width: 720px; margin: auto; }
@@ -1409,11 +1765,11 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
 }
 @media (max-width: 620px) {
   .cockpit { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr); }
-  .cockpit-rail { grid-column: 1; grid-row: 1; flex-direction: row; padding: 6px 10px; border-right: 0; border-bottom: 1px solid var(--grid-strong); }
+  .cockpit-rail { grid-column: 1; grid-row: 1; flex-direction: row; margin: 6px 8px 0; padding: 6px 10px; border-radius: 12px; border-right: 0; }
   .cockpit-core-banner { grid-column: 1; grid-row: 2; padding: 7px 10px; }
-  .cockpit-rail-brand { width: 28px; height: 28px; margin: 0 8px 0 0; font-size: 15px; }
+  .cockpit-rail-brand { width: 28px; height: 28px; margin: 0 8px 0 0; }
   .cockpit-rail-group { flex-direction: row; width: auto; gap: 4px; }
-  .cockpit-rail-divider { width: 1px; height: 20px; margin: 0 6px; }
+  .cockpit-rail-divider { display: none; }
   .cockpit-rail-item { width: auto; }
   .cockpit-rail-tip { display: none; }
   .cockpit-rail-popover { left: auto; right: 0; bottom: auto; top: calc(100% + 8px); }
@@ -1423,9 +1779,9 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
   .cockpit-body.is-skills-view,
   .cockpit-body.is-engines-view { grid-template-rows: minmax(0, 1fr); }
   .cockpit-nav-resize { display: none; }
-  .cockpit-nav { border-right: 0; border-bottom: 1px solid var(--grid-strong); }
-  .cockpit-nav-head { padding: 6px 8px; }
-  .cockpit-nav-active { padding: 6px 0; }
+  .cockpit-nav { border-right: 0; border-bottom: 1px solid var(--cockpit-nav-border); }
+  .cockpit-nav-head { padding: 8px 8px 4px; }
+  .cockpit-nav-active { padding: 4px 0; }
   .cockpit-archive-body { max-height: 140px; }
   .cockpit-new-empty { padding: 20px 16px; }
   .cockpit-new-stage { padding: 16px 16px 8px; }
@@ -1751,8 +2107,10 @@ button.session-switch-row[aria-checked="true"] { background: var(--handoff-soft)
 .cockpit-local-concurrency-banner[hidden] { display: none; }
 .cockpit-local-concurrency-banner b { color: var(--ink); font-variant-numeric: tabular-nums; }
 .cockpit-ws-switch-btn { flex: none; height: 26px; padding: 0 10px; font-size: 12px; }
-.cockpit-session-ws { flex: none; display: inline-grid; place-items: center; color: var(--ink-3); }
-.cockpit-session-pin { flex: none; display: inline-grid; place-items: center; color: var(--run); opacity: 0.85; }
+.cockpit-session-ws { flex: none; display: inline-grid; place-items: center; width: 14px; height: 14px; color: var(--cockpit-nav-muted); opacity: 0.65; transition: opacity 130ms var(--ease); }
+.cockpit-session:hover .cockpit-session-ws,
+.cockpit-session.is-selected .cockpit-session-ws { opacity: 0.95; }
+.cockpit-session-pin { flex: none; display: inline-grid; place-items: center; color: var(--accent); opacity: 0.85; }
 .session-project-badge { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px; border: 1px solid var(--grid-strong); border-radius: 999px; background: var(--panel); color: var(--ink-2); font-size: 11.5px; font-weight: 550; max-width: 200px; }
 .session-project-badge span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-project-badge svg { flex: none; }

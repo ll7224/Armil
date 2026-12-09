@@ -136,7 +136,7 @@ const ROUND_BUTTON_ICONS: Record<ComposerButtonMode, string> = (() => {
 })();
 const RAIL_ICONS = {
   chat: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v6A2.5 2.5 0 0 1 13.5 14H8.5L4.5 17v-3.2A2.5 2.5 0 0 1 4 11.5v-6Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
-  skills: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><path d="m10 2.5 2 4.6 4.9.6-3.7 3.3 1.1 4.9L10 13.4l-4.3 2.5 1.1-4.9-3.7-3.3 4.9-.6L10 2.5Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/></svg>',
+  skills: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><path d="m10 2.8 1.9 4.4 4.7.5-3.5 3.2 1 4.7L10 13.2l-4.1 2.4 1-4.7-3.5-3.2 4.7-.5L10 2.8Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
   factory: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><path d="M3 16.5V9.5l4.5 2.2V9.5l4.5 2.2V5.5h5v11H3Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M14.5 8.5h.01M14.5 11.5h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
   engines: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><rect x="6" y="6" width="8" height="8" rx="1.8" stroke="currentColor" stroke-width="1.5"/><path d="M8 2.8v2.2M12 2.8v2.2M8 15v2.2M12 15v2.2M2.8 8H5M2.8 12H5M15 8h2.2M15 12h2.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
   sun: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="3.5" stroke="currentColor" stroke-width="1.5"/><path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
@@ -155,8 +155,9 @@ const RAIL_ICONS = {
   unlock: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><rect x="3.2" y="7" width="9.6" height="6.6" rx="1.4" stroke="currentColor" stroke-width="1.3"/><path d="M5.4 7V5.2a2.6 2.6 0 0 1 4.9-1.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
   trash: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M2.8 4.4h10.4M6 4.4V3.2a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.2m-5.6 0 .5 8a1.2 1.2 0 0 0 1.2 1.1h3.8a1.2 1.2 0 0 0 1.2-1.1l.5-8M6.6 7v4.2M9.4 7v4.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   model: '<svg viewBox="0 0 18 18" width="15" height="15" fill="none" aria-hidden="true"><path d="M9 2.2 14.8 5.5v6.9L9 15.8 3.2 12.4V5.5L9 2.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M9 9.1 14.8 5.5M9 9.1 3.2 5.5M9 9.1v6.7" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>',
-  // 项目文件夹：后层（带页签）+ 前层叠白色半透明，做出 macOS 式的前后两层
-  folder: '<svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true"><path d="M2.5 5.2A1.7 1.7 0 0 1 4.2 3.5h3.3c.47 0 .92.19 1.25.53L9.8 5.1h5.9a1.8 1.8 0 0 1 1.8 1.8v7.4a1.8 1.8 0 0 1-1.8 1.8H4.3a1.8 1.8 0 0 1-1.8-1.8Z" fill="currentColor"/><path d="M2.5 8.2a1.6 1.6 0 0 1 1.6-1.6h11.8a1.6 1.6 0 0 1 1.6 1.6v6.1a1.8 1.8 0 0 1-1.8 1.8H4.3a1.8 1.8 0 0 1-1.8-1.8Z" fill="#fff" fill-opacity=".3"/></svg>',
+  // 项目文件夹：Reicon 风格 1.5px 线描图标（关闭态与展开态）
+  folder: '<svg viewBox="0 0 18 18" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.6 5.4A1.6 1.6 0 0 1 4.2 3.8h3.1c.42 0 .82.18 1.1.5l.8.9h4.6a1.6 1.6 0 0 1 1.6 1.6v6a1.6 1.6 0 0 1-1.6 1.6H4.2a1.6 1.6 0 0 1-1.6-1.6V5.4Z"/></svg>',
+  folderOpen: '<svg viewBox="0 0 18 18" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.6 12.8V5.4A1.6 1.6 0 0 1 4.2 3.8h3.1c.42 0 .82.18 1.1.5l.8.9h4.4a1.5 1.5 0 0 1 1.5 1.5v1.1"/><path d="M2.6 12.8a1.4 1.4 0 0 0 1.4 1.4h9.6a1.4 1.4 0 0 0 1.36-1.08l.9-3.9A1.2 1.2 0 0 0 14.7 7.8H4.6a1.4 1.4 0 0 0-1.36 1.08l-.64 3.92Z"/></svg>',
 };
 const WB_ICONS = {
   file: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/></svg>',
@@ -3496,10 +3497,14 @@ export class CockpitApp {
             : projectList.length > 1
               ? ''
               : '<div class="cockpit-project-sessions"><div class="cockpit-nav-empty"><p>没有进行中的会话</p><p class="setup-note">在右侧直接开始新会话，运行中与待处理条目会汇总在这里。</p></div></div>';
+          const folderIcon = project.items.length && !collapsed ? RAIL_ICONS.folderOpen : RAIL_ICONS.folder;
+          const collapsedCount = project.items.length && collapsed
+            ? `<span class="cockpit-project-count n" aria-label="${project.items.length} 个进行中会话">${project.items.length}</span>`
+            : '';
           const missingTag = missing ? '<span class="cockpit-project-missing">目录不存在</span>' : '';
-          const rowClass = `cockpit-project-row${missing ? ' is-missing' : ''}${this.flashProjectId === project.id ? ' is-flash' : ''}`;
+          const rowClass = `cockpit-project-row${missing ? ' is-missing' : ''}${this.flashProjectId === project.id ? ' is-flash' : ''}${this.projectMenu?.projectId === project.id ? ' is-menu-open' : ''}`;
           const drag = canDragProjects && config ? ` draggable="true" data-project-drag="${esc(project.id)}" aria-keyshortcuts="Alt+Shift+ArrowUp Alt+Shift+ArrowDown"` : '';
-          return `<details class="cockpit-project-group${project.items.length ? '' : ' is-empty'}" data-project-group="${esc(project.id)}"${missing ? ' data-project-missing="true"' : ''}${collapsed ? '' : ' open'}><summary class="${rowClass}" title="${esc(projectTip)}"${drag}><span class="cockpit-project-folder" aria-hidden="true">${RAIL_ICONS.folder}</span><span class="cockpit-project-name">${esc(label)}</span>${missingTag}${addBtn}${moreBtn}</summary>${bodyHtml}</details>`;
+          return `<details class="cockpit-project-group${project.items.length ? '' : ' is-empty'}" data-project-group="${esc(project.id)}"${missing ? ' data-project-missing="true"' : ''}${collapsed ? '' : ' open'}><summary class="${rowClass}" title="${esc(projectTip)}"${drag}><span class="cockpit-project-chevron" aria-hidden="true">${RAIL_ICONS.chevronRight}</span><span class="cockpit-project-folder" aria-hidden="true">${folderIcon}</span><span class="cockpit-project-name">${esc(label)}</span>${collapsedCount}${missingTag}<span class="cockpit-project-actions">${addBtn}${moreBtn}</span></summary>${bodyHtml}</details>`;
         }).join('');
         const addProjectBtn = this.data?.available
           ? `<button type="button" class="cockpit-projects-add" data-add-project aria-label="添加本地项目" aria-keyshortcuts="Shift+Meta+O" title="添加本地项目（⇧⌘O）"${canAddProjects ? '' : ' disabled'}><svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><path d="M7 2.5v9M2.5 7h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>`
@@ -3510,12 +3515,12 @@ export class CockpitApp {
         const noProjectsHtml = this.data?.available && !projectGroups.length
           ? `<div class="cockpit-projects-empty" data-projects-empty><p>还没有项目</p><button type="button" class="btn-line" data-add-project${canAddProjects ? '' : ' disabled'}>选择本地文件夹</button></div>`
           : '';
-        const activeHtml = `<div class="cockpit-projects-label"><span>Projects</span>${addProjectBtn}</div>${noticeHtml}${noProjectsHtml}${projectGroupsHtml}`;
+        const activeHtml = `<div class="cockpit-projects-label"><span>项目</span>${addProjectBtn}</div>${noticeHtml}${noProjectsHtml}${projectGroupsHtml}`;
         const archivedTotal = this.data?.archivedPagination?.total ?? endedGroup.items.length;
         const loadMoreArchivedHtml = this.data?.archivedPagination?.hasMore
           ? `<button type="button" class="btn-line cockpit-archive-more" data-archived-load-more${this.loadingMoreArchived || !this.online ? ' disabled' : ''}>${this.loadingMoreArchived ? '加载中…' : `加载更多已归档（${endedGroup.items.length}/${archivedTotal}）`}</button>`
           : '';
-        const archiveHtml = `<details class="cockpit-group is-ended cockpit-archive" data-ended-drawer${endedOpen ? ' open' : ''}><summary class="cockpit-archive-toggle"><svg class="cockpit-archive-chevron" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5L8 6L4 9.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>已归档</span><span class="n">${archivedTotal}</span></summary><div class="cockpit-archive-body"><label class="cockpit-ended-search"><span class="sr">搜索已归档会话</span><input data-ended-search type="search" value="${esc(this.endedQuery)}" placeholder="${projectList.length > 1 ? '搜索标题、Agent 或项目…' : '搜索已归档会话…'}" aria-label="搜索已归档会话"></label>${endedItems.map(item => renderSessionButton(item, true)).join('') || `<p class="cockpit-group-empty">${this.endedQuery ? '没有匹配的会话' : '归档或验收后的会话留在这里'}</p>`}${loadMoreArchivedHtml}</div></details>`;
+        const archiveHtml = `<details class="cockpit-group is-ended cockpit-archive" data-ended-drawer${endedOpen ? ' open' : ''}><summary class="cockpit-archive-toggle"><svg class="cockpit-archive-chevron" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5L8 6L4 9.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="cockpit-archive-icon" aria-hidden="true">${RAIL_ICONS.archive}</span><span>已归档</span><span class="n">${archivedTotal}</span></summary><div class="cockpit-archive-body"><label class="cockpit-ended-search"><span class="sr">搜索已归档会话</span><input data-ended-search type="search" value="${esc(this.endedQuery)}" placeholder="${projectList.length > 1 ? '搜索标题、Agent 或项目…' : '搜索已归档会话…'}" aria-label="搜索已归档会话"></label>${endedItems.map(item => renderSessionButton(item, true)).join('') || `<p class="cockpit-group-empty">${this.endedQuery ? '没有匹配的会话' : '归档或验收后的会话留在这里'}</p>`}${loadMoreArchivedHtml}</div></details>`;
         const navHead = `<div class="cockpit-nav-head"><button class="cockpit-nav-new${!this.selected ? ' is-selected' : ''}" type="button" data-new-session><svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><path d="M7 2.5v9M2.5 7h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg><span>新建会话</span><kbd>⌘N</kbd></button><button class="cockpit-nav-jump" type="button" data-jump aria-label="跳转会话" title="跳转会话 (⌘K)"><svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><circle cx="6" cy="6" r="4" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M9.2 9.2L12.2 12.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button></div>`;
         nav.innerHTML = `${navHead}<div class="cockpit-nav-active">${activeHtml}</div>${archiveHtml}`;
         this.lastNavSelectedId = this.selected;
@@ -14398,7 +14403,9 @@ export class CockpitApp {
     this.lastProjectMenuHighlight = activeProjectId;
     const scope: ParentNode = this.getShellRefs()?.nav ?? this.root;
     for (const btn of scope.querySelectorAll<HTMLElement>('[data-project-menu-toggle]')) {
-      btn.classList.toggle('is-open', Boolean(activeProjectId && btn.dataset.projectMenuToggle === activeProjectId));
+      const open = Boolean(activeProjectId && btn.dataset.projectMenuToggle === activeProjectId);
+      btn.classList.toggle('is-open', open);
+      btn.closest('.cockpit-project-row')?.classList.toggle('is-menu-open', open);
     }
   }
 
