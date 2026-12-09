@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { classifySessionFault, redactSessionErrorDetail, type ClassifiedSessionFault, type SessionFaultKind } from './session.js';
+import { classifySessionFault, extractStructuredUpstreamHttpCode, redactSessionErrorDetail, type ClassifiedSessionFault, type SessionFaultKind } from './session.js';
 export { classifySessionFault, type ClassifiedSessionFault };
 import { listDescendantPids, processAlive, processStartedAt, type ProcessDescendant } from '../core/process-identity.js';
 import { readCodexBinaryVersion, resolveCodexBinary, resolveCodexCommand } from './codex-bin.js';
@@ -270,6 +270,19 @@ export function redactAlertSummary(raw: string): string {
 export function classifyRuntimeAlert(rawText?: string | null): { code: CockpitEngineAlertCode; summary: string } | undefined {
   if (typeof rawText !== 'string' || !rawText.trim()) return undefined;
   const text = rawText.trim();
+  // 先按结构化上游 HTTP 状态码判别：401 归 auth_expired，429 归 rate_limited，403 继续区分额度不足与凭据失效，404/5xx 等不误冷却健康账号
+  const structuredCode = extractStructuredUpstreamHttpCode(text);
+  if (structuredCode !== undefined) {
+    if (structuredCode === 401) {
+      return { code: 'auth_expired', summary: redactAlertSummary(text) };
+    }
+    if (structuredCode === 429) {
+      return { code: 'rate_limited', summary: redactAlertSummary(text) };
+    }
+    if (structuredCode !== 403) {
+      return undefined;
+    }
+  }
   const lower = text.toLowerCase();
   if (/\b401\b/.test(lower)
     || /api[_ -]?key[_ -]?expired|invalid[_ -]?api[_ -]?key|authentication[_ -]?error|unauthorized|token[_ -]?expired|oauth.*expired|authenticate\s*失败|no browser is available|agy\s+acp\s+--login|sign-in redirect/.test(lower)) {

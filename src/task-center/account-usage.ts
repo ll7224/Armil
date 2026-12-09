@@ -1393,6 +1393,7 @@ export function collectAccountUsageSummaries(params: {
         if (meta.engine === 'agy' && meta.sessionId) {
           const candidates = [
             ...(meta.accountId ? [agyTranscriptPath(join(params.dataDir, 'accounts', 'agy', meta.accountId), meta.sessionId)] : []),
+            agyTranscriptPath(join(controlRoot, `agy-home-${meta.stageId}`), meta.sessionId),
             agyTranscriptPath(join(meta.controlDir, 'agy-home'), meta.sessionId),
             agyTranscriptPath(homedir(), meta.sessionId),
           ];

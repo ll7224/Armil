@@ -81,6 +81,8 @@ const KEYCHAIN_ENTRIES = [
 ] as const;
 const SECURITY_TIMEOUT_MS = 4_000;
 const AGY_OAUTH_TOKEN_FILE = 'antigravity-oauth-token';
+/** stage 级 agy 隔离 HOME 内由核心独占写入的属主标记文件名，严禁从宿主 HOME 软链镜像 */
+export const AGY_ISOLATED_HOME_OWNER_FILE = '.agent-os-agy-home-owner.json';
 const AGY_PROBE_HOMES_DIR = 'agy-probe-homes';
 const AGY_ISOLATED_SKIP_GEMINI_NAMES = new Set(['antigravity-cli', 'jetski-standalone-oauth-token']);
 const AGY_ISOLATED_SKIP_CLI_NAMES = new Set([
@@ -478,6 +480,46 @@ function assertSafeIsolatedHomePath(targetHome: string, allowedParentDir: string
   if (base !== 'agy-home' && !base.startsWith('agy-home-')) {
     throw new Error(`拒绝操作非 agy 隔离目录：${targetHome}`);
   }
+  // 校验控制父目录本身及其到 targetHome 之间的祖先均不是符号链接，防止词法路径看似合法实则逃逸到控制目录之外
+  try {
+    if (lstatSync(resolvedParent).isSymbolicLink()) {
+      throw new Error(`拒绝操作位于符号链接父目录下的 agy 隔离目录：${targetHome}`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  const parts = rel.split(/[\\/]+/).filter(Boolean);
+  let cursor = resolvedParent;
+  for (let i = 0; i < parts.length - 1; i++) {
+    cursor = join(cursor, parts[i]);
+    try {
+      if (lstatSync(cursor).isSymbolicLink()) {
+        throw new Error(`拒绝穿越符号链接操作 agy 隔离目录：${targetHome}`);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+}
+
+/** 逐段 lstatSync 核验无任何符号链接祖先后再删除隔离令牌，绝不跟随软链误删控制目录外文件 */
+function unlinkTokenWithoutFollowingSymlinks(targetHome: string): void {
+  let cursor = targetHome;
+  for (const segment of ['', '.gemini', 'antigravity-cli']) {
+    if (segment) cursor = join(cursor, segment);
+    let st;
+    try {
+      st = lstatSync(cursor);
+    } catch {
+      return;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) return;
+  }
+  const tokenFile = join(cursor, AGY_OAUTH_TOKEN_FILE);
+  try {
+    const st = lstatSync(tokenFile);
+    if (st.isFile() && !st.isSymbolicLink()) unlinkSync(tokenFile);
+  } catch { /* ignore absent token */ }
 }
 
 /**
@@ -507,7 +549,7 @@ export function prepareAgyIsolatedHome(params: PrepareAgyIsolatedHomeParams): Pr
 
   if (existsSync(realHome)) {
     for (const name of readdirSync(realHome)) {
-      if (name === '.gemini') continue;
+      if (name === '.gemini' || name === AGY_ISOLATED_HOME_OWNER_FILE) continue;
       safeSymlink(join(realHome, name), join(targetHome, name));
     }
   }
@@ -566,14 +608,10 @@ function removeTreeWithoutFollowingSymlinks(target: string): void {
   rmdirSync(target);
 }
 
-/** 安全清理隔离 HOME：先删令牌文件，再仅按 lstatSync 递归删除，绝不跟随任何符号链接进入真实 $HOME */
+/** 安全清理隔离 HOME：逐段校验无符号链接后先删令牌文件，再仅按 lstatSync 递归删除，绝不跟随任何符号链接进入真实 $HOME */
 export function cleanupAgyIsolatedHome(targetHome: string, allowedParentDir: string): void {
   assertSafeIsolatedHomePath(targetHome, allowedParentDir);
-  const tokenFile = agyOAuthTokenPath(targetHome);
-  try {
-    const st = lstatSync(tokenFile);
-    if (st.isFile() && !st.isSymbolicLink()) unlinkSync(tokenFile);
-  } catch { /* ignore absent token */ }
+  unlinkTokenWithoutFollowingSymlinks(targetHome);
   try {
     removeTreeWithoutFollowingSymlinks(targetHome);
   } catch { /* best-effort cleanup */ }

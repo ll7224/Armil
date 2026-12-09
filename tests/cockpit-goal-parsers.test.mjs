@@ -344,6 +344,59 @@ test('AgyReplayParser: tracks /goal, strips split GOAL_COMPLETE marker before se
   assert.equal(res1.goal?.status, 'complete');
   assert.equal(res1.goal?.objective, '修复全部 lint 错误');
 
+  // Case 1b: active /goal hitting NOT_FOUND (code 404) — even split across chunks — pauses cleanly instead of false complete or usageLimited
+  const log404 = [
+    JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ NOT_' } } } }),
+    JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'FOUND (code 404): billing profile not found.\n' } } } }),
+    JSON.stringify({ id: 5, result: { stopReason: 'end_turn' } }),
+  ].join('\n');
+  const res404 = parseAgySessionRounds(log404, entries1, 5);
+  assert.equal(res404.goal?.status, 'paused');
+  assert.equal(res404.goal?.needsCancelMarker, true);
+  assert.match(res404.goal?.statusDetail ?? '', /404/);
+  assert.equal(res404.rounds[0].error?.kind, 'network');
+
+  // Case 1c: active /goal quoting a 404 in a code block and finishing with 状态：完成 must complete cleanly
+  const logQuotedGoalDone = [
+    JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '排查到日志：\n```\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n```\n已修复。\n\n状态：完成' } } } }),
+    JSON.stringify({ id: 5, result: { stopReason: 'end_turn' } }),
+  ].join('\n');
+  const resQuotedGoalDone = parseAgySessionRounds(logQuotedGoalDone, entries1, 5);
+  assert.equal(resQuotedGoalDone.rounds[0].state, 'review');
+  assert.equal(resQuotedGoalDone.rounds[0].error, undefined);
+  assert.equal(resQuotedGoalDone.goal?.status, 'complete');
+
+  // Case 1c2: retry warning quoted inside a closed code fence followed by real trailing 404 -> goal and round MUST agree
+  const logFencedRetryThenReal404 = [
+    JSON.stringify({
+      method: 'session/update',
+      params: {
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            type: 'text',
+            text: '日志示例：\n```text\n⚠ API error (attempt 1): 503 Service Unavailable\n```\n继续排查中\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n',
+          },
+        },
+      },
+    }),
+    JSON.stringify({ id: 5, result: { stopReason: 'end_turn' } }),
+  ].join('\n');
+  const resFencedRetry404 = parseAgySessionRounds(logFencedRetryThenReal404, entries1, 5);
+  assert.equal(resFencedRetry404.goal?.status, 'paused');
+  assert.equal(resFencedRetry404.rounds[0].error?.kind, 'network');
+  assert.match(resFencedRetry404.rounds[0].error?.summary ?? '', /404/);
+
+  // Case 1d: active /goal hitting quota/auth warning still reports usageLimited
+  const logQuota = [
+    JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ Individual quota reached. Resets in 2h.\n' } } } }),
+    JSON.stringify({ id: 5, result: { stopReason: 'end_turn' } }),
+  ].join('\n');
+  const resQuota = parseAgySessionRounds(logQuota, entries1, 5);
+  assert.equal(resQuota.goal?.status, 'usageLimited');
+  assert.equal(resQuota.goal?.needsCancelMarker, true);
+  assert.equal(resQuota.rounds[0].error?.kind, 'quota');
+
   // Case 2: cancelled mid-turn sets needsCancelMarker=true, then goal-cancel command clears cleanly without adding a user round
   const entries2 = [
     ...entries1,

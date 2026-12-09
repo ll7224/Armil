@@ -47,7 +47,102 @@ test('classifySessionFault distinguishes auth, quota, and network faults cleanly
   assert.equal(classifySessionFault('fetch failed: ECONNRESET socket hang up')?.kind, 'network');
   assert.equal(classifySessionFault('503 Service Unavailable upstream timeout')?.kind, 'network');
   assert.equal(classifySessionFault('网络连接中断，无法连接上游')?.kind, 'network');
+  const notFound = classifySessionFault('⚠ NOT_FOUND (code 404): Requested entity was not found.');
+  assert.equal(notFound?.kind, 'network');
+  assert.equal(notFound?.recoverable, true);
+  assert.match(notFound?.summary ?? '', /404/);
+  const notFoundBilling = classifySessionFault('⚠ NOT_FOUND (code 404): billing profile not found.');
+  assert.equal(notFoundBilling?.kind, 'network', 'structured 404 must take precedence over prose billing keyword');
+  assert.match(notFoundBilling?.summary ?? '', /404/);
+  assert.equal(classifySessionFault('transport error (NotFound, HTTP 404): Requested entity was not found.')?.kind, 'network');
+  assert.equal(classifySessionFault('⚠ INTERNAL (code 500): Internal error encountered.')?.kind, 'network');
+  assert.equal(classifySessionFault('⚠ UNIMPLEMENTED (code 501): Method not implemented.')?.kind, 'network');
+  assert.equal(classifySessionFault('⚠ INVALID_ARGUMENT (code 400): invalid token field'), undefined, 'structured 400 must not fall through to auth keyword match');
+  assert.equal(classifySessionFault('Requested entity was not found.'), undefined, 'bare phrase without structured 404 status must not match');
+  assert.equal(classifySessionFault('PR #404 不存在'), undefined);
+  assert.equal(classifySessionFault('HTTP 404 Not Found on localhost:3000/foo'), undefined);
   assert.equal(classifySessionFault('everything looks fine'), undefined);
+});
+
+test('parseAgySessionRounds records structured round.error on NOT_FOUND (code 404) and other terminal warnings without prose poisoning', () => {
+  const entries = [
+    {
+      seq: 5,
+      at: '2026-12-09T07:44:25Z',
+      actor: 'admin',
+      kind: 'prompt',
+      method: 'session/prompt',
+      text: '排查图片报错',
+      line: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId: 's-404', prompt: [{ type: 'text', text: '排查图片报错' }] } }),
+    },
+  ];
+  // Case 1: zero-side-effect 404 with preceding prose mentioning 401 -> must classify from terminal warning line, not prose
+  const logZeroSideEffect = [
+    JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-404', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '先检查 401 鉴权配置。' } } } }),
+    JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-404', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n' } } } }),
+    JSON.stringify({ jsonrpc: '2.0', id: 5, result: { stopReason: 'end_turn' } }),
+  ].join('\n');
+  const parsed1 = parseAgySessionRounds(logZeroSideEffect, entries, 5);
+  assert.equal(parsed1.rounds.length, 1);
+  assert.equal(parsed1.rounds[0].state, 'waiting');
+  assert.equal(parsed1.rounds[0].error?.kind, 'network');
+  assert.match(parsed1.rounds[0].error?.summary ?? '', /404/);
+  assert.equal(parsed1.rounds[0].error?.detail, '⚠ NOT_FOUND (code 404): Requested entity was not found.');
+  assert.equal(parsed1.rounds[0].error?.retryable, true);
+  assert.equal(parsed1.rounds[0].error?.hadSideEffects, false);
+  assert.equal(classifyRuntimeAlert(parsed1.rounds[0].error?.detail), undefined, 'transient 404 must not trigger account auth/quota cooldown');
+  assert.equal(classifyRuntimeAlert('⚠ NOT_FOUND (code 404): billing profile not found.'), undefined, 'structured 404 with billing text must not trigger quota_exceeded cooldown');
+  assert.equal(classifyRuntimeAlert('⚠ UNIMPLEMENTED (code 501): token error'), undefined, 'structured 5xx must not trigger auth_expired cooldown');
+  assert.equal(classifyRuntimeAlert('⚠ UNAUTHENTICATED (code 401): missing credentials')?.code, 'auth_expired');
+  assert.equal(classifyRuntimeAlert('⚠ RESOURCE_EXHAUSTED (code 429): rate limit')?.code, 'rate_limited');
+  assert.equal(classifyRuntimeAlert('⚠ PERMISSION_DENIED (code 403): insufficient_quota: credit balance is too low')?.code, 'quota_exceeded');
+  assert.equal(classifySessionFault('⚠ PERMISSION_DENIED (code 403): insufficient_quota: credit balance is too low')?.kind, 'quota');
+  assert.equal(classifyRuntimeAlert('⚠ PERMISSION_DENIED (code 403): api_key_expired')?.code, 'auth_expired');
+  assert.equal(classifySessionFault('⚠ PERMISSION_DENIED (code 403): api_key_expired')?.kind, 'auth');
+
+  // Case 2: 404 after a command tool call -> hadSideEffects=true, retryable=false (UI offers "继续执行")
+  const logAfterTool = [
+    JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-404', update: { sessionUpdate: 'tool_call', toolCallId: 'c1', kind: 'execute', title: 'run_command', status: 'in_progress' } } }),
+    JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-404', update: { sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: 'completed', rawOutput: { output: 'ok', exit_code: 0 } } } }),
+    JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-404', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n' } } } }),
+    JSON.stringify({ jsonrpc: '2.0', id: 5, result: { stopReason: 'end_turn' } }),
+  ].join('\n');
+  const parsed2 = parseAgySessionRounds(logAfterTool, entries, 5);
+  assert.equal(parsed2.rounds[0].error?.kind, 'network');
+  assert.equal(parsed2.rounds[0].error?.hadSideEffects, true);
+  assert.equal(parsed2.rounds[0].error?.retryable, false);
+
+  // Case 3: unknown agy terminal warning (e.g. INVALID_ARGUMENT code 400) still produces structured round.error
+  const log400 = [
+    JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-404', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ INVALID_ARGUMENT (code 400): Bad request payload.\n' } } } }),
+    JSON.stringify({ jsonrpc: '2.0', id: 5, result: { stopReason: 'end_turn' } }),
+  ].join('\n');
+  const parsed3 = parseAgySessionRounds(log400, entries, 5);
+  assert.equal(parsed3.rounds[0].error?.kind, 'process_fatal');
+  assert.match(parsed3.rounds[0].error?.summary ?? '', /上游接口返回异常/);
+  assert.equal(parsed3.rounds[0].error?.detail, '⚠ INVALID_ARGUMENT (code 400): Bad request payload.');
+
+  // Case 4: quoting 404 inside a fenced code block or earlier prose followed by normal completion must NOT mark error
+  const logQuotedSuccess = [
+    JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 's-404',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            type: 'text',
+            text: '已复现日志中的报错：\n```text\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n```\n已定位并修复完成。\n\n状态：完成',
+          },
+        },
+      },
+    }),
+    JSON.stringify({ jsonrpc: '2.0', id: 5, result: { stopReason: 'end_turn' } }),
+  ].join('\n');
+  const parsed4 = parseAgySessionRounds(logQuotedSuccess, entries, 5);
+  assert.equal(parsed4.rounds[0].state, 'review');
+  assert.equal(parsed4.rounds[0].error, undefined, 'quoted 404 inside successful reply must not produce round.error');
 });
 
 test('AgyDriver stays alive on session/prompt JSON-RPC error and parser records structured round.error', () => {
