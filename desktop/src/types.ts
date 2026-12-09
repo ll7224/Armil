@@ -611,3 +611,33 @@ export interface JoinCode {
   expiresAt: string;
   command: string;
 }
+
+/** 核心运行时托管模式与版本自省元数据（CR-01 / CR-02） */
+export type CoreManagedBy = 'launchd' | 'systemd' | 'sidecar' | 'docker' | 'manual';
+
+export interface CoreRuntimeMeta {
+  coreVersion: string;
+  schemaVersion: number;
+  buildCommit?: string;
+  startedAt: string;
+  pid: number;
+  managedBy: CoreManagedBy;
+  canSelfRestart: boolean;
+  configRestartRequired: boolean;
+  codeUpdatePending: boolean;
+  diskCommit?: string;
+}
+
+export interface CoreRestartRunningSession {
+  workItemId: string;
+  title: string;
+  agentId: string;
+  activeDelegations?: number;
+}
+
+export interface CoreRestartResponse {
+  restarting: boolean;
+  previousPid: number;
+  previousStartedAt: string;
+  managedBy: CoreManagedBy;
+}

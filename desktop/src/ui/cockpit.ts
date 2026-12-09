@@ -1,6 +1,15 @@
 import { Marked } from 'marked';
 import DOMPurify from 'dompurify';
-import { CoreClient } from '../api.js';
+import { CoreClient, type HealthCapabilitiesResponse } from '../api.js';
+import {
+  DESKTOP_EXPECTED_CORE,
+  evaluateCoreSyncState,
+  isLegacyCollabPatchError,
+  restartAndWaitForCore,
+  stripLegacyCollabV2Fields,
+  type CoreSyncState,
+  type ExpectedCoreVersion,
+} from '../core-sync.js';
 import { formatMobileActor } from '../timeline.js';
 import { deleteToken, loadPreference, rememberTheme, savePreference, savedTheme } from '../credentials.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
@@ -38,7 +47,7 @@ import { formatBucketCost, formatBucketTokensHtml } from './usage-format.js';
 import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, WORKTREE_KIND_LABELS } from './worktrees-settings.js';
 import { processesDialogHtml, type ProcessPolicyDraft } from './processes-settings.js';
 import type { MobileSettingsController } from './mobile-settings.js';
-import type { CollaborationReturnTarget, CollaborationReviewerSpec, CollaborationStrategy, CollaborationStrategyScope, SessionCollaborationPolicy, SessionCollaborationPolicyInput, TaskEvent, WorkspaceMode } from '../types.js';
+import type { CollaborationReturnTarget, CollaborationReviewerSpec, CollaborationStrategy, CollaborationStrategyScope, CoreRestartRunningSession, SessionCollaborationPolicy, SessionCollaborationPolicyInput, TaskEvent, WorkspaceMode } from '../types.js';
 import { questionCardHtml, readAllQuestionDrafts, readQuestionAnswers } from './question-card.js';
 import { callsign, esc, since } from './dom.js';
 import { agentEngineClass, agentEngineIcon, ARMIL_PLAN_CORE_ICON, CODE_BLOCK_ICONS, GOAL_ICONS, ICONS } from './icons.js';
@@ -1516,6 +1525,10 @@ interface CockpitShellRefs {
   coreBadge: HTMLElement | null;
   coreTip: HTMLElement | null;
   corePanel: HTMLElement | null;
+  coreVersion: HTMLElement | null;
+  restartCoreBtn: HTMLButtonElement | null;
+  restartCoreMeta: HTMLElement | null;
+  coreSyncBanner: HTMLElement | null;
 }
 
 interface CockpitSessionRefs {
@@ -1930,10 +1943,31 @@ export class CockpitApp {
   private readonly collabStageVersion = new Map<string, number>();
   private readonly lastConfirmedCollabPolicy = new Map<string, { hadCollab: boolean; policy?: SessionCollaborationPolicy; envReady?: boolean; pendingRestartNotice?: string }>();
   private readonly pendingCollabLocks = new Map<string, { seq: number; policy: SessionCollaborationPolicy }>();
+  /** PATCH 确认后短暂保留 1500ms 宽限窗口，拦截早于 PATCH 序列化但晚到的旧 SSE 帧，防止策略瞬时回弹闪烁 */
+  private readonly recentConfirmedCollab = new Map<string, { baseline?: SessionCollaborationPolicy; confirmed: SessionCollaborationPolicy; confirmedAt: number }>();
   private readonly collabPatchInFlight = new Set<string>();
   private readonly collabPatchQueued = new Map<string, { workItemId: string; seq: number; patch: StageCollaborationPatch }>();
   /** 在途 PATCH 期间若收到来自其他标签页的差异 collaborationOnly 事件，标记该 stage 在队列排空后做轻量单阶段对账 */
   private readonly collabNeedsReconcile = new Set<string>();
+  /** 核心版本自省、顶栏非阻断提示条与一键平滑重启状态（CR-02 / CR-03） */
+  private coreHealth?: HealthCapabilitiesResponse | null;
+  private lastCoreHealthAt = 0;
+  private coreHealthInFlight = false;
+  private coreSyncDismissedKey = '';
+  private legacyCollabFallbackHit = false;
+  private coreRestarting = false;
+  private coreRestartPhase: 'idle' | 'requesting' | 'fallback_launchd' | 'polling' = 'idle';
+  private coreRestartInlineConfirm?: {
+    runningSessions: CoreRestartRunningSession[];
+    message: string;
+  };
+  private coreRestartBannerNotice?: {
+    tone: 'ok' | 'warn' | 'error';
+    message: string;
+    command?: string;
+    canRetry?: boolean;
+  };
+  private coreRestartNoticeTimer?: ReturnType<typeof setTimeout>;
   /** 已手动忽略的最新轮次「未触发兜底校验/双引擎复核」单行提示（key: workItemId:attempt:roundNumber） */
   private readonly dismissedMissedReviewRounds = new Set<string>();
   private readonly expandedSidebarChildren = new Set<string>();
@@ -1962,6 +1996,12 @@ export class CockpitApp {
       maxRetryMs?: number;
       engineLazyRefreshMaxAgeMs?: number;
       engineLazyRefreshCooldownMs?: number;
+      coreHealthIntervalMs?: number;
+      coreRestartPollIntervalMs?: number;
+      coreRestartTimeoutMs?: number;
+      invokeLaunchdRestart?: () => Promise<string>;
+      isTauriRuntime?: () => boolean;
+      expectedCoreVersion?: ExpectedCoreVersion;
     } = {},
     private readonly opener: NativeOpener = desktopOpener(),
     private readonly editorHostFactory: FileEditorHostFactory = defaultFileEditorHostFactory()) {
@@ -2131,12 +2171,14 @@ export class CockpitApp {
               <div class="cockpit-core-meta">
                 <span class="conn" data-cockpit-connection role="status">连接中…</span>
                 <code class="cockpit-core-url">${esc(coreHost)}</code>
+                <span class="cockpit-core-version" data-cockpit-core-version hidden></span>
                 <span class="cockpit-today" data-cockpit-today aria-label="今日介入"></span>
                 <span class="cockpit-notification-note" data-cockpit-notification role="status" hidden></span>
               </div>
               <div class="cockpit-popover-actions">
                 <button type="button" class="cockpit-menu-row" data-open-mobile-pairing>配对手机…</button>
                 <button type="button" class="cockpit-menu-row" data-open-process-governance>本机进程治理…</button>
+                <button type="button" class="cockpit-menu-row" data-restart-core><span>重启核心</span><span class="cockpit-menu-meta" data-restart-core-meta></span></button>
                 <button type="button" class="cockpit-menu-row" data-switch-core>切换核心</button>
                 <button type="button" class="cockpit-menu-row is-danger" data-cockpit-disconnect>断开</button>
               </div>
@@ -2144,6 +2186,7 @@ export class CockpitApp {
           </div>
         </div>
       </aside>
+      <div class="cockpit-core-banner" data-core-sync-banner role="status" aria-live="polite" hidden></div>
       <div class="cockpit-body" data-cockpit-body style="--nav-w:${this.navWidthPx}px"><nav class="cockpit-nav" aria-label="会话" data-cockpit-nav></nav><div class="cockpit-nav-resize" data-nav-resize role="separator" aria-orientation="vertical" aria-label="调整会话列表宽度" tabindex="0" title="拖动调整宽度，双击恢复默认宽度"></div><section class="cockpit-content" aria-label="会话内容" data-cockpit-content></section><section class="cockpit-skills-host" aria-label="技能管理" data-cockpit-skills-host hidden></section><section class="cockpit-engines-host" aria-label="引擎与账号管理" data-cockpit-engines-host hidden></section></div>
       <div class="slash-popover" data-slash-popover role="listbox" aria-label="技能与命令" hidden></div>
       <div class="cockpit-context-menu" data-session-context-menu role="menu" aria-label="会话操作" hidden></div>
@@ -2210,6 +2253,16 @@ export class CockpitApp {
               return;
             }
             if (changedWi.collaboration) {
+              const recentGuard = this.recentConfirmedCollab.get(stageId);
+              if (recentGuard) {
+                if (Date.now() - recentGuard.confirmedAt > 1_500 || this.collabPolicyFieldsEqual(changedWi.collaboration, recentGuard.confirmed)) {
+                  this.recentConfirmedCollab.delete(stageId);
+                } else if (recentGuard.baseline && this.collabPolicyFieldsEqual(changedWi.collaboration, recentGuard.baseline)) {
+                  return;
+                } else {
+                  this.recentConfirmedCollab.delete(stageId);
+                }
+              }
               localItem.workItem = { ...localItem.workItem, collaboration: changedWi.collaboration };
               localItem.session = {
                 ...localItem.session,
@@ -2237,7 +2290,10 @@ export class CockpitApp {
           resolveInitialLive = undefined;
           done();
         }
-        if ((prevKind === 'live') !== (state.kind === 'live')) this.schedulePoll();
+        if ((prevKind === 'live') !== (state.kind === 'live')) {
+          this.schedulePoll();
+          if (state.kind === 'live') void this.refreshCoreHealth(true);
+        }
         this.render();
         if (state.kind === 'unauthorized') this.onSignOut(state.reason);
       },
@@ -2245,6 +2301,7 @@ export class CockpitApp {
       ...(this.timing.maxRetryMs !== undefined ? { maxRetryMs: this.timing.maxRetryMs } : {}),
     });
     void this.live.start();
+    void this.refreshCoreHealth(true);
     this.schedulePoll();
     if (this.data) {
       if (initialLiveSettled && this.state.kind === 'connecting') {
@@ -2288,10 +2345,13 @@ export class CockpitApp {
     this.mobileSettingsCtrl?.destroy();
     this.mobileSettingsCtrl = undefined;
     this.lifetime.abort(); this.live?.stop(); clearTimeout(this.pollTimer);
+    clearTimeout(this.coreRestartNoticeTimer);
+    this.coreRestartNoticeTimer = undefined;
     this.collabPatchInFlight.clear();
     this.collabPatchQueued.clear();
     this.collabNeedsReconcile.clear();
     this.pendingCollabLocks.clear();
+    this.recentConfirmedCollab.clear();
     this.lastConfirmedCollabPolicy.clear();
     clearTimeout(this.projectNoticeTimer); clearTimeout(this.projectInspectTimer);
     this.attachments.clearAll();
@@ -2369,6 +2429,10 @@ export class CockpitApp {
       coreBadge: rail?.querySelector<HTMLElement>('[data-rail-core-badge]') ?? null,
       coreTip: rail?.querySelector<HTMLElement>('[data-rail-core-tip]') ?? null,
       corePanel: rail?.querySelector<HTMLElement>('[data-rail-popover="core"]') ?? null,
+      coreVersion: rail?.querySelector<HTMLElement>('[data-cockpit-core-version]') ?? null,
+      restartCoreBtn: rail?.querySelector<HTMLButtonElement>('[data-restart-core]') ?? null,
+      restartCoreMeta: rail?.querySelector<HTMLElement>('[data-restart-core-meta]') ?? null,
+      coreSyncBanner: findDirectChild(main, el => el.hasAttribute('data-core-sync-banner')) ?? null,
     };
     this.shellRefs = refs;
     return refs;
@@ -2683,19 +2747,37 @@ export class CockpitApp {
     const key = `${item.stage.id}:${item.stage.attempts}`;
     const lock = this.pendingConfigLocks.get(key);
     const collabLock = this.pendingCollabLocks.get(item.stage.id);
-    if (!lock && !collabLock) return item;
+    let recentGuard = collabLock ? undefined : this.recentConfirmedCollab.get(item.stage.id);
+    if (recentGuard) {
+      const incomingPolicy = item.session.collaboration?.policy;
+      const expired = Date.now() - recentGuard.confirmedAt > 1_500;
+      if (expired || (incomingPolicy && this.collabPolicyFieldsEqual(incomingPolicy, recentGuard.confirmed))) {
+        this.recentConfirmedCollab.delete(item.stage.id);
+        recentGuard = undefined;
+      } else if (
+        incomingPolicy
+        && recentGuard.baseline
+        && !this.collabPolicyFieldsEqual(incomingPolicy, recentGuard.baseline)
+      ) {
+        // 第三方客户端把策略改成了新值（既不是刚确认的新值也不是旧基线）：立即放行权威新态
+        this.recentConfirmedCollab.delete(item.stage.id);
+        recentGuard = undefined;
+      }
+    }
+    const pinnedCollabPolicy = collabLock?.policy ?? recentGuard?.confirmed;
+    if (!lock && !pinnedCollabPolicy) return item;
     let nextCollaboration = item.session.collaboration;
-    if (collabLock) {
+    if (pinnedCollabPolicy) {
       nextCollaboration = nextCollaboration
         ? {
           ...nextCollaboration,
-          policy: collabLock.policy,
-          activeChainLimit: Math.max(nextCollaboration.activeChainUsed, collabLock.policy.maxDelegationsPerChain),
+          policy: pinnedCollabPolicy,
+          activeChainLimit: Math.max(nextCollaboration.activeChainUsed, pinnedCollabPolicy.maxDelegationsPerChain),
         }
         : {
-          policy: collabLock.policy,
+          policy: pinnedCollabPolicy,
           activeChainUsed: 0,
-          activeChainLimit: collabLock.policy.maxDelegationsPerChain,
+          activeChainLimit: pinnedCollabPolicy.maxDelegationsPerChain,
           waitingForDelegations: false,
           autoResumePaused: false,
           delegations: [],
@@ -2707,7 +2789,7 @@ export class CockpitApp {
         ...item.session,
         ...(lock?.model ? { model: lock.model } : {}),
         ...(lock?.effort ? { effort: lock.effort } : {}),
-        ...(collabLock ? { collaboration: nextCollaboration } : {}),
+        ...(pinnedCollabPolicy ? { collaboration: nextCollaboration } : {}),
       },
     };
   }
@@ -3247,6 +3329,7 @@ export class CockpitApp {
       this.notifyWaiting(data);
       this.render();
       this.syncSessionStream?.();
+      void this.refreshCoreHealth(false);
     } catch (error) {
       if (!this.lifetime.signal.aborted) { this.loadError = (error as Error).message; this.render(); }
     } finally {
@@ -3304,6 +3387,7 @@ export class CockpitApp {
       todayEl.innerHTML = `今日　被叫 <b>${counts.called}</b>　主动 <b>${counts.proactive}</b>　逃生 <b>${counts.escape}</b>`;
     }
     this.renderRailState();
+    this.renderCoreSyncBanner();
     const nav = (shell?.nav ?? this.root.querySelector<HTMLElement>('[data-cockpit-nav]'))!;
     if (!this.projectDrag) {
       const groups = sessionGroups(this.data?.items ?? []);
@@ -3804,6 +3888,7 @@ export class CockpitApp {
     const themePanel = shell ? shell.themePanel : this.root.querySelector<HTMLElement>('[data-rail-popover="theme"]');
     if (themePanel) themePanel.hidden = this.railPopover !== 'theme';
 
+    const syncState = this.currentCoreSyncState();
     const coreToggle = shell ? shell.coreToggle : this.root.querySelector<HTMLButtonElement>('[data-rail-popover-toggle="core"]');
     if (coreToggle) {
       coreToggle.classList.toggle('is-open', this.railPopover === 'core');
@@ -3812,17 +3897,290 @@ export class CockpitApp {
     }
     const coreBadge = shell ? shell.coreBadge : this.root.querySelector<HTMLElement>('[data-rail-core-badge]');
     if (coreBadge) {
-      coreBadge.classList.toggle('is-run', this.online);
-      coreBadge.classList.toggle('is-stop', !this.online && this.state.kind !== 'connecting');
+      const hasSyncWarn = this.online && !this.coreRestarting && syncState.showBanner;
+      coreBadge.classList.toggle('is-run', this.online && !hasSyncWarn && !this.coreRestarting);
+      coreBadge.classList.toggle('is-warn', hasSyncWarn || this.coreRestarting);
+      coreBadge.classList.toggle('is-stop', !this.online && !this.coreRestarting && this.state.kind !== 'connecting');
     }
     const counts = this.data?.todayInterventions ?? { called: 0, proactive: 0, acceptance: 0, handoff: 0, escape: 0 };
     const totalInterventions = counts.called + counts.proactive + counts.escape;
     const coreTip = shell ? shell.coreTip : this.root.querySelector<HTMLElement>('[data-rail-core-tip]');
     if (coreTip) {
-      coreTip.textContent = this.online ? `本机核心 · 已连接 · 今日介入 ${totalInterventions}` : '核心重连中';
+      coreTip.textContent = this.coreRestarting
+        ? '核心重启中…'
+        : this.online
+          ? (syncState.showBanner ? `本机核心 · 建议重启生效 · 今日介入 ${totalInterventions}` : `本机核心 · 已连接 · 今日介入 ${totalInterventions}`)
+          : '核心重连中';
+    }
+    const coreVersionEl = shell ? shell.coreVersion : this.root.querySelector<HTMLElement>('[data-cockpit-core-version]');
+    if (coreVersionEl) {
+      const versionNote = syncState.reason === 'desktop_outdated'
+        ? `${syncState.metaLabel} · ${syncState.message}`
+        : syncState.metaLabel;
+      coreVersionEl.textContent = versionNote;
+      coreVersionEl.hidden = !versionNote;
+    }
+    const restartBtn = shell ? shell.restartCoreBtn : this.root.querySelector<HTMLButtonElement>('[data-restart-core]');
+    if (restartBtn) {
+      restartBtn.disabled = this.coreRestarting;
+    }
+    const restartMeta = shell ? shell.restartCoreMeta : this.root.querySelector<HTMLElement>('[data-restart-core-meta]');
+    if (restartMeta) {
+      restartMeta.textContent = this.coreRestarting
+        ? '重启中…'
+        : syncState.showBanner
+          ? '待更新'
+          : this.coreHealth?.runtime
+            ? `v${this.coreHealth.runtime.coreVersion}`
+            : '';
     }
     const corePanel = shell ? shell.corePanel : this.root.querySelector<HTMLElement>('[data-rail-popover="core"]');
     if (corePanel) corePanel.hidden = this.railPopover !== 'core';
+  }
+
+  private isLegacyCollabCore(): boolean {
+    return this.legacyCollabFallbackHit || Boolean(this.coreHealth && this.coreHealth.capabilities?.collaborationV2 !== true);
+  }
+
+  private currentCoreSyncState(): CoreSyncState {
+    return evaluateCoreSyncState(
+      this.coreHealth,
+      this.timing.expectedCoreVersion ?? DESKTOP_EXPECTED_CORE,
+      { legacyCollabFallbackHit: this.legacyCollabFallbackHit },
+    );
+  }
+
+  private async refreshCoreHealth(force = false): Promise<void> {
+    if (this.lifetime.signal.aborted || this.coreRestarting || this.coreHealthInFlight) return;
+    if (typeof this.client.healthInfo !== 'function') return;
+    const interval = this.timing.coreHealthIntervalMs ?? 30_000;
+    const now = Date.now();
+    if (!force && this.lastCoreHealthAt > 0 && now - this.lastCoreHealthAt < interval) return;
+    this.coreHealthInFlight = true;
+    try {
+      const health = await this.client.healthInfo();
+      if (this.lifetime.signal.aborted || this.coreRestarting) return;
+      this.lastCoreHealthAt = Date.now();
+      if (health) {
+        const prevLegacy = this.isLegacyCollabCore();
+        this.coreHealth = health;
+        if (health.capabilities?.collaborationV2 === true && health.runtime) {
+          this.legacyCollabFallbackHit = false;
+        }
+        this.renderRailState();
+        this.renderCoreSyncBanner();
+        if (prevLegacy !== this.isLegacyCollabCore()) {
+          if (this.current) this.renderSession(this.current);
+          else this.syncNewCollabControl();
+        }
+      }
+    } catch {
+      // 网络暂不可用时不覆盖旧态，由主连接状态提示
+    } finally {
+      this.coreHealthInFlight = false;
+    }
+  }
+
+  private listLocalRunningSessionsForRestart(): CoreRestartRunningSession[] {
+    const running: CoreRestartRunningSession[] = [];
+    for (const item of this.data?.items ?? []) {
+      if (isArchivedSession(item)) continue;
+      const activeDelegations = (item.session.collaboration?.delegations ?? []).filter(d => isActiveDelegationStatus(d.status)).length;
+      if (item.session.state === 'running' || activeDelegations > 0) {
+        running.push({
+          workItemId: item.workItem.id,
+          title: item.workItem.title,
+          agentId: item.stage.agentId ?? item.workItem.requestedAgents?.develop ?? '',
+          ...(activeDelegations > 0 ? { activeDelegations } : {}),
+        });
+      }
+    }
+    return running;
+  }
+
+  private renderCoreSyncBanner(): void {
+    const shell = this.getShellRefs();
+    const banner = shell ? shell.coreSyncBanner : this.root.querySelector<HTMLElement>('[data-core-sync-banner]');
+    if (!banner) return;
+    const syncState = this.currentCoreSyncState();
+    let mode: 'hidden' | 'restarting' | 'confirm' | 'notice' | 'sync' = 'hidden';
+    if (this.coreRestarting) mode = 'restarting';
+    else if (this.coreRestartInlineConfirm) mode = 'confirm';
+    else if (this.coreRestartBannerNotice) mode = 'notice';
+    else if (syncState.showBanner && syncState.dismissKey !== this.coreSyncDismissedKey) mode = 'sync';
+
+    const renderKey = JSON.stringify([
+      mode,
+      this.coreRestartPhase,
+      this.coreRestartInlineConfirm,
+      this.coreRestartBannerNotice,
+      syncState.reason,
+      syncState.message,
+      syncState.dismissKey,
+    ]);
+    if (banner.dataset.renderKey === renderKey) return;
+    banner.dataset.renderKey = renderKey;
+
+    if (mode === 'hidden') {
+      banner.hidden = true;
+      banner.className = 'cockpit-core-banner';
+      banner.innerHTML = '';
+      return;
+    }
+
+    banner.hidden = false;
+    if (mode === 'restarting') {
+      banner.className = 'cockpit-core-banner is-restarting';
+      const label = this.coreRestartPhase === 'fallback_launchd'
+        ? '正在通过本机服务触发核心重启…'
+        : '核心重启中，正在等待新进程就绪并自动重连…';
+      banner.innerHTML = `<div class="cockpit-core-banner-main"><span class="cockpit-core-banner-dot is-pulse" aria-hidden="true"></span><span class="cockpit-core-banner-text">${esc(label)}</span></div>`;
+      return;
+    }
+
+    if (mode === 'confirm' && this.coreRestartInlineConfirm) {
+      const { runningSessions, message } = this.coreRestartInlineConfirm;
+      const count = runningSessions.length;
+      const preview = runningSessions.slice(0, 2).map(s => `「${s.title}」`).join('、');
+      const detail = count > 0
+        ? `当前有 ${count} 个会话正在执行${preview ? `（${preview}${count > 2 ? ' 等' : ''}）` : ''}，独立 relay 会尽量接回，但正在输出的一轮可能中断。`
+        : message;
+      banner.className = 'cockpit-core-banner is-confirm';
+      banner.innerHTML = `<div class="cockpit-core-banner-main">
+        <span class="cockpit-core-banner-dot is-warn" aria-hidden="true"></span>
+        <span class="cockpit-core-banner-text">${esc(detail)}</span>
+      </div>
+      <div class="cockpit-core-banner-actions">
+        <button type="button" class="cockpit-core-banner-btn is-primary" data-core-restart-confirm-force>立即重启核心</button>
+        <button type="button" class="cockpit-core-banner-btn" data-core-restart-cancel>稍后再说</button>
+      </div>`;
+      return;
+    }
+
+    if (mode === 'notice' && this.coreRestartBannerNotice) {
+      const { tone, message, command, canRetry } = this.coreRestartBannerNotice;
+      banner.className = `cockpit-core-banner is-${tone}`;
+      const cmdHtml = command
+        ? `<code class="cockpit-core-banner-cmd">${esc(command)}</code><button type="button" class="cockpit-core-banner-btn" data-copy-restart-cmd="${esc(command)}">复制命令</button>`
+        : '';
+      const retryHtml = canRetry
+        ? '<button type="button" class="cockpit-core-banner-btn is-primary" data-restart-core>重试重启</button>'
+        : '';
+      banner.innerHTML = `<div class="cockpit-core-banner-main">
+        <span class="cockpit-core-banner-dot is-${tone}" aria-hidden="true"></span>
+        <span class="cockpit-core-banner-text">${esc(message)}</span>
+      </div>
+      <div class="cockpit-core-banner-actions">
+        ${cmdHtml}${retryHtml}
+        <button type="button" class="cockpit-core-banner-close" data-core-notice-dismiss aria-label="关闭提示">×</button>
+      </div>`;
+      return;
+    }
+
+    banner.className = 'cockpit-core-banner is-warn';
+    banner.innerHTML = `<div class="cockpit-core-banner-main">
+      <span class="cockpit-core-banner-dot is-warn" aria-hidden="true"></span>
+      <span class="cockpit-core-banner-text">${esc(syncState.message)}</span>
+    </div>
+    <div class="cockpit-core-banner-actions">
+      <button type="button" class="cockpit-core-banner-btn is-primary" data-restart-core>重启核心</button>
+      <button type="button" class="cockpit-core-banner-close" data-core-sync-dismiss aria-label="暂时忽略">×</button>
+    </div>`;
+  }
+
+  private async requestCoreRestart(force = false): Promise<void> {
+    if (this.coreRestarting || this.lifetime.signal.aborted) return;
+    if (this.railPopover === 'core') {
+      this.railPopover = null;
+      this.renderRailState();
+    }
+    if (!force) {
+      const runningLocal = this.listLocalRunningSessionsForRestart();
+      if (runningLocal.length > 0) {
+        this.coreRestartBannerNotice = undefined;
+        this.coreRestartInlineConfirm = {
+          runningSessions: runningLocal,
+          message: `当前有 ${runningLocal.length} 个会话正在执行中，确认要立即重启核心吗？`,
+        };
+        this.renderCoreSyncBanner();
+        return;
+      }
+    }
+    clearTimeout(this.coreRestartNoticeTimer);
+    this.coreRestartNoticeTimer = undefined;
+    this.coreRestartInlineConfirm = undefined;
+    this.coreRestartBannerNotice = undefined;
+    this.coreRestarting = true;
+    this.coreRestartPhase = 'requesting';
+    this.renderRailState();
+    this.renderCoreSyncBanner();
+
+    const result = await restartAndWaitForCore({
+      client: this.client,
+      force,
+      reason: 'DESKTOP_COCKPIT_RESTART',
+      previousHealth: this.coreHealth,
+      signal: this.lifetime.signal,
+      ...(this.timing.coreRestartPollIntervalMs !== undefined ? { pollIntervalMs: this.timing.coreRestartPollIntervalMs } : {}),
+      ...(this.timing.coreRestartTimeoutMs !== undefined ? { timeoutMs: this.timing.coreRestartTimeoutMs } : {}),
+      ...(this.timing.isTauriRuntime ? { isTauri: this.timing.isTauriRuntime } : {}),
+      ...(this.timing.invokeLaunchdRestart ? { invokeLaunchdFallback: this.timing.invokeLaunchdRestart } : {}),
+      onPhase: phase => {
+        if (this.lifetime.signal.aborted) return;
+        this.coreRestartPhase = phase;
+        this.renderCoreSyncBanner();
+      },
+    });
+    if (this.lifetime.signal.aborted) return;
+
+    this.coreRestarting = false;
+    this.coreRestartPhase = 'idle';
+
+    if (result.outcome === 'restarted') {
+      this.coreHealth = result.health;
+      this.lastCoreHealthAt = Date.now();
+      this.legacyCollabFallbackHit = false;
+      this.coreSyncDismissedKey = '';
+      this.coreRestartBannerNotice = { tone: 'ok', message: '核心已重启并就绪' };
+      this.renderRailState();
+      this.renderCoreSyncBanner();
+      this.stopSessionStream();
+      await this.refresh();
+      this.syncSessionStream();
+      this.coreRestartNoticeTimer = setTimeout(() => {
+        if (this.coreRestartBannerNotice?.tone === 'ok') {
+          this.coreRestartBannerNotice = undefined;
+          this.renderCoreSyncBanner();
+        }
+      }, 5_000);
+      return;
+    }
+
+    if (result.outcome === 'active_sessions') {
+      this.coreRestartInlineConfirm = {
+        runningSessions: result.runningSessions,
+        message: result.message,
+      };
+    } else if (result.outcome === 'manual_managed') {
+      this.coreRestartBannerNotice = {
+        tone: 'warn',
+        message: result.message,
+        command: result.command,
+      };
+    } else if (result.outcome === 'remote_legacy') {
+      this.coreRestartBannerNotice = {
+        tone: 'warn',
+        message: result.message,
+      };
+    } else if (result.outcome === 'timeout' || result.outcome === 'error') {
+      this.coreRestartBannerNotice = {
+        tone: 'error',
+        message: result.message,
+        canRetry: true,
+      };
+    }
+    this.renderRailState();
+    this.renderCoreSyncBanner();
   }
 
   private isEngineStaleForLazyRefresh(status: CockpitEngineStatus, nowMs = Date.now()): boolean {
@@ -5135,8 +5493,9 @@ export class CockpitApp {
       maxDelegationsPerChain: this.newCollabMaxPerChain,
     };
     if (wrap) {
+      const legacyCollabMode = this.isLegacyCollabCore();
       const catalogSig = this.collabAgentsCatalogSig(agents);
-      const key = JSON.stringify([policy, this.newAgent, popoverOpen, focusedReviewerSlot, disabled, catalogSig]);
+      const key = JSON.stringify([policy, this.newAgent, popoverOpen, focusedReviewerSlot, disabled, legacyCollabMode, catalogSig]);
       if (wrap.dataset.collabControlKey !== key) {
         wrap.dataset.collabControlKey = key;
         const patched = this.patchCollabControlInPlace(wrap, {
@@ -5149,6 +5508,7 @@ export class CockpitApp {
           envReady: true,
           disabled,
           activeCount: 0,
+          legacyCollabMode,
         });
         if (!patched) {
           wrap.innerHTML = collaborationComposerControlHtml({
@@ -5160,6 +5520,7 @@ export class CockpitApp {
             focusedReviewerSlot,
             envReady: true,
             disabled,
+            legacyCollabMode,
           });
         }
       }
@@ -6067,14 +6428,15 @@ export class CockpitApp {
       pendingRestartNotice?: string;
       disabled: boolean;
       activeCount: number;
+      legacyCollabMode?: boolean;
     },
   ): boolean {
-    const { scope, policy, agents, parentAgentId, popoverOpen, focusedReviewerSlot, envReady, pendingRestartNotice, disabled, activeCount } = opts;
+    const { scope, policy, agents, parentAgentId, popoverOpen, focusedReviewerSlot, envReady, pendingRestartNotice, disabled, activeCount, legacyCollabMode = false } = opts;
     const toggleBtn = slot.querySelector<HTMLButtonElement>(`[data-collab-open-popover="${scope}"]`);
     const popover = slot.querySelector<HTMLElement>(`[data-collab-popover="${scope}"]`);
     if (!toggleBtn || popoverOpen !== Boolean(popover)) return false;
 
-    const toggleMeta = collaborationToggleMeta({ policy, agents, parentAgentId, activeCount });
+    const toggleMeta = collaborationToggleMeta({ policy, agents, parentAgentId, activeCount, legacyCollabMode });
     const showClearTurn = Boolean(toggleMeta.isTurnScoped && activeCount === 0);
     const controlWrap = slot.querySelector<HTMLElement>(`[data-collab-control="${scope}"]`);
     if (controlWrap) controlWrap.classList.toggle('is-turn-scoped', showClearTurn);
@@ -6127,7 +6489,7 @@ export class CockpitApp {
     }
 
     const showScopeBar = enabled && (strategy === 'verify' || strategy === 'dual_review');
-    const strategyScope = normalizeCollaborationStrategyScopeUi(policy.strategyScope, 'turn');
+    const strategyScope = legacyCollabMode ? 'session' : normalizeCollaborationStrategyScopeUi(policy.strategyScope, 'turn');
     const scopeBar = popover.querySelector<HTMLElement>('[data-collab-scope-bar]');
     if (scopeBar) {
       scopeBar.hidden = !showScopeBar;
@@ -6135,11 +6497,11 @@ export class CockpitApp {
         const isSelected = btn.dataset.collabScopeOpt === strategyScope;
         btn.classList.toggle('is-selected', isSelected);
         btn.setAttribute('aria-checked', isSelected ? 'true' : 'false');
-        btn.disabled = disabled;
+        btn.disabled = disabled || legacyCollabMode;
       }
       const noteEl = scopeBar.querySelector<HTMLElement>('[data-collab-scope-note]');
       if (noteEl) {
-        const nextNote = collaborationScopeNoteText(policy);
+        const nextNote = collaborationScopeNoteText(policy, legacyCollabMode);
         if (noteEl.textContent !== nextNote) noteEl.textContent = nextNote;
       }
     }
@@ -6320,8 +6682,9 @@ export class CockpitApp {
     const disabled = !this.online || this.busy;
     const popoverOpen = this.collabPopoverScope === 'session';
     const focusedSlot = popoverOpen ? this.collabFocusedReviewerSlot : null;
+    const legacyCollabMode = this.isLegacyCollabCore();
     const catalogSig = this.collabAgentsCatalogSig(agents);
-    const key = JSON.stringify([policy, parentAgentId, activeCount, popoverOpen, focusedSlot, collab?.envReady ?? null, collab?.pendingRestartNotice ?? '', disabled, catalogSig]);
+    const key = JSON.stringify([policy, parentAgentId, activeCount, popoverOpen, focusedSlot, collab?.envReady ?? null, collab?.pendingRestartNotice ?? '', disabled, legacyCollabMode, catalogSig]);
     slot.hidden = false;
     if (slot.dataset.collabSlotKey !== key) {
       slot.dataset.collabSlotKey = key;
@@ -6336,6 +6699,7 @@ export class CockpitApp {
         pendingRestartNotice: collab?.pendingRestartNotice,
         disabled,
         activeCount,
+        legacyCollabMode,
       });
       if (!patched) {
         slot.innerHTML = collaborationComposerControlHtml({
@@ -6349,6 +6713,7 @@ export class CockpitApp {
           pendingRestartNotice: collab?.pendingRestartNotice,
           disabled,
           activeCount,
+          legacyCollabMode,
         });
       }
     }
@@ -9157,6 +9522,7 @@ export class CockpitApp {
         } : {}),
       });
     }
+    this.recentConfirmedCollab.delete(stageId);
     const optimisticCollab = this.mergeCollabPolicyUpdate(prevCollab, { policy: nextPolicy });
     item.session = { ...item.session, collaboration: optimisticCollab };
     this.sessionLru?.set(item);
@@ -9173,12 +9539,35 @@ export class CockpitApp {
       this.collabPatchQueued.set(stageId, { workItemId, seq, patch: mergedPatch });
       return;
     }
+    const knownLegacyCore = this.isLegacyCollabCore();
+    const initialPatch = knownLegacyCore ? stripLegacyCollabV2Fields(patch) : patch;
+    if (knownLegacyCore && !Object.keys(initialPatch).length) {
+      if (this.pendingCollabLocks.get(stageId)?.seq === seq) this.pendingCollabLocks.delete(stageId);
+      this.lastConfirmedCollabPolicy.delete(stageId);
+      return;
+    }
     this.collabPatchInFlight.add(stageId);
     const reqAbort = new AbortController();
     const onLifetimeAbort = () => reqAbort.abort();
     this.lifetime.signal.addEventListener('abort', onLifetimeAbort, { once: true });
     const timeoutId = setTimeout(() => reqAbort.abort(new Error('协作配置保存超时')), 15_000);
-    void this.client.patchStageCollaboration(stageId, patch, reqAbort.signal).then(res => {
+    const sendPatchWithFallback = async () => {
+      try {
+        return await this.client.patchStageCollaboration(stageId, initialPatch, reqAbort.signal);
+      } catch (err) {
+        if (!knownLegacyCore && !reqAbort.signal.aborted && isLegacyCollabPatchError(err, patch)) {
+          this.legacyCollabFallbackHit = true;
+          this.renderRailState();
+          this.renderCoreSyncBanner();
+          const legacyPatch = stripLegacyCollabV2Fields(patch);
+          if (!Object.keys(legacyPatch).length) return undefined;
+          return await this.client.patchStageCollaboration(stageId, legacyPatch, reqAbort.signal);
+        }
+        throw err;
+      }
+    };
+    const baselinePolicyBeforeConfirm = this.lastConfirmedCollabPolicy.get(stageId)?.policy;
+    void sendPatchWithFallback().then(res => {
       clearTimeout(timeoutId);
       this.lifetime.signal.removeEventListener('abort', onLifetimeAbort);
       if (this.lifetime.signal.aborted) return;
@@ -9188,6 +9577,11 @@ export class CockpitApp {
           policy: res.collaboration.policy,
           envReady: res.collaboration.envReady,
           pendingRestartNotice: res.collaboration.pendingRestartNotice,
+        });
+        this.recentConfirmedCollab.set(stageId, {
+          baseline: baselinePolicyBeforeConfirm,
+          confirmed: res.collaboration.policy,
+          confirmedAt: Date.now(),
         });
         this.collabStageVersion.set(stageId, (this.collabStageVersion.get(stageId) ?? 0) + 1);
       }
@@ -9328,6 +9722,7 @@ export class CockpitApp {
   }
 
   private updateCollabStrategyScope(scope: 'new' | 'session', nextStrategyScope: CollaborationStrategyScope): void {
+    if (this.isLegacyCollabCore()) return;
     if (scope === 'new') {
       if (!this.newCollabEnabled || this.newCollabStrategy === 'auto') return;
       this.newCollabStrategyScope = nextStrategyScope;
@@ -10790,6 +11185,38 @@ export class CockpitApp {
         const id = target.dataset.procOpenSession;
         this.closeConfirmDialog();
         this.requestSelect(id);
+        return;
+      }
+      if (target.hasAttribute('data-restart-core')) {
+        void this.requestCoreRestart(false);
+        return;
+      }
+      if (target.hasAttribute('data-core-restart-confirm-force')) {
+        void this.requestCoreRestart(true);
+        return;
+      }
+      if (target.hasAttribute('data-core-restart-cancel')) {
+        this.coreRestartInlineConfirm = undefined;
+        this.renderCoreSyncBanner();
+        return;
+      }
+      if (target.hasAttribute('data-core-sync-dismiss')) {
+        const sync = this.currentCoreSyncState();
+        if (sync.dismissKey) this.coreSyncDismissedKey = sync.dismissKey;
+        this.renderCoreSyncBanner();
+        return;
+      }
+      if (target.hasAttribute('data-core-notice-dismiss')) {
+        clearTimeout(this.coreRestartNoticeTimer);
+        this.coreRestartNoticeTimer = undefined;
+        this.coreRestartBannerNotice = undefined;
+        this.renderCoreSyncBanner();
+        return;
+      }
+      if (target.dataset.copyRestartCmd) {
+        const cmd = target.dataset.copyRestartCmd;
+        void navigator.clipboard?.writeText(cmd).catch(() => undefined);
+        target.textContent = '已复制';
         return;
       }
       if (target.hasAttribute('data-switch-core')) {
@@ -12387,8 +12814,28 @@ export class CockpitApp {
           const skillRefs = matchedSkills.map(skill => ({ name: skill.name, path: skill.entryFilePath }));
           const selectedWorkspaceMode = this.newProject()?.isGitRepo === false ? 'local' : this.newWorkspaceMode;
           const selectedBaseRef = selectedWorkspaceMode === 'worktree' ? this.newWorkspaceBaseRef.trim() : '';
-          const created = await this.client.publish({
-            projectId, template: 'session', title, goal: effectiveGoal, agents: { develop: agentId }, permissionMode,
+          const knownLegacyCore = this.isLegacyCollabCore();
+          const collabInput: SessionCollaborationPolicyInput | undefined = this.newCollabEnabled
+            ? {
+                enabled: true,
+                strategy: this.newCollabStrategy,
+                ...(this.newCollabStrategy !== 'auto'
+                  ? {
+                      ...(!knownLegacyCore ? {
+                        strategyScope: this.newCollabStrategyScope,
+                        ...(this.newCollabStrategyScope === 'turn' && this.newCollabReturnAfterTurn
+                          ? { returnAfterTurn: this.newCollabReturnAfterTurn }
+                          : {}),
+                      } : {}),
+                      reviewers: resolveEffectiveReviewers(this.newAgents(), agentId, this.newCollabStrategy, this.newCollabReviewers),
+                    }
+                  : {}),
+                ...(this.newCollabAllowedAgentIds?.length ? { allowedAgentIds: this.newCollabAllowedAgentIds } : {}),
+                maxDelegationsPerChain: this.newCollabMaxPerChain,
+              }
+            : undefined;
+          const basePublishPayload = {
+            projectId, template: 'session' as const, title, goal: effectiveGoal, agents: { develop: agentId }, permissionMode,
             workspaceMode: selectedWorkspaceMode,
             ...(selectedBaseRef ? { workspaceBaseRef: selectedBaseRef } : {}),
             ...(selectedModel && selectedModel !== 'default' ? { model: selectedModel } : {}),
@@ -12396,24 +12843,26 @@ export class CockpitApp {
             ...(attachments.length ? { attachments } : {}),
             ...(skillRefs.length ? { skills: skillRefs } : {}),
             ...(goalModePayload ? { goalMode: goalModePayload } : {}),
-            ...(this.newCollabEnabled ? {
-              collaboration: {
-                enabled: true,
-                strategy: this.newCollabStrategy,
-                ...(this.newCollabStrategy !== 'auto'
-                  ? {
-                      strategyScope: this.newCollabStrategyScope,
-                      ...(this.newCollabStrategyScope === 'turn' && this.newCollabReturnAfterTurn
-                        ? { returnAfterTurn: this.newCollabReturnAfterTurn }
-                        : {}),
-                      reviewers: resolveEffectiveReviewers(this.newAgents(), agentId, this.newCollabStrategy, this.newCollabReviewers),
-                    }
-                  : {}),
-                ...(this.newCollabAllowedAgentIds?.length ? { allowedAgentIds: this.newCollabAllowedAgentIds } : {}),
-                maxDelegationsPerChain: this.newCollabMaxPerChain,
-              },
-            } : {}),
-          });
+          };
+          let created;
+          try {
+            created = await this.client.publish({
+              ...basePublishPayload,
+              ...(collabInput ? { collaboration: collabInput } : {}),
+            });
+          } catch (err) {
+            if (!knownLegacyCore && collabInput && isLegacyCollabPatchError(err, collabInput)) {
+              this.legacyCollabFallbackHit = true;
+              this.renderRailState();
+              this.renderCoreSyncBanner();
+              created = await this.client.publish({
+                ...basePublishPayload,
+                collaboration: stripLegacyCollabV2Fields(collabInput),
+              });
+            } else {
+              throw err;
+            }
+          }
           savePreference('newSessionProject', projectId);
           this.newGoal = ''; this.newGoalMode = false; this.composerAddPopover = null; this.newCollabEnabled = false; this.newCollabStrategy = 'auto'; this.newCollabStrategyScope = 'turn'; this.newCollabReturnAfterTurn = undefined; this.newCollabReviewers = undefined; this.newCollabAllowedAgentIds = undefined; this.newCollabMaxPerChain = 6; this.collabPopoverScope = null; this.collabFocusedReviewerSlot = null; this.newModel = 'default'; this.newEffort = 'default'; this.newWorkspaceBaseRef = ''; this.newCustomModelOpen = false; this.newCustomModelDraft = ''; this.modelEffortPopover = null; this.effortFallbackNotice = '';
           if (newEditor) { setComposerValue(newEditor, '', []); resetComposerUndo(newEditor, ''); }

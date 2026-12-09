@@ -17,14 +17,14 @@ SupplementaryGroups=docker
 WorkingDirectory=/opt/agent-os
 # 凭证只放 .env（0600，只有 agent-os 可读）；配置文件里只写环境变量名
 EnvironmentFile=/opt/agent-os/.env
-Environment=NODE_ENV=production TASK_CENTER_CONFIG=/opt/agent-os/config/task-center.json
+Environment=NODE_ENV=production ARMIL_MANAGED_BY=systemd TASK_CENTER_CONFIG=/opt/agent-os/config/task-center.json
 ExecStart=/usr/bin/env pnpm start:center
-# 核心收到 SIGTERM 后按相反顺序停止：停调度、脱离运行中的容器（下次启动接回）
+# 核心收到 SIGTERM 或经管理 API 触发重启优雅退出后，由 systemd 自动拉起新进程（停调度、脱离运行中容器/relay，下次启动接回）
 KillSignal=SIGTERM
 TimeoutStopSec=60
-Restart=on-failure
-RestartSec=5
-# 进程异常退出后由 systemd 重启；不要配置会抢锁的第二个实例
+Restart=always
+RestartSec=3
+# 由 systemd 统一拉起；不要配置会抢锁的第二个实例
 StandardOutput=journal
 StandardError=journal
 

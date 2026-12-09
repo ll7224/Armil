@@ -330,7 +330,12 @@ code, kbd, .mono { font-family: var(--mono); font-size: 14px; }
 .tabs button:hover { color: var(--ink); }
 .tabs button[aria-current="page"] { color: var(--ink); font-weight: 600; border-bottom-color: var(--ink); }
 .settings-body { display: grid; gap: 14px; align-content: start; max-width: 880px; }
-.setup-pending { font: 400 12px var(--ui); color: var(--ink-2); padding: 1px 8px; border: 1px solid var(--grid-strong); border-radius: 3px; letter-spacing: 0; }
+.setup-pending { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; font: 400 12px var(--ui); color: var(--ink-2); padding: 2px 8px; border: 1px solid var(--grid-strong); border-radius: 4px; letter-spacing: 0; }
+.setup-pending.is-ok { border-color: color-mix(in srgb, #10b981 45%, var(--grid-strong)); color: var(--ink); }
+.setup-pending.is-error { border-color: color-mix(in srgb, var(--stop) 45%, var(--grid-strong)); color: var(--stop); }
+.setup-restart-btn { height: 22px; padding: 0 8px; border: 1px solid var(--grid-strong); border-radius: 3px; background: var(--panel); color: var(--ink); font-size: 11.5px; cursor: pointer; }
+.setup-restart-btn.is-primary { border-color: var(--ink); background: var(--ink); color: var(--panel); }
+.setup-restart-btn:hover { opacity: 0.9; }
 .usage-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
 .usage { display: grid; gap: 4px; padding: 10px 12px; border: 1px solid var(--grid-strong); border-radius: 4px; background: var(--panel); font-size: 12px; }
 .usage-scope { display: flex; justify-content: space-between; gap: 8px; font-weight: 600; color: var(--ink); }

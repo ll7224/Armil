@@ -10,7 +10,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { hostname as osHostname } from 'node:os';
-import { buildOpenApiDocument, DesktopActivityRequestSchema, HostKeepAwakePatchSchema, PairChallengeRequestSchema, PairRedeemRequestSchema, PushRelayPatchSchema, CockpitProjectsAddSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, WorktreeFileWriteSchema, PolicySetSchema, StageInputSchema, StageCommandSchema, StageRetryInputSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionSwitchSchema, SessionForkSummarySchema, SessionHistoryPageSchema, StageCollaborationPatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, StageDelegationDispatchSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema } from './api-contract.js';
+import { buildOpenApiDocument, CoreRestartRequestSchema, DesktopActivityRequestSchema, HostKeepAwakePatchSchema, PairChallengeRequestSchema, PairRedeemRequestSchema, PushRelayPatchSchema, CockpitProjectsAddSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, WorktreeFileWriteSchema, PolicySetSchema, StageInputSchema, StageCommandSchema, StageRetryInputSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionSwitchSchema, SessionForkSummarySchema, SessionHistoryPageSchema, StageCollaborationPatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, StageDelegationDispatchSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema } from './api-contract.js';
 import { isBlockedStage, WorkItemControlError } from './work-item-control.js';
 import { diffStreamRound, roundBaseline, type StreamRoundBaseline } from './session-stream.js';
 import type { TaskScheduler } from './scheduler.js';
@@ -62,6 +62,7 @@ import { ProjectRegistryError, type ProjectRegistry } from './project-registry.j
 import { capDelegationPermission, normalizeCollaborationPolicy } from './delegation.js';
 import type { DelegationCoordinator } from './delegation-coordinator.js';
 import { createCockpitDelegationCoordinator } from './delegation-runtime.js';
+import { createCoreRuntimeInspector, type CoreRuntimeInspector } from './core-runtime.js';
 
 function sessionForWorkItem(
   cockpit: NonNullable<TaskCenterApiDeps['cockpit']>,
@@ -283,6 +284,10 @@ export interface TaskCenterApiDeps {
     listenPort?: number;
     hostName?: string;
   };
+  /** 核心运行时自省器（CR-01）；未传入时基于当前进程与源码目录自动创建 */
+  coreRuntime?: CoreRuntimeInspector;
+  /** 核心优雅重启回调（CR-01）；返回 202 响应冲刷完成后异步调用（由外部 launchd/systemd/sidecar 拉起新进程） */
+  requestCoreRestart?: (reason: string) => void;
 }
 
 /** 唤醒休眠会话的公共编排：检查归档、原子入队并立即调度 resume，失败时按本次入队 ID 精确回滚 pending-wakeup.json */
@@ -679,6 +684,50 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
   const tailscaleProbe = deps.mobile?.probeTailscale ?? probeTailscaleServe;
   const listenPort = deps.mobile?.listenPort ?? 7420;
   const mobileHostName = deps.mobile?.hostName ?? osHostname();
+  const coreRuntime = deps.coreRuntime ?? createCoreRuntimeInspector({
+    isConfigRestartRequired: () => Boolean(deps.setup?.view().restartRequired),
+  });
+  let coreRestartScheduled = false;
+  /** 收集当前正在运行中的会话列表，用于重启前防误触护栏（CR-01 / R2） */
+  const listRunningSessionsForRestart = (): Array<{ workItemId: string; title: string; agentId: string; activeDelegations?: number }> => {
+    const running: Array<{ workItemId: string; title: string; agentId: string; activeDelegations?: number }> = [];
+    if (deps.cockpit) {
+      const cockpit = deps.cockpit;
+      const cockpitIds = getCockpitProjectIds();
+      const activeItems = store.listSessionWorkItemsPaged(cockpitIds, { archived: false });
+      const stageByWorkItemId = store.listPrimaryStageTasksByWorkItemIds(activeItems.map(item => item.id));
+      const defaultProject = cockpitProjectConfig(getCockpitDefaultProjectId());
+      for (const workItem of activeItems) {
+        const stage = stageByWorkItemId.get(workItem.id) ?? store.listStageTasks(workItem.id)[0];
+        if (!stage) continue;
+        const project = findAnyProject(workItem.projectId) ?? defaultProject;
+        const summary = sessionSummaryForWorkItem(cockpit, workItem, stage, project);
+        const activeDelegations = delegationCoordinator ? store.listActiveDelegations(workItem.id).length : 0;
+        if (summary.state === 'running' || activeDelegations > 0) {
+          running.push({
+            workItemId: workItem.id,
+            title: workItem.title,
+            agentId: stage.agentId ?? workItem.requestedAgents?.develop ?? '',
+            ...(activeDelegations > 0 ? { activeDelegations } : {}),
+          });
+        }
+      }
+      return running;
+    }
+    const snapshot = store.snapshot();
+    for (const item of snapshot.workItems) {
+      if (item.archivedAt) continue;
+      const claimed = store.listStageTasks(item.id).find(stage => stage.status === 'claimed');
+      if (claimed) {
+        running.push({
+          workItemId: item.id,
+          title: item.title,
+          agentId: claimed.agentId ?? '',
+        });
+      }
+    }
+    return running;
+  };
   const pairFailuresByIp = new Map<string, number[]>();
   const pairInFlightByIp = new Map<string, number>();
   const acquirePairRateLimitSlot = (ip: string): void => {
@@ -847,6 +896,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     const method = req.method ?? 'GET';
 
     if (path === '/api/v1/health' && method === 'GET') {
+      const runtime = coreRuntime.inspect();
       return send(res, 200, {
         ok: true,
         protocolVersion: MOBILE_PROTOCOL_VERSION,
@@ -854,7 +904,10 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           mobilePairing: true,
           keepAwake: true,
           pushRelay: true,
+          collaborationV2: true,
+          coreRestart: true,
         },
+        runtime,
       });
     }
     if (path === '/api/v1/openapi.json' && method === 'GET') return sendRawJson(res, 200, openApiJsonBuffer);
@@ -911,6 +964,58 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     const actor = auth.actor;
     if (auth.kind === 'device' && !isDeviceAllowedRoute(method, path)) {
       throw new HttpError(403, '该接口仅限 Mac 桌面端管理员操作', { code: 'DESKTOP_ONLY' });
+    }
+
+    // ==================== 核心运行时控制接口（CR-01） ====================
+    if (path === '/api/v1/core/restart' && method === 'POST') {
+      if (auth.kind !== 'admin') {
+        throw new HttpError(403, '该接口仅限 Mac 桌面端管理员操作', { code: 'DESKTOP_ONLY' });
+      }
+      const parsed = CoreRestartRequestSchema.safeParse(await readOptionalJson(req));
+      if (!parsed.success) {
+        throw new HttpError(400, parsed.error.issues[0]?.message ?? '重启请求参数无效');
+      }
+      const runtime = coreRuntime.inspect(true);
+      if (!runtime.canSelfRestart) {
+        throw new HttpError(
+          409,
+          '当前核心由终端手动启动，无法在进程退出后自动拉起，请在原终端重跑 pnpm start:center',
+          { code: 'CORE_MANUAL_MANAGED', managedBy: runtime.managedBy },
+        );
+      }
+      const runningSessions = listRunningSessionsForRestart();
+      if (runningSessions.length > 0 && !parsed.data.force) {
+        throw new HttpError(
+          409,
+          `当前有 ${runningSessions.length} 个会话正在执行中，确认要立即重启核心吗？`,
+          { code: 'ACTIVE_SESSIONS_RUNNING', runningSessions },
+        );
+      }
+      const reason = parsed.data.reason || 'API_RESTART';
+      const triggerOnce = (() => {
+        let invoked = false;
+        return () => {
+          if (invoked) return;
+          invoked = true;
+          deps.requestCoreRestart?.(reason);
+        };
+      })();
+      if (!coreRestartScheduled) {
+        coreRestartScheduled = true;
+        const fallbackTimer = setTimeout(triggerOnce, 120);
+        fallbackTimer.unref?.();
+        res.once('finish', () => {
+          clearTimeout(fallbackTimer);
+          const settleTimer = setTimeout(triggerOnce, 25);
+          settleTimer.unref?.();
+        });
+      }
+      return send(res, 202, {
+        restarting: true,
+        previousPid: runtime.pid,
+        previousStartedAt: runtime.startedAt,
+        managedBy: runtime.managedBy,
+      });
     }
 
     // ==================== 移动端伴侣接入、设备管理、保活与推送接口（M-CORE-01 ~ M-CORE-04） ====================

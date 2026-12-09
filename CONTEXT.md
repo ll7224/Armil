@@ -67,6 +67,7 @@
 ## 外围
 
 - **控制核心**：常驻的任务中心进程，是唯一的事实来源（SQLite）。
+- **核心运行时自省与平滑重启（`CR-01`～`CR-04`）**：`GET /api/v1/health` 透出 `runtime`（包版本、`schemaVersion`、`buildCommit`、`pid`、`managedBy`、`codeUpdatePending`、`configRestartRequired`）；桌面管理员可经 `POST /api/v1/core/restart` 优雅退出并由托管进程（`launchd`/`systemd`/`docker`/`sidecar`）自动拉起新版本（移动端 `403 DESKTOP_ONLY`、运行中会话需行内确认 `force: true`、非托管模式 `409 CORE_MANUAL_MANAGED`；同机首次从旧核心升级可走 Tauri 零参数窄命令 `restart_local_launchd_core`）。
 - **代码平台适配器**：用平台中立语义封装 GitHub（以后还有 GitLab）的读写。
 - **通信通道（Channel）**：对外通知的适配器，飞书是其中之一；首版只出站。
 - **指挥台**：macOS Tauri 桌面端，只负责观察、发布、配置和审批，不托管调度。

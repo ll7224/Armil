@@ -3,7 +3,7 @@
  */
 import { AuthError } from './sse.js';
 import type { HistoryEvent } from './timeline.js';
-import type { ConnectionDiagnosticRequest, ConnectionDiagnosticResult, BoardItem, Discussion, DiscussionMessage, ProjectDiscussion, ProjectPlan, ProjectSuggestion, ProjectDiscussionMessage, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, SetupChange, SetupSnapshot, Snapshot, WorkItemDetail, WorkItem, WorkItemInstruction, WorkItemRelation, Machine, Machines, MachineSettings, JoinCode } from './types.js';
+import type { ConnectionDiagnosticRequest, ConnectionDiagnosticResult, BoardItem, CoreManagedBy, CoreRestartResponse, CoreRestartRunningSession, CoreRuntimeMeta, Discussion, DiscussionMessage, ProjectDiscussion, ProjectPlan, ProjectSuggestion, ProjectDiscussionMessage, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, SetupChange, SetupSnapshot, Snapshot, WorkItemDetail, WorkItem, WorkItemInstruction, WorkItemRelation, Machine, Machines, MachineSettings, JoinCode } from './types.js';
 
 export interface HealthCapabilitiesResponse {
   ok: boolean;
@@ -12,7 +12,10 @@ export interface HealthCapabilitiesResponse {
     mobilePairing?: boolean;
     keepAwake?: boolean;
     pushRelay?: boolean;
+    collaborationV2?: boolean;
+    coreRestart?: boolean;
   };
+  runtime?: CoreRuntimeMeta;
 }
 
 export interface MobileDeviceView {
@@ -115,11 +118,19 @@ export class CoreClient {
         ...(body.code ? { code: body.code } : {}),
       });
     }
-    const body = await res.json().catch(() => ({})) as T & { error?: string; code?: string; activeDelegations?: Array<{ id: string; title: string; targetAgentId: string; status: string }> };
+    const body = await res.json().catch(() => ({})) as T & {
+      error?: string;
+      code?: string;
+      managedBy?: CoreManagedBy;
+      runningSessions?: CoreRestartRunningSession[];
+      activeDelegations?: Array<{ id: string; title: string; targetAgentId: string; status: string }>;
+    };
     if (!res.ok) {
       throw Object.assign(new Error(body.error ?? `HTTP ${res.status}`), {
         status: res.status,
         ...(body.code ? { code: body.code } : {}),
+        ...(body.managedBy ? { managedBy: body.managedBy } : {}),
+        ...(body.runningSessions ? { runningSessions: body.runningSessions } : {}),
         ...(body.activeDelegations ? { activeDelegations: body.activeDelegations } : {}),
       });
     }
@@ -868,12 +879,19 @@ export class CoreClient {
 
   async healthInfo(): Promise<HealthCapabilitiesResponse | null> {
     try {
-      const res = await fetch(`${this.baseUrl}/api/v1/health`);
+      const res = await fetch(`${this.baseUrl}/api/v1/health`, { cache: 'no-store' });
       if (!res.ok) return null;
       return await res.json() as HealthCapabilitiesResponse;
     } catch {
       return null;
     }
+  }
+
+  restartCore(input?: { force?: boolean; reason?: string }): Promise<CoreRestartResponse> {
+    return this.request('/api/v1/core/restart', {
+      method: 'POST',
+      body: JSON.stringify(input ?? {}),
+    });
   }
 
   createPairingChallenge(input?: { endpointHint?: string; ttlSeconds?: number }): Promise<PairChallengeResponse> {
