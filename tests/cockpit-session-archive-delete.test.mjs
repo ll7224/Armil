@@ -445,10 +445,10 @@ test('cockpit DOM: right-click context menu archive, running archive confirmatio
   await app.start();
   await until(() => document.querySelector('[data-session="w-question"]'));
 
-  // 0. 左侧活跃会话列表包含 Projects 项目层级（带文件夹图标、可折叠）与扁平单行会话：无「等我 / 运行中」分组标题、无 Agent 名称文本，前方带图标，右侧用绿/蓝/红点区分状态
+  // 0. 左侧活跃会话列表包含「项目」层级（带文件夹图标、可折叠）与扁平单行会话：无「等我 / 运行中」分组标题、无 Agent 名称文本，前方带图标，右侧用绿/蓝/红点区分状态
   const activeNav = document.querySelector('.cockpit-nav-active');
   assert.equal(activeNav.querySelector('h2'), null, 'active sidebar hides 等我 / 运行中 group headers');
-  assert.equal(activeNav.querySelector('.cockpit-projects-label > span')?.textContent, 'Projects');
+  assert.equal(activeNav.querySelector('.cockpit-projects-label > span')?.textContent, '项目');
   assert.ok(activeNav.querySelector('.cockpit-projects-label [data-add-project]'), 'the label offers a persistent + to add local projects');
   const projectGroup = activeNav.querySelector('[data-project-group="p"]');
   assert.ok(projectGroup, 'renders project folder group for the active project');
