@@ -110,6 +110,7 @@ export interface WorkItem {
   permissionMode?: PermissionMode;
   model?: string;
   effort?: string;
+  serviceTier?: string;
   workspaceMode?: WorkspaceMode;
   workspaceBaseRef?: string;
   worktreePinned?: boolean;
@@ -549,6 +550,7 @@ export interface NewWorkItem {
   permissionMode?: PermissionMode;
   model?: string;
   effort?: string;
+  serviceTier?: string;
   /** 绑定一台远端机器（必须未吊销且允许该项目） */
   machineId?: string;
   /** 驾驶舱会话开始时带的附件 id（先经 uploadAttachment 上传） */

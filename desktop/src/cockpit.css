@@ -1003,6 +1003,7 @@
 .cockpit-ghost-select select { appearance: none; -webkit-appearance: none; border: 0; background: transparent; color: inherit; font-size: 12px; font-weight: 500; height: 100%; padding: 0 var(--space-2); cursor: pointer; outline: none; max-width: 160px; }
 .cockpit-ghost-select select:focus-visible { outline: none; }
 .cockpit-me-control { display: inline-flex; align-items: center; min-width: 0; flex: 0 1 auto; }
+.cockpit-me-control:empty { display: none; }
 .cockpit-pill-static { display: inline-flex; align-items: center; height: 28px; padding: 0 var(--space-2); border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text-secondary); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 168px; }
 .cockpit-picker-anchor, .cockpit-me-anchor { position: relative; display: inline-flex; align-items: center; min-width: 0; max-width: 100%; }
 .cockpit-ghost-btn { position: relative; display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 var(--space-2); border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; color: var(--text-secondary); font-size: 12px; font-weight: 500; white-space: nowrap; cursor: pointer; max-width: 100%; min-width: 0; transition: border-color 140ms var(--ease), background-color 140ms var(--ease), color 140ms var(--ease); }
@@ -1121,6 +1122,48 @@
 .cockpit-permission-option[data-permission-pick="bypassPermissions"] .cockpit-picker-option-label { color: var(--stop); }
 .cockpit-permission-note { margin: 6px 10px 2px; padding-top: 8px; border-top: 1px solid var(--grid); color: var(--ink-3); font-size: 12px; line-height: 1.5; }
 
+/* 模型加速档位（Fast / Ultrafast）：单档一键切换 + 悬浮双行提示，多档展开轻量浮层 */
+.cockpit-speed-anchor { position: relative; display: inline-flex; align-items: center; }
+.cockpit-speed-trigger-icon { display: inline-grid; place-items: center; line-height: 0; }
+.cockpit-speed-trigger-icon svg { width: 15px; height: 15px; display: block; }
+.cockpit-speed-trigger.is-active { border-color: color-mix(in srgb, var(--accent) 28%, transparent); background: var(--accent-soft); color: var(--accent); }
+.cockpit-speed-trigger.is-active:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+.cockpit-speed-trigger.is-ultrafast { width: auto; padding: 0 7px 0 6px; gap: 3px; border-color: var(--ea-warn-border, rgba(180, 93, 6, 0.36)); background: var(--ea-warn-soft, rgba(180, 93, 6, 0.1)); color: var(--ea-warn, #b45d06); }
+.cockpit-speed-trigger.is-ultrafast:hover:not(:disabled) { background: color-mix(in srgb, var(--ea-warn, #b45d06) 18%, transparent); color: var(--ea-warn, #b45d06); }
+.cockpit-speed-trigger.is-ultrafast.is-open { border-color: var(--ea-warn, #b45d06); background: var(--ea-warn-soft, rgba(180, 93, 6, 0.1)); color: var(--ea-warn, #b45d06); }
+.cockpit-speed-trigger.is-cooldown { border-color: var(--ea-warn-border, rgba(180, 93, 6, 0.36)); background: var(--ea-warn-soft, rgba(180, 93, 6, 0.1)); color: var(--ea-warn, #b45d06); }
+.cockpit-speed-trigger.is-syncing .cockpit-speed-trigger-icon { animation: cockpit-me-sync-pulse 1.1s ease-in-out infinite; }
+.cockpit-speed-badge { font-family: var(--mono); font-size: 11px; font-weight: 600; letter-spacing: -0.01em; line-height: 1; }
+.cockpit-speed-tip { position: absolute; left: 50%; bottom: calc(100% + 9px); z-index: 40; padding: 9px 14px; border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 14px; background: #1a1d21; color: #f5f6f8; text-align: left; white-space: nowrap; box-shadow: 0 12px 28px -6px rgba(0, 0, 0, 0.38); opacity: 0; visibility: hidden; pointer-events: none; transform: translate(-50%, 4px); transition: opacity 140ms var(--ease), transform 140ms var(--ease), visibility 0s linear 140ms; }
+.cockpit-composer-submit .cockpit-speed-tip { left: auto; right: 0; transform: translateY(4px); }
+.cockpit-speed-anchor:not(.is-open):hover .cockpit-speed-tip,
+.cockpit-speed-anchor:not(.is-open) .cockpit-speed-trigger:focus-visible + .cockpit-speed-tip { opacity: 1; visibility: visible; transform: translate(-50%, 0); transition: opacity 140ms var(--ease), transform 140ms var(--ease), visibility 0s linear 0s; }
+.cockpit-composer-submit .cockpit-speed-anchor:not(.is-open):hover .cockpit-speed-tip,
+.cockpit-composer-submit .cockpit-speed-anchor:not(.is-open) .cockpit-speed-trigger:focus-visible + .cockpit-speed-tip { transform: translateY(0); }
+.cockpit-speed-tip-title { color: #f9fafb; font-size: 13px; font-weight: 600; line-height: 1.4; font-variant-numeric: tabular-nums; }
+.cockpit-speed-tip-sub { margin-top: 1px; color: #9ca3af; font-size: 12px; font-weight: 400; line-height: 1.4; }
+.cockpit-speed-tip-meta { margin-top: 5px; padding-top: 5px; border-top: 1px solid rgba(255, 255, 255, 0.08); color: #d1d5db; font-size: 11.5px; line-height: 1.35; }
+.cockpit-speed-tip-meta.is-warn { color: #f5a54a; }
+.cockpit-speed-tip-error { margin-top: 5px; padding-top: 5px; border-top: 1px solid rgba(255, 255, 255, 0.08); color: #fca5a5; font-size: 11.5px; line-height: 1.35; white-space: normal; max-width: 240px; }
+:root[data-theme="dark"] .cockpit-speed-tip { background: #202328; border-color: var(--grid-strong); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .cockpit-speed-tip { background: #202328; border-color: var(--grid-strong); }
+}
+.cockpit-speed-popover { position: fixed; bottom: auto; width: 256px; max-height: calc(100dvh - 24px); overflow-y: auto; padding: 10px 8px 8px; }
+.cockpit-speed-head { padding: 2px 10px 8px; }
+.cockpit-speed-list { display: grid; gap: 2px; }
+.cockpit-speed-option { display: grid; grid-template-columns: 18px minmax(0, 1fr) 16px; align-items: center; gap: 10px; min-height: 46px; padding: 7px 10px; }
+.cockpit-speed-opt-icon { display: inline-grid; place-items: center; color: var(--text-secondary); }
+.cockpit-speed-opt-icon svg { width: 15px; height: 15px; display: block; }
+.cockpit-speed-opt-icon.is-fast { color: var(--accent); }
+.cockpit-speed-opt-icon.is-ultrafast { color: var(--ea-warn, #b45d06); }
+.cockpit-speed-option .cockpit-picker-option-label { font-weight: 600; }
+.cockpit-speed-option.is-ultrafast.is-selected { background: var(--ea-warn-soft, rgba(180, 93, 6, 0.1)); }
+.cockpit-speed-option.is-ultrafast.is-selected .cockpit-picker-check { color: var(--ea-warn, #b45d06); }
+.cockpit-speed-option:focus-visible { outline: 2px solid var(--run); outline-offset: -2px; }
+.cockpit-speed-note { margin: 6px 10px 2px; padding-top: 8px; border-top: 1px solid var(--grid); color: var(--ink-3); font-size: 12px; line-height: 1.45; }
+.cockpit-speed-note.is-error { color: var(--stop); font-weight: 600; }
+
 /* 游标刻度尺（方案 A：2px 精密基准轨 + scaleX 纯合成层填充 + 垂直分度刻痕 + 细环游标） */
 .cockpit-me-caliper-section { padding: var(--space-3) var(--space-4) var(--space-4); display: flex; flex-direction: column; gap: var(--space-2); background: var(--canvas); }
 .cockpit-me-caliper-section.has-models { border-top: 1px solid var(--border); }
@@ -1159,8 +1202,9 @@
   .cockpit-picker-popover, .composer-add-popover { animation: none; }
   .cockpit-session-dot.is-running::after { animation: none; }
   .cockpit-me-ticks.is-syncing .cockpit-me-tick.is-on:last-of-type,
-  .cockpit-me-engine-dot.is-syncing { animation: none; }
-  .cockpit-effort-fill, .cockpit-effort-thumb, .cockpit-me-chevron, .cockpit-context-arc, .cockpit-context-tip { transition: none; }
+  .cockpit-me-engine-dot.is-syncing,
+  .cockpit-speed-trigger.is-syncing .cockpit-speed-trigger-icon { animation: none; }
+  .cockpit-effort-fill, .cockpit-effort-thumb, .cockpit-me-chevron, .cockpit-context-arc, .cockpit-context-tip, .cockpit-speed-tip { transition: none; }
 }
 .session-compose-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 6px; padding: 0 2px; font-size: 12px; }
 .session-compose-hints { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 12px; }

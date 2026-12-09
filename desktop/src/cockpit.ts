@@ -220,12 +220,19 @@ export interface SessionRound { number: number; inputs: SessionInput[]; steps: S
 /** 交接分隔：谁交给谁、你的交接要求，以及是否接回了目标 Agent 以前的会话 */
 export interface SessionRoundHandoff { fromAgentId?: string; toAgentId: string; fromAttempt: number; note?: string; at: string; resumedNative?: boolean; fresh?: boolean }
 export type SessionModelOptionSource = 'default' | 'config' | 'cli' | 'builtin';
+export interface SessionServiceTierOption {
+  id: string;
+  name: string;
+  description?: string;
+}
 export interface SessionModelOption {
   value: string;
   label: string;
   source: SessionModelOptionSource;
   supportedEfforts?: string[];
   defaultEffort?: string;
+  serviceTiers?: SessionServiceTierOption[];
+  defaultServiceTier?: string;
 }
 export type CockpitEngineRouteKind = 'official' | 'relay' | 'api-key' | 'unknown';
 export type CockpitEngineQuotaState = 'available' | 'unsupported' | 'relay' | 'unavailable';
@@ -430,6 +437,18 @@ export interface SessionEffortState {
   value?: string;
   supported?: string[];
   defaultEffort?: string;
+  switchable?: boolean;
+  pending?: boolean;
+  appliesNextTurn?: boolean;
+  error?: string;
+}
+export interface SessionServiceTierState {
+  requested: string;
+  value?: string;
+  supported?: SessionServiceTierOption[];
+  defaultServiceTier?: string;
+  state?: 'on' | 'off' | 'cooldown';
+  disabledReason?: string;
   switchable?: boolean;
   pending?: boolean;
   appliesNextTurn?: boolean;
@@ -758,6 +777,7 @@ export interface Session {
   sessionId?: string; worktree?: string; branch?: string; workspace?: SessionWorkspace; waitingSince?: string; lastActivityAt?: string; permissionMode: PermissionMode; canAccept: boolean; approvals: StageApproval[];
   model?: SessionModelState;
   effort?: SessionEffortState;
+  serviceTier?: SessionServiceTierState;
   contextUsage?: SessionContextUsage;
   goal?: SessionGoalState;
   collaboration?: SessionCollaborationState;
@@ -949,6 +969,7 @@ export interface SessionStreamPatch {
   approvals: StageApproval[];
   model?: SessionModelState;
   effort?: SessionEffortState;
+  serviceTier?: SessionServiceTierState;
   collaboration?: SessionCollaborationState | null;
   fault?: SessionFault | null;
   nativeSubagents?: NativeSubagentRecord[] | null;
@@ -1026,6 +1047,7 @@ export function applySessionStreamPatch(item: CockpitItem, patch: SessionStreamP
   };
   if (patch.model !== undefined) nextSession.model = patch.model;
   if (patch.effort !== undefined) nextSession.effort = patch.effort;
+  if (patch.serviceTier !== undefined) nextSession.serviceTier = patch.serviceTier;
   if (patch.collaboration !== undefined) {
     if (patch.collaboration === null) delete nextSession.collaboration;
     else nextSession.collaboration = patch.collaboration;
@@ -1341,13 +1363,24 @@ export function sessionModelOptions(model?: SessionModelState, agent?: CockpitAg
     if (opt.value !== 'default') catalogByLabel.set(normLabel(opt.label), opt);
   }
   const enrich = (opt: SessionModelOption): SessionModelOption => {
-    if (opt.supportedEfforts?.length) return opt;
+    const needsEfforts = !opt.supportedEfforts?.length;
+    const needsTiers = !opt.serviceTiers?.length;
+    if (!needsEfforts && !needsTiers) return opt;
     const meta = catalogByValue.get(opt.value) ?? (opt.value !== 'default' ? catalogByLabel.get(normLabel(opt.label)) : undefined);
-    if (!meta?.supportedEfforts?.length) return opt;
+    if (!meta) return opt;
+    const copyEfforts = needsEfforts && Boolean(meta.supportedEfforts?.length);
+    const copyTiers = needsTiers && Boolean(meta.serviceTiers?.length);
+    if (!copyEfforts && !copyTiers) return opt;
     return {
       ...opt,
-      supportedEfforts: meta.supportedEfforts,
-      ...(meta.defaultEffort ? { defaultEffort: meta.defaultEffort } : {}),
+      ...(copyEfforts ? {
+        supportedEfforts: meta.supportedEfforts,
+        ...(meta.defaultEffort ? { defaultEffort: meta.defaultEffort } : {}),
+      } : {}),
+      ...(copyTiers ? {
+        serviceTiers: meta.serviceTiers,
+        ...(meta.defaultServiceTier ? { defaultServiceTier: meta.defaultServiceTier } : {}),
+      } : {}),
     };
   };
   const add = (rawOpt: SessionModelOption, dedupeLabel = false) => {
@@ -1461,6 +1494,148 @@ export function resolveModelEffortMeta(
     ? cleanReq
     : validRuntime || defaultEffort || (supported[0] ?? 'default');
   return { supported, ...(defaultEffort ? { defaultEffort } : {}), active, requested: cleanReq, isDefault };
+}
+
+export interface ResolvedServiceTierMeta {
+  supported: SessionServiceTierOption[];
+  defaultServiceTier?: string;
+  active: string;
+  requested: string;
+  isDefault: boolean;
+  runtimeValue?: string;
+  state?: 'on' | 'off' | 'cooldown';
+  disabledReason?: string;
+}
+
+const CANONICAL_SERVICE_TIER_ORDER = ['priority', 'fast', 'ultrafast'] as const;
+const SERVICE_TIER_RANK = new Map<string, number>(CANONICAL_SERVICE_TIER_ORDER.map((id, index) => [id, index]));
+
+export function normalizeRequestedServiceTier(raw: string | undefined | null): string {
+  const clean = (raw ?? 'default').trim().toLowerCase();
+  if (!clean || clean === 'default' || clean === 'standard' || clean === 'off' || clean === 'normal') return 'default';
+  return clean;
+}
+
+function matchSupportedServiceTierId(
+  requested: string,
+  supported: readonly SessionServiceTierOption[],
+): string | undefined {
+  if (!supported.length) return undefined;
+  const exact = supported.find(tier => tier.id.toLowerCase() === requested);
+  if (exact) return exact.id;
+  if (requested === 'fast') return supported.find(tier => tier.id.toLowerCase() === 'priority')?.id;
+  if (requested === 'priority') return supported.find(tier => tier.id.toLowerCase() === 'fast')?.id;
+  return undefined;
+}
+
+export function adaptServiceTierForModel(
+  currentRequested: string | undefined | null,
+  supportedTiers?: readonly SessionServiceTierOption[],
+): { requested: string; adapted: boolean; from?: string; to?: string } {
+  const current = normalizeRequestedServiceTier(currentRequested);
+  if (current === 'default') return { requested: 'default', adapted: false };
+  const supported = supportedTiers ?? [];
+  if (!supported.length) {
+    return { requested: 'default', adapted: true, from: current, to: 'default' };
+  }
+  const direct = matchSupportedServiceTierId(current, supported);
+  if (direct) return { requested: direct, adapted: direct !== current, ...(direct !== current ? { from: current, to: direct } : {}) };
+  const currentRank = SERVICE_TIER_RANK.get(current);
+  if (currentRank !== undefined) {
+    for (let i = supported.length - 1; i >= 0; i--) {
+      const rank = SERVICE_TIER_RANK.get(supported[i].id.toLowerCase());
+      if (rank !== undefined && rank <= currentRank) {
+        return { requested: supported[i].id, adapted: true, from: current, to: supported[i].id };
+      }
+    }
+  }
+  return { requested: 'default', adapted: true, from: current, to: 'default' };
+}
+
+export function resolveModelServiceTierMeta(
+  options: readonly SessionModelOption[],
+  selectedModel?: string,
+  requestedTier?: string,
+  sessionTier?: SessionServiceTierState,
+  opts?: { modelPending?: boolean; engine?: string },
+): ResolvedServiceTierMeta {
+  if (opts?.engine === 'agy') {
+    return { supported: [], active: 'default', requested: 'default', isDefault: true };
+  }
+  const cleanModel = selectedModel?.trim() || 'default';
+  const matched = options.find(opt => opt.value === cleanModel)
+    ?? (cleanModel === 'default' ? options.find(opt => opt.value === 'default') : undefined);
+  const modelPending = Boolean(opts?.modelPending);
+  const supported = modelPending
+    ? (matched?.serviceTiers?.length ? matched.serviceTiers : [])
+    : (sessionTier?.supported?.length ? sessionTier.supported : matched?.serviceTiers?.length ? matched.serviceTiers : []);
+  const defaultServiceTier = modelPending
+    ? matched?.defaultServiceTier
+    : (sessionTier?.defaultServiceTier ?? matched?.defaultServiceTier);
+  const rawReq = normalizeRequestedServiceTier(requestedTier ?? sessionTier?.requested);
+  const matchedReq = rawReq !== 'default' ? matchSupportedServiceTierId(rawReq, supported) : undefined;
+  const requested = matchedReq ?? (supported.length ? 'default' : rawReq);
+  const isDefault = requested === 'default';
+  const runtimeRaw = !modelPending ? sessionTier?.value?.trim().toLowerCase() : undefined;
+  const runtimeValue = runtimeRaw && runtimeRaw !== 'default'
+    ? (matchSupportedServiceTierId(runtimeRaw, supported) ?? runtimeRaw)
+    : undefined;
+  const active = !isDefault ? requested : 'default';
+  return {
+    supported: [...supported],
+    ...(defaultServiceTier ? { defaultServiceTier } : {}),
+    active,
+    requested,
+    isDefault,
+    ...(runtimeValue ? { runtimeValue } : {}),
+    ...(!modelPending && sessionTier?.state ? { state: sessionTier.state } : {}),
+    ...(!modelPending && sessionTier?.disabledReason ? { disabledReason: sessionTier.disabledReason } : {}),
+  };
+}
+
+export function formatServiceTierCopy(tier: SessionServiceTierOption): { headline: string; subline: string; label: string } {
+  const id = tier.id.trim().toLowerCase();
+  const label = tier.name?.trim() || (id === 'ultrafast' ? 'Ultrafast' : 'Fast');
+  const desc = tier.description?.trim() ?? '';
+  const speedMatch = /(\d+(?:\.\d+)?)\s*x\s*speed/i.exec(desc);
+  const increasedUsage = /increased\s+usage|more\s+usage|higher\s+usage|extra\s+usage/i.test(desc);
+  if (speedMatch) {
+    const mult = speedMatch[1];
+    const headline = id === 'fast' ? `约 ${mult} 倍速度` : `${mult} 倍速度`;
+    const subline = increasedUsage ? '用量更多' : '默认加速';
+    return { headline, subline, label };
+  }
+  if (id === 'ultrafast') {
+    return {
+      headline: desc || 'Ultrafast 极速',
+      subline: '用量更高',
+      label,
+    };
+  }
+  if (desc) {
+    return {
+      headline: label,
+      subline: desc,
+      label,
+    };
+  }
+  return {
+    headline: `${label} 加速`,
+    subline: '用量更多',
+    label,
+  };
+}
+
+export function formatServiceTierDisabledReason(reason?: string): string {
+  const clean = reason?.trim().toLowerCase();
+  if (!clean) return '';
+  if (clean === 'cooldown') return 'Fast 冷却中，暂以标准速度运行';
+  if (clean === 'overloaded') return '服务繁忙，暂以标准速度运行';
+  if (clean === 'rate_limited' || clean === 'rate_limit') return '触发限流，暂以标准速度运行';
+  if (clean === 'sdk_opt_in_required') return '';
+  if (clean === 'unsupported_model' || clean === 'model_not_supported') return '当前模型不支持加速档位';
+  if (clean === 'plan_not_eligible' || clean === 'org_disabled' || clean === 'not_eligible') return '当前账号/订阅暂不可用 Fast 模式';
+  return reason!.trim();
 }
 
 export function shortModelLabel(options: readonly SessionModelOption[], selectedModel?: string, runtimeValue?: string): string {
@@ -1720,7 +1895,7 @@ export function sessionStatusDot(item: CockpitItem): SessionStatusDot {
     item.stage.status === 'failed'
     || Boolean(item.stage.error)
     || (item.session.state === 'interrupted' && !hibernatedResumable)
-    || Boolean(item.session.model?.error || item.session.effort?.error)
+    || Boolean(item.session.model?.error || item.session.effort?.error || item.session.serviceTier?.error)
     || (lastRound?.state === 'interrupted' && item.session.state !== 'running' && !hibernatedResumable)
     || collab?.blockedReason === 'consecutive_failures'
   ) {

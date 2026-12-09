@@ -5,11 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   LocalModelCatalog,
+  adaptServiceTierForModel,
   classifyRuntimeAlert,
   extractSafeHost,
   maskEmail,
   mergeAgentModelCatalog,
   normalizeRequestedModel,
+  normalizeRequestedServiceTier,
   parseAgyConfigOptions,
   parseAgyCreditsOutput,
   parseAgyModelsOutput,
@@ -20,6 +22,7 @@ import {
   redactAlertSummary,
   supportsAgyPrintUsage,
   validateSessionModel,
+  validateSessionServiceTier,
   watchedFilesForEngine,
   codexConfigWatchFiles,
 } from '../src/task-center/session-model.ts';
@@ -736,4 +739,97 @@ test('codexConfigWatchFiles tracks Magpie model_catalog_json and fires onCodexCo
   assert.equal(configEvents.length, 1, 'updating model_catalog_json fires onCodexConfigChanged');
   assert.ok(configEvents[0].files.includes(customCatalog));
   assert.ok(probeCalls > probesBefore, 'updating model_catalog_json also re-probes Codex catalog');
+});
+
+test('service tier parsing, validation, model adaptation, and config.toml propagation across engines', t => {
+  const root = mkdtempSync(join(tmpdir(), 'service-tier-catalog-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+  const codexDir = join(root, 'codex');
+  mkdirSync(codexDir, { recursive: true });
+  writeFileSync(join(codexDir, 'config.toml'), 'model = "gpt-6.2-sol"\nservice_tier = "fast"\n');
+
+  const codexParsed = parseCodexModelsPayload([
+    {
+      id: 'xingchi/gpt-6.1-sol',
+      model: 'xingchi/gpt-6.1-sol',
+      displayName: 'xingchi/gpt-6.1-sol',
+      serviceTiers: [
+        { id: 'ultrafast', name: 'Ultrafast', description: '' },
+        { id: 'priority', name: 'Fast', description: '1.5x speed, increased usage' },
+      ],
+    },
+    {
+      id: 'gpt-6.2-sol',
+      model: 'gpt-6.2-sol',
+      displayName: 'GPT-6.2-Sol',
+      isDefault: true,
+      serviceTiers: [{ id: 'priority', name: 'Fast', description: '1.5x speed, increased usage' }],
+    },
+    {
+      id: 'gpt-6.3-sol',
+      model: 'gpt-6.3-sol',
+      displayName: 'GPT-6.3-Sol',
+      defaultServiceTier: 'priority',
+      serviceTiers: [{ id: 'priority', name: 'Fast', description: '1.5x speed' }],
+    },
+    {
+      id: 'legacy-codex',
+      model: 'legacy-codex',
+      displayName: 'Legacy Codex',
+      additionalSpeedTiers: ['fast'],
+    },
+    {
+      id: 'gpt-image-2',
+      model: 'gpt-image-2',
+      displayName: 'GPT Image 2',
+      serviceTiers: [],
+    },
+  ]);
+
+  const multi = codexParsed.options.find(o => o.value === 'xingchi/gpt-6.1-sol');
+  assert.deepEqual(multi?.serviceTiers?.map(st => st.id), ['priority', 'ultrafast'], 'canonical ordering places Fast before Ultrafast');
+  assert.equal(codexParsed.options.find(o => o.value === 'gpt-6.3-sol')?.defaultServiceTier, 'priority');
+  assert.deepEqual(codexParsed.options.find(o => o.value === 'legacy-codex')?.serviceTiers, [
+    { id: 'priority', name: 'Fast', description: '1.5x speed, increased usage' },
+  ]);
+  assert.equal(codexParsed.options.find(o => o.value === 'gpt-image-2')?.serviceTiers, undefined);
+
+  const mergedCodex = mergeAgentModelCatalog({
+    engine: 'codex',
+    agentModel: 'default',
+    cliEntry: codexParsed,
+    env: { HOME: root, CODEX_HOME: codexDir },
+  });
+  assert.equal(mergedCodex.options[0].defaultServiceTier, undefined, 'config.toml service_tier must not override a standard model catalog defaultServiceTier');
+  assert.deepEqual(mergedCodex.options[0].serviceTiers?.map(st => st.id), ['priority']);
+  assert.equal(mergedCodex.options.find(o => o.value === 'gpt-6.3-sol')?.defaultServiceTier, 'priority', 'model-inherent defaultServiceTier is preserved');
+
+  const claudeParsed = parseClaudeModelsPayload([
+    { value: 'default', resolvedModel: 'claude-opus-5-5', supportsFastMode: true },
+    { value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus', supportsFastMode: true },
+    { value: 'haiku', resolvedModel: 'claude-haiku-4-5', displayName: 'Haiku', supportsFastMode: false },
+  ]);
+  assert.deepEqual(claudeParsed.defaultServiceTiers?.map(st => st.id), ['fast']);
+  assert.deepEqual(claudeParsed.options.find(o => o.value === 'opus')?.serviceTiers?.map(st => st.id), ['fast']);
+  assert.equal(claudeParsed.options.find(o => o.value === 'haiku')?.serviceTiers, undefined);
+
+  // Validation & alias normalization
+  assert.equal(normalizeRequestedServiceTier('standard'), 'default');
+  assert.equal(validateSessionServiceTier('fast', multi.serviceTiers, { engine: 'codex', knownModel: true }), 'priority');
+  assert.equal(validateSessionServiceTier('priority', claudeParsed.defaultServiceTiers, { engine: 'claude-code', knownModel: true }), 'fast');
+  assert.equal(validateSessionServiceTier('ultrafast', multi.serviceTiers, { engine: 'codex', knownModel: true }), 'ultrafast');
+  assert.throws(() => validateSessionServiceTier('ultrafast', codexParsed.defaultServiceTiers, { engine: 'codex', knownModel: true }), /不支持速度档位/);
+  assert.throws(() => validateSessionServiceTier('fast', undefined, { engine: 'agy', knownModel: true }), /Antigravity/);
+  assert.throws(() => validateSessionServiceTier('bad tier', undefined, { engine: 'codex' }), /格式无效/);
+
+  // Adaptation on model switch
+  assert.deepEqual(adaptServiceTierForModel('ultrafast', codexParsed.defaultServiceTiers), {
+    requested: 'priority', adapted: true, from: 'ultrafast', to: 'priority',
+  });
+  assert.deepEqual(adaptServiceTierForModel('priority', undefined), {
+    requested: 'default', adapted: true, from: 'priority', to: 'default',
+  });
+  assert.deepEqual(adaptServiceTierForModel('default', multi.serviceTiers), {
+    requested: 'default', adapted: false,
+  });
 });

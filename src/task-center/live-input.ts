@@ -83,6 +83,7 @@ export function claudeModeLine(seq: number, mode: ClaudePermissionMode | 'dontAs
 
 export const CLAUDE_MODEL_ID_PREFIX = 'model-';
 export const CLAUDE_EFFORT_ID_PREFIX = 'effort-';
+export const CLAUDE_SERVICE_TIER_ID_PREFIX = 'service-tier-';
 
 export function claudeModelLine(seq: number, model: string): string {
   return JSON.stringify({
@@ -97,6 +98,14 @@ export function claudeEffortLine(seq: number, effort: string | null): string {
     type: 'control_request',
     request_id: `${CLAUDE_EFFORT_ID_PREFIX}${seq}`,
     request: { subtype: 'apply_flag_settings', settings: { effortLevel: effort } },
+  });
+}
+
+export function claudeServiceTierLine(seq: number, fastMode: boolean): string {
+  return JSON.stringify({
+    type: 'control_request',
+    request_id: `${CLAUDE_SERVICE_TIER_ID_PREFIX}${seq}`,
+    request: { subtype: 'apply_flag_settings', settings: { fastMode } },
   });
 }
 
@@ -177,6 +186,35 @@ export function claudeEffortResponse(line: string): { requestId: string; ok: boo
   if (event.response?.subtype === 'success') return { requestId, ok: true };
   const error = typeof event.response?.error === 'string' && event.response.error.trim() ? event.response.error.trim() : 'Claude 拒绝切换思考强度';
   return { requestId, ok: false, error };
+}
+
+export function claudeServiceTierResponse(line: string): { requestId: string; ok: boolean; error?: string } | undefined {
+  if (!line.startsWith('{')) return undefined;
+  let event: { type?: unknown; response?: { request_id?: unknown; subtype?: unknown; error?: unknown } };
+  try { event = JSON.parse(line); } catch { return undefined; }
+  if (event.type !== 'control_response') return undefined;
+  const requestId = event.response?.request_id;
+  if (typeof requestId !== 'string' || !requestId.startsWith(CLAUDE_SERVICE_TIER_ID_PREFIX)) return undefined;
+  if (event.response?.subtype === 'success') return { requestId, ok: true };
+  const error = typeof event.response?.error === 'string' && event.response.error.trim() ? event.response.error.trim() : 'Claude 拒绝切换加速模式';
+  return { requestId, ok: false, error };
+}
+
+/** 解析 Claude Code system/init 与 result 事件里上报的 fast_mode_state 与 fast_mode_disabled_reason */
+export function claudeFastModeStatus(line: string): { state?: 'on' | 'off' | 'cooldown'; disabledReason?: string } | undefined {
+  if (!line.startsWith('{') || (!line.includes('fast_mode_state') && !line.includes('fast_mode_disabled_reason'))) return undefined;
+  let event: { type?: unknown; subtype?: unknown; fast_mode_state?: unknown; fast_mode_disabled_reason?: unknown };
+  try { event = JSON.parse(line); } catch { return undefined; }
+  const isInit = event.type === 'system' && event.subtype === 'init';
+  const isResult = event.type === 'result';
+  if (!isInit && !isResult) return undefined;
+  const rawState = typeof event.fast_mode_state === 'string' ? event.fast_mode_state.trim().toLowerCase() : '';
+  const state = rawState === 'on' || rawState === 'off' || rawState === 'cooldown' ? rawState : undefined;
+  const disabledReason = typeof event.fast_mode_disabled_reason === 'string' && event.fast_mode_disabled_reason.trim()
+    ? event.fast_mode_disabled_reason.trim()
+    : undefined;
+  if (!state && !disabledReason) return undefined;
+  return { ...(state ? { state } : {}), ...(disabledReason ? { disabledReason } : {}) };
 }
 
 /** CLI 交给核心审批的一次工具调用 */

@@ -155,12 +155,16 @@ export function codexTurnSettings(mode: CockpitPermissionMode, options?: CodexTu
  * @param thread.resume 接上的线程 id；没有时开新线程
  * @param thread.developerInstructions 只随 thread/start 发出：Codex 只在开线程时接受它（resume 时带也不生效），之后持久在线程里
  */
-export function codexHandshake(inbox: AttemptInbox, thread: { cwd: string; sandbox: string; approvalPolicy: CodexApprovalPolicy; model?: string; resume?: string; developerInstructions?: string }): void {
+export function codexHandshake(inbox: AttemptInbox, thread: { cwd: string; sandbox: string; approvalPolicy: CodexApprovalPolicy; model?: string; serviceTier?: string; resume?: string; developerInstructions?: string }): void {
   inbox.send(seq => codexRequestLine(seq, 'initialize', { clientInfo: CLIENT_INFO }), { actor: 'core', kind: 'protocol', method: 'initialize' });
   inbox.send(JSON.stringify({ method: 'initialized' }), { actor: 'core', kind: 'protocol', method: 'initialized' });
+  const normalizedTier = thread.serviceTier?.trim().toLowerCase();
+  const explicitTier = normalizedTier && normalizedTier !== 'default' && normalizedTier !== 'standard' ? normalizedTier : undefined;
+  const resetOnResume = Boolean(thread.resume) && (!explicitTier && thread.serviceTier !== undefined);
   const params = {
     cwd: thread.cwd, approvalPolicy: thread.approvalPolicy, sandbox: thread.sandbox,
     ...(thread.model && thread.model !== 'default' ? { model: thread.model } : {}),
+    ...(explicitTier ? { serviceTier: explicitTier } : resetOnResume ? { serviceTier: null } : {}),
   };
   if (thread.resume) inbox.send(seq => codexRequestLine(seq, 'thread/resume', { ...params, threadId: thread.resume }), { actor: 'core', kind: 'protocol', method: 'thread/resume' });
   else inbox.send(seq => codexRequestLine(seq, 'thread/start', { ...params, ...(thread.developerInstructions ? { developerInstructions: thread.developerInstructions } : {}) }), { actor: 'core', kind: 'protocol', method: 'thread/start' });
@@ -311,6 +315,10 @@ export interface CodexState {
   model?: string;
   /** 当前线程最近一次已确认的思考强度（未传或 default 时为 undefined） */
   effort?: string;
+  /** thread/start 或 thread/resume 首次回报的默认速度档位 */
+  initialServiceTier?: string | null;
+  /** 当前线程最近一次已确认的速度档位（null 或 undefined 表示标准/默认） */
+  serviceTier?: string | null;
   /** 正在进行的一轮；空闲时没有 */
   turnId?: string;
   /** 已经结束（或被拒绝）的 turn/start 里最大的输入序号：比它新的 turn/start 还在路上 */
@@ -472,6 +480,40 @@ function resolveTurnEffort(requested: string | undefined): string | undefined {
   return !clean || clean === 'default' ? undefined : clean;
 }
 
+function normalizeCodexServiceTierValue(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim().toLowerCase();
+  if (!clean || clean === 'default' || clean === 'standard') return null;
+  return clean;
+}
+
+function resolveTurnServiceTier(
+  requested: string | undefined,
+  state: Pick<CodexState, 'initialServiceTier' | 'serviceTier'>,
+): { include: boolean; value: string | null } {
+  if (requested === undefined) return { include: false, value: null };
+  const clean = requested.trim().toLowerCase();
+  if (!clean || clean === 'default' || clean === 'standard') {
+    const active = normalizeCodexServiceTierValue(state.serviceTier);
+    if (active !== null) {
+      return { include: true, value: null };
+    }
+    return { include: false, value: null };
+  }
+  return { include: true, value: clean };
+}
+
+/** 当前请求的速度档位与 Codex 线程实际生效档位是否不一致（需要通过 turn/start 同步）。 */
+export function codexNeedsServiceTierSync(
+  requested: string | undefined,
+  state: Pick<CodexState, 'initialServiceTier' | 'serviceTier'>,
+): boolean {
+  const active = normalizeCodexServiceTierValue(state.serviceTier);
+  const resolved = resolveTurnServiceTier(requested, state);
+  if (!resolved.include) return false;
+  return resolved.value !== active;
+}
+
 const STATE_FILE = 'codex.json';
 /** 任务提示词：拿到线程 id 后由 CodexDriver 以 turn/start 发出；核心重启后从这里取 */
 const PROMPT_FILE = 'prompt.json';
@@ -611,6 +653,8 @@ export function codexSendText(
   skills: readonly CodexSkillInput[] = [],
   clientMessageId?: string,
   deliveryKey?: string,
+  serviceTier?: string,
+  forceNewTurn = false,
 ): number {
   const state = readCodexState(controlDir);
   if (!state.threadId) throw new Error('Codex 的会话还没建立好，请稍后再发');
@@ -623,15 +667,17 @@ export function codexSendText(
     ...(deliveryKey ? { deliveryKey } : {}),
   };
   const input = textInput(text, attachments, skills);
-  if (state.turnId) return inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId: state.threadId, expectedTurnId: state.turnId, input }), { ...meta, method: 'turn/steer' });
+  if (!forceNewTurn && state.turnId) return inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId: state.threadId, expectedTurnId: state.turnId, input }), { ...meta, method: 'turn/steer' });
   if (!inbox.takenOver() && !codexBusy(inbox, state)) throw new Error('这次执行已经给出结论或已结束，补充的消息不会再送达');
   const turnModel = resolveTurnModel(model, state);
   const turnEffort = resolveTurnEffort(effort);
+  const turnServiceTier = resolveTurnServiceTier(serviceTier, state);
   return inbox.send(seq => codexRequestLine(seq, 'turn/start', {
     threadId: state.threadId, input, approvalPolicy: approvalPolicy ?? policyFor(inbox),
     ...(sandboxPolicy ? { sandboxPolicy } : {}),
     ...(turnModel ? { model: turnModel } : {}),
     ...(turnEffort ? { effort: turnEffort } : {}),
+    ...(turnServiceTier.include ? { serviceTier: turnServiceTier.value } : {}),
   }), { ...meta, method: 'turn/start' });
 }
 
@@ -718,6 +764,7 @@ export class CodexDriver {
       sandboxPolicy?: () => CodexSandboxPolicy;
       model?: () => string | undefined;
       effort?: () => string | undefined;
+      serviceTier?: () => string | undefined;
       onSkillsChanged?: () => void;
       /** 驾驶舱本机会话恢复线程时主动发一次 thread/goal/get 同步原生目标状态（Docker 工厂不启用） */
       syncGoalOnResume?: boolean;
@@ -745,6 +792,16 @@ export class CodexDriver {
     if (message.id !== undefined && !message.method) { this.response(message); return false; }
     if (message.method === 'skills/changed') {
       this.options.onSkillsChanged?.();
+      return false;
+    }
+    if (message.method === 'thread/settings/updated') {
+      const settings = message.params?.threadSettings as { serviceTier?: unknown } | undefined;
+      if (settings && Object.hasOwn(settings, 'serviceTier')) {
+        const nextTier = normalizeCodexServiceTierValue(settings.serviceTier);
+        if (this.state.serviceTier !== nextTier) {
+          this.save({ ...this.state, serviceTier: nextTier });
+        }
+      }
       return false;
     }
     if (message.method === 'thread/goal/updated') {
@@ -812,6 +869,20 @@ export class CodexDriver {
           : undefined;
       const model = resultModel ?? this.state.model ?? this.previousState.model;
       const initialModel = this.state.initialModel ?? this.previousState.initialModel ?? resultModel;
+      const hasResultServiceTier = Boolean(message.result && Object.hasOwn(message.result, 'serviceTier'));
+      const resultServiceTier = hasResultServiceTier
+        ? normalizeCodexServiceTierValue(message.result?.serviceTier)
+        : undefined;
+      const sentServiceTier = parseRpc(entry.line ?? '{}')?.params?.serviceTier;
+      const sentExplicitTier = typeof sentServiceTier === 'string' && sentServiceTier.trim().length > 0;
+      const serviceTier = resultServiceTier !== undefined ? resultServiceTier : (this.state.serviceTier ?? this.previousState.serviceTier);
+      const initialServiceTier = this.state.initialServiceTier !== undefined
+        ? this.state.initialServiceTier
+        : this.previousState.initialServiceTier !== undefined
+          ? this.previousState.initialServiceTier
+          : (entry.method === 'thread/resume' || sentExplicitTier)
+            ? null
+            : (resultServiceTier ?? null);
       const acquiredAt = (this.state.threadId === threadId ? this.state.acquiredAt : undefined)
         ?? (this.previousState.threadId === threadId ? this.previousState.acquiredAt ?? entry.at : new Date().toISOString());
       this.save({
@@ -819,6 +890,8 @@ export class CodexDriver {
         ...(typeof sessionPath === 'string' ? { sessionPath } : {}),
         ...(initialModel ? { initialModel } : {}),
         ...(model ? { model } : {}),
+        ...(initialServiceTier !== undefined ? { initialServiceTier } : {}),
+        ...(serviceTier !== undefined ? { serviceTier } : {}),
         ...(this.state.goal ? { goal: cloneSessionGoalState(this.state.goal) } : this.previousState.goal ? { goal: cloneSessionGoalState(this.previousState.goal) } : {}),
       });
       // thread/resume 回包不含 goal 字段（2026-12-03 探针实测），驾驶舱本机会话恢复线程后主动补发一次 thread/goal/get 同步状态；
@@ -897,13 +970,19 @@ export class CodexDriver {
       const sentParams = parseRpc(entry.line ?? '{}')?.params;
       const sentModel = sentParams?.model;
       const sentEffort = typeof sentParams?.effort === 'string' && sentParams.effort.trim() ? sentParams.effort.trim().toLowerCase() : undefined;
+      const hasSentServiceTier = Boolean(sentParams && Object.hasOwn(sentParams, 'serviceTier'));
+      const sentServiceTier = hasSentServiceTier
+        ? normalizeCodexServiceTierValue(sentParams?.serviceTier)
+        : undefined;
       const modelChanged = typeof sentModel === 'string' && sentModel.trim() && this.state.model !== sentModel.trim();
       const effortChanged = this.state.effort !== sentEffort;
+      const serviceTierChanged = hasSentServiceTier && this.state.serviceTier !== sentServiceTier;
       const dismissCompletedGoal = this.state.goal?.status === 'complete' && !this.pendingAfterInitialPromptGoal;
-      if (modelChanged || effortChanged || dismissCompletedGoal) {
+      if (modelChanged || effortChanged || serviceTierChanged || dismissCompletedGoal) {
         const next: CodexState = { ...this.state, ...(modelChanged ? { model: (sentModel as string).trim() } : {}) };
         if (sentEffort) next.effort = sentEffort;
         else delete next.effort;
+        if (hasSentServiceTier) next.serviceTier = sentServiceTier ?? null;
         if (dismissCompletedGoal) delete next.goal;
         this.save(next);
       }
@@ -1027,6 +1106,7 @@ export class CodexDriver {
     const sandboxPolicy = this.options.sandboxPolicy?.();
     const turnModel = resolveTurnModel(this.options.model?.(), this.state);
     const turnEffort = resolveTurnEffort(this.options.effort?.());
+    const turnServiceTier = resolveTurnServiceTier(this.options.serviceTier?.(), this.state);
     const attachments = prompt.attachments ?? [];
     const skills = prompt.skills ?? [];
     this.inbox.send(seq => codexRequestLine(seq, 'turn/start', {
@@ -1034,6 +1114,7 @@ export class CodexDriver {
       ...(sandboxPolicy ? { sandboxPolicy } : {}),
       ...(turnModel ? { model: turnModel } : {}),
       ...(turnEffort ? { effort: turnEffort } : {}),
+      ...(turnServiceTier.include ? { serviceTier: turnServiceTier.value } : {}),
     }), {
       actor: prompt.actor ?? 'core', kind: 'prompt', text: prompt.label ?? '（任务提示词）', method: 'turn/start',
       ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}),
@@ -1057,12 +1138,14 @@ export class CodexDriver {
     const sandboxPolicy = this.options.sandboxPolicy?.();
     const turnModel = resolveTurnModel(this.options.model?.(), this.state);
     const turnEffort = resolveTurnEffort(this.options.effort?.());
+    const turnServiceTier = resolveTurnServiceTier(this.options.serviceTier?.(), this.state);
     if (turnId) this.inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId, expectedTurnId: turnId, input }), { ...meta, method: 'turn/steer' });
     else if (this.inbox.takenOver()) this.inbox.send(seq => codexRequestLine(seq, 'turn/start', {
       threadId, input, approvalPolicy: this.options.approvalPolicy?.() ?? policyFor(this.inbox),
       ...(sandboxPolicy ? { sandboxPolicy } : {}),
       ...(turnModel ? { model: turnModel } : {}),
       ...(turnEffort ? { effort: turnEffort } : {}),
+      ...(turnServiceTier.include ? { serviceTier: turnServiceTier.value } : {}),
     }), { ...meta, method: 'turn/start' });
   }
 

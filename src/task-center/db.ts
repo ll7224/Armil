@@ -1718,6 +1718,8 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       ALTER TABLE session_delegations ADD COLUMN trigger_reason TEXT;
     `,
   },
+  // v66：本机驾驶舱会话可选初始速度档位（Codex priority/ultrafast、Claude fast，空表示标准/默认）
+  { version: 66, sql: `ALTER TABLE work_items ADD COLUMN service_tier TEXT;` },
 ];
 
 /** 当前代码期望的结构版本 */

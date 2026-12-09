@@ -12,9 +12,9 @@ import { gunzipSync } from 'node:zlib';
 import { listDescendantPids, processAlive, processStartedAt, type ProcessDescendant } from '../core/process-identity.js';
 import { stageLogPath } from './docker-executor.js';
 import { isShutdown, stagePrompt, type InterruptedAttempt, type SessionSwitch, type StageExecution, type StageExecutor, type StageResult } from './executor.js';
-import { approvalDetail, AttemptInbox, claudeApprovalLine, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeInitializeCommands, claudeInitializeModels, claudeInitModel, claudeInitSkillsAndCommands, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, checkAnswers, questionsOf, type ApprovalAnswers, type ApprovalView, type InboxEntry } from './live-input.js';
+import { approvalDetail, AttemptInbox, claudeApprovalLine, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, CLAUDE_SERVICE_TIER_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeFastModeStatus, claudeInitializeCommands, claudeInitializeModels, claudeInitModel, claudeInitSkillsAndCommands, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeServiceTierLine, claudeServiceTierResponse, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, checkAnswers, questionsOf, type ApprovalAnswers, type ApprovalView, type InboxEntry } from './live-input.js';
 import { agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, AGY_GOAL_CANCEL_PROMPT, agyTranscriptLastStep, agyTranscriptPath, createAgyReplayParser, parseAgyGoalPrompt, parseAgyTranscriptContextUsage, parseAgyTranscriptRounds, parseAgyTranscriptTurnMetrics, settleAgyIdleWakeupRound, type AgyTranscriptTurnMetrics } from './agy-live.js';
-import { codexBusy, codexClearGoal, codexCompact, CodexDriver, codexApprovalLine, codexEndedRequests, codexPauseGoal, codexResumeGoal, codexSetGoal, isCodexRolloutFile, readCodexPrompt, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexStartReview, codexTurnSettings, readCodexState, saveCodexPrompt, type CodexSkillInput, type CodexWakeupGoalAction } from './codex-live.js';
+import { codexBusy, codexClearGoal, codexCompact, CodexDriver, codexApprovalLine, codexEndedRequests, codexNeedsServiceTierSync, codexPauseGoal, codexResumeGoal, codexSetGoal, isCodexRolloutFile, readCodexPrompt, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexStartReview, codexTurnSettings, readCodexState, saveCodexPrompt, type CodexSkillInput, type CodexWakeupGoalAction } from './codex-live.js';
 import { readCodexBinaryVersion, resolveCodexBinary, resolveCodexCommand } from './codex-bin.js';
 import {
   DEFAULT_AUTO_RETIRE_OUTDATED_CODEX,
@@ -38,7 +38,7 @@ import { AgyNativeSubagentTracker, ClaudeNativeSubagentTracker, extractAgyNative
 import { withSystemProxyEnv } from './system-proxy.js';
 import { buildRoundError, buildSessionSystemEventsState, classifySessionFault, cloneSessionGoalState, CODEX_THREAD_STATUS_PROMPT, createClaudeReplayParser, goalCapabilitiesForEngine, inputActor, inputAttachments, inputClientId, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, redactSessionSecrets, roundHasSideEffects, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type NativeSubagentRecord, type SessionContextUsage, type SessionFault, type SessionGoalState, type SessionInput, type SessionRound, type SessionRoundError, type SessionRoundHandoff, type SessionRoundRetrySource, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode, type UnifiedCockpitPermissionMode } from './permission.js';
-import { adaptEffortForModel, classifyRuntimeAlert, codexConfigFingerprint, codexConfigWatchFiles, isSessionModelEngine, normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog, type SessionModelEngine, type SessionModelOption } from './session-model.js';
+import { adaptEffortForModel, adaptServiceTierForModel, classifyRuntimeAlert, codexConfigFingerprint, codexConfigWatchFiles, isSessionModelEngine, normalizeRequestedEffort, normalizeRequestedModel, normalizeRequestedServiceTier, validateSessionEffort, validateSessionModel, validateSessionServiceTier, type LocalModelCatalog, type SessionModelEngine, type SessionModelOption, type SessionServiceTierOption } from './session-model.js';
 import type { EngineAccountRegistry } from './engine-account-registry.js';
 import type { AccountPoolSelector } from './account-pool.js';
 import { applyAccountEnvironment, prepareAccountEnvironment } from './account-isolation.js';
@@ -186,6 +186,12 @@ interface LocalRecord {
   runtimeEffort?: string;
   effortError?: string;
   effortSettledSeq?: number;
+  requestedServiceTier?: string;
+  runtimeServiceTier?: string;
+  serviceTierState?: 'on' | 'off' | 'cooldown';
+  serviceTierDisabledReason?: string;
+  serviceTierError?: string;
+  serviceTierSettledSeq?: number;
   /** agy 切模型在途时的延迟同步屏障：等 modelSettledSeq >= 此值后按新 configOptions 自动对齐 thought_level */
   pendingEffortAfterModelSeq?: number;
   handedOffAt?: string;
@@ -617,6 +623,18 @@ interface LocalCockpitSession {
     value?: string;
     supported?: string[];
     defaultEffort?: string;
+    switchable: boolean;
+    pending?: boolean;
+    appliesNextTurn?: boolean;
+    error?: string;
+  };
+  serviceTier?: {
+    requested: string;
+    value?: string;
+    supported?: SessionServiceTierOption[];
+    defaultServiceTier?: string;
+    state?: 'on' | 'off' | 'cooldown';
+    disabledReason?: string;
     switchable: boolean;
     pending?: boolean;
     appliesNextTurn?: boolean;
@@ -2588,6 +2606,15 @@ export class LocalStageExecutor implements StageExecutor {
           ? (freshContext ? previous?.requestedEffort : native?.record.requestedEffort)
           : (sameEngineSettings ? settingsSource?.requestedEffort : undefined) ?? workItem.effort,
     );
+    const requestedServiceTier = agent.engine === 'agy'
+      ? 'default'
+      : normalizeRequestedServiceTier(
+        retryingSwitch
+          ? (sameEngineSettings ? priorRestart?.requestedServiceTier : undefined)
+          : switching
+            ? (freshContext ? previous?.requestedServiceTier : native?.record.requestedServiceTier)
+            : (sameEngineSettings ? settingsSource?.requestedServiceTier : undefined) ?? workItem.serviceTier,
+      );
     const sessionId = previousSessionId ?? (agent.engine === 'claude-code' ? randomUUID() : undefined);
     const prevAttemptDir = stage.attempts > 1 ? join(this.options.dataDir, 'control', `${stage.id}-a${stage.attempts - 1}`) : undefined;
     const stageRestartPath = !resuming && !switching && stage.attempts > 1 ? this.restartInputFilePath(stage.id) : undefined;
@@ -2809,7 +2836,7 @@ export class LocalStageExecutor implements StageExecutor {
       ...(carriedWorkspace?.archiveDirtyFiles !== undefined ? { archiveDirtyFiles: carriedWorkspace.archiveDirtyFiles } : {}),
       ...(carriedWorkspace?.archiveUnmergedCommits !== undefined ? { archiveUnmergedCommits: carriedWorkspace.archiveUnmergedCommits } : {}),
       ...(hookError ? { hookError } : {}),
-      permissionMode, requestedModel, requestedEffort, ...(codexStatusInThread ? { statusInThread: true } : {}),
+      permissionMode, requestedModel, requestedEffort, requestedServiceTier, ...(codexStatusInThread ? { statusInThread: true } : {}),
       startedAt: nowIso, controlDir: dir, agentId: agent.id, ...(effectiveResumedFrom !== undefined ? { resumedFrom: effectiveResumedFrom } : {}),
       ...(switching ? { switchedFrom: { requestId: switchRequest!.requestId, toAgentId: agent.id, fromAttempt: effectiveResumedFrom!, at: switchRequest!.requestedAt,
         ...(switchRequest!.fromAgentId ? { fromAgentId: switchRequest!.fromAgentId } : {}), ...(switchRequest!.note ? { note: switchRequest!.note } : {}),
@@ -2948,6 +2975,7 @@ export class LocalStageExecutor implements StageExecutor {
           : parentCollabAttachment?.hintText;
         codexHandshake(inbox, { cwd: execCwd, sandbox: codexStart.sandbox, approvalPolicy: codexStart.approvalPolicy,
           ...(requestedModel !== 'default' ? { model: requestedModel } : {}),
+          ...(requestedServiceTier !== 'default' || previousSessionId ? { serviceTier: requestedServiceTier } : {}),
           ...(previousSessionId ? { resume: previousSessionId } : codexDevInstructions ? { developerInstructions: codexDevInstructions } : {}) });
       }
       const agyDriver = agent.engine === 'agy' ? new AgyDriver(inbox, dir, { cwd: execCwd, permissionMode: permissionMode as AgyPermissionMode,
@@ -3035,7 +3063,8 @@ export class LocalStageExecutor implements StageExecutor {
           ...(claudeDisallowed.length ? ['--disallowedTools', claudeDisallowed.join(',')] : []),
           ...(parentCollabAttachment ? ['--allowedTools', 'Bash(yanshi-collab *)'] : []),
           ...(requestedModel === 'default' ? [] : ['--model', requestedModel]),
-          ...(requestedEffort === 'default' ? [] : ['--effort', requestedEffort]), '--append-system-prompt', claudeSystemPrompt]
+          ...(requestedEffort === 'default' ? [] : ['--effort', requestedEffort]),
+          ...(requestedServiceTier === 'default' ? [] : ['--fast-mode', 'on']), '--append-system-prompt', claudeSystemPrompt]
         : agent.engine === 'codex' ? [...command, ...(requestedModel === 'default' ? [] : ['-c', `model=${JSON.stringify(requestedModel)}`])] : command;
       writeJson(join(dir, 'relay-command.json'), { command: cliCommand });
       const relayProcess = spawn(process.execPath, [relay, dir, '--local'],
@@ -3364,6 +3393,7 @@ export class LocalStageExecutor implements StageExecutor {
       },
       model: () => this.record(stage)?.requestedModel,
       effort: () => this.record(stage)?.requestedEffort,
+      serviceTier: () => this.record(stage)?.requestedServiceTier,
       onSkillsChanged: () => { void this.options.skillCatalog?.refresh(['codex'], record.worktree).catch(() => {}); },
       syncGoalOnResume: true,
     }) : undefined;
@@ -3523,15 +3553,17 @@ export class LocalStageExecutor implements StageExecutor {
             const nextOptions: SessionModelOption[] = initModels.options.map(item => ({
               value: item.value, label: item.label, source: 'cli',
               ...(item.supportedEfforts?.length ? { supportedEfforts: item.supportedEfforts, ...(item.defaultEffort ? { defaultEffort: item.defaultEffort } : {}) } : {}),
+              ...(item.serviceTiers?.length ? { serviceTiers: item.serviceTiers } : {}),
+              ...(item.defaultServiceTier ? { defaultServiceTier: item.defaultServiceTier } : {}),
             }));
             const latest = this.record(stage);
             if (latest && nextOptions.length && JSON.stringify(latest.runtimeModelOptions ?? []) !== JSON.stringify(nextOptions)) {
               writeJson(join(this.dir(stage), 'local.json'), { ...latest, runtimeModelOptions: nextOptions });
             }
-            const catalogKey = JSON.stringify([initModels.detectedDefault, initModels.options]);
+            const catalogKey = JSON.stringify([initModels.detectedDefault, initModels.defaultServiceTiers ?? null, initModels.options]);
             if (catalogKey !== syncedClaudeCatalogKey) {
               syncedClaudeCatalogKey = catalogKey;
-              this.options.modelCatalog?.recordRuntimeOptions('claude-code', initModels.options, initModels.detectedDefault);
+              this.options.modelCatalog?.recordRuntimeOptions('claude-code', initModels.options, initModels.detectedDefault, initModels.defaultServiceTiers);
             }
           }
           const initModel = claudeInitModel(line);
@@ -3585,6 +3617,64 @@ export class LocalStageExecutor implements StageExecutor {
                   effortError: effortResp.error ? redactSessionSecrets(effortResp.error) : effortResp.error,
                   effortSettledSeq: match.seq,
                 };
+                writeJson(join(this.dir(stage), 'local.json'), next);
+              }
+            }
+          }
+          const serviceTierResp = claudeServiceTierResponse(line);
+          if (serviceTierResp) {
+            const tierEntries = inbox.entries().filter(entry => entry.kind === 'service_tier');
+            const match = tierEntries.find(entry => `${CLAUDE_SERVICE_TIER_ID_PREFIX}${entry.seq}` === serviceTierResp.requestId);
+            const latestTierSeq = tierEntries.at(-1)?.seq ?? -1;
+            const isLatestTierReq = Boolean(match && match.seq >= latestTierSeq);
+            const latest = this.record(stage);
+            if (match && latest && match.seq > (latest.serviceTierSettledSeq ?? -1)) {
+              if (serviceTierResp.ok) {
+                const target = normalizeRequestedServiceTier(match.text);
+                const next: LocalRecord = { ...latest, serviceTierSettledSeq: match.seq };
+                if (target === 'default') {
+                  delete next.runtimeServiceTier;
+                  next.serviceTierState = 'off';
+                  delete next.serviceTierDisabledReason;
+                } else {
+                  next.runtimeServiceTier = target;
+                  next.serviceTierState = 'on';
+                  delete next.serviceTierDisabledReason;
+                }
+                if (isLatestTierReq) delete next.serviceTierError;
+                writeJson(join(this.dir(stage), 'local.json'), next);
+              } else {
+                const next: LocalRecord = {
+                  ...latest,
+                  serviceTierSettledSeq: match.seq,
+                  ...(isLatestTierReq ? {
+                    requestedServiceTier: latest.runtimeServiceTier ?? 'default',
+                    serviceTierError: serviceTierResp.error ? redactSessionSecrets(serviceTierResp.error) : serviceTierResp.error,
+                  } : {}),
+                };
+                writeJson(join(this.dir(stage), 'local.json'), next);
+              }
+            }
+          }
+          const fastStatus = claudeFastModeStatus(line);
+          if (fastStatus) {
+            const latest = this.record(stage);
+            if (latest) {
+              const nextState = fastStatus.state ?? latest.serviceTierState;
+              const nextReason = fastStatus.disabledReason;
+              const nextRuntime = nextState === 'on' || nextState === 'cooldown' ? 'fast' : nextState === 'off' ? undefined : latest.runtimeServiceTier;
+              if (
+                latest.serviceTierState !== nextState
+                || latest.serviceTierDisabledReason !== nextReason
+                || latest.runtimeServiceTier !== nextRuntime
+              ) {
+                const next: LocalRecord = { ...latest };
+                if (nextState) next.serviceTierState = nextState;
+                else delete next.serviceTierState;
+                if (nextReason) next.serviceTierDisabledReason = nextReason;
+                else delete next.serviceTierDisabledReason;
+                if (nextRuntime) next.runtimeServiceTier = nextRuntime;
+                else delete next.runtimeServiceTier;
                 writeJson(join(this.dir(stage), 'local.json'), next);
               }
             }
@@ -3694,9 +3784,15 @@ export class LocalStageExecutor implements StageExecutor {
             && (JSON.stringify(latest.goal ?? null) !== JSON.stringify(state.goal ?? null)
               || Boolean(latest.goalCleared) !== (!state.goal && Boolean(state.goalSettledSeq))
               || latest.goalPendingSeq !== undefined);
+          const rawCodexRuntimeTier = typeof state.serviceTier === 'string' ? state.serviceTier.trim().toLowerCase() : '';
+          const codexRuntimeTier = rawCodexRuntimeTier && rawCodexRuntimeTier !== 'default' && rawCodexRuntimeTier !== 'standard'
+            ? rawCodexRuntimeTier
+            : undefined;
+          const codexTierSynced = state.serviceTier !== undefined && latest?.runtimeServiceTier !== codexRuntimeTier;
           if (latest && ((state.threadId && latest.sessionId !== state.threadId)
             || (state.model && (latest.runtimeModel !== state.model || latest.runtimeModelSource !== 'codex'))
             || latest.runtimeEffort !== state.effort
+            || codexTierSynced
             || goalChanged)) {
             const next: LocalRecord = {
               ...latest,
@@ -3705,6 +3801,10 @@ export class LocalStageExecutor implements StageExecutor {
             };
             if (state.effort) next.runtimeEffort = state.effort;
             else delete next.runtimeEffort;
+            if (state.serviceTier !== undefined) {
+              if (codexRuntimeTier) next.runtimeServiceTier = codexRuntimeTier;
+              else delete next.runtimeServiceTier;
+            }
             if (pendingGoalSettled) {
               delete next.goalPendingSeq;
               if (state.goal) {
@@ -4174,9 +4274,11 @@ export class LocalStageExecutor implements StageExecutor {
     initialModel = 'default',
     initialEffort = 'default',
     workspaceMeta?: { mode?: SessionWorkspaceMode; baseRef?: string; pinned?: boolean; projectWorkspaceDir?: string; projectBaseRef?: string },
+    initialServiceTier = 'default',
   ): LocalCockpitSession {
     const normalizedInitialModel = normalizeRequestedModel(initialModel);
     const normalizedInitialEffort = normalizeRequestedEffort(initialEffort);
+    const normalizedInitialServiceTier = normalizeRequestedServiceTier(initialServiceTier);
     if (!stage.attempts) {
       const mode: SessionWorkspaceMode = workspaceMeta?.mode ?? 'worktree';
       return {
@@ -4195,6 +4297,7 @@ export class LocalStageExecutor implements StageExecutor {
         permissionMode: coerceStoredPermissionMode(initialPermissionMode),
         model: { requested: normalizedInitialModel, switchable: false },
         effort: { requested: normalizedInitialEffort, switchable: false },
+        serviceTier: { requested: normalizedInitialServiceTier, switchable: false },
         canAccept: false,
         approvals: [],
         handoffReady: { available: false, reason: '尚无可转交的完成轮次' },
@@ -4287,6 +4390,11 @@ export class LocalStageExecutor implements StageExecutor {
         ...(record?.runtimeEffort ? { value: record.runtimeEffort } : {}),
         switchable: false,
       },
+      serviceTier: {
+        requested: normalizeRequestedServiceTier(record?.requestedServiceTier ?? normalizedInitialServiceTier),
+        ...(record?.runtimeServiceTier ? { value: record.runtimeServiceTier } : {}),
+        switchable: false,
+      },
       ...(record?.lastTurnEndedAt ? { waitingSince: record.lastTurnEndedAt } : {}),
       ...(parked && record?.parkedAt ? { hibernated: { at: record.parkedAt, reason: record.parkedReason ?? 'idle', ...(record.parkedMessage ? { message: record.parkedMessage } : {}) } } : {}),
       ...(record?.retireAfterTurn ? { retireAfterTurn: true, ...(record.retireReason ? { retireReason: record.retireReason } : {}) } : {}),
@@ -4303,11 +4411,12 @@ export class LocalStageExecutor implements StageExecutor {
     initialModel = 'default',
     initialEffort = 'default',
     workspaceMeta?: SessionWorkspaceViewMeta,
+    initialServiceTier = 'default',
   ) {
-    if (!stage.attempts) return this.sessionUncached(stage, initialPermissionMode, [], initialModel, initialEffort, workspaceMeta).value;
+    if (!stage.attempts) return this.sessionUncached(stage, initialPermissionMode, [], initialModel, initialEffort, workspaceMeta, initialServiceTier).value;
     const chain = this.sessionChain(stage);
     const key = stage.id;
-    const signature = this.sessionSignature(stage, initialPermissionMode, initialModel, initialEffort, chain, workspaceMeta);
+    const signature = this.sessionSignature(stage, initialPermissionMode, initialModel, initialEffort, chain, workspaceMeta, initialServiceTier);
     const attachChangeStatus = (view: LocalCockpitSession): LocalCockpitSession => {
       if (!workspaceMeta?.includeChangeStatus) return view;
       const latestRecord = chain.at(-1)?.record;
@@ -4340,7 +4449,7 @@ export class LocalStageExecutor implements StageExecutor {
         return updated;
       }
     }
-    const { value: uncachedValue, currentAttemptRounds } = this.sessionUncached(stage, initialPermissionMode, chain, initialModel, initialEffort, workspaceMeta);
+    const { value: uncachedValue, currentAttemptRounds } = this.sessionUncached(stage, initialPermissionMode, chain, initialModel, initialEffort, workspaceMeta, initialServiceTier);
     const value = attachChangeStatus(uncachedValue);
     this.sessionCache.delete(key);
     this.sessionCache.set(key, { signature, value, currentAttemptRounds });
@@ -4448,22 +4557,63 @@ export class LocalStageExecutor implements StageExecutor {
     return value;
   }
 
-  /** 把运行态探测到的模型选项与 modelCatalog 合并，确保 supportedEfforts / defaultEffort 不被剥离 */
+  /** 把运行态探测到的模型选项与 modelCatalog 合并，确保 supportedEfforts / defaultEffort / serviceTiers 不被剥离 */
   private enrichRuntimeModelOptions(engine: string, options?: readonly SessionModelOption[]): SessionModelOption[] | undefined {
     if (!options?.length) return undefined;
     const catalogOptions = this.options.modelCatalog?.catalogForAgent({ engine })?.options ?? [];
     if (!catalogOptions.length) return [...options];
     const byValue = new Map(catalogOptions.map(opt => [opt.value, opt]));
     return options.map(opt => {
-      if (opt.supportedEfforts?.length) return opt;
       const meta = byValue.get(opt.value);
-      if (!meta?.supportedEfforts?.length) return opt;
+      if (!meta) return opt;
+      const supportedEfforts = opt.supportedEfforts?.length ? opt.supportedEfforts : meta.supportedEfforts;
+      const defaultEffort = opt.defaultEffort ?? meta.defaultEffort;
+      const serviceTiers = opt.serviceTiers?.length ? opt.serviceTiers : meta.serviceTiers;
+      const defaultServiceTier = opt.defaultServiceTier ?? meta.defaultServiceTier;
+      if (
+        supportedEfforts === opt.supportedEfforts
+        && defaultEffort === opt.defaultEffort
+        && serviceTiers === opt.serviceTiers
+        && defaultServiceTier === opt.defaultServiceTier
+      ) {
+        return opt;
+      }
       return {
         ...opt,
-        supportedEfforts: meta.supportedEfforts,
-        ...(meta.defaultEffort ? { defaultEffort: meta.defaultEffort } : {}),
+        ...(supportedEfforts?.length ? { supportedEfforts, ...(defaultEffort ? { defaultEffort } : {}) } : {}),
+        ...(serviceTiers?.length ? { serviceTiers } : {}),
+        ...(defaultServiceTier ? { defaultServiceTier } : {}),
       };
     });
+  }
+
+  private resolveServiceTierMeta(
+    engine: string,
+    effectiveModel: string | undefined,
+    runtimeOptions?: readonly SessionModelOption[],
+  ): { supported?: SessionServiceTierOption[]; defaultServiceTier?: string; knownModel: boolean } {
+    if (engine === 'agy') return { knownModel: true };
+    const target = normalizeRequestedModel(effectiveModel);
+    const catalogOptions = this.options.modelCatalog?.catalogForAgent({ engine })?.options ?? [];
+    const matchOption = (list?: readonly SessionModelOption[]) => {
+      if (!list?.length) return undefined;
+      return list.find(opt => opt.value === target)
+        ?? (target === 'default' ? list.find(opt => opt.value === 'default') : undefined);
+    };
+    const fromRuntime = matchOption(runtimeOptions);
+    const fromCatalog = matchOption(catalogOptions);
+    const knownModel = Boolean(fromRuntime || fromCatalog);
+    const supported = fromRuntime?.serviceTiers?.length
+      ? fromRuntime.serviceTiers
+      : fromCatalog?.serviceTiers?.length
+        ? fromCatalog.serviceTiers
+        : undefined;
+    const defaultServiceTier = fromRuntime?.defaultServiceTier ?? fromCatalog?.defaultServiceTier;
+    return {
+      ...(supported?.length ? { supported } : {}),
+      ...(defaultServiceTier ? { defaultServiceTier } : {}),
+      knownModel,
+    };
   }
 
   private resolveEffortMeta(
@@ -5016,9 +5166,11 @@ export class LocalStageExecutor implements StageExecutor {
     initialModel = 'default',
     initialEffort = 'default',
     workspaceMeta?: SessionWorkspaceViewMeta,
+    initialServiceTier = 'default',
   ): { value: LocalCockpitSession; currentAttemptRounds: SessionRound[] } {
     const normalizedInitialModel = normalizeRequestedModel(initialModel);
     const normalizedInitialEffort = normalizeRequestedEffort(initialEffort);
+    const normalizedInitialServiceTier = normalizeRequestedServiceTier(initialServiceTier);
     if (!stage.attempts) {
       const mode: SessionWorkspaceMode = workspaceMeta?.mode ?? 'worktree';
       return {
@@ -5033,6 +5185,7 @@ export class LocalStageExecutor implements StageExecutor {
           permissionMode: coerceStoredPermissionMode(initialPermissionMode),
           model: { requested: normalizedInitialModel, switchable: false },
           effort: { requested: normalizedInitialEffort, switchable: false },
+          serviceTier: { requested: normalizedInitialServiceTier, switchable: false },
           canAccept: false, approvals: [], handoffReady: { available: false, reason: '尚无可转交的完成轮次' } },
         currentAttemptRounds: [],
       };
@@ -6029,6 +6182,38 @@ export class LocalStageExecutor implements StageExecutor {
           ? (effortRequested === 'default' ? Boolean(effortValue) : effortValue !== effortRequested)
           : effortInFlightPending;
 
+        // 速度档位（Fast / Ultrafast；按当前有效模型动态计算支持档位，agy 不支持）
+        const latestServiceTierEntry = currentEntries.filter(entry => entry.kind === 'service_tier').at(-1);
+        const serviceTierSettledSeq = record?.serviceTierSettledSeq ?? -1;
+        const serviceTierInFlightPending = engine === 'claude-code' && Boolean(latestServiceTierEntry && latestServiceTierEntry.seq > serviceTierSettledSeq);
+        const serviceTierRequested = engine === 'agy'
+          ? 'default'
+          : normalizeRequestedServiceTier(record?.requestedServiceTier ?? normalizedInitialServiceTier);
+        const serviceTierMeta = this.resolveServiceTierMeta(engine, effectiveModelForEffort, options);
+        const rawServiceTierValue = inFlightPending
+          ? undefined
+          : (record?.runtimeServiceTier ?? (engine === 'codex' && typeof codexState?.serviceTier === 'string' ? codexState.serviceTier : undefined));
+        const cleanedServiceTierValue = typeof rawServiceTierValue === 'string' ? rawServiceTierValue.trim().toLowerCase() : '';
+        const serviceTierValue = cleanedServiceTierValue && cleanedServiceTierValue !== 'default' && cleanedServiceTierValue !== 'standard'
+          ? cleanedServiceTierValue
+          : undefined;
+        const codexGoalActive = engine === 'codex' && stage.status === 'claimed' && goalState?.status === 'active';
+        const serviceTierSwitchable = (stage.status === 'claimed' || interruptedEditable)
+          && !record?.handedOffAt
+          && !record?.acceptedAt
+          && engine !== 'agy'
+          && !codexGoalActive
+          && Boolean(serviceTierMeta.supported?.length);
+        const serviceTierDisabledReason = codexGoalActive
+          ? '目标自主续轮中暂不可切换速度档位，暂停或结束后可切换'
+          : (engine === 'claude-code' ? record?.serviceTierDisabledReason : undefined);
+        const serviceTierError = record?.serviceTierError;
+        const serviceTierPending = engine === 'codex'
+          ? (serviceTierRequested === 'default'
+            ? Boolean(serviceTierValue && serviceTierValue !== serviceTierMeta.defaultServiceTier)
+            : serviceTierValue !== serviceTierRequested)
+          : serviceTierInFlightPending;
+
         return {
           model: {
             requested,
@@ -6048,6 +6233,18 @@ export class LocalStageExecutor implements StageExecutor {
             ...(effortPending ? { pending: true } : {}),
             ...(engine === 'codex' ? { appliesNextTurn: true } : {}),
             ...(effortError ? { error: effortError } : {}),
+          },
+          serviceTier: {
+            requested: serviceTierRequested,
+            ...(serviceTierValue ? { value: serviceTierValue } : {}),
+            ...(serviceTierMeta.supported?.length ? { supported: serviceTierMeta.supported } : {}),
+            ...(serviceTierMeta.defaultServiceTier ? { defaultServiceTier: serviceTierMeta.defaultServiceTier } : {}),
+            ...(engine === 'claude-code' && record?.serviceTierState ? { state: record.serviceTierState } : {}),
+            ...(serviceTierDisabledReason ? { disabledReason: serviceTierDisabledReason } : {}),
+            switchable: serviceTierSwitchable,
+            ...(serviceTierPending ? { pending: true } : {}),
+            ...(engine === 'codex' ? { appliesNextTurn: true } : {}),
+            ...(serviceTierError ? { error: serviceTierError } : {}),
           },
         };
       })(),
@@ -6127,7 +6324,8 @@ export class LocalStageExecutor implements StageExecutor {
 
   private sessionSignature(stage: StageTask, initialPermissionMode: CockpitPermissionMode, initialModel: string, initialEffort: string,
     chain: Array<{ attempt: number; dir: string; record: LocalRecord }>,
-    workspaceMeta?: SessionWorkspaceViewMeta): string {
+    workspaceMeta?: SessionWorkspaceViewMeta,
+    initialServiceTier = 'default'): string {
     const attempts = chain.map(({ attempt, dir, record }) => {
       const log = stageLogPath(this.options.dataDir, stage.id, attempt);
       const logVer = fileVersion(log);
@@ -6177,7 +6375,7 @@ export class LocalStageExecutor implements StageExecutor {
     const subLogPaths = this.activeSubagentLogPaths.get(stage.id) ?? [];
     const subVers = subLogPaths.length ? subLogPaths.map(p => `${p}:${fileVersion(p) ?? '-'}`) : null;
     return JSON.stringify([stage.id, stage.attempts, stage.status, stage.updatedAt, stage.error, stage.attentionReason, stage.resumedFrom, Boolean(stage.resumeRequest), stage.agentId,
-      initialPermissionMode, normalizeRequestedModel(initialModel), normalizeRequestedEffort(initialEffort), sigWorkspaceMeta, retriedVer, restartInputVer, preWakeupVer, subVers, attempts]);
+      initialPermissionMode, normalizeRequestedModel(initialModel), normalizeRequestedEffort(initialEffort), normalizeRequestedServiceTier(initialServiceTier), sigWorkspaceMeta, retriedVer, restartInputVer, preWakeupVer, subVers, attempts]);
   }
 
   private codexHome(): string {
@@ -7939,7 +8137,10 @@ export class LocalStageExecutor implements StageExecutor {
         forceApprovalOnRequest: Boolean(record.isDelegationChild),
       });
       if (hasGoalSet && goalAction) {
-        const hasRichInput = delivered.length > 0 || skills.length > 0 || Boolean(goalAction.withInitialPrompt);
+        const codexState = readCodexState(this.dir(stage));
+        const idleForGoalSync = !codexState.turnId || this.session(stage).state !== 'running';
+        const needsTierSync = idleForGoalSync && codexNeedsServiceTierSync(record.requestedServiceTier, codexState);
+        const hasRichInput = delivered.length > 0 || skills.length > 0 || Boolean(goalAction.withInitialPrompt) || needsTierSync;
         if (!hasRichInput) {
           seq = codexSetGoal(this.inbox(stage), this.dir(stage), actor, {
             objective: goalObjective,
@@ -7951,7 +8152,7 @@ export class LocalStageExecutor implements StageExecutor {
           });
           goalPendingSeq = seq;
         } else {
-          seq = codexSendText(this.inbox(stage), this.dir(stage), record.statusInThread ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered, record.requestedEffort, skills, clientMessageId, deliveryKey);
+          seq = codexSendText(this.inbox(stage), this.dir(stage), record.statusInThread ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered, record.requestedEffort, skills, clientMessageId, deliveryKey, record.requestedServiceTier, needsTierSync);
           goalPendingSeq = codexSetGoal(this.inbox(stage), this.dir(stage), actor, {
             objective: goalObjective,
             status: 'active',
@@ -7960,7 +8161,7 @@ export class LocalStageExecutor implements StageExecutor {
           });
         }
       } else {
-        seq = codexSendText(this.inbox(stage), this.dir(stage), record.statusInThread ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered, record.requestedEffort, skills, clientMessageId, deliveryKey);
+        seq = codexSendText(this.inbox(stage), this.dir(stage), record.statusInThread ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered, record.requestedEffort, skills, clientMessageId, deliveryKey, record.requestedServiceTier);
       }
     } else if (record?.engine === 'agy') {
       if (!record.sessionId) throw new Error('agy ACP 会话尚未建立');
@@ -8110,6 +8311,20 @@ export class LocalStageExecutor implements StageExecutor {
     const nowIso = new Date().toISOString();
 
     if (record.engine === 'codex') {
+      const codexState = readCodexState(this.dir(stage));
+      if (!busy && codexNeedsServiceTierSync(record.requestedServiceTier, codexState)) {
+        const codexTurn = codexTurnSettings(coerceStoredPermissionMode(record.permissionMode), {
+          readonly: record.delegationMode === 'readonly',
+          extraWritableRoots: record.collabDir ? [record.collabDir] : undefined,
+          forceApprovalOnRequest: Boolean(record.isDelegationChild),
+        });
+        codexSendText(
+          this.inbox(stage), this.dir(stage),
+          record.statusInThread ? objective : `${objective}\n\n${SESSION_STATUS_PROMPT}`,
+          actor, codexTurn.approvalPolicy, `/goal ${objective}`, codexTurn.sandboxPolicy,
+          record.requestedModel, [], record.requestedEffort, [], undefined, undefined, record.requestedServiceTier, true,
+        );
+      }
       const seq = codexSetGoal(this.inbox(stage), this.dir(stage), actor, {
         objective,
         status: 'active',
@@ -8202,6 +8417,23 @@ export class LocalStageExecutor implements StageExecutor {
     if (!caps.canPauseResume) throw new Error('当前引擎不支持恢复目标，请重新设置目标');
     const view = this.session(stage);
     if (!view.goal) throw new Error('当前会话没有可恢复的目标');
+    if (record.engine === 'codex') {
+      const codexState = readCodexState(this.dir(stage));
+      const busy = view.state === 'running' || view.pendingInputs.length > 0 || Boolean(view.systemEvents?.some(event => event.status === 'running'));
+      if (!busy && codexNeedsServiceTierSync(record.requestedServiceTier, codexState)) {
+        const codexTurn = codexTurnSettings(coerceStoredPermissionMode(record.permissionMode), {
+          readonly: record.delegationMode === 'readonly',
+          extraWritableRoots: record.collabDir ? [record.collabDir] : undefined,
+          forceApprovalOnRequest: Boolean(record.isDelegationChild),
+        });
+        codexSendText(
+          this.inbox(stage), this.dir(stage),
+          `继续执行目标：${view.goal.objective}`,
+          actor, codexTurn.approvalPolicy, '/goal resume', codexTurn.sandboxPolicy,
+          record.requestedModel, [], record.requestedEffort, [], undefined, undefined, record.requestedServiceTier, true,
+        );
+      }
+    }
     const seq = codexResumeGoal(this.inbox(stage), this.dir(stage), actor, params.tokenBudget);
     const updatedGoal: SessionGoalState = {
       ...view.goal,
@@ -8524,7 +8756,7 @@ export class LocalStageExecutor implements StageExecutor {
     }
     if (from !== normalized) this.notifySessionChange(stage.id);
   }
-  async setModel(stage: StageTask, model: string, actor: string, effortOverride?: string): Promise<{ from: string; to: string; seq?: number; appliesNextTurn?: boolean; effortFrom?: string; effortTo?: string }> {
+  async setModel(stage: StageTask, model: string, actor: string, effortOverride?: string, serviceTierOverride?: string): Promise<{ from: string; to: string; seq?: number; appliesNextTurn?: boolean; effortFrom?: string; effortTo?: string; serviceTierFrom?: string; serviceTierTo?: string }> {
     const effective = this.effectiveAttempt(stage);
     const record = effective?.record;
     const interrupted = this.isInterruptedEditable(stage, record);
@@ -8537,18 +8769,29 @@ export class LocalStageExecutor implements StageExecutor {
     const target = validateSessionModel(record.engine, model, knownAgy);
     const from = normalizeRequestedModel(record.requestedModel);
     const effortFrom = normalizeRequestedEffort(record.requestedEffort);
+    const serviceTierFrom = normalizeRequestedServiceTier(record.requestedServiceTier);
     const sameModel = from === target;
+    const enrichedOptions = this.enrichRuntimeModelOptions(record.engine, record.runtimeModelOptions);
     const nextMeta = this.resolveEffortMeta(
       record.engine,
       target,
-      this.enrichRuntimeModelOptions(record.engine, record.runtimeModelOptions),
+      enrichedOptions,
       agyState?.effortOptions,
       { agyEffortsModel: agyState?.effortOptionsModel, modelPending: !sameModel },
     );
+    const nextServiceTierMeta = this.resolveServiceTierMeta(record.engine, target, enrichedOptions);
     const explicitEffort = effortOverride !== undefined
       ? validateSessionEffort(effortOverride, nextMeta.supported)
       : undefined;
-    if (sameModel && !record.modelError && (explicitEffort === undefined || explicitEffort === effortFrom)) {
+    const explicitServiceTier = serviceTierOverride !== undefined
+      ? validateSessionServiceTier(serviceTierOverride, nextServiceTierMeta.supported, { engine: record.engine, knownModel: nextServiceTierMeta.knownModel })
+      : undefined;
+    if (
+      sameModel
+      && !record.modelError
+      && (explicitEffort === undefined || explicitEffort === effortFrom)
+      && (explicitServiceTier === undefined || explicitServiceTier === serviceTierFrom)
+    ) {
       return { from, to: target, ...(record.engine === 'codex' || interrupted ? { appliesNextTurn: true } : {}) };
     }
     const computeNextEffort = (curEffort: string): { nextEffort: string; changed: boolean } => {
@@ -8559,35 +8802,65 @@ export class LocalStageExecutor implements StageExecutor {
       return { nextEffort: curEffort, changed: false };
     };
     const effortPlan = computeNextEffort(effortFrom);
+    const computeNextServiceTier = (curTier: string): { nextServiceTier: string; changed: boolean } => {
+      if (record.engine === 'agy') return { nextServiceTier: 'default', changed: curTier !== 'default' };
+      if (explicitServiceTier !== undefined) return { nextServiceTier: explicitServiceTier, changed: explicitServiceTier !== curTier };
+      if (curTier === 'default') return { nextServiceTier: 'default', changed: false };
+      if (!nextServiceTierMeta.knownModel && !nextServiceTierMeta.supported?.length) {
+        return { nextServiceTier: curTier, changed: false };
+      }
+      const adapted = adaptServiceTierForModel(curTier, nextServiceTierMeta.supported);
+      return { nextServiceTier: adapted.requested, changed: adapted.requested !== curTier };
+    };
+    const serviceTierPlan = computeNextServiceTier(serviceTierFrom);
 
     if (interrupted) {
-      const next: LocalRecord = { ...record, requestedModel: target, requestedEffort: effortPlan.nextEffort };
+      const next: LocalRecord = {
+        ...record,
+        requestedModel: target,
+        requestedEffort: effortPlan.nextEffort,
+        requestedServiceTier: serviceTierPlan.nextServiceTier,
+      };
       delete next.modelError;
       if (effortPlan.changed || !sameModel) {
         delete next.effortError;
         delete next.runtimeEffort;
+      }
+      if (serviceTierPlan.changed || !sameModel) {
+        delete next.serviceTierError;
+        delete next.runtimeServiceTier;
       }
       writeJson(join(effective.dir, 'local.json'), next);
       this.sessionCache.delete(stage.id);
       return {
         from, to: target, appliesNextTurn: true,
         ...(effortPlan.changed ? { effortFrom, effortTo: effortPlan.nextEffort } : {}),
+        ...(serviceTierPlan.changed ? { serviceTierFrom, serviceTierTo: serviceTierPlan.nextServiceTier } : {}),
       };
     }
     if (!record.sessionId) throw new Error(`${record.engine} 会话尚未建立，不能切换模型`);
 
     if (record.engine === 'codex') {
-      const next: LocalRecord = { ...record, requestedModel: target, requestedEffort: effortPlan.nextEffort };
+      const next: LocalRecord = {
+        ...record,
+        requestedModel: target,
+        requestedEffort: effortPlan.nextEffort,
+        requestedServiceTier: serviceTierPlan.nextServiceTier,
+      };
       delete next.modelError;
       if (effortPlan.changed || !sameModel) {
         delete next.effortError;
         delete next.runtimeEffort;
+      }
+      if (serviceTierPlan.changed) {
+        delete next.serviceTierError;
       }
       writeJson(join(this.dir(stage), 'local.json'), next);
       this.notifySessionChange(stage.id);
       return {
         from, to: target, appliesNextTurn: true,
         ...(effortPlan.changed ? { effortFrom, effortTo: effortPlan.nextEffort } : {}),
+        ...(serviceTierPlan.changed ? { serviceTierFrom, serviceTierTo: serviceTierPlan.nextServiceTier } : {}),
       };
     }
 
@@ -8608,13 +8881,21 @@ export class LocalStageExecutor implements StageExecutor {
         seq = this.inbox(stage).send(nextSeq => claudeModelLine(nextSeq, target), { kind: 'model', actor, text: target });
       }
     }
-    const next: LocalRecord = { ...record, requestedModel: target, requestedEffort: effortPlan.nextEffort };
+    const next: LocalRecord = {
+      ...record,
+      requestedModel: target,
+      requestedEffort: effortPlan.nextEffort,
+      requestedServiceTier: serviceTierPlan.nextServiceTier,
+    };
     delete next.modelError;
     if (!sameModel) {
       delete next.runtimeEffort;
     }
     if (effortPlan.changed || explicitEffort !== undefined) {
       delete next.effortError;
+    }
+    if (serviceTierPlan.changed || explicitServiceTier !== undefined) {
+      delete next.serviceTierError;
     }
     if (record.engine === 'agy') {
       if (seq !== undefined) {
@@ -8630,16 +8911,24 @@ export class LocalStageExecutor implements StageExecutor {
           }
         }
       }
-    } else if (effortPlan.changed) {
-      this.inbox(stage).send(nextSeq => claudeEffortLine(nextSeq, effortPlan.nextEffort === 'default' ? null : effortPlan.nextEffort), {
-        kind: 'effort', actor, text: effortPlan.nextEffort,
-      });
+    } else {
+      if (effortPlan.changed) {
+        this.inbox(stage).send(nextSeq => claudeEffortLine(nextSeq, effortPlan.nextEffort === 'default' ? null : effortPlan.nextEffort), {
+          kind: 'effort', actor, text: effortPlan.nextEffort,
+        });
+      }
+      if (serviceTierPlan.changed) {
+        this.inbox(stage).send(nextSeq => claudeServiceTierLine(nextSeq, serviceTierPlan.nextServiceTier !== 'default'), {
+          kind: 'service_tier', actor, text: serviceTierPlan.nextServiceTier,
+        });
+      }
     }
     writeJson(join(this.dir(stage), 'local.json'), next);
     this.notifySessionChange(stage.id);
     return {
       from, to: target, ...(seq !== undefined ? { seq } : {}),
       ...(effortPlan.changed ? { effortFrom, effortTo: effortPlan.nextEffort } : {}),
+      ...(serviceTierPlan.changed ? { serviceTierFrom, serviceTierTo: serviceTierPlan.nextServiceTier } : {}),
     };
   }
   async setEffort(stage: StageTask, effort: string, actor: string): Promise<{ from: string; to: string; seq?: number; appliesNextTurn?: boolean }> {
@@ -8713,6 +9002,53 @@ export class LocalStageExecutor implements StageExecutor {
     const next: LocalRecord = { ...record, requestedEffort: target };
     delete next.effortError;
     delete next.pendingEffortAfterModelSeq;
+    writeJson(join(this.dir(stage), 'local.json'), next);
+    this.notifySessionChange(stage.id);
+    return { from, to: target, seq };
+  }
+  async setServiceTier(stage: StageTask, serviceTier: string, actor: string): Promise<{ from: string; to: string; seq?: number; appliesNextTurn?: boolean }> {
+    const effective = this.effectiveAttempt(stage);
+    const record = effective?.record;
+    const interrupted = this.isInterruptedEditable(stage, record);
+    if (!interrupted && !(await this.liveState(stage)).available) throw new Error('本机会话当前不能切换速度档位');
+    if (!record || !effective) throw new Error('本机会话记录不存在');
+    if (record.engine === 'agy') throw new Error('Antigravity 暂不支持速度档位');
+    const effectiveModel = record.requestedModel && record.requestedModel !== 'default' ? record.requestedModel : record.runtimeModel ?? 'default';
+    const meta = this.resolveServiceTierMeta(
+      record.engine,
+      effectiveModel,
+      this.enrichRuntimeModelOptions(record.engine, record.runtimeModelOptions),
+    );
+    const target = validateSessionServiceTier(serviceTier, meta.supported, { engine: record.engine, knownModel: meta.knownModel });
+    const from = normalizeRequestedServiceTier(record.requestedServiceTier);
+    if (from === target && !record.serviceTierError) {
+      return { from, to: target, ...(record.engine === 'codex' || interrupted ? { appliesNextTurn: true } : {}) };
+    }
+    if (interrupted) {
+      const next: LocalRecord = { ...record, requestedServiceTier: target };
+      delete next.serviceTierError;
+      writeJson(join(effective.dir, 'local.json'), next);
+      this.sessionCache.delete(stage.id);
+      return { from, to: target, appliesNextTurn: true };
+    }
+    if (!record.sessionId) throw new Error(`${record.engine} 会话尚未建立，不能切换速度档位`);
+
+    if (record.engine === 'codex') {
+      if (this.session(stage).goal?.status === 'active') {
+        throw new Error('目标自主续轮中暂不可切换速度档位，暂停或结束后可切换');
+      }
+      const next: LocalRecord = { ...record, requestedServiceTier: target };
+      delete next.serviceTierError;
+      writeJson(join(this.dir(stage), 'local.json'), next);
+      this.notifySessionChange(stage.id);
+      return { from, to: target, appliesNextTurn: true };
+    }
+
+    const seq = this.inbox(stage).send(nextSeq => claudeServiceTierLine(nextSeq, target !== 'default'), {
+      kind: 'service_tier', actor, text: target,
+    });
+    const next: LocalRecord = { ...record, requestedServiceTier: target };
+    delete next.serviceTierError;
     writeJson(join(this.dir(stage), 'local.json'), next);
     this.notifySessionChange(stage.id);
     return { from, to: target, seq };
