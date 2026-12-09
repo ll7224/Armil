@@ -10,7 +10,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { hostname as osHostname } from 'node:os';
-import { buildOpenApiDocument, CoreRestartRequestSchema, DesktopActivityRequestSchema, HostKeepAwakePatchSchema, PairChallengeRequestSchema, PairRedeemRequestSchema, PushRelayPatchSchema, CockpitProjectsAddSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, WorktreeFileWriteSchema, PolicySetSchema, StageInputSchema, StageCommandSchema, StageRetryInputSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionSwitchSchema, SessionForkSummarySchema, SessionHistoryPageSchema, StageCollaborationPatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, StageDelegationDispatchSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema } from './api-contract.js';
+import { buildOpenApiDocument, CoreRestartRequestSchema, DesktopActivityRequestSchema, HostKeepAwakePatchSchema, PairChallengeRequestSchema, PairRedeemRequestSchema, PushRelayPatchSchema, CockpitProjectsAddSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, WorktreeFileWriteSchema, PolicySetSchema, StageInputSchema, StageCommandSchema, StageRetryInputSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, SessionServiceTierChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionSwitchSchema, SessionForkSummarySchema, SessionHistoryPageSchema, StageCollaborationPatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, StageDelegationDispatchSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema } from './api-contract.js';
 import { isBlockedStage, WorkItemControlError } from './work-item-control.js';
 import { diffStreamRound, roundBaseline, type StreamRoundBaseline } from './session-stream.js';
 import type { TaskScheduler } from './scheduler.js';
@@ -56,7 +56,7 @@ import type { ReleaseGateExecutor } from './release-gate.js';
 import { ReleaseReceiptInputSchema } from './api-contract.js';
 import { coerceStoredPermissionMode, normalizePermissionMode, type CockpitPermissionMode } from './permission.js';
 import { AttachmentError, MAX_ATTACHMENT_BYTES, type AttachmentMeta, type AttachmentStore } from './attachments.js';
-import { isSessionModelEngine, mergeAgentModelCatalog, normalizeRequestedEffort, normalizeRequestedModel, validateSessionEffort, validateSessionModel, type LocalModelCatalog } from './session-model.js';
+import { isSessionModelEngine, mergeAgentModelCatalog, normalizeRequestedEffort, normalizeRequestedModel, normalizeRequestedServiceTier, validateSessionEffort, validateSessionModel, validateSessionServiceTier, type LocalModelCatalog } from './session-model.js';
 import { SkillCatalogError, type LocalSkillCatalog, type SkillEngine, type SkillRef } from './session-skills.js';
 import { ProjectRegistryError, type ProjectRegistry } from './project-registry.js';
 import { capDelegationPermission, normalizeCollaborationPolicy } from './delegation.js';
@@ -66,7 +66,7 @@ import { createCoreRuntimeInspector, type CoreRuntimeInspector } from './core-ru
 
 function sessionForWorkItem(
   cockpit: NonNullable<TaskCenterApiDeps['cockpit']>,
-  item: Pick<WorkItem, 'permissionMode' | 'model' | 'effort' | 'requestedAgents' | 'workspaceMode' | 'workspaceBaseRef' | 'worktreePinned' | 'goal' | 'createdAt' | 'attachments' | 'skills'>,
+  item: Pick<WorkItem, 'permissionMode' | 'model' | 'effort' | 'serviceTier' | 'requestedAgents' | 'workspaceMode' | 'workspaceBaseRef' | 'worktreePinned' | 'goal' | 'createdAt' | 'attachments' | 'skills'>,
   stage: StageTask,
   project?: Pick<ProjectConfig, 'workspaceDir' | 'baseRef'>,
   options?: { includeChangeStatus?: boolean },
@@ -93,6 +93,7 @@ function sessionForWorkItem(
         },
       } : {}),
     },
+    normalizeRequestedServiceTier(item.serviceTier),
   );
 }
 
@@ -141,7 +142,7 @@ function isDeviceAllowedRoute(method: string, path: string): boolean {
   if (/^\/api\/v1\/cockpit\/sessions\/[^/]+\/(worktree\/apply|archive|switch-account|confirm-rotation)$/.test(path) && method === 'POST') return true;
   if (path === '/api/v1/work-items' && method === 'POST') return true;
   if (/^\/api\/v1\/stages\/[^/]+\/(diffs|session-history|activity|files(?:\/(raw|tree))?|delegations)$/.test(path) && method === 'GET') return true;
-  if (/^\/api\/v1\/stages\/[^/]+\/(input|command|interrupt|model|effort|switch|fork-summary|permission-mode|accept|goal(?:\/(pause|resume))?|collaboration\/(pause|extend-limit)|delegations\/dispatch)$/.test(path) && method === 'POST') return true;
+  if (/^\/api\/v1\/stages\/[^/]+\/(input|command|interrupt|model|effort|service-tier|switch|fork-summary|permission-mode|accept|goal(?:\/(pause|resume))?|collaboration\/(pause|extend-limit)|delegations\/dispatch)$/.test(path) && method === 'POST') return true;
   if (/^\/api\/v1\/stages\/[^/]+\/(switch|goal)$/.test(path) && method === 'DELETE') return true;
   if (/^\/api\/v1\/stages\/[^/]+\/collaboration$/.test(path) && method === 'PATCH') return true;
   if (/^\/api\/v1\/stages\/[^/]+\/approvals\/[^/]+$/.test(path) && method === 'POST') return true;
@@ -240,7 +241,8 @@ export interface TaskCenterApiDeps {
     takeOver(stage: StageTask, actor: string): Promise<void>;
     interrupt(stage: StageTask, actor: string): Promise<number>;
     setPermissionMode?(stage: StageTask, mode: CockpitPermissionMode, actor: string): Promise<{ from: CockpitPermissionMode; seq?: number }>;
-    setModel?(stage: StageTask, model: string, actor: string, effort?: string): Promise<{ from: string; to: string; seq?: number; appliesNextTurn?: boolean; effortFrom?: string; effortTo?: string }>;
+    setModel?(stage: StageTask, model: string, actor: string, effort?: string, serviceTier?: string): Promise<{ from: string; to: string; seq?: number; appliesNextTurn?: boolean; effortFrom?: string; effortTo?: string; serviceTierFrom?: string; serviceTierTo?: string }>;
+    setServiceTier?(stage: StageTask, serviceTier: string, actor: string): Promise<{ from: string; to: string; seq?: number; appliesNextTurn?: boolean }>;
     /** 能否接着这次尝试的会话（第五片） */
     resumeState(stage: StageTask): Promise<{ available: boolean; reason?: string }>;
     /** 工具审批（第三片）：允许这一次或拒绝；结构化提问时允许 = 提交 answers。返回回答的输入序号与被回答的请求 */
@@ -786,6 +788,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           ...(project?.workspaceDir ? { projectWorkspaceDir: project.workspaceDir } : {}),
           ...(project?.baseRef ? { projectBaseRef: project.baseRef } : {}),
         },
+        workItem.serviceTier ?? 'default',
       );
     }
     return { ...sessionForWorkItem(cockpit, workItem, stage, project), rounds: [], summaryOnly: true };
@@ -1721,7 +1724,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       /** 轮次与协作以外的轻量侧栏字段签名；协作状态单独比较，未变化时 patch 帧不再重复携带全部协作历史 */
       const sideFingerprint = (sess: ReturnType<typeof sessionForWorkItem>) => JSON.stringify([
         sess.state, sess.rounds.length, sess.pendingInputs, sess.approvals,
-        sess.model ?? null, sess.effort ?? null,
+        sess.model ?? null, sess.effort ?? null, sess.serviceTier ?? null,
         sess.fault ?? null,
         sess.nativeSubagents ?? null,
         sess.contextUsage, sess.goal ?? null, sess.systemEvents, sess.lastActivityAt, sess.waitingSince,
@@ -1821,6 +1824,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
             approvals: fastFull.approvals,
             ...(fastFull.model ? { model: fastFull.model } : {}),
             ...(fastFull.effort ? { effort: fastFull.effort } : {}),
+            ...(fastFull.serviceTier ? { serviceTier: fastFull.serviceTier } : {}),
             ...(collabChanged ? { collaboration: fastFull.collaboration ?? null } : {}),
             fault: fastFull.fault ?? null,
             nativeSubagents: fastFull.nativeSubagents ?? null,
@@ -3403,22 +3407,31 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         try { targetEffort = validateSessionEffort(parsed.data.effort); }
         catch (error) { throw new HttpError(400, (error as Error).message); }
       }
+      let targetServiceTier: string | undefined;
+      if (parsed.data.serviceTier !== undefined) {
+        try { targetServiceTier = validateSessionServiceTier(parsed.data.serviceTier, undefined, { engine }); }
+        catch (error) { throw new HttpError(400, (error as Error).message); }
+      }
       if (!deps.cockpit.executor.setModel) throw new HttpError(409, '当前本机执行器不支持模型切换');
       try {
-        const change = await deps.cockpit.executor.setModel(stage, target, actor, targetEffort);
+        const change = await deps.cockpit.executor.setModel(stage, target, actor, targetEffort, targetServiceTier);
         if (change.from !== change.to) store.recordModelChange(stage, change.from, change.to, change.seq, actor);
         if (change.effortFrom !== undefined && change.effortTo !== undefined && change.effortFrom !== change.effortTo) {
           store.recordEffortChange(stage, change.effortFrom, change.effortTo, change.seq, actor);
         }
+        if (change.serviceTierFrom !== undefined && change.serviceTierTo !== undefined && change.serviceTierFrom !== change.serviceTierTo) {
+          store.recordServiceTierChange(stage, change.serviceTierFrom, change.serviceTierTo, change.seq, actor);
+        }
         return send(res, 202, {
           model: change.to,
           ...(change.effortTo !== undefined ? { effort: change.effortTo } : {}),
+          ...(change.serviceTierTo !== undefined ? { serviceTier: change.serviceTierTo } : {}),
           ...(change.appliesNextTurn ? { appliesNextTurn: true } : {}),
           session: sessionForWorkItem(deps.cockpit, item, stage),
         });
       } catch (error) {
         const message = (error as Error).message;
-        throw new HttpError(/不支持模型|模型名称格式无效|不支持思考强度|思考强度格式无效/.test(message) ? 400 : 409, message);
+        throw new HttpError(/不支持模型|模型名称格式无效|不支持思考强度|思考强度格式无效|不支持速度档位|不支持加速档位|速度档位格式无效/.test(message) ? 400 : 409, message);
       }
     }
     const sessionEffort = /^\/api\/v1\/stages\/([^/]+)\/effort$/.exec(path);
@@ -3446,6 +3459,35 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       } catch (error) {
         const message = (error as Error).message;
         throw new HttpError(/不支持思考强度|思考强度格式无效/.test(message) ? 400 : 409, message);
+      }
+    }
+    const sessionServiceTier = /^\/api\/v1\/stages\/([^/]+)\/service-tier$/.exec(path);
+    if (sessionServiceTier && method === 'POST') {
+      const stage = store.getStageTask(decodeURIComponent(sessionServiceTier[1]));
+      if (!stage) throw new HttpError(404, `阶段不存在: ${sessionServiceTier[1]}`);
+      const item = store.getWorkItem(stage.workItemId);
+      if (!deps.cockpit || item?.template !== 'session' || !getCockpitProjectSet().has(item.projectId)) throw new HttpError(409, '仅本机驾驶舱会话可以切换速度档位');
+      if (item.archivedAt) throw new HttpError(409, '会话已归档，请先取消归档后再操作');
+      if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
+      const parsed = SessionServiceTierChangeSchema.safeParse(await readJson(req));
+      if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '速度档位无效');
+      const agent = deps.cockpit.agents.find(candidate => candidate.id === (stage.agentId ?? item.requestedAgents?.develop));
+      const engine = agent?.engine ?? 'claude-code';
+      let target: string;
+      try { target = validateSessionServiceTier(parsed.data.serviceTier, undefined, { engine }); }
+      catch (error) { throw new HttpError(400, (error as Error).message); }
+      if (!deps.cockpit.executor.setServiceTier) throw new HttpError(409, '当前本机执行器不支持速度档位切换');
+      try {
+        const change = await deps.cockpit.executor.setServiceTier(stage, target, actor);
+        if (change.from !== change.to) store.recordServiceTierChange(stage, change.from, change.to, change.seq, actor);
+        return send(res, 202, {
+          serviceTier: change.to,
+          ...(change.appliesNextTurn ? { appliesNextTurn: true } : {}),
+          session: sessionForWorkItem(deps.cockpit, item, stage),
+        });
+      } catch (error) {
+        const message = (error as Error).message;
+        throw new HttpError(/不支持速度档位|不支持加速档位|速度档位格式无效/.test(message) ? 400 : 409, message);
       }
     }
     // 执行中的 Agent 在做什么（大厅 L6）：旁观、补充消息与直接接管（PC-07）
@@ -4313,12 +4355,23 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
               const matchedOpt = catalog?.options.find(opt => opt.value === targetModel) ?? catalog?.options.find(opt => opt.value === 'default');
               input.effort = validateSessionEffort(input.effort, matchedOpt?.supportedEfforts);
             }
+            if (input.serviceTier !== undefined) {
+              const targetModel = normalizeRequestedModel(input.model ?? selectedAgent.model);
+              const catalog = deps.cockpit.modelCatalog?.catalogForAgent({ engine: selectedAgent.engine, model: selectedAgent.model, models: selectedAgent.models });
+              const matchedOpt = catalog?.options.find(opt => opt.value === targetModel)
+                ?? (targetModel === 'default' ? catalog?.options.find(opt => opt.value === 'default') : undefined);
+              input.serviceTier = validateSessionServiceTier(input.serviceTier, matchedOpt?.serviceTiers, {
+                engine: selectedAgent.engine,
+                knownModel: Boolean(matchedOpt),
+              });
+            }
           }
           catch (error) { throw new HttpError(400, (error as Error).message); }
         } else {
           if (input.permissionMode) throw new HttpError(400, '权限模式仅适用于本机驾驶舱会话');
           if (input.model !== undefined) throw new HttpError(400, '启动模型仅适用于本机驾驶舱会话');
           if (input.effort !== undefined) throw new HttpError(400, '思考强度仅适用于本机驾驶舱会话');
+          if (input.serviceTier !== undefined) throw new HttpError(400, '速度档位仅适用于本机驾驶舱会话');
           if (input.workspaceMode !== undefined || input.workspaceBaseRef !== undefined) throw new HttpError(400, '工作区模式仅适用于本机驾驶舱会话');
           if (input.goalMode !== undefined) throw new HttpError(400, '目标模式仅适用于本机驾驶舱会话');
           if (input.collaboration !== undefined) throw new HttpError(400, '自主协作仅适用于本机驾驶舱会话');

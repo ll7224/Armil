@@ -17,7 +17,7 @@ import { InspectionSuggestionsSchema } from './project-inspection.js';
 import { SetupChangeSchema } from './setup.js';
 import { MODEL_PROVIDERS, UPSTREAM_AUTH_MODES } from './config.js';
 import { COCKPIT_PERMISSION_MODES, COCKPIT_SELECTABLE_PERMISSION_MODES } from './permission.js';
-import { SESSION_EFFORT_PATTERN, SESSION_MODEL_PATTERN } from './session-model.js';
+import { SESSION_EFFORT_PATTERN, SESSION_MODEL_PATTERN, SESSION_SERVICE_TIER_PATTERN } from './session-model.js';
 
 /** 所有错误响应的统一结构 */
 export const ErrorSchema = z.object({
@@ -196,6 +196,8 @@ export const NewWorkItemSchema = z.object({
     .describe('本机驾驶舱会话启动模型（仅 session 模板可用）'),
   effort: z.string().trim().min(1).max(32).regex(SESSION_EFFORT_PATTERN, '思考强度格式无效').optional()
     .describe('本机驾驶舱会话启动思考强度（仅 session 模板可用）'),
+  serviceTier: z.string().trim().min(1).max(32).regex(SESSION_SERVICE_TIER_PATTERN, '速度档位格式无效').optional()
+    .describe('本机驾驶舱会话启动速度档位（如 priority / fast / ultrafast，仅 session 模板可用）'),
   machineId: z.string().min(1).max(64).optional()
     .describe('绑定一台远端机器（必须存在、未吊销且允许该项目）：研发等 CLI 阶段只在它上面执行，它离线时任务等待'),
   attachments: z.array(AttachmentIdSchema).max(10).optional().describe('驾驶舱会话开始时带的附件（先经 POST /api/v1/attachments 上传）；只适用于 session 模板'),
@@ -241,6 +243,7 @@ export const WorkItemSchema = z.object({
   permissionMode: z.enum(COCKPIT_PERMISSION_MODES).optional().describe('本机驾驶舱会话使用的权限模式'),
   model: z.string().optional().describe('本机驾驶舱会话创建时指定的初始模型'),
   effort: z.string().optional().describe('本机驾驶舱会话创建时指定的初始思考强度'),
+  serviceTier: z.string().optional().describe('本机驾驶舱会话创建时指定的初始速度档位'),
   workspaceMode: SessionWorkspaceModeSchema.optional().describe('本机驾驶舱会话工作区模式（local / worktree）；历史空值视为 worktree'),
   workspaceBaseRef: z.string().optional().describe('新建 Worktree 会话时指定的起始基准分支或提交'),
   worktreePinned: z.boolean().optional().describe('是否锁定托管 Worktree，豁免后台上限自动清理'),
@@ -903,6 +906,11 @@ export const StageCommandResultSchema = z.object({
 }).meta({ id: 'StageCommandResult' });
 /** 驾驶舱会话运行中切换权限模式；实际可用值由所选引擎决定 */
 export const PermissionModeSchema = z.object({ mode: z.enum(COCKPIT_SELECTABLE_PERMISSION_MODES) }).strict().meta({ id: 'PermissionMode' });
+export const SessionServiceTierOptionSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string().optional(),
+}).meta({ id: 'SessionServiceTierOption' });
 export const SessionModelOptionSchema = z.object({
   value: z.string(),
   label: z.string(),
@@ -910,6 +918,8 @@ export const SessionModelOptionSchema = z.object({
   isDefault: z.boolean().optional(),
   supportedEfforts: z.array(z.string()).optional(),
   defaultEffort: z.string().optional(),
+  serviceTiers: z.array(SessionServiceTierOptionSchema).optional(),
+  defaultServiceTier: z.string().optional(),
 }).meta({ id: 'SessionModelOption' });
 export const CockpitQuotaWindowSchema = z.object({
   label: z.string(),
@@ -966,6 +976,7 @@ export const SessionModelStateSchema = z.object({
 export const SessionModelChangeSchema = z.object({
   model: z.string().trim().min(1).max(160).regex(SESSION_MODEL_PATTERN, '模型名称不能包含空白或控制字符'),
   effort: z.string().trim().min(1).max(32).regex(SESSION_EFFORT_PATTERN, '思考强度格式无效').optional(),
+  serviceTier: z.string().trim().min(1).max(32).regex(SESSION_SERVICE_TIER_PATTERN, '速度档位格式无效').optional(),
 }).strict().meta({ id: 'SessionModelChange' });
 export const SessionEffortStateSchema = z.object({
   requested: z.string().describe('用户期望或会话记录的思考强度（缺省 default）'),
@@ -980,6 +991,21 @@ export const SessionEffortStateSchema = z.object({
 export const SessionEffortChangeSchema = z.object({
   effort: z.string().trim().min(1).max(32).regex(SESSION_EFFORT_PATTERN, '思考强度格式无效'),
 }).strict().meta({ id: 'SessionEffortChange' });
+export const SessionServiceTierStateSchema = z.object({
+  requested: z.string().describe('用户期望或会话记录的速度档位（缺省 default）'),
+  value: z.string().optional().describe('运行时当前生效的速度档位'),
+  supported: z.array(SessionServiceTierOptionSchema).optional().describe('当前模型支持的加速档位列表（如 Fast / Ultrafast）'),
+  defaultServiceTier: z.string().optional().describe('当前模型目录默认速度档位'),
+  state: z.enum(['on', 'off', 'cooldown']).optional().describe('运行时加速模式状态（Claude Code fast_mode_state）'),
+  disabledReason: z.string().optional().describe('运行时加速模式受限原因（Claude Code fast_mode_disabled_reason）'),
+  switchable: z.boolean(),
+  pending: z.boolean().optional(),
+  appliesNextTurn: z.boolean().optional(),
+  error: z.string().optional(),
+}).meta({ id: 'SessionServiceTierState' });
+export const SessionServiceTierChangeSchema = z.object({
+  serviceTier: z.string().trim().min(1).max(32).regex(SESSION_SERVICE_TIER_PATTERN, '速度档位格式无效'),
+}).strict().meta({ id: 'SessionServiceTierChange' });
 
 /** 接管的人对一次工具调用的审批（PC-07 第三片）：只允许这一次，或拒绝并说明 */
 export const StageApprovalDecisionSchema = z.object({
@@ -1404,6 +1430,7 @@ export const SessionSchema = z.object({
   permissionMode: z.enum(COCKPIT_PERMISSION_MODES), canAccept: z.boolean(),
   model: SessionModelStateSchema.optional(),
   effort: SessionEffortStateSchema.optional(),
+  serviceTier: SessionServiceTierStateSchema.optional(),
   contextUsage: SessionContextUsageSchema.optional(),
   goal: SessionGoalStateSchema.optional().describe('本机驾驶舱会话当前的原生目标模式状态'),
   collaboration: SessionCollaborationStateSchema.optional().describe('本机驾驶舱会话的自主协作策略、活跃委派与子任务状态'),
@@ -1680,6 +1707,10 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
     workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), from: z.string().optional(), to: z.string(),
     inputSeq: z.number().int().optional().describe('有即时协议请求时为输入序号；Codex 在下一轮应用思考强度，无即时请求'), actor: z.string() })
     .describe('驾驶舱会话的思考强度变更；不计入人工介入') }),
+  z.object({ seq: z.number().int(), type: z.literal('stage_task.service_tier'), createdAt: z.string(), payload: z.object({
+    workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), from: z.string().optional(), to: z.string(),
+    inputSeq: z.number().int().optional().describe('有即时协议请求时为输入序号；Codex 在下一轮应用速度档位，无即时请求'), actor: z.string() })
+    .describe('驾驶舱会话的速度档位变更；不计入人工介入') }),
   z.object({ seq: z.number().int(), type: z.literal('intervention.recorded'), createdAt: z.string(), payload: z.object({ intervention: InterventionSchema })
     .describe('驾驶舱人工介入记录；可从独立统计表重算') }),
   z.object({ seq: z.number().int(), type: z.literal('policy_action.updated'), createdAt: z.string(), payload: z.object({ action: PolicyActionSchema })
@@ -2543,6 +2574,9 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/stages/{id}/effort': { post: { summary: '切换驾驶舱会话的思考强度；Claude Code 与 agy 立即切换，Codex 从下一轮生效，不计入人工介入',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt], requestBody: { required: true, ...json('SessionEffortChange') },
         responses: { 202: { description: '思考强度切换已写进控制目录' }, ...errors, 409: { description: '会话不能切换思考强度', ...json('Error') } } } },
+      '/api/v1/stages/{id}/service-tier': { post: { summary: '切换驾驶舱会话的速度档位（Fast / Ultrafast / 标准）；Claude Code 立即切换，Codex 从下一轮生效，不计入人工介入',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt], requestBody: { required: true, ...json('SessionServiceTierChange') },
+        responses: { 202: { description: '速度档位切换已写进控制目录' }, ...errors, 409: { description: '会话不能切换速度档位', ...json('Error') } } } },
       '/api/v1/stages/{id}/takeover': { post: { summary: '直接接管这次执行（PC-07 第二片，条件同运行中输入）：之后每一轮结束都等你说话，总管、关系安排与追加要求不再中止它；不按静默超时与时长上限中止，偃师断线也不会自动交还',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt],
         responses: { 200: { description: '已接管（同一个人重复接管返回原来的接管）', ...json('StageTask') }, ...errors, 409: { description: '不能接管，原因见 error', ...json('Error') } } } },

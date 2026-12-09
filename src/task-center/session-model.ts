@@ -32,12 +32,20 @@ export type CockpitEngineRouteKind = 'official' | 'relay' | 'api-key' | 'unknown
 export type CockpitEngineQuotaState = 'available' | 'unsupported' | 'relay' | 'unavailable';
 export type CockpitEngineAlertCode = 'auth_expired' | 'rate_limited' | 'quota_exceeded' | 'provider_error';
 
+export interface SessionServiceTierOption {
+  id: string;
+  name: string;
+  description?: string;
+}
+
 export interface SessionModelOption {
   value: string;
   label: string;
   source: SessionModelOptionSource;
   supportedEfforts?: string[];
   defaultEffort?: string;
+  serviceTiers?: SessionServiceTierOption[];
+  defaultServiceTier?: string;
 }
 
 export interface AgentModelCatalog {
@@ -89,6 +97,8 @@ export interface CatalogModelItem {
   label: string;
   supportedEfforts?: string[];
   defaultEffort?: string;
+  serviceTiers?: SessionServiceTierOption[];
+  defaultServiceTier?: string;
 }
 
 export interface CatalogEngineEntry {
@@ -96,6 +106,9 @@ export interface CatalogEngineEntry {
   detectedDefault?: string;
   defaultSupportedEfforts?: string[];
   defaultEffort?: string;
+  defaultServiceTiers?: SessionServiceTierOption[];
+  defaultServiceTier?: string;
+  schemaVersion?: number;
   probedAt?: string;
   version?: string;
   routeKind?: CockpitEngineRouteKind;
@@ -114,8 +127,11 @@ type PersistedCatalog = Partial<Record<SessionModelEngine, CatalogEngineEntry>> 
 /** 允许模型名、别名及常见修饰符（例如 claude-opus-5-5[1m]、org/model:tag），禁止空白与控制字符 */
 export const SESSION_MODEL_PATTERN = /^[^\s\x00-\x1f\x7f]{1,160}$/;
 export const SESSION_EFFORT_PATTERN = /^[a-z0-9_-]{1,32}$/i;
+export const SESSION_SERVICE_TIER_PATTERN = /^[a-z0-9_-]{1,32}$/i;
 
 const PROBE_TIMEOUT_MS = 12_000;
+/** 目录结构版本号：升级后自动将旧缓存视作过期以便懒刷新补齐 serviceTiers 等新增元数据 */
+const CATALOG_SCHEMA_VERSION = 2;
 /** agy -p /usage、/credits 需启动内嵌 language server 并完成 loadCodeAssist + quota 拉取，实测 10~15s，12s 易在返回前被 SIGTERM 误杀 */
 const AGY_QUOTA_PROBE_TIMEOUT_MS = 30_000;
 const AGY_INTERACTIVE_OAUTH_RE = /authentication required\.?\s*please visit the url to log in|accounts\.google\.com\/o\/oauth2\/auth/i;
@@ -130,6 +146,17 @@ const EPOCH_GUARD_MS = 86_400_000;
 
 export const CANONICAL_EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
 const EFFORT_RANK = new Map<string, number>(CANONICAL_EFFORT_ORDER.map((level, index) => [level, index]));
+export const CANONICAL_SERVICE_TIER_ORDER = ['flex', 'fast', 'priority', 'ultrafast'] as const;
+const SERVICE_TIER_RANK = new Map<string, number>(CANONICAL_SERVICE_TIER_ORDER.map((tier, index) => [tier, index]));
+export const CLAUDE_FAST_SERVICE_TIERS: readonly SessionServiceTierOption[] = [
+  { id: 'fast', name: 'Fast', description: '2.5x speed, increased usage' },
+];
+const DEFAULT_SERVICE_TIER_NAMES: Record<string, string> = {
+  flex: 'Flex',
+  fast: 'Fast',
+  priority: 'Fast',
+  ultrafast: 'Ultrafast',
+};
 const AGY_EFFORT_SUFFIX = /^(.+)-(low|medium|high|xhigh|max|ultra)$/i;
 const AGY_LABEL_EFFORT_SUFFIX = /\s*\((low|medium|high|xhigh|max|ultra)\)\s*$/i;
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
@@ -146,6 +173,125 @@ export function normalizeRequestedModel(model?: string | null): string {
 export function normalizeRequestedEffort(effort?: string | null): string {
   const trimmed = typeof effort === 'string' ? effort.trim().toLowerCase() : '';
   return !trimmed || trimmed === 'default' ? 'default' : trimmed;
+}
+
+export function normalizeRequestedServiceTier(tier?: string | null): string {
+  const trimmed = typeof tier === 'string' ? tier.trim().toLowerCase() : '';
+  return !trimmed || trimmed === 'default' || trimmed === 'standard' ? 'default' : trimmed;
+}
+
+export function normalizeServiceTiers(raw: unknown): SessionServiceTierOption[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const tiers: SessionServiceTierOption[] = [];
+  for (const item of raw) {
+    let id = '';
+    let name = '';
+    let description = '';
+    if (typeof item === 'string') {
+      id = item.trim().toLowerCase();
+    } else if (item && typeof item === 'object') {
+      const obj = item as { id?: unknown; name?: unknown; description?: unknown };
+      id = typeof obj.id === 'string' ? obj.id.trim().toLowerCase() : '';
+      name = typeof obj.name === 'string' ? obj.name.trim() : '';
+      description = typeof obj.description === 'string' ? obj.description.trim() : '';
+    }
+    if (!id || id === 'default' || id === 'standard' || seen.has(id)) continue;
+    if (!SESSION_SERVICE_TIER_PATTERN.test(id)) continue;
+    seen.add(id);
+    const resolvedName = name || DEFAULT_SERVICE_TIER_NAMES[id] || (id[0].toUpperCase() + id.slice(1));
+    tiers.push({
+      id,
+      name: resolvedName,
+      ...(description ? { description } : {}),
+    });
+  }
+  if (!tiers.length) return undefined;
+  tiers.sort((a, b) => {
+    const ra = SERVICE_TIER_RANK.get(a.id);
+    const rb = SERVICE_TIER_RANK.get(b.id);
+    if (ra !== undefined && rb !== undefined) return ra - rb;
+    if (ra !== undefined) return -1;
+    if (rb !== undefined) return 1;
+    return a.id.localeCompare(b.id);
+  });
+  return tiers;
+}
+
+function matchSupportedServiceTierId(
+  normalized: string,
+  supportedTiers: readonly SessionServiceTierOption[],
+): string | undefined {
+  if (supportedTiers.some(tier => tier.id === normalized)) return normalized;
+  if (normalized === 'fast' && supportedTiers.some(tier => tier.id === 'priority')) return 'priority';
+  if (normalized === 'priority' && supportedTiers.some(tier => tier.id === 'fast')) return 'fast';
+  return undefined;
+}
+
+export function validateSessionServiceTier(
+  tier: string,
+  supportedTiers?: readonly SessionServiceTierOption[],
+  opts?: { engine?: string; knownModel?: boolean },
+): string {
+  if (/[\x00-\x1f\x7f]/.test(tier)) {
+    throw new Error('速度档位格式无效');
+  }
+  const normalized = normalizeRequestedServiceTier(tier);
+  if (normalized === 'default') return 'default';
+  if (!SESSION_SERVICE_TIER_PATTERN.test(normalized)) {
+    throw new Error('速度档位格式无效');
+  }
+  if (opts?.engine === 'agy') {
+    throw new Error('Antigravity 暂不支持速度档位');
+  }
+  if (supportedTiers?.length) {
+    const matched = matchSupportedServiceTierId(normalized, supportedTiers);
+    if (!matched) {
+      throw new Error(`当前模型不支持速度档位 ${normalized}（可选：${supportedTiers.map(t => t.id).join(' / ')}）`);
+    }
+    return matched;
+  }
+  if (opts?.knownModel) {
+    throw new Error('当前模型不支持加速档位');
+  }
+  if (opts?.engine === 'claude-code' && normalized !== 'fast' && normalized !== 'priority') {
+    throw new Error(`Claude Code 不支持速度档位 ${normalized}（仅支持 fast）`);
+  }
+  return opts?.engine === 'claude-code' && normalized === 'priority' ? 'fast' : normalized;
+}
+
+/**
+ * 切换模型时的速度档位就近适配：
+ * - 原为 default：保持 default；
+ * - 新模型无加速档：回落 default；
+ * - 新模型支持原档（或 fast/priority 等价别名）：保留；
+ * - 新模型不支持原档（如 ultrafast 切到仅支持 Fast 的模型）：就近降级到 <= 当前档位的最高可用加速档，否则回落 default。
+ */
+export function adaptServiceTierForModel(
+  currentRequested: string | undefined | null,
+  supportedTiers?: readonly SessionServiceTierOption[],
+): { requested: string; adapted: boolean; from?: string; to?: string } {
+  const current = normalizeRequestedServiceTier(currentRequested);
+  if (current === 'default') return { requested: 'default', adapted: false };
+  const supported = supportedTiers ?? [];
+  if (!supported.length) {
+    return { requested: 'default', adapted: true, from: current, to: 'default' };
+  }
+  const matched = matchSupportedServiceTierId(current, supported);
+  if (matched) return { requested: matched, adapted: matched !== current, ...(matched !== current ? { from: current, to: matched } : {}) };
+  const currentRank = SERVICE_TIER_RANK.get(current);
+  let chosen: string | undefined;
+  if (currentRank !== undefined) {
+    for (let i = supported.length - 1; i >= 0; i--) {
+      const rank = SERVICE_TIER_RANK.get(supported[i].id);
+      if (rank !== undefined && rank <= currentRank) {
+        chosen = supported[i].id;
+        break;
+      }
+    }
+  }
+  const next = chosen ?? 'default';
+  return { requested: next, adapted: true, from: current, to: next };
 }
 
 export function validateSessionEffort(effort: string, supportedEfforts?: readonly string[]): string {
@@ -360,11 +506,11 @@ function resolveCodexConfigPathValue(rawPath: string, codexHome: string, homeDir
   return isAbsolute(trimmed) ? trimmed : resolve(codexHome, trimmed);
 }
 
-function readCodexTopLevelConfig(env: NodeJS.ProcessEnv = process.env): { model?: string; modelProvider?: string; baseUrl?: string; modelCatalogJson?: string } {
+function readCodexTopLevelConfig(env: NodeJS.ProcessEnv = process.env): { model?: string; modelProvider?: string; baseUrl?: string; modelCatalogJson?: string; serviceTier?: string } {
   const homeDir = env.HOME || homedir();
   const home = env.CODEX_HOME || join(homeDir, '.codex');
   const file = join(home, 'config.toml');
-  const result: { model?: string; modelProvider?: string; baseUrl?: string; modelCatalogJson?: string } = {};
+  const result: { model?: string; modelProvider?: string; baseUrl?: string; modelCatalogJson?: string; serviceTier?: string } = {};
   try {
     const lines = readFileSync(file, 'utf8').split(/\r?\n/);
     let section = '';
@@ -386,6 +532,11 @@ function readCodexTopLevelConfig(env: NodeJS.ProcessEnv = process.env): { model?
         if (providerMatch) {
           const val = (providerMatch[1] ?? providerMatch[2])?.trim();
           if (val) result.modelProvider = val;
+        }
+        const tierMatch = /^service_tier\s*=\s*(?:"([^"]+)"|'([^']+)')\s*$/.exec(stripped);
+        if (tierMatch) {
+          const val = normalizeRequestedServiceTier(tierMatch[1] ?? tierMatch[2]);
+          if (val !== 'default') result.serviceTier = val;
         }
         const catalogMatch = /^model_catalog_json\s*=\s*(?:"((?:\\.|[^"\\])+)"|'([^']+)')\s*$/.exec(stripped);
         if (catalogMatch) {
@@ -418,6 +569,7 @@ export function parseClaudeModelsPayload(models: unknown): {
   detectedDefault?: string;
   defaultSupportedEfforts?: string[];
   defaultEffort?: string;
+  defaultServiceTiers?: SessionServiceTierOption[];
   relayPrefix?: string;
 } {
   if (!Array.isArray(models)) return { options: [] };
@@ -425,12 +577,14 @@ export function parseClaudeModelsPayload(models: unknown): {
   let detectedDefault: string | undefined;
   let defaultSupportedEfforts: string[] | undefined;
   let defaultEffort: string | undefined;
+  let defaultServiceTiers: SessionServiceTierOption[] | undefined;
   let relayPrefix: string | undefined;
   for (const item of models) {
     if (!item || typeof item !== 'object') continue;
     const candidate = item as {
       value?: unknown; displayName?: unknown; name?: unknown; resolvedModel?: unknown;
       description?: unknown; supportsEffort?: unknown; supportedEffortLevels?: unknown;
+      supportsFastMode?: unknown;
     };
     const value = typeof candidate.value === 'string' ? candidate.value.trim() : '';
     const resolved = typeof candidate.resolvedModel === 'string' ? candidate.resolvedModel.trim() : '';
@@ -439,6 +593,9 @@ export function parseClaudeModelsPayload(models: unknown): {
     const description = typeof candidate.description === 'string' ? candidate.description.trim() : '';
     const supportedEfforts = candidate.supportsEffort === false ? undefined : normalizeEffortLevels(candidate.supportedEffortLevels);
     const pickedDefaultEffort = pickDefaultEffort(supportedEfforts);
+    const serviceTiers = candidate.supportsFastMode === true
+      ? CLAUDE_FAST_SERVICE_TIERS.map(tier => ({ ...tier }))
+      : undefined;
     if (!value) continue;
     if (!relayPrefix) {
       const prefixSource = resolved || value;
@@ -456,6 +613,9 @@ export function parseClaudeModelsPayload(models: unknown): {
         defaultSupportedEfforts = supportedEfforts;
         defaultEffort = pickedDefaultEffort;
       }
+      if (serviceTiers?.length) {
+        defaultServiceTiers = serviceTiers;
+      }
       continue;
     }
     const label = display && resolved && !display.toLowerCase().includes(resolved.toLowerCase())
@@ -465,6 +625,7 @@ export function parseClaudeModelsPayload(models: unknown): {
       value,
       label,
       ...(supportedEfforts?.length ? { supportedEfforts, ...(pickedDefaultEffort ? { defaultEffort: pickedDefaultEffort } : {}) } : {}),
+      ...(serviceTiers?.length ? { serviceTiers } : {}),
     });
   }
   return {
@@ -472,6 +633,7 @@ export function parseClaudeModelsPayload(models: unknown): {
     ...(detectedDefault ? { detectedDefault } : {}),
     ...(defaultSupportedEfforts ? { defaultSupportedEfforts } : {}),
     ...(defaultEffort ? { defaultEffort } : {}),
+    ...(defaultServiceTiers ? { defaultServiceTiers } : {}),
     ...(relayPrefix ? { relayPrefix } : {}),
   };
 }
@@ -481,17 +643,22 @@ export function parseCodexModelsPayload(data: unknown): {
   detectedDefault?: string;
   defaultSupportedEfforts?: string[];
   defaultEffort?: string;
+  defaultServiceTiers?: SessionServiceTierOption[];
+  defaultServiceTier?: string;
 } {
   if (!Array.isArray(data)) return { options: [] };
   const options: CatalogModelItem[] = [];
   let detectedDefault: string | undefined;
   let defaultSupportedEfforts: string[] | undefined;
   let defaultEffort: string | undefined;
+  let defaultServiceTiers: SessionServiceTierOption[] | undefined;
+  let defaultServiceTier: string | undefined;
   for (const item of data) {
     if (!item || typeof item !== 'object') continue;
     const candidate = item as {
       id?: unknown; model?: unknown; displayName?: unknown; hidden?: unknown; isDefault?: unknown;
       supportedReasoningEfforts?: unknown; defaultReasoningEffort?: unknown;
+      serviceTiers?: unknown; additionalSpeedTiers?: unknown; defaultServiceTier?: unknown;
     };
     if (candidate.hidden === true) continue;
     const value = (typeof candidate.model === 'string' && candidate.model.trim())
@@ -501,11 +668,30 @@ export function parseCodexModelsPayload(data: unknown): {
     const supportedEfforts = normalizeEffortLevels(candidate.supportedReasoningEfforts);
     const rawDefault = typeof candidate.defaultReasoningEffort === 'string' ? candidate.defaultReasoningEffort.trim().toLowerCase() : undefined;
     const pickedDefaultEffort = pickDefaultEffort(supportedEfforts, rawDefault);
+    let serviceTiers = normalizeServiceTiers(candidate.serviceTiers);
+    if (candidate.serviceTiers === undefined && Array.isArray(candidate.additionalSpeedTiers)) {
+      const legacyFast = candidate.additionalSpeedTiers.some(t => typeof t === 'string' && t.trim().toLowerCase() === 'fast');
+      if (legacyFast) {
+        serviceTiers = [{ id: 'priority', name: 'Fast', description: '1.5x speed, increased usage' }];
+      }
+    }
+    const rawDefaultTier = typeof candidate.defaultServiceTier === 'string'
+      ? normalizeRequestedServiceTier(candidate.defaultServiceTier)
+      : 'default';
+    const pickedDefaultTier = rawDefaultTier !== 'default'
+      ? (serviceTiers?.length ? matchSupportedServiceTierId(rawDefaultTier, serviceTiers) ?? rawDefaultTier : rawDefaultTier)
+      : undefined;
     if (candidate.isDefault === true && !detectedDefault) {
       detectedDefault = value;
       if (supportedEfforts?.length) {
         defaultSupportedEfforts = supportedEfforts;
         defaultEffort = pickedDefaultEffort;
+      }
+      if (serviceTiers?.length) {
+        defaultServiceTiers = serviceTiers;
+      }
+      if (pickedDefaultTier) {
+        defaultServiceTier = pickedDefaultTier;
       }
     }
     const display = typeof candidate.displayName === 'string' ? candidate.displayName.trim() : '';
@@ -514,6 +700,8 @@ export function parseCodexModelsPayload(data: unknown): {
       value,
       label,
       ...(supportedEfforts?.length ? { supportedEfforts, ...(pickedDefaultEffort ? { defaultEffort: pickedDefaultEffort } : {}) } : {}),
+      ...(serviceTiers?.length ? { serviceTiers } : {}),
+      ...(pickedDefaultTier ? { defaultServiceTier: pickedDefaultTier } : {}),
     });
   }
   return {
@@ -521,6 +709,8 @@ export function parseCodexModelsPayload(data: unknown): {
     ...(detectedDefault ? { detectedDefault } : {}),
     ...(defaultSupportedEfforts ? { defaultSupportedEfforts } : {}),
     ...(defaultEffort ? { defaultEffort } : {}),
+    ...(defaultServiceTiers ? { defaultServiceTiers } : {}),
+    ...(defaultServiceTier ? { defaultServiceTier } : {}),
   };
 }
 
@@ -888,10 +1078,11 @@ export function mergeAgentModelCatalog(params: {
 }): AgentModelCatalog {
   const env = params.env ?? process.env;
   const defaultModel = normalizeRequestedModel(params.agentModel);
+  const codexTop = params.engine === 'codex' ? readCodexTopLevelConfig(env) : undefined;
   const configuredHint = params.engine === 'claude-code'
     ? readClaudeConfiguredDefault(env)
     : params.engine === 'codex'
-      ? readCodexConfiguredDefault(env)
+      ? codexTop?.model
       : undefined;
   const effectiveDefaultHint = configuredHint ?? params.cliEntry?.detectedDefault;
   const matchedDefaultCli = effectiveDefaultHint
@@ -899,14 +1090,26 @@ export function mergeAgentModelCatalog(params: {
     : undefined;
   const defaultEfforts = params.cliEntry?.defaultSupportedEfforts ?? matchedDefaultCli?.supportedEfforts;
   const defaultEffort = params.cliEntry?.defaultEffort ?? matchedDefaultCli?.defaultEffort;
+  const defaultServiceTiers = matchedDefaultCli?.serviceTiers ?? params.cliEntry?.defaultServiceTiers;
+  const rawDefaultServiceTier = matchedDefaultCli?.defaultServiceTier
+    ?? params.cliEntry?.defaultServiceTier;
+  const defaultServiceTier = rawDefaultServiceTier && defaultServiceTiers?.length
+    ? matchSupportedServiceTierId(rawDefaultServiceTier, defaultServiceTiers)
+    : rawDefaultServiceTier;
   const seen = new Set<string>(['default']);
   const options: SessionModelOption[] = [{
     value: 'default',
     label: effectiveDefaultHint ? `跟随 CLI 默认（当前 ${effectiveDefaultHint}）` : '跟随 CLI 默认',
     source: 'default',
     ...(defaultEfforts?.length ? { supportedEfforts: defaultEfforts, ...(defaultEffort ? { defaultEffort } : {}) } : {}),
+    ...(defaultServiceTiers?.length ? { serviceTiers: defaultServiceTiers } : {}),
+    ...(defaultServiceTier ? { defaultServiceTier } : {}),
   }];
-  const pushOption = (item: { value: string; label: string; source: SessionModelOptionSource; supportedEfforts?: string[]; defaultEffort?: string }) => {
+  const pushOption = (item: {
+    value: string; label: string; source: SessionModelOptionSource;
+    supportedEfforts?: string[]; defaultEffort?: string;
+    serviceTiers?: SessionServiceTierOption[]; defaultServiceTier?: string;
+  }) => {
     const clean = item.value.trim();
     if (!clean || seen.has(clean)) return;
     seen.add(clean);
@@ -915,23 +1118,37 @@ export function mergeAgentModelCatalog(params: {
       label: item.label.trim() || clean,
       source: item.source,
       ...(item.supportedEfforts?.length ? { supportedEfforts: item.supportedEfforts, ...(item.defaultEffort ? { defaultEffort: item.defaultEffort } : {}) } : {}),
+      ...(item.serviceTiers?.length ? { serviceTiers: item.serviceTiers } : {}),
+      ...(item.defaultServiceTier ? { defaultServiceTier: item.defaultServiceTier } : {}),
     });
   };
 
   const cliByValue = new Map((params.cliEntry?.options ?? []).map(opt => [opt.value, opt]));
   if (defaultModel !== 'default') {
     const meta = cliByValue.get(defaultModel);
-    pushOption({ value: defaultModel, label: meta?.label ?? defaultModel, source: 'config', supportedEfforts: meta?.supportedEfforts, defaultEffort: meta?.defaultEffort });
+    pushOption({
+      value: defaultModel, label: meta?.label ?? defaultModel, source: 'config',
+      supportedEfforts: meta?.supportedEfforts, defaultEffort: meta?.defaultEffort,
+      serviceTiers: meta?.serviceTiers, defaultServiceTier: meta?.defaultServiceTier,
+    });
   }
   for (const model of params.agentModels ?? []) {
     const clean = model.trim();
     if (clean && clean !== 'default') {
       const meta = cliByValue.get(clean);
-      pushOption({ value: clean, label: meta?.label ?? clean, source: 'config', supportedEfforts: meta?.supportedEfforts, defaultEffort: meta?.defaultEffort });
+      pushOption({
+        value: clean, label: meta?.label ?? clean, source: 'config',
+        supportedEfforts: meta?.supportedEfforts, defaultEffort: meta?.defaultEffort,
+        serviceTiers: meta?.serviceTiers, defaultServiceTier: meta?.defaultServiceTier,
+      });
     }
   }
   for (const item of params.cliEntry?.options ?? []) {
-    pushOption({ value: item.value, label: item.label, source: 'cli', supportedEfforts: item.supportedEfforts, defaultEffort: item.defaultEffort });
+    pushOption({
+      value: item.value, label: item.label, source: 'cli',
+      supportedEfforts: item.supportedEfforts, defaultEffort: item.defaultEffort,
+      serviceTiers: item.serviceTiers, defaultServiceTier: item.defaultServiceTier,
+    });
   }
   const useBuiltin = !(params.engine === 'agy' && (params.cliEntry?.options.length ?? 0) > 0);
   if (useBuiltin) {
@@ -1130,6 +1347,8 @@ async function probeClaudeInitialize(command: string[], env: NodeJS.ProcessEnv, 
                 ...(parsed.detectedDefault ? { detectedDefault: parsed.detectedDefault } : {}),
                 ...(parsed.defaultSupportedEfforts ? { defaultSupportedEfforts: parsed.defaultSupportedEfforts } : {}),
                 ...(parsed.defaultEffort ? { defaultEffort: parsed.defaultEffort } : {}),
+                ...(parsed.defaultServiceTiers ? { defaultServiceTiers: parsed.defaultServiceTiers } : {}),
+                schemaVersion: CATALOG_SCHEMA_VERSION,
                 ...(version ? { version } : {}),
                 routeKind: route.routeKind,
                 routeLabel: route.routeLabel,
@@ -1172,6 +1391,9 @@ async function probeCodexStatusAndModels(command: string[], env: NodeJS.ProcessE
         ...(parsedModels.detectedDefault ? { detectedDefault: parsedModels.detectedDefault } : {}),
         ...(parsedModels.defaultSupportedEfforts ? { defaultSupportedEfforts: parsedModels.defaultSupportedEfforts } : {}),
         ...(parsedModels.defaultEffort ? { defaultEffort: parsedModels.defaultEffort } : {}),
+        ...(parsedModels.defaultServiceTiers ? { defaultServiceTiers: parsedModels.defaultServiceTiers } : {}),
+        ...(parsedModels.defaultServiceTier ? { defaultServiceTier: parsedModels.defaultServiceTier } : {}),
+        schemaVersion: CATALOG_SCHEMA_VERSION,
         ...(version ? { version } : {}),
         routeKind: route.routeKind,
         routeLabel: route.routeLabel,
@@ -1806,7 +2028,16 @@ export class LocalModelCatalog {
     return entries.map(option => option.value);
   }
 
-  recordRuntimeOptions(engine: SessionModelEngine, options: Array<{ value: string; label?: string; name?: string; supportedEfforts?: string[]; defaultEffort?: string }>, detectedDefault?: string): void {
+  recordRuntimeOptions(
+    engine: SessionModelEngine,
+    options: Array<{
+      value: string; label?: string; name?: string;
+      supportedEfforts?: string[]; defaultEffort?: string;
+      serviceTiers?: SessionServiceTierOption[]; defaultServiceTier?: string;
+    }>,
+    detectedDefault?: string,
+    defaultServiceTiers?: SessionServiceTierOption[],
+  ): void {
     const prev = this.cache[engine];
     const prevByValue = new Map((prev?.options ?? []).map(item => [item.value, item]));
     const normalized: CatalogModelItem[] = options
@@ -1815,10 +2046,14 @@ export class LocalModelCatalog {
         const existing = prevByValue.get(value);
         const supportedEfforts = item.supportedEfforts ?? existing?.supportedEfforts;
         const defaultEffort = item.defaultEffort ?? existing?.defaultEffort;
+        const serviceTiers = item.serviceTiers ?? existing?.serviceTiers;
+        const defaultServiceTier = item.defaultServiceTier ?? existing?.defaultServiceTier;
         return {
           value,
           label: (item.label ?? item.name ?? item.value).trim() || value,
           ...(supportedEfforts?.length ? { supportedEfforts, ...(defaultEffort ? { defaultEffort } : {}) } : {}),
+          ...(serviceTiers?.length ? { serviceTiers } : {}),
+          ...(defaultServiceTier ? { defaultServiceTier } : {}),
         };
       })
       .filter(item => item.value && item.value !== 'default');
@@ -1827,11 +2062,13 @@ export class LocalModelCatalog {
       ...prev,
       options: normalized.length ? normalized : prev?.options ?? [],
       ...(detectedDefault ?? prev?.detectedDefault ? { detectedDefault: detectedDefault ?? prev?.detectedDefault } : {}),
+      ...(defaultServiceTiers?.length ? { defaultServiceTiers } : {}),
       probedAt: new Date().toISOString(),
     };
     const unchanged = prev
       && JSON.stringify(prev.options) === JSON.stringify(next.options)
-      && prev.detectedDefault === next.detectedDefault;
+      && prev.detectedDefault === next.detectedDefault
+      && JSON.stringify(prev.defaultServiceTiers ?? null) === JSON.stringify(next.defaultServiceTiers ?? null);
     if (unchanged) return;
     this.cache = { ...this.cache, [engine]: next };
     this.save();
@@ -1859,6 +2096,8 @@ export class LocalModelCatalog {
       ...(normalizedEfforts?.length
         ? { supportedEfforts: normalizedEfforts, ...(nextDefault ? { defaultEffort: nextDefault } : {}) }
         : {}),
+      ...(existing.serviceTiers?.length ? { serviceTiers: existing.serviceTiers } : {}),
+      ...(existing.defaultServiceTier ? { defaultServiceTier: existing.defaultServiceTier } : {}),
     };
     const isDetectedDefault = prev.detectedDefault === cleanModel;
     const unchanged = JSON.stringify(existing) === JSON.stringify(nextItem)
@@ -2362,6 +2601,9 @@ export class LocalModelCatalog {
     const activeId = this.options.activeAccountId?.(engine);
     const entry = (activeId ? this.accountCatalog(engine, activeId) : undefined) ?? this.cache[engine];
     if (!entry?.probedAt || entry.error) return true;
+    if ((engine === 'codex' || engine === 'claude-code') && (entry.schemaVersion ?? 1) < CATALOG_SCHEMA_VERSION) {
+      return true;
+    }
     const probedMs = Date.parse(entry.probedAt);
     if (!Number.isFinite(probedMs)) return true;
     if (Date.now() - probedMs >= maxAgeMs) return true;
@@ -2471,6 +2713,7 @@ export class LocalModelCatalog {
             ...prev,
             ...entry,
             options: entry.options.length ? entry.options : prev?.options ?? [],
+            schemaVersion: CATALOG_SCHEMA_VERSION,
             probedAt: entry.probedAt ?? new Date().toISOString(),
           };
           if (engine === 'agy' && !entry.accountLabel && (entry.routeKind === 'api-key' || !this.agyAccountLabel)) {

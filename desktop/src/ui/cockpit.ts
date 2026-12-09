@@ -16,7 +16,7 @@ import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { AuthError, StreamGoneError, StreamUnsupportedError, streamSessionEvents } from '../sse.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
-import { adaptEffortForModel, agentDisplayName, agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitEngineId, type CockpitProjectAccountPolicy, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatQuotaReset, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ProcessInventoryResponse, type ResolvedEffortMeta, type SessionAttachment, type SessionDeletePreview, type SessionEffortState, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionModelState, type SessionRound, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, type WorktreeTreeResponse, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
+import { adaptEffortForModel, adaptServiceTierForModel, agentDisplayName, agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitEngineId, type CockpitProjectAccountPolicy, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatQuotaReset, formatServiceTierCopy, formatServiceTierDisabledReason, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveModelServiceTierMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ProcessInventoryResponse, type ResolvedEffortMeta, type ResolvedServiceTierMeta, type SessionAttachment, type SessionDeletePreview, type SessionEffortState, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionModelState, type SessionRound, type SessionServiceTierState, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, type WorktreeTreeResponse, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
 import type { EnginesAccountsController } from './engines-accounts-controller.js';
 import { formatGoalElapsed, formatGoalTokenProgress, goalStatusLabel, mergeSessionRoundsByNumber, parseTokenBudgetInput, delegationStatusLabel, formatDelegationElapsed, isActiveDelegationStatus, isCollabCallbackText, normalizeCollaborationStrategyScopeUi, normalizeCollaborationStrategyUi, parseCollabCallbackSummary, partitionSessionDelegations, partitionSystemEvents, resolveEffectiveReviewers, reviewerEffortOptions, type DelegationRecord, type SessionCollaborationState, type StageCollaborationPatch } from '../cockpit.js';
 import { formatBudgetForInput, goalDockBarHtml, type GoalEditDraft } from './goal-bar.js';
@@ -155,6 +155,8 @@ const RAIL_ICONS = {
   unlock: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><rect x="3.2" y="7" width="9.6" height="6.6" rx="1.4" stroke="currentColor" stroke-width="1.3"/><path d="M5.4 7V5.2a2.6 2.6 0 0 1 4.9-1.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
   trash: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M2.8 4.4h10.4M6 4.4V3.2a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.2m-5.6 0 .5 8a1.2 1.2 0 0 0 1.2 1.1h3.8a1.2 1.2 0 0 0 1.2-1.1l.5-8M6.6 7v4.2M9.4 7v4.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   model: '<svg viewBox="0 0 18 18" width="15" height="15" fill="none" aria-hidden="true"><path d="M9 2.2 14.8 5.5v6.9L9 15.8 3.2 12.4V5.5L9 2.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M9 9.1 14.8 5.5M9 9.1 3.2 5.5M9 9.1v6.7" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>',
+  bolt: '<svg viewBox="0 0 18 18" width="15" height="15" fill="none" aria-hidden="true"><path d="M10.2 2.2 4.3 10h4.3l-.8 5.8 5.9-7.8H9.4l.8-5.8Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/></svg>',
+  boltFilled: '<svg viewBox="0 0 18 18" width="15" height="15" fill="none" aria-hidden="true"><path d="M10.2 2.2 4.3 10h4.3l-.8 5.8 5.9-7.8H9.4l.8-5.8Z" fill="currentColor" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/></svg>',
   // 项目文件夹：Reicon 风格 1.5px 线描图标（关闭态与展开态）
   folder: '<svg viewBox="0 0 18 18" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.6 5.4A1.6 1.6 0 0 1 4.2 3.8h3.1c.42 0 .82.18 1.1.5l.8.9h4.6a1.6 1.6 0 0 1 1.6 1.6v6a1.6 1.6 0 0 1-1.6 1.6H4.2a1.6 1.6 0 0 1-1.6-1.6V5.4Z"/></svg>',
   folderOpen: '<svg viewBox="0 0 18 18" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.6 12.8V5.4A1.6 1.6 0 0 1 4.2 3.8h3.1c.42 0 .82.18 1.1.5l.8.9h4.4a1.5 1.5 0 0 1 1.5 1.5v1.1"/><path d="M2.6 12.8a1.4 1.4 0 0 0 1.4 1.4h9.6a1.4 1.4 0 0 0 1.36-1.08l.9-3.9A1.2 1.2 0 0 0 14.7 7.8H4.6a1.4 1.4 0 0 0-1.36 1.08l-.64 3.92Z"/></svg>',
@@ -1714,6 +1716,7 @@ export class CockpitApp {
   private newPermissionMode: import('../types.js').PermissionMode = 'auto';
   private newModel = 'default';
   private newEffort = 'default';
+  private newServiceTier = 'default';
   private newWorkspaceMode: WorkspaceMode = 'local';
   private newWorkspaceBaseRef = '';
   private hydratedWorkspaceProjectId = '';
@@ -1725,6 +1728,7 @@ export class CockpitApp {
   private headerCustomModel: { workItemId: string; open: boolean; draft: string } = { workItemId: '', open: false, draft: '' };
   private modelEffortPopover: 'new' | 'session' | null = null;
   private permissionPopover: 'new' | 'session' | null = null;
+  private serviceTierPopover: 'new' | 'session' | null = null;
   private agentPopoverOpen = false;
   /**
    * 新建会话所选的项目；空或已不在列表里时用默认项目。
@@ -1754,7 +1758,7 @@ export class CockpitApp {
   private suppressNextClick = false;
   /** 模型与推理强度共用单调请求序号，以及按 stageId:attempt 隔离的在途乐观锁（防旧 SSE/轮询倒灌覆盖） */
   private configRequestSeq = 0;
-  private readonly pendingConfigLocks = new Map<string, { seq: number; model?: SessionModelState; effort?: SessionEffortState }>();
+  private readonly pendingConfigLocks = new Map<string, { seq: number; model?: SessionModelState; effort?: SessionEffortState; serviceTier?: SessionServiceTierState }>();
   private busy = false;
   private error = '';
   private loadError = '';
@@ -2790,6 +2794,7 @@ export class CockpitApp {
         ...item.session,
         ...(lock?.model ? { model: lock.model } : {}),
         ...(lock?.effort ? { effort: lock.effort } : {}),
+        ...(lock?.serviceTier ? { serviceTier: lock.serviceTier } : {}),
         ...(pinnedCollabPolicy ? { collaboration: nextCollaboration } : {}),
       },
     };
@@ -3135,6 +3140,7 @@ export class CockpitApp {
     this.headerCustomModel = { workItemId: id ?? '', open: false, draft: '' };
     this.modelEffortPopover = null;
     this.permissionPopover = null;
+    this.serviceTierPopover = null;
     this.agentPopoverOpen = false;
     this.projectPopoverOpen = false;
     this.contextPopoverOpen = false;
@@ -3368,6 +3374,8 @@ export class CockpitApp {
     this.cancelStreamRender();
     if (this.permissionPopover && (!this.online || this.busy
       || (this.permissionPopover === 'session' && (!this.current || !this.canEditSessionControls(this.current))))) this.permissionPopover = null;
+    if (this.serviceTierPopover && (!this.online || this.busy
+      || (this.serviceTierPopover === 'session' && (!this.current || !this.canEditSessionControls(this.current))))) this.serviceTierPopover = null;
     if (this.agentPopoverOpen && (!this.online || this.busy || !this.data?.available || !this.data.agents.length)) this.agentPopoverOpen = false;
     if (this.projectPopoverOpen && (!this.online || this.busy || !this.data?.available)) this.projectPopoverOpen = false;
     const shell = this.getShellRefs();
@@ -4300,11 +4308,12 @@ export class CockpitApp {
 
   private sessionComposeControlsKey(item: CockpitItem, agent: CockpitAgent | undefined, engine: string): string {
     return JSON.stringify([
-      engine, item.session.permissionMode, item.session.model, item.session.effort,
+      engine, item.session.permissionMode, item.session.model, item.session.effort, item.session.serviceTier,
       agent?.allowCustomModel, agent?.models,
       this.headerCustomModel.open && this.headerCustomModel.workItemId === item.workItem.id,
       this.modelEffortPopover === 'session',
       this.permissionPopover === 'session',
+      this.serviceTierPopover === 'session',
       this.effortFallbackNotice, this.online, this.busy, item.stage.status, item.session.state,
       Boolean(item.session.hibernated), Boolean(item.session.retireAfterTurn), Boolean(item.workItem.archivedAt),
       Boolean(item.session.resume?.available), Boolean(item.session.restart?.available), item.session.restart?.kind ?? '',
@@ -4505,11 +4514,13 @@ export class CockpitApp {
     this.newPermissionMode = coercePermissionMode(agent.permissionMode ?? defaultPermissionModeForEngine(agent.engine));
     this.newModel = 'default';
     this.newEffort = 'default';
+    this.newServiceTier = 'default';
     this.effortFallbackNotice = '';
     this.newCustomModelOpen = false;
     this.newCustomModelDraft = '';
     this.modelEffortPopover = null;
     this.permissionPopover = null;
+    this.serviceTierPopover = null;
     this.agentPopoverOpen = false;
     this.composerAddPopover = null;
     this.slashCtrl.close();
@@ -4518,6 +4529,7 @@ export class CockpitApp {
     this.syncNewGoalControl();
     this.syncNewCollabControl();
     this.syncNewModelControl(true);
+    this.syncNewServiceTierControl(true);
     this.syncNewEngineStrip();
     this.slashCtrl.prefetch('new');
     this.slashCtrl.syncComposerTokens('new', { forceAll: true });
@@ -4561,6 +4573,185 @@ export class CockpitApp {
     this.permissionPopover = null;
     this.render();
     if (restoreFocus) this.root.querySelector<HTMLButtonElement>(`[data-permission-toggle="${scope}"]`)?.focus();
+  }
+
+  private renderServiceTierControlHtml(params: {
+    scope: 'new' | 'session';
+    engine: string;
+    meta: ResolvedServiceTierMeta;
+    disabled: boolean;
+    appliesNextTurn?: boolean;
+    pending?: boolean;
+    error?: string;
+    disabledReason?: string;
+  }): string {
+    const { scope, engine, meta, disabled, appliesNextTurn, pending, error, disabledReason } = params;
+    if (engine === 'agy' || !meta.supported.length) return '';
+    const singleTier = meta.supported.length === 1 ? meta.supported[0] : undefined;
+    const mode: 'toggle' | 'menu' = singleTier ? 'toggle' : 'menu';
+    const activeTier = meta.active !== 'default' ? meta.supported.find(t => t.id === meta.active) : undefined;
+    const isActive = Boolean(activeTier);
+    const isUltrafast = activeTier?.id === 'ultrafast';
+    const isCooldown = meta.state === 'cooldown' && isActive;
+    const open = !disabled && mode === 'menu' && this.serviceTierPopover === scope;
+    const reasonText = disabledReason || formatServiceTierDisabledReason(meta.disabledReason);
+
+    let tipTitle = '';
+    let tipSub = '';
+    let tipMeta = '';
+    let tipMetaWarn = false;
+    if (singleTier) {
+      const copy = formatServiceTierCopy(singleTier);
+      tipTitle = copy.headline;
+      tipSub = copy.subline;
+      if (isCooldown) {
+        tipMeta = '冷却中 · 暂以标准速度运行';
+        tipMetaWarn = true;
+      } else if (reasonText) {
+        tipMeta = reasonText;
+      } else if (pending) {
+        tipMeta = appliesNextTurn ? '下一轮生效' : '同步中…';
+      } else if (isActive) {
+        tipMeta = appliesNextTurn ? '已开启 · 下一轮生效' : '已开启 · 点击关闭';
+      }
+    } else if (activeTier) {
+      const copy = formatServiceTierCopy(activeTier);
+      tipTitle = copy.headline.toLowerCase().includes(copy.label.toLowerCase()) ? copy.headline : `${copy.label} · ${copy.headline}`;
+      tipSub = copy.subline;
+      if (isCooldown) {
+        tipMeta = '冷却中 · 暂以标准速度运行';
+        tipMetaWarn = true;
+      } else if (reasonText) {
+        tipMeta = reasonText;
+      } else if (pending) {
+        tipMeta = appliesNextTurn ? '下一轮生效' : '同步中…';
+      } else {
+        tipMeta = appliesNextTurn ? '下一轮生效 · 点击切换档位' : '点击切换档位';
+      }
+    } else {
+      tipTitle = '加速档位';
+      tipSub = `支持 ${meta.supported.map(t => t.name || t.id).join(' / ')}`;
+      if (reasonText) tipMeta = reasonText;
+    }
+
+    const activeLabel = activeTier ? formatServiceTierCopy(activeTier).label : '标准';
+    const ariaLabel = singleTier
+      ? `${formatServiceTierCopy(singleTier).label} 加速：${isActive ? '已开启' : '未开启'}`
+      : `速度档位：${activeLabel}`;
+    const hiddenInput = scope === 'new' ? `<input type="hidden" name="serviceTier" value="${esc(meta.requested)}">` : '';
+    const toggleAttrs = mode === 'toggle'
+      ? ` data-service-tier-target="${esc(isActive ? 'default' : singleTier!.id)}" aria-pressed="${isActive ? 'true' : 'false'}"`
+      : ` aria-haspopup="dialog" aria-expanded="${open ? 'true' : 'false'}" aria-controls="cockpit-service-tier-${scope}"`;
+    const btnClasses = [
+      'cockpit-ghost-btn',
+      'cockpit-speed-trigger',
+      isUltrafast ? 'is-ultrafast' : 'cockpit-icon-btn',
+      isActive ? 'is-active' : '',
+      isCooldown ? 'is-cooldown' : '',
+      pending ? 'is-syncing' : '',
+      open ? 'is-open' : '',
+      disabled ? 'is-disabled' : '',
+    ].filter(Boolean).join(' ');
+    const iconHtml = isActive ? RAIL_ICONS.boltFilled : RAIL_ICONS.bolt;
+    const badgeHtml = isUltrafast ? '<span class="cockpit-speed-badge">Ultra</span>' : '';
+    const tipHtml = `<div class="cockpit-speed-tip" role="tooltip"><div class="cockpit-speed-tip-title">${esc(tipTitle)}</div><div class="cockpit-speed-tip-sub">${esc(tipSub)}</div>${error ? `<div class="cockpit-speed-tip-error">${esc(error)}</div>` : tipMeta ? `<div class="cockpit-speed-tip-meta${tipMetaWarn ? ' is-warn' : ''}">${esc(tipMeta)}</div>` : ''}</div>`;
+
+    let popoverHtml = '';
+    if (mode === 'menu') {
+      const optionsHtml = [
+        `<button type="button" class="cockpit-picker-option cockpit-speed-option${meta.isDefault ? ' is-selected' : ''}" role="option" aria-selected="${meta.isDefault ? 'true' : 'false'}" tabindex="${meta.isDefault ? '0' : '-1'}" data-service-tier-pick="default" data-service-tier-scope="${scope}"><span class="cockpit-speed-opt-icon" aria-hidden="true">${RAIL_ICONS.bolt}</span><span class="cockpit-picker-option-main"><span class="cockpit-picker-option-label">标准</span><span class="cockpit-picker-option-sub">默认速度与标准用量</span></span><span class="cockpit-picker-check">${meta.isDefault ? RAIL_ICONS.check : ''}</span></button>`,
+        ...meta.supported.map(tier => {
+          const selected = meta.active === tier.id;
+          const copy = formatServiceTierCopy(tier);
+          const ultra = tier.id === 'ultrafast';
+          const sub = copy.headline.toLowerCase() === copy.label.toLowerCase()
+            ? copy.subline
+            : `${copy.headline} · ${copy.subline}`;
+          return `<button type="button" class="cockpit-picker-option cockpit-speed-option${ultra ? ' is-ultrafast' : ''}${selected ? ' is-selected' : ''}" role="option" aria-selected="${selected ? 'true' : 'false'}" tabindex="${selected ? '0' : '-1'}" data-service-tier-pick="${esc(tier.id)}" data-service-tier-scope="${scope}"><span class="cockpit-speed-opt-icon${ultra ? ' is-ultrafast' : ' is-fast'}" aria-hidden="true">${RAIL_ICONS.boltFilled}</span><span class="cockpit-picker-option-main"><span class="cockpit-picker-option-label">${esc(copy.label)}</span><span class="cockpit-picker-option-sub">${esc(sub)}</span></span><span class="cockpit-picker-check">${selected ? RAIL_ICONS.check : ''}</span></button>`;
+        }),
+      ].join('');
+      const noteHtml = error
+        ? `<p class="cockpit-speed-note is-error">${esc(error)}</p>`
+        : appliesNextTurn
+          ? '<p class="cockpit-speed-note">档位更改于下一轮生效</p>'
+          : '';
+      popoverHtml = `<div id="cockpit-service-tier-${scope}" class="cockpit-picker-popover cockpit-speed-popover" data-service-tier-popover="${scope}" role="dialog" aria-label="速度档位"${open ? '' : ' hidden'}><div class="cockpit-picker-head cockpit-speed-head"><span class="cockpit-picker-title">速度档位</span><span class="cockpit-picker-meta">${esc(engineLabel(engine))}</span></div><div class="cockpit-speed-list" role="listbox" aria-label="速度档位">${optionsHtml}</div>${noteHtml}</div>`;
+    }
+
+    return `<span class="cockpit-picker-anchor cockpit-speed-anchor${open ? ' is-open' : ''}">${hiddenInput}<button type="button" class="${btnClasses}" data-service-tier-toggle="${scope}" data-service-tier-mode="${mode}" data-service-tier-value="${esc(meta.active)}" aria-label="${esc(ariaLabel)}"${toggleAttrs}${disabled ? ' disabled' : ''}><span class="cockpit-speed-trigger-icon" aria-hidden="true">${iconHtml}</span>${badgeHtml}</button>${tipHtml}${popoverHtml}</span>`;
+  }
+
+  private positionServiceTierPopover(scope: 'new' | 'session'): void {
+    const trigger = this.root.querySelector<HTMLElement>(`[data-service-tier-toggle="${scope}"]`);
+    this.positionViewportPopover(
+      this.root.querySelector<HTMLElement>(`[data-service-tier-popover="${scope}"]`),
+      trigger,
+      { preferRight: Boolean(trigger?.closest('.cockpit-composer-submit')), fallbackWidth: 256, fallbackHeight: 196 },
+    );
+  }
+
+  private closeServiceTierPopover(restoreFocus = false): void {
+    const scope = this.serviceTierPopover;
+    if (!scope) return;
+    this.serviceTierPopover = null;
+    this.render();
+    if (restoreFocus) this.root.querySelector<HTMLButtonElement>(`[data-service-tier-toggle="${scope}"]`)?.focus();
+  }
+
+  private syncNewServiceTierControl(force = false): void {
+    const wrap = this.root.querySelector<HTMLElement>('[data-new-service-tier-wrap]');
+    if (!wrap) return;
+    const agent = this.data?.agents.find(candidate => candidate.id === this.newAgent);
+    const engine = agent?.engine ?? 'claude-code';
+    const disabled = !this.online || this.busy || !this.data?.available || !this.data.agents.length;
+    const options = effectiveAgentModels(agent, this.newModel);
+    const meta = resolveModelServiceTierMeta(options, this.newModel, this.newServiceTier, undefined, { engine });
+    const key = JSON.stringify([agent?.id, engine, this.newModel, this.newServiceTier, meta.supported, meta.defaultServiceTier, this.serviceTierPopover === 'new', disabled]);
+    if (!force && wrap.dataset.serviceTierKey === key) return;
+    wrap.dataset.serviceTierKey = key;
+    wrap.innerHTML = this.renderServiceTierControlHtml({
+      scope: 'new',
+      engine,
+      meta,
+      disabled,
+      appliesNextTurn: engine === 'codex',
+    });
+    if (this.serviceTierPopover === 'new') this.positionServiceTierPopover('new');
+  }
+
+  private renderSessionServiceTierControl(item: CockpitItem, agent: CockpitAgent | undefined, sessionEngine: string): string {
+    if (sessionEngine === 'agy') return '';
+    const model = item.session.model;
+    const options = sessionModelOptions(model, agent);
+    const selectedModel = model?.requested?.trim() || 'default';
+    const tierState = item.session.serviceTier;
+    const meta = resolveModelServiceTierMeta(options, selectedModel, tierState?.requested, tierState, {
+      modelPending: Boolean(model?.pending),
+      engine: sessionEngine,
+    });
+    if (!meta.supported.length) return '';
+    const canEditBase = this.canEditSessionControls(item);
+    const canEdit = canEditBase && tierState?.switchable !== false;
+    const disabledReason = !canEdit
+      ? (formatServiceTierDisabledReason(tierState?.disabledReason)
+        || (item.session.state === 'accepted'
+          ? '会话已验收结束，不可更改'
+          : item.workItem.archivedAt
+            ? '会话已归档，请先取消归档'
+            : item.session.state === 'elsewhere'
+              ? '会话在别处继续，请先接回'
+              : '当前状态暂不可切换速度档位'))
+      : undefined;
+    return this.renderServiceTierControlHtml({
+      scope: 'session',
+      engine: sessionEngine,
+      meta,
+      disabled: !canEdit,
+      appliesNextTurn: Boolean(tierState?.appliesNextTurn || sessionEngine === 'codex'),
+      pending: tierState?.pending,
+      error: tierState?.error,
+      disabledReason,
+    });
   }
 
   private positionModelEffortPopover(scope: 'new' | 'session'): void {
@@ -5667,8 +5858,10 @@ export class CockpitApp {
       this.newPermissionMode = coercePermissionMode(agents[0].permissionMode ?? defaultPermissionModeForEngine(agents[0].engine));
       this.newModel = 'default';
       this.newEffort = 'default';
+      this.newServiceTier = 'default';
       this.newCustomModelOpen = false;
       this.newCustomModelDraft = '';
+      this.serviceTierPopover = null;
     }
     const selectedAgent = agents.find(agent => agent.id === this.newAgent);
     // 项目由 data-new-project-wrap 单独同步，换项目不重建输入框
@@ -5684,7 +5877,7 @@ export class CockpitApp {
         <div class="cockpit-local-concurrency-banner" data-local-concurrency-notice role="status" hidden></div>
         <p class="session-interrupted" data-new-agent-empty role="status" hidden></p>
         <div class="collab-nudge-slot" data-new-collab-nudge hidden></div>
-        <form data-session-new><div class="cockpit-composer"><div class="composer-attachments-slot" data-composer-attachments="new"></div><div class="composer-editor-wrap"><div id="cockpit-new-goal-editor" class="composer-editor" data-composer-editor="new" data-placeholder="描述要做的改动、排查的问题，或输入 / 调用技能与命令…" data-empty="true" data-maxlength="10000" role="textbox" aria-multiline="true" aria-label="目标" contenteditable="true"></div><textarea id="cockpit-new-goal" class="composer-value-mirror" name="goal" rows="4" maxlength="10000" tabindex="-1" aria-hidden="true">${esc(this.newGoal)}</textarea></div><div class="cockpit-composer-bar"><div class="cockpit-composer-controls"><span class="cockpit-picker-anchor composer-add-anchor" data-composer-add-wrap="new"></span><input type="file" multiple hidden data-attach-input aria-hidden="true" tabindex="-1"><span class="cockpit-me-control" data-new-agent-wrap></span><span class="cockpit-ws-slot" data-new-workspace-wrap></span><span class="cockpit-collab-new-wrap" data-new-collab-wrap></span><span class="cockpit-goal-new-wrap" data-new-goal-wrap hidden></span></div><div class="cockpit-composer-submit"><span class="cockpit-me-control" data-new-permission-wrap></span><span class="cockpit-me-control" data-new-model-wrap>${this.renderNewModelEffortControl(selectedAgent, controlsDisabled)}</span><button class="composer-round-btn" type="submit" data-mode="send" aria-label="开始会话" title="开始会话（⌘↩）">${ROUND_BUTTON_ICONS.send}</button></div></div></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form>
+        <form data-session-new><div class="cockpit-composer"><div class="composer-attachments-slot" data-composer-attachments="new"></div><div class="composer-editor-wrap"><div id="cockpit-new-goal-editor" class="composer-editor" data-composer-editor="new" data-placeholder="描述要做的改动、排查的问题，或输入 / 调用技能与命令…" data-empty="true" data-maxlength="10000" role="textbox" aria-multiline="true" aria-label="目标" contenteditable="true"></div><textarea id="cockpit-new-goal" class="composer-value-mirror" name="goal" rows="4" maxlength="10000" tabindex="-1" aria-hidden="true">${esc(this.newGoal)}</textarea></div><div class="cockpit-composer-bar"><div class="cockpit-composer-controls"><span class="cockpit-picker-anchor composer-add-anchor" data-composer-add-wrap="new"></span><input type="file" multiple hidden data-attach-input aria-hidden="true" tabindex="-1"><span class="cockpit-me-control" data-new-agent-wrap></span><span class="cockpit-ws-slot" data-new-workspace-wrap></span><span class="cockpit-collab-new-wrap" data-new-collab-wrap></span><span class="cockpit-goal-new-wrap" data-new-goal-wrap hidden></span></div><div class="cockpit-composer-submit"><span class="cockpit-me-control" data-new-permission-wrap></span><span class="cockpit-me-control" data-new-model-wrap>${this.renderNewModelEffortControl(selectedAgent, controlsDisabled)}</span><span class="cockpit-me-control" data-new-service-tier-wrap></span><button class="composer-round-btn" type="submit" data-mode="send" aria-label="开始会话" title="开始会话（⌘↩）">${ROUND_BUTTON_ICONS.send}</button></div></div></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form>
         <div class="cockpit-engine-strip" data-new-engine-strip hidden></div></div></div></div>`;
       const newEditor = content.querySelector<HTMLElement>('[data-composer-editor="new"]');
       if (newEditor) {
@@ -5730,6 +5923,7 @@ export class CockpitApp {
     this.syncNewGoalControl();
     this.syncNewCollabControl();
     this.syncNewPermissionControl();
+    this.syncNewServiceTierControl();
     this.syncNewEngineStrip();
     for (const button of content.querySelectorAll<HTMLButtonElement>('[data-session-new] button')) {
       if (button.dataset.effortIsDefault === 'true' || button.dataset.wsDisabled === 'true' || button.dataset.composerAddDisabled === 'true') {
@@ -6032,7 +6226,11 @@ export class CockpitApp {
         && permissionBtn!.dataset.permissionValue === currentPermissionMode
         && permissionBtn!.disabled === !canEditControls
         && this.permissionPopover !== 'session';
-      if (existingAnchor && sessionMeParams && permissionUnchanged && this.patchModelEffortAnchor(existingAnchor, sessionMeParams)) {
+      if (existingAnchor && sessionMeParams && permissionUnchanged && this.serviceTierPopover !== 'session' && this.patchModelEffortAnchor(existingAnchor, sessionMeParams)) {
+        const speedWrap = controlsEl.querySelector<HTMLElement>('[data-session-service-tier-wrap]');
+        const nextSpeedHtml = this.renderSessionServiceTierControl(item, agent, engine);
+        if (speedWrap) speedWrap.innerHTML = nextSpeedHtml;
+        else if (nextSpeedHtml) controlsEl.insertAdjacentHTML('beforeend', `<span class="cockpit-me-control" data-session-service-tier-wrap>${nextSpeedHtml}</span>`);
         controlsEl.dataset.controlsKey = composeControlsKey;
         this.positionModelEffortPopover('session');
       } else {
@@ -6040,11 +6238,13 @@ export class CockpitApp {
         controlsEl.dataset.controlsKey = composeControlsKey;
         const modePill = this.renderPermissionControlHtml('session', engine, currentPermissionMode, !canEditControls);
         const modelEffortPill = this.renderSessionModelEffortControl(item, agent, engine);
-        controlsEl.innerHTML = `${modePill}${modelEffortPill}`;
+        const speedPill = this.renderSessionServiceTierControl(item, agent, engine);
+        controlsEl.innerHTML = `${modePill}${modelEffortPill}<span class="cockpit-me-control" data-session-service-tier-wrap>${speedPill}</span>`;
         const nextModelList = controlsEl.querySelector<HTMLElement>('[data-model-list="session"]');
         if (nextModelList && prevModelScroll > 0) nextModelList.scrollTop = prevModelScroll;
         if (this.modelEffortPopover === 'session') this.positionModelEffortPopover('session');
         if (this.permissionPopover === 'session') this.positionPermissionPopover('session');
+        if (this.serviceTierPopover === 'session') this.positionServiceTierPopover('session');
       }
     }
     const hintsEl = (refs?.hints ?? content.querySelector<HTMLElement>('[data-session-compose-hints]'))!;
@@ -10237,9 +10437,11 @@ export class CockpitApp {
     this.newCustomModelDraft = '';
     const agent = this.data?.agents.find(candidate => candidate.id === this.newAgent);
     this.reconcileNewEffortForModel(agent, this.newModel);
+    this.reconcileNewServiceTierForModel(agent, this.newModel);
     const nextMeta = resolveModelEffortMeta(effectiveAgentModels(agent, this.newModel), this.newModel, this.newEffort);
     this.modelEffortPopover = nextMeta.supported.length > 1 ? 'new' : null;
     this.syncNewModelControl(true);
+    this.syncNewServiceTierControl(true);
     if (!this.modelEffortPopover) this.root.querySelector<HTMLButtonElement>('[data-new-model]')?.focus();
   }
 
@@ -10290,6 +10492,7 @@ export class CockpitApp {
       this.newCustomModelDraft = '';
       const agent = this.data?.agents.find(candidate => candidate.id === this.newAgent);
       this.reconcileNewEffortForModel(agent, this.newModel);
+      this.reconcileNewServiceTierForModel(agent, this.newModel);
       const options = effectiveAgentModels(agent, this.newModel);
       const nextMeta = resolveModelEffortMeta(options, this.newModel, this.newEffort);
       if (this.newModel !== 'default') {
@@ -10302,6 +10505,7 @@ export class CockpitApp {
       }
       this.modelEffortPopover = !fromSlash ? 'new' : null;
       this.syncNewModelControl(true);
+      this.syncNewServiceTierControl(true);
       if (!fromSlash && !this.modelEffortPopover) this.root.querySelector<HTMLButtonElement>('[data-new-model]')?.focus();
       return Promise.resolve(true);
     }
@@ -10389,6 +10593,39 @@ export class CockpitApp {
       this.effortFallbackNotice = '';
     }
 
+    const prevServiceTier = item.session.serviceTier;
+    const nextTierSupported = engine === 'agy' ? [] : (matched?.serviceTiers ?? []);
+    const prevTierReq = prevServiceTier?.requested?.trim().toLowerCase() || 'default';
+    let nextServiceTier = prevServiceTier;
+    let serviceTierPayload: string | undefined;
+    if (prevServiceTier && engine !== 'agy') {
+      if (nextTierSupported.length) {
+        const adaptedTier = adaptServiceTierForModel(prevTierReq, nextTierSupported);
+        if (adaptedTier.adapted) serviceTierPayload = adaptedTier.requested;
+        nextServiceTier = {
+          ...prevServiceTier,
+          supported: [...nextTierSupported],
+          defaultServiceTier: matched?.defaultServiceTier,
+          requested: adaptedTier.requested,
+          switchable: true,
+          ...(engine !== 'codex' && adaptedTier.adapted ? { pending: true } : {}),
+          error: undefined,
+        };
+      } else if (matched) {
+        if (prevTierReq !== 'default') serviceTierPayload = 'default';
+        nextServiceTier = {
+          ...prevServiceTier,
+          supported: [],
+          defaultServiceTier: undefined,
+          requested: 'default',
+          value: undefined,
+          switchable: false,
+          pending: undefined,
+          error: undefined,
+        };
+      }
+    }
+
     const nextModelState = item.session.model
       ? { ...item.session.model, requested: value, ...(engine !== 'codex' ? { pending: true } : {}), error: undefined }
       : undefined;
@@ -10397,8 +10634,14 @@ export class CockpitApp {
         ...item.session,
         model: nextModelState,
         ...(nextEffort ? { effort: nextEffort } : {}),
+        ...(nextServiceTier ? { serviceTier: nextServiceTier } : {}),
       };
-      this.pendingConfigLocks.set(lockKey, { seq: reqSeq, model: nextModelState, ...(nextEffort ? { effort: nextEffort } : {}) });
+      this.pendingConfigLocks.set(lockKey, {
+        seq: reqSeq,
+        model: nextModelState,
+        ...(nextEffort ? { effort: nextEffort } : {}),
+        ...(nextServiceTier ? { serviceTier: nextServiceTier } : {}),
+      });
     }
     const nextMeta = resolveModelEffortMeta(options, value, nextEffort?.requested, nextEffort, { modelPending: engine !== 'codex' });
     if (value && value !== 'default') {
@@ -10411,7 +10654,7 @@ export class CockpitApp {
     this.modelEffortPopover = !fromSlash ? 'session' : null;
     this.render();
     if (!fromSlash && !this.modelEffortPopover) this.root.querySelector<HTMLButtonElement>('[data-session-model]')?.focus();
-    return this.client.setSessionModel(stageId, attempt, value, effortPayload).then(res => {
+    return this.client.setSessionModel(stageId, attempt, value, effortPayload, serviceTierPayload).then(res => {
       if (this.pendingConfigLocks.get(lockKey)?.seq === reqSeq) this.pendingConfigLocks.delete(lockKey);
       if (reqSeq !== this.configRequestSeq || this.lifetime.signal.aborted) return false;
       const target = this.data?.items.find(candidate => candidate.stage.id === stageId && candidate.stage.attempts === attempt);
@@ -10609,6 +10852,7 @@ export class CockpitApp {
       seq: reqSeq,
       ...(item.session.model ? { model: item.session.model } : {}),
       effort: nextEffortState,
+      ...(item.session.serviceTier ? { serviceTier: item.session.serviceTier } : {}),
     });
     const meta = resolveModelEffortMeta(options, selectedModel, level, nextEffortState, { modelPending: Boolean(item.session.model?.pending) });
     if (selectedModel !== 'default') {
@@ -10672,6 +10916,72 @@ export class CockpitApp {
     } else {
       this.effortFallbackNotice = '';
     }
+  }
+
+  private reconcileNewServiceTierForModel(agent: CockpitAgent | undefined, modelValue: string): void {
+    const options = effectiveAgentModels(agent, modelValue);
+    const meta = resolveModelServiceTierMeta(options, modelValue, this.newServiceTier, undefined, { engine: agent?.engine });
+    if (this.newServiceTier !== 'default') {
+      const adapted = adaptServiceTierForModel(this.newServiceTier, meta.supported);
+      this.newServiceTier = adapted.requested;
+    }
+    if (meta.supported.length < 2 && this.serviceTierPopover === 'new') {
+      this.serviceTierPopover = null;
+    }
+  }
+
+  private selectServiceTier(scope: 'new' | 'session', tierId: string): void {
+    const targetTier = tierId.trim().toLowerCase() || 'default';
+    if (scope === 'new') {
+      if (!this.online || this.busy) return;
+      this.newServiceTier = targetTier;
+      this.serviceTierPopover = null;
+      this.syncNewServiceTierControl(true);
+      this.root.querySelector<HTMLButtonElement>('[data-service-tier-toggle="new"]')?.focus();
+      return;
+    }
+    const item = this.current;
+    if (!item || !this.canEditSessionControls(item)) return;
+    this.serviceTierPopover = null;
+    const reqSeq = ++this.configRequestSeq;
+    const stageId = item.stage.id;
+    const attempt = item.stage.attempts;
+    const lockKey = `${stageId}:${attempt}`;
+    this.error = '';
+    const agent = this.data?.agents.find(candidate => candidate.id === (item.stage.agentId ?? item.workItem.requestedAgents?.develop));
+    const engine = agent?.engine ?? 'claude-code';
+    const nextTierState: SessionServiceTierState = {
+      ...(item.session.serviceTier ?? { requested: targetTier, switchable: true }),
+      requested: targetTier,
+      ...(targetTier === 'default' ? { state: undefined, disabledReason: undefined } : {}),
+      ...(engine !== 'codex' ? { pending: true } : {}),
+      error: undefined,
+    };
+    item.session = { ...item.session, serviceTier: nextTierState };
+    this.pendingConfigLocks.set(lockKey, {
+      seq: reqSeq,
+      ...(item.session.model ? { model: item.session.model } : {}),
+      ...(item.session.effort ? { effort: item.session.effort } : {}),
+      serviceTier: nextTierState,
+    });
+    this.render();
+    this.root.querySelector<HTMLButtonElement>('[data-service-tier-toggle="session"]')?.focus();
+    void this.client.setSessionServiceTier(stageId, attempt, targetTier).then(res => {
+      if (this.pendingConfigLocks.get(lockKey)?.seq === reqSeq) this.pendingConfigLocks.delete(lockKey);
+      if (reqSeq !== this.configRequestSeq || this.lifetime.signal.aborted) return;
+      const target = this.data?.items.find(candidate => candidate.stage.id === stageId && candidate.stage.attempts === attempt);
+      if (target && res.session) {
+        target.session = { ...target.session, ...res.session, rounds: target.session.rounds };
+        this.render();
+      } else {
+        void this.refresh();
+      }
+    }).catch(error => {
+      if (this.pendingConfigLocks.get(lockKey)?.seq === reqSeq) this.pendingConfigLocks.delete(lockKey);
+      if (reqSeq !== this.configRequestSeq || this.lifetime.signal.aborted) return;
+      this.error = (error as Error).message;
+      void this.refresh();
+    });
   }
 
   private bind(): void {
@@ -10814,6 +11124,7 @@ export class CockpitApp {
         this.headerCustomModel.open = false;
       }
       this.closePermissionPopover();
+      this.closeServiceTierPopover();
       this.closeAgentPopover();
       this.closeComposerAddPopover();
       const workItemId = button.dataset.session!;
@@ -10854,6 +11165,7 @@ export class CockpitApp {
         this.render();
       }
       if (this.permissionPopover && !(event.target as Element).closest?.('.cockpit-permission-anchor')) this.closePermissionPopover();
+      if (this.serviceTierPopover && !(event.target as Element).closest?.('.cockpit-speed-anchor')) this.closeServiceTierPopover();
       if (this.agentPopoverOpen && !(event.target as Element).closest?.('.cockpit-agent-anchor')) this.closeAgentPopover();
       if (this.projectPopoverOpen && !(event.target as Element).closest?.('.cockpit-project-anchor')) this.closeProjectPopover();
       if (this.contextPopoverOpen && !(event.target as Element).closest?.('.cockpit-context-anchor')) {
@@ -11006,6 +11318,7 @@ export class CockpitApp {
         this.sessionOverviewOpen = false;
         this.contextPopoverOpen = false;
         this.permissionPopover = null;
+        this.serviceTierPopover = null;
         this.agentPopoverOpen = false;
         this.modelEffortPopover = null;
         this.composerAddPopover = null;
@@ -11019,6 +11332,7 @@ export class CockpitApp {
         this.escapeOptions = false;
         this.contextPopoverOpen = false;
         this.permissionPopover = null;
+        this.serviceTierPopover = null;
         this.agentPopoverOpen = false;
         this.modelEffortPopover = null;
         this.composerAddPopover = null;
@@ -11029,6 +11343,7 @@ export class CockpitApp {
       if (target.hasAttribute('data-context-toggle')) {
         this.contextPopoverOpen = !this.contextPopoverOpen;
         this.permissionPopover = null;
+        this.serviceTierPopover = null;
         this.agentPopoverOpen = false;
         this.modelEffortPopover = null;
         this.composerAddPopover = null;
@@ -11041,6 +11356,7 @@ export class CockpitApp {
         this.projectPopoverOpen = opening;
         this.agentPopoverOpen = false;
         this.permissionPopover = null;
+        this.serviceTierPopover = null;
         this.modelEffortPopover = null;
         this.composerAddPopover = null;
         this.railPopover = null;
@@ -11060,6 +11376,7 @@ export class CockpitApp {
         this.agentPopoverOpen = opening;
         this.projectPopoverOpen = false;
         this.permissionPopover = null;
+        this.serviceTierPopover = null;
         this.modelEffortPopover = null;
         this.composerAddPopover = null;
         this.newCustomModelOpen = false;
@@ -11094,6 +11411,7 @@ export class CockpitApp {
         const scope = target.dataset.permissionToggle as 'new' | 'session';
         const opening = this.permissionPopover !== scope;
         this.permissionPopover = opening ? scope : null;
+        this.serviceTierPopover = null;
         this.agentPopoverOpen = false;
         this.modelEffortPopover = null;
         this.composerAddPopover = null;
@@ -11105,6 +11423,35 @@ export class CockpitApp {
           this.positionPermissionPopover(scope);
           this.root.querySelector<HTMLButtonElement>(`[data-permission-popover="${scope}"] [aria-selected="true"]`)?.focus({ preventScroll: true });
         } else this.root.querySelector<HTMLButtonElement>(`[data-permission-toggle="${scope}"]`)?.focus();
+        return;
+      }
+      if (target.dataset.serviceTierToggle) {
+        const scope = target.dataset.serviceTierToggle as 'new' | 'session';
+        const mode = target.dataset.serviceTierMode;
+        if (mode === 'toggle') {
+          const nextTier = target.dataset.serviceTierTarget || 'default';
+          this.selectServiceTier(scope, nextTier);
+          return;
+        }
+        const opening = this.serviceTierPopover !== scope;
+        this.serviceTierPopover = opening ? scope : null;
+        this.permissionPopover = null;
+        this.agentPopoverOpen = false;
+        this.modelEffortPopover = null;
+        this.composerAddPopover = null;
+        this.newCustomModelOpen = false;
+        this.headerCustomModel.open = false;
+        this.railPopover = null;
+        this.render();
+        if (opening) {
+          this.positionServiceTierPopover(scope);
+          this.root.querySelector<HTMLButtonElement>(`[data-service-tier-popover="${scope}"] [aria-selected="true"]`)?.focus({ preventScroll: true });
+        } else this.root.querySelector<HTMLButtonElement>(`[data-service-tier-toggle="${scope}"]`)?.focus();
+        return;
+      }
+      if (target.dataset.serviceTierPick && target.dataset.serviceTierScope) {
+        const scope = target.dataset.serviceTierScope as 'new' | 'session';
+        this.selectServiceTier(scope, target.dataset.serviceTierPick);
         return;
       }
       if (target.dataset.permissionPick && target.dataset.permissionScope) {
@@ -11135,6 +11482,7 @@ export class CockpitApp {
           this.headerCustomModel.open = false;
         } else {
           this.modelEffortPopover = next;
+          this.serviceTierPopover = null;
           this.agentPopoverOpen = false;
           this.composerAddPopover = null;
           if (this.railPopover) { this.railPopover = null; this.renderRailState(); }
@@ -12273,6 +12621,7 @@ export class CockpitApp {
       }
       const needsPopoverSync = Boolean(
         this.permissionPopover
+        || this.serviceTierPopover
         || this.agentPopoverOpen
         || (this.collabPopoverScope && !(event.target instanceof Element && event.target.closest?.('[data-collab-popover]')))
         || this.slashCtrl.isOpen,
@@ -12285,6 +12634,7 @@ export class CockpitApp {
         this.pendingScrollLog = undefined;
         if (scrollLog && scrollLog.isConnected) this.syncScrollBottomButton(scrollLog);
         if (this.permissionPopover) this.positionPermissionPopover(this.permissionPopover);
+        if (this.serviceTierPopover) this.positionServiceTierPopover(this.serviceTierPopover);
         if (this.agentPopoverOpen) this.positionAgentPopover();
         if (this.collabPopoverScope) this.positionCollabPopover(this.collabPopoverScope);
         if (this.slashCtrl.isOpen) this.slashCtrl.positionPopover();
@@ -12304,6 +12654,7 @@ export class CockpitApp {
         if (this.modelEffortPopover) this.positionModelEffortPopover(this.modelEffortPopover);
         if (this.composerAddPopover) this.positionComposerAddPopover(this.composerAddPopover);
         if (this.permissionPopover) this.positionPermissionPopover(this.permissionPopover);
+        if (this.serviceTierPopover) this.positionServiceTierPopover(this.serviceTierPopover);
         if (this.agentPopoverOpen) this.positionAgentPopover();
         if (this.collabPopoverScope) this.positionCollabPopover(this.collabPopoverScope);
         if (this.slashCtrl.isOpen) this.slashCtrl.positionPopover();
@@ -12670,6 +13021,17 @@ export class CockpitApp {
           itemSelector: `[data-permission-popover="${scope}"] [data-permission-pick]`,
           close: () => this.closePermissionPopover(true),
         });
+      } else if (target?.closest('.cockpit-speed-anchor')) {
+        const toggle = target.closest<HTMLElement>('.cockpit-speed-anchor')!.querySelector<HTMLElement>('[data-service-tier-toggle]');
+        if (toggle?.dataset.serviceTierMode === 'menu') {
+          const scope = toggle.dataset.serviceTierToggle as 'new' | 'session';
+          this.handleListboxPopoverKeydown(event, target, {
+            toggleSelector: '[data-service-tier-toggle]',
+            popoverSelector: '[data-service-tier-popover]',
+            itemSelector: `[data-service-tier-popover="${scope}"] [data-service-tier-pick]`,
+            close: () => this.closeServiceTierPopover(true),
+          });
+        }
       } else if (target?.matches('[data-new-model-input]')) {
         if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); this.confirmNewCustomModel(); }
         else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); this.cancelNewCustomModel(); }
@@ -12845,6 +13207,7 @@ export class CockpitApp {
             ...(selectedBaseRef ? { workspaceBaseRef: selectedBaseRef } : {}),
             ...(selectedModel && selectedModel !== 'default' ? { model: selectedModel } : {}),
             ...(this.newEffort && this.newEffort !== 'default' ? { effort: this.newEffort } : {}),
+            ...(this.newServiceTier && this.newServiceTier !== 'default' ? { serviceTier: this.newServiceTier } : {}),
             ...(attachments.length ? { attachments } : {}),
             ...(skillRefs.length ? { skills: skillRefs } : {}),
             ...(goalModePayload ? { goalMode: goalModePayload } : {}),
@@ -12869,7 +13232,7 @@ export class CockpitApp {
             }
           }
           savePreference('newSessionProject', projectId);
-          this.newGoal = ''; this.newGoalMode = false; this.composerAddPopover = null; this.newCollabEnabled = false; this.newCollabStrategy = 'auto'; this.newCollabStrategyScope = 'turn'; this.newCollabReturnAfterTurn = undefined; this.newCollabReviewers = undefined; this.newCollabAllowedAgentIds = undefined; this.newCollabMaxPerChain = 6; this.collabPopoverScope = null; this.collabFocusedReviewerSlot = null; this.newModel = 'default'; this.newEffort = 'default'; this.newWorkspaceBaseRef = ''; this.newCustomModelOpen = false; this.newCustomModelDraft = ''; this.modelEffortPopover = null; this.effortFallbackNotice = '';
+          this.newGoal = ''; this.newGoalMode = false; this.composerAddPopover = null; this.newCollabEnabled = false; this.newCollabStrategy = 'auto'; this.newCollabStrategyScope = 'turn'; this.newCollabReturnAfterTurn = undefined; this.newCollabReviewers = undefined; this.newCollabAllowedAgentIds = undefined; this.newCollabMaxPerChain = 6; this.collabPopoverScope = null; this.collabFocusedReviewerSlot = null; this.newModel = 'default'; this.newEffort = 'default'; this.newServiceTier = 'default'; this.newWorkspaceBaseRef = ''; this.newCustomModelOpen = false; this.newCustomModelDraft = ''; this.modelEffortPopover = null; this.serviceTierPopover = null; this.effortFallbackNotice = '';
           if (newEditor) { setComposerValue(newEditor, '', []); resetComposerUndo(newEditor, ''); }
           this.attachments.clear('new'); await this.refresh(); this.select(created.id);
         });
@@ -13244,6 +13607,7 @@ export class CockpitApp {
         if (this.agentPopoverOpen) { this.closeAgentPopover(true); return; }
         if (this.projectPopoverOpen) { this.closeProjectPopover(true); return; }
         if (this.permissionPopover) { this.closePermissionPopover(true); return; }
+        if (this.serviceTierPopover) { this.closeServiceTierPopover(true); return; }
         if (this.projectMenu) {
           const projectId = this.projectMenu.projectId;
           this.closeProjectMenu();
@@ -16179,6 +16543,7 @@ export class CockpitApp {
     this.railPopover = null;
     this.modelEffortPopover = null;
     this.permissionPopover = null;
+    this.serviceTierPopover = null;
     this.agentPopoverOpen = false;
     this.closeContextMenu();
     this.closeProjectMenu();
@@ -16202,6 +16567,7 @@ export class CockpitApp {
     this.railPopover = null;
     this.modelEffortPopover = null;
     this.permissionPopover = null;
+    this.serviceTierPopover = null;
     this.agentPopoverOpen = false;
     this.closeContextMenu();
     this.closeProjectMenu();
@@ -16256,6 +16622,7 @@ export class CockpitApp {
     const hadCompeting = Boolean(
       this.modelEffortPopover
       || this.permissionPopover
+      || this.serviceTierPopover
       || this.agentPopoverOpen
       || this.projectPopoverOpen
       || this.newCustomModelOpen
@@ -16268,6 +16635,7 @@ export class CockpitApp {
     const prevCollabScope = this.collabPopoverScope;
     this.modelEffortPopover = null;
     this.permissionPopover = null;
+    this.serviceTierPopover = null;
     this.agentPopoverOpen = false;
     this.projectPopoverOpen = false;
     this.newCustomModelOpen = false;
@@ -16281,17 +16649,18 @@ export class CockpitApp {
       const collabSlot = this.root.querySelector<HTMLElement>('[data-session-collab]');
       if (collabSlot) this.renderSessionCollabControl(this.current, collabSlot);
     }
-    for (const el of this.root.querySelectorAll<HTMLElement>('[data-me-popover], [data-permission-popover], [data-agent-popover], [data-project-popover], [data-rail-popover], [data-composer-add-popover]')) {
+    for (const el of this.root.querySelectorAll<HTMLElement>('[data-me-popover], [data-permission-popover], [data-service-tier-popover], [data-agent-popover], [data-project-popover], [data-rail-popover], [data-composer-add-popover]')) {
       el.hidden = true;
     }
-    for (const btn of this.root.querySelectorAll<HTMLElement>('[data-model-toggle], [data-permission-toggle], [data-agent-toggle], [data-project-pick-toggle], [data-rail-popover-toggle], [data-composer-add-toggle]')) {
+    for (const btn of this.root.querySelectorAll<HTMLElement>('[data-model-toggle], [data-permission-toggle], [data-service-tier-toggle], [data-agent-toggle], [data-project-pick-toggle], [data-rail-popover-toggle], [data-composer-add-toggle]')) {
       btn.classList.remove('is-open');
-      btn.setAttribute('aria-expanded', 'false');
+      if (btn.hasAttribute('aria-expanded')) btn.setAttribute('aria-expanded', 'false');
     }
-    for (const wrap of this.root.querySelectorAll<HTMLElement>('[data-new-project-wrap], [data-new-agent-wrap], [data-new-permission-wrap], [data-new-model-wrap], [data-session-compose-controls], [data-composer-add-wrap]')) {
+    for (const wrap of this.root.querySelectorAll<HTMLElement>('[data-new-project-wrap], [data-new-agent-wrap], [data-new-permission-wrap], [data-new-service-tier-wrap], [data-new-model-wrap], [data-session-compose-controls], [data-composer-add-wrap]')) {
       delete wrap.dataset.projectKey;
       delete wrap.dataset.agentKey;
       delete wrap.dataset.permissionKey;
+      delete wrap.dataset.serviceTierKey;
       delete wrap.dataset.modelKey;
       delete wrap.dataset.controlsKey;
       delete wrap.dataset.addKey;
