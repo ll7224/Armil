@@ -17,6 +17,7 @@ import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { AttachmentStore } from '../src/task-center/attachments.ts';
 import { SessionSchema, SessionSwitchResultSchema } from '../src/task-center/api-contract.ts';
 import { AttemptInbox } from '../src/task-center/live-input.ts';
+import { AgyDriver } from '../src/task-center/agy-live.ts';
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 async function until(check, label = 'in-place switch') {
@@ -34,7 +35,7 @@ function startConflictingRebase(source, worktree) {
 }
 
 /** 真实的调度器 + 本机执行器 + HTTP，三家 CLI 都是仓库里的假夹具 */
-async function harness(t) {
+async function harness(t, options = {}) {
   const root = mkdtempSync(join(tmpdir(), 'cockpit-switch-')); const source = join(root, 'source'); mkdirSync(source);
   git(source, 'init'); git(source, 'config', 'user.email', 'probe@example.invalid'); git(source, 'config', 'user.name', 'Switch probe');
   writeFileSync(join(source, 'README.md'), 'original\n'); git(source, 'add', '.'); git(source, 'commit', '-m', 'fixture');
@@ -47,12 +48,13 @@ async function harness(t) {
   const attachments = new AttachmentStore(config.dataDir);
   const local = new LocalStageExecutor({ dataDir: config.dataDir, worktreeDir: join(root, 'worktrees'), command: [process.execPath, resolve('tests/fixtures/cockpit-cli.cjs')],
     codexCommand: [process.execPath, resolve('tests/fixtures/codex-app-server.cjs')], agyCommand: [process.execPath, resolve('tests/fixtures/agy-acp.cjs')],
+    ...(options.modelCatalog ? { modelCatalog: options.modelCatalog } : {}),
     env: { HOME: join(root, 'home'), CODEX_HOME: join(root, 'home', '.codex'), CLAUDE_CONFIG_DIR: join(root, 'claude-home'), COCKPIT_FIXTURE_DELAY_MS: '20' } });
   const agents = new AgentRegistry(config.agents, config.projects, [], {}, true);
   const scheduler = new TaskScheduler(store, local, config.projects, { owner: 'switch-core', agents, leaseMs: 30_000, pollIntervalMs: 20, globalConcurrency: 3 });
   const tokens = new AdminTokenStore(db); const token = tokens.issue();
   const server = createTaskCenterServer({ store, tokens, projects: config.projects, ledger: new UsageLedger(db), controls: scheduler, liveInput: local, attachments,
-    cockpit: { executor: local, projectId: 'p', agents: config.agents }, engineOf: id => config.agents.find(agent => agent.id === id)?.engine });
+    cockpit: { executor: local, projectId: 'p', agents: config.agents, ...(options.modelCatalog ? { modelCatalog: options.modelCatalog } : {}) }, engineOf: id => config.agents.find(agent => agent.id === id)?.engine });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const item = store.createWorkItem({ projectId: 'p', template: 'session', title: '本会话交接', goal: '先做第一步，之后换人接着做', requestedAgents: { develop: 'claude' } });
   const stageId = store.listStageTasks(item.id)[0].id;
@@ -72,7 +74,7 @@ async function harness(t) {
     && (!agentId || session().rounds.at(-1)?.agent?.id === agentId), `attempt ${attempt}`);
   const promptOf = attempt => new AttemptInbox(join(config.dataDir, 'control', `${stageId}-a${attempt}`)).entries().find(entry => entry.kind === 'prompt');
   scheduler.start();
-  return { root, config, store, local, item, stageId, stage, session, request, switchTo, settled, promptOf };
+  return { root, config, store, attachments, local, item, stageId, stage, session, request, switchTo, settled, promptOf };
 }
 
 test('in-place switch hands the same worktree to another agent and hands back into the original native session', async t => {
@@ -272,4 +274,366 @@ test('a core restart between stopping the old agent and the scheduler switching 
   const result = await local.reattach({ stage, signal: new AbortController().signal, workItem: { id: 'w', template: 'session' }, agent: { id: 'claude', engine: 'claude-code' } });
   assert.deepEqual(result.switchTo, request);
   assert.equal(result.needsAttention, undefined);
+});
+
+test('in-place switch supports choosing target model and effort on fresh start and native resume, and exposes nativeAgents', async t => {
+  const h = await harness(t);
+  await h.settled(1);
+  const first = h.session();
+  assert.equal(first.nativeAgents?.claude?.attempt, 1);
+  assert.equal(first.nativeAgents?.claude?.lastRound, 1);
+
+  // 非法模型格式 / 思考强度在进入执行前拦截
+  assert.equal((await h.switchTo({ agentId: 'codex', model: 'bad model with spaces' })).status, 400);
+  assert.equal((await h.switchTo({ agentId: 'codex', effort: 'bad effort!' })).status, 400);
+
+  // Claude → Codex 指定具体模型与思考强度
+  const toCodex = await h.switchTo({ agentId: 'codex', model: 'gpt-5.4', effort: 'xhigh', note: '用强模型审查' });
+  assert.equal(toCodex.status, 202, JSON.stringify(toCodex.body));
+  await h.settled(2, 'codex');
+  const second = h.session();
+  SessionSchema.parse(second);
+  assert.equal(second.model?.requested, 'gpt-5.4');
+  assert.equal(second.effort?.requested, 'xhigh');
+  assert.equal(second.rounds[1].handoff?.model, 'gpt-5.4');
+  assert.equal(second.rounds[1].handoff?.effort, 'xhigh');
+  assert.equal(second.nativeAgents?.codex?.model, 'gpt-5.4');
+  assert.equal(second.nativeAgents?.codex?.effort, 'xhigh');
+  assert.equal(second.nativeAgents?.claude?.attempt, 1);
+
+  // 交回 Claude（接回原会话）并覆写模型与思考强度
+  const backClaude = await h.switchTo({ agentId: 'claude', model: 'claude-opus-4-6', effort: 'max', note: '接回并用 Opus' });
+  assert.equal(backClaude.status, 202, JSON.stringify(backClaude.body));
+  await h.settled(3, 'claude');
+  const third = h.session();
+  SessionSchema.parse(third);
+  assert.equal(third.sessionId, first.sessionId, 'still resumes Claude native session');
+  assert.equal(third.model?.requested, 'claude-opus-4-6');
+  assert.equal(third.effort?.requested, 'max');
+  assert.equal(third.rounds[2].handoff?.resumedNative, true);
+  assert.equal(third.rounds[2].handoff?.model, 'claude-opus-4-6');
+  assert.equal(third.rounds[2].handoff?.effort, 'max');
+
+  // 再交回 Codex 换模型但不传 effort：不应把上次 gpt-5.4 的 xhigh 强行带给新模型
+  const backCodexNewModel = await h.switchTo({ agentId: 'codex', model: 'o3' });
+  assert.equal(backCodexNewModel.status, 202, JSON.stringify(backCodexNewModel.body));
+  await h.settled(4, 'codex');
+  const fourth = h.session();
+  assert.equal(fourth.model?.requested, 'o3');
+  assert.equal(fourth.effort?.requested, 'default', 'changing target model without explicit effort resets effort to default');
+});
+
+test('queued switch exposes model and effort in pendingSwitch and rejects mismatched payload (model or attachments) on same requestId', async t => {
+  const h = await harness(t);
+  await h.settled(1);
+  const att1 = h.attachments.save('a.txt', 'text/plain', Buffer.from('a'));
+  const att2 = h.attachments.save('b.txt', 'text/plain', Buffer.from('b'));
+  await h.local.sendInput(h.stage(), '慢任务：等待排队交接', 'admin');
+  const requestId = randomUUID();
+  const queued = await h.request(`/stages/${h.stageId}/switch?attempt=1`, {
+    requestId, agentId: 'codex', model: ' gpt-5.4 ', effort: ' HIGH ', note: '随后切强模型', attachments: [att1.id],
+  });
+  assert.equal(queued.status, 202, JSON.stringify(queued.body));
+  assert.equal(queued.body.pending, true, 'slow round must deterministically queue the switch');
+  const view = h.session();
+  SessionSchema.parse(view);
+  assert.equal(view.pendingSwitch?.model, 'gpt-5.4');
+  assert.equal(view.pendingSwitch?.effort, 'high');
+  // 相同 requestId + 规范化后等价参数（含空白与大小写）幂等通过
+  const same = await h.request(`/stages/${h.stageId}/switch?attempt=1`, {
+    requestId, agentId: 'codex', model: 'gpt-5.4', effort: 'high', note: '随后切强模型', attachments: [att1.id],
+  });
+  assert.equal(same.status, 202);
+  // 同 requestId 改模型或改附件均应 409 拒绝
+  const modelConflict = await h.request(`/stages/${h.stageId}/switch?attempt=1`, {
+    requestId, agentId: 'codex', model: 'o3', effort: 'high', note: '随后切强模型', attachments: [att1.id],
+  });
+  assert.equal(modelConflict.status, 409, 'reusing requestId with different target model must fail');
+  const attConflict = await h.request(`/stages/${h.stageId}/switch?attempt=1`, {
+    requestId, agentId: 'codex', model: 'gpt-5.4', effort: 'high', note: '随后切强模型', attachments: [att2.id],
+  });
+  assert.equal(attConflict.status, 409, 'reusing requestId with different attachments must fail');
+  await h.settled(2, 'codex');
+  assert.equal(h.session().model?.requested, 'gpt-5.4');
+  assert.equal(h.session().effort?.requested, 'high');
+});
+
+test('agy driver explicitly resets model and effort to defaults before wakeup prompt on native session load', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-reset-probe-'));
+  try {
+    const inbox = new AttemptInbox(dir);
+    const driver = new AgyDriver(inbox, dir, {
+      cwd: dir,
+      permissionMode: 'default',
+      resumeSessionId: 'old-agy-session',
+      resetModelToDefault: true,
+      defaultModelHint: 'gemini-default',
+      resetEffortToDefault: true,
+      defaultEffortHint: 'medium',
+      wakeupPromptText: '接手继续做',
+      wakeupPromptLabel: '接手继续做',
+    });
+    driver.start();
+    const initEntry = inbox.entries().find(e => e.method === 'initialize');
+    driver.line(JSON.stringify({ jsonrpc: '2.0', id: initEntry.seq, result: { protocolVersion: 1, authMethods: [] } }));
+    const loadEntry = inbox.entries().find(e => e.method === 'session/load');
+    assert.ok(loadEntry, 'should queue session/load');
+    driver.line(JSON.stringify({
+      jsonrpc: '2.0',
+      id: loadEntry.seq,
+      result: {
+        sessionId: 'old-agy-session',
+        configOptions: [
+          { id: 'model', category: 'model', currentValue: 'old-model', options: [{ value: 'gemini-default', name: 'Default' }, { value: 'old-model', name: 'Old' }] },
+          { id: 'thought_level', category: 'thought_level', currentValue: 'xhigh', options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }, { value: 'xhigh', name: 'XHigh' }] },
+        ],
+      },
+    }));
+    const modelSet = inbox.entries().find(e => e.method === 'session/set_config_option' && e.text === 'gemini-default');
+    assert.ok(modelSet, 'must send session/set_config_option to reset model back to default before prompt');
+    assert.equal(inbox.entries().some(e => e.method === 'session/prompt'), false, 'prompt waits for model reset');
+    driver.line(JSON.stringify({
+      jsonrpc: '2.0',
+      id: modelSet.seq,
+      result: {
+        configOptions: [
+          { id: 'model', category: 'model', currentValue: 'gemini-default', options: [{ value: 'gemini-default', name: 'Default' }, { value: 'old-model', name: 'Old' }] },
+          { id: 'thought_level', category: 'thought_level', currentValue: 'xhigh', options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }, { value: 'xhigh', name: 'XHigh' }] },
+        ],
+      },
+    }));
+    const effortSet = inbox.entries().find(e => e.method === 'session/set_config_option' && e.text === 'medium');
+    assert.ok(effortSet, 'must send session/set_config_option to reset effort back to default before prompt');
+    assert.equal(inbox.entries().some(e => e.method === 'session/prompt'), false, 'prompt waits for effort reset');
+    driver.line(JSON.stringify({
+      jsonrpc: '2.0',
+      id: effortSet.seq,
+      result: {
+        configOptions: [
+          { id: 'model', category: 'model', currentValue: 'gemini-default', options: [{ value: 'gemini-default', name: 'Default' }, { value: 'old-model', name: 'Old' }] },
+          { id: 'thought_level', category: 'thought_level', currentValue: 'medium', options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }, { value: 'xhigh', name: 'XHigh' }] },
+        ],
+      },
+    }));
+    const promptEntry = inbox.entries().find(e => e.method === 'session/prompt');
+    assert.ok(promptEntry, 'wakeup prompt is sent after both model and effort default resets settle');
+    assert.equal(driver.snapshot().model, 'gemini-default');
+    assert.equal(driver.snapshot().effort, 'medium');
+    assert.equal(driver.snapshot().initialModel, 'gemini-default', 'session/load must never pollute initialModel with old-model');
+    assert.equal(driver.snapshot().initialEffort, 'medium', 'session/load must never pollute initialEffort with xhigh');
+
+    // 第二次连续原生接回（模拟离开期间又切成 other-model/xhigh），沿用持久化的 defaultModelHint/defaultEffortHint 仍能准确恢复到 gemini-default/medium
+    const dir2 = mkdtempSync(join(tmpdir(), 'agy-reset-probe-2-'));
+    try {
+      const inbox2 = new AttemptInbox(dir2);
+      const prevSnap = driver.snapshot();
+      const driver2 = new AgyDriver(inbox2, dir2, {
+        cwd: dir2,
+        permissionMode: 'default',
+        resumeSessionId: 'old-agy-session',
+        resetModelToDefault: true,
+        defaultModelHint: prevSnap.defaultModelHint ?? prevSnap.initialModel,
+        resetEffortToDefault: true,
+        defaultEffortHint: prevSnap.defaultEffortHint ?? prevSnap.initialEffort,
+        wakeupPromptText: '第二次接回继续做',
+        wakeupPromptLabel: '第二次接回继续做',
+      });
+      driver2.start();
+      const init2 = inbox2.entries().find(e => e.method === 'initialize');
+      driver2.line(JSON.stringify({ jsonrpc: '2.0', id: init2.seq, result: { protocolVersion: 1, authMethods: [] } }));
+      const load2 = inbox2.entries().find(e => e.method === 'session/load');
+      driver2.line(JSON.stringify({
+        jsonrpc: '2.0',
+        id: load2.seq,
+        result: {
+          sessionId: 'old-agy-session',
+          configOptions: [
+            { id: 'model', category: 'model', currentValue: 'other-model', options: [{ value: 'gemini-default', name: 'Default' }, { value: 'other-model', name: 'Other' }] },
+            { id: 'thought_level', category: 'thought_level', currentValue: 'xhigh', options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }, { value: 'xhigh', name: 'XHigh' }] },
+          ],
+        },
+      }));
+      const modelSet2 = inbox2.entries().find(e => e.method === 'session/set_config_option' && e.text === 'gemini-default');
+      assert.ok(modelSet2, 'second consecutive native resume must still reset to gemini-default');
+      driver2.line(JSON.stringify({
+        jsonrpc: '2.0',
+        id: modelSet2.seq,
+        result: {
+          configOptions: [
+            { id: 'model', category: 'model', currentValue: 'gemini-default', options: [{ value: 'gemini-default', name: 'Default' }, { value: 'other-model', name: 'Other' }] },
+            { id: 'thought_level', category: 'thought_level', currentValue: 'xhigh', options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }, { value: 'xhigh', name: 'XHigh' }] },
+          ],
+        },
+      }));
+      const effortSet2 = inbox2.entries().find(e => e.method === 'session/set_config_option' && e.text === 'medium');
+      assert.ok(effortSet2, 'second consecutive native resume must still reset effort to medium');
+      driver2.line(JSON.stringify({
+        jsonrpc: '2.0',
+        id: effortSet2.seq,
+        result: {
+          configOptions: [
+            { id: 'model', category: 'model', currentValue: 'gemini-default', options: [{ value: 'gemini-default', name: 'Default' }, { value: 'other-model', name: 'Other' }] },
+            { id: 'thought_level', category: 'thought_level', currentValue: 'medium', options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }, { value: 'xhigh', name: 'XHigh' }] },
+          ],
+        },
+      }));
+      assert.ok(inbox2.entries().some(e => e.method === 'session/prompt'), 'second resume sends prompt after resets');
+      assert.equal(driver2.snapshot().model, 'gemini-default');
+      assert.equal(driver2.snapshot().effort, 'medium');
+    } finally {
+      rmSync(dir2, { recursive: true, force: true });
+    }
+
+    // 跨模型恢复回归：原模型 A 默认 high，接回时切到模型 B（默认 medium、且支持 high），
+    // 无论 effort 缺省还是显式 default，都必须保持/采用 B 的默认 medium，绝不把旧模型 A 的 high 覆盖给 B
+    for (const explicitDefault of [false, true]) {
+      const dir3 = mkdtempSync(join(tmpdir(), 'agy-cross-model-effort-'));
+      try {
+        const inbox3 = new AttemptInbox(dir3);
+        const driver3 = new AgyDriver(inbox3, dir3, {
+          cwd: dir3,
+          permissionMode: 'default',
+          resumeSessionId: 'old-agy-session',
+          requestedModel: 'model-b',
+          ...(explicitDefault ? { requestedEffort: 'default' } : {}),
+          resetEffortToDefault: true,
+          defaultModelHint: 'model-a',
+          wakeupPromptText: '换模型 B 继续',
+          wakeupPromptLabel: '换模型 B 继续',
+        });
+        driver3.start();
+        const init3 = inbox3.entries().find(e => e.method === 'initialize');
+        driver3.line(JSON.stringify({ jsonrpc: '2.0', id: init3.seq, result: { protocolVersion: 1, authMethods: [] } }));
+        const load3 = inbox3.entries().find(e => e.method === 'session/load');
+        driver3.line(JSON.stringify({
+          jsonrpc: '2.0',
+          id: load3.seq,
+          result: {
+            sessionId: 'old-agy-session',
+            configOptions: [
+              { id: 'model', category: 'model', currentValue: 'model-a', options: [{ value: 'model-a', name: 'A' }, { value: 'model-b', name: 'B' }] },
+              { id: 'thought_level', category: 'thought_level', currentValue: 'high', options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }] },
+            ],
+          },
+        }));
+        const modelSet3 = inbox3.entries().find(e => e.method === 'session/set_config_option' && e.text === 'model-b');
+        assert.ok(modelSet3, 'must switch to model-b first');
+        // 切到 model-b 后 ACP 回包已公布 B 的默认档位 medium（同时仍支持 high）
+        driver3.line(JSON.stringify({
+          jsonrpc: '2.0',
+          id: modelSet3.seq,
+          result: {
+            configOptions: [
+              { id: 'model', category: 'model', currentValue: 'model-b', options: [{ value: 'model-a', name: 'A' }, { value: 'model-b', name: 'B' }] },
+              { id: 'thought_level', category: 'thought_level', currentValue: 'medium', options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }] },
+            ],
+          },
+        }));
+        const effortSets3 = inbox3.entries().filter(e => e.method === 'session/set_config_option' && e.text !== 'model-b');
+        assert.equal(effortSets3.length, 0, 'must not override model-b default medium with stale model-a high');
+        assert.ok(inbox3.entries().some(e => e.method === 'session/prompt'), 'prompt is sent immediately with model-b default medium');
+        assert.equal(driver3.snapshot().model, 'model-b');
+        assert.equal(driver3.snapshot().effort, 'medium');
+      } finally {
+        rmSync(dir3, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('explicit default reset restores true CLI default on codex (even after explicit start override), dynamically updates effort on subsequent /model, and drops missing nativeAgents', async t => {
+  const fakeCatalog = {
+    catalogForAgent: ({ engine }) => engine === 'codex' ? {
+      defaultModel: 'default',
+      resolvedDefaultModel: 'gpt-5.3-codex',
+      allowCustom: true,
+      options: [
+        { value: 'default', label: '跟随 CLI 默认', source: 'default', supportedEfforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
+        { value: 'gpt-5.3-codex', label: 'GPT-5.3 Codex', source: 'cli', supportedEfforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
+        { value: 'gpt-5.4', label: 'GPT-5.4', source: 'cli', supportedEfforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
+        { value: 'o3', label: 'o3', source: 'cli', supportedEfforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+      ],
+    } : undefined,
+    knownAgyModelValues: () => [],
+    engineStatus: () => undefined,
+    recordRuntimeOptions: () => {},
+    recordModelEfforts: () => {},
+    recordRuntimeHealthy: () => {},
+    recordRuntimeAlert: () => {},
+    recordCodexRateLimits: () => {},
+    scheduleAgyQuotaRefresh: () => {},
+  };
+  const h = await harness(t, { modelCatalog: fakeCatalog });
+  // 写入独立的 Codex CLI 默认配置（A = gpt-5.3-codex），首次交接故意显式指定 B = gpt-5.4
+  const codexHome = join(h.root, 'home', '.codex');
+  mkdirSync(codexHome, { recursive: true });
+  writeFileSync(join(codexHome, 'config.toml'), 'model = "gpt-5.3-codex"\n');
+
+  await h.settled(1);
+  const claudeFirst = h.session();
+  assert.equal(claudeFirst.nativeAgents?.claude?.engine, 'claude-code');
+
+  // Claude → agy 指定 gemini-4-neon
+  assert.equal((await h.switchTo({ agentId: 'agy', model: 'gemini-4-neon' })).status, 202);
+  await h.settled(2, 'agy');
+  assert.equal(h.session().model?.value, 'gemini-4-neon');
+
+  // agy → Codex 首次启动显式指定 B = gpt-5.4 + xhigh（区别于 config.toml 默认 A = gpt-5.3-codex）
+  assert.equal((await h.switchTo({ agentId: 'codex', model: 'gpt-5.4', effort: 'xhigh' })).status, 202);
+  await h.settled(3, 'codex');
+  assert.equal(h.session().model?.value, 'gpt-5.4');
+
+  // Codex → agy 接回原会话并显式恢复默认模型
+  assert.equal((await h.switchTo({ agentId: 'agy', model: 'default' })).status, 202);
+  await h.settled(4, 'agy');
+  const agyReset = h.session();
+  assert.equal(agyReset.model?.requested, 'default');
+  assert.equal(agyReset.model?.value, 'gemini-acp-fixture', 'agy native resume must reset model back to its initial default');
+  const agyResetState = JSON.parse(readFileSync(join(h.config.dataDir, 'control', `${h.stageId}-a4`, 'agy.json'), 'utf8'));
+  assert.equal(agyResetState.resetModelToDefault, true);
+  assert.equal(agyResetState.defaultModelHint, 'gemini-acp-fixture');
+
+  // agy → Codex 接回原会话并显式恢复默认：必须按 config.toml / catalog 恢复到 A = gpt-5.3-codex，绝不把首次显式指定的 gpt-5.4 当成默认！
+  assert.equal((await h.switchTo({ agentId: 'codex', model: 'default', effort: 'default' })).status, 202);
+  await h.settled(5, 'codex');
+  const codexReset = h.session();
+  assert.equal(codexReset.model?.requested, 'default');
+  assert.equal(codexReset.effort?.requested, 'default');
+  assert.equal(codexReset.model?.value, 'gpt-5.3-codex', 'codex native resume with model=default must restore CLI default A, not prior explicit override B');
+  const codexAttempt5Entries = new AttemptInbox(join(h.config.dataDir, 'control', `${h.stageId}-a5`)).entries();
+  const resumeEntry = codexAttempt5Entries.find(e => e.method === 'thread/resume');
+  assert.equal(JSON.parse(resumeEntry.line).params.model, 'gpt-5.3-codex', 'thread/resume must explicitly send CLI default model');
+  const firstTurnStart = codexAttempt5Entries.find(e => e.method === 'turn/start');
+  assert.ok(firstTurnStart, 'turn/start must be sent');
+  assert.equal(JSON.parse(firstTurnStart.line).params.effort, 'high', 'turn/start resets effort to effective default model effort');
+
+  // 恢复默认后再通过 /model 改模为 o3（o3 默认强度为 medium），普通输入走 codexSendText：应携带新模型 o3 及动态解析的 medium，绝不残留 gpt-5.3-codex 的 high
+  const changeModelRes = await h.request(`/stages/${h.stageId}/model?attempt=5`, { model: 'o3' });
+  assert.equal(changeModelRes.status, 202, JSON.stringify(changeModelRes.body));
+  await h.local.sendInput(h.stage(), '用 o3 再核对一遍', 'admin');
+  await until(() => h.session().rounds.length === 6 && h.session().canAccept, 'round 6 with o3');
+  const laterTurnStart = new AttemptInbox(join(h.config.dataDir, 'control', `${h.stageId}-a5`)).entries().filter(e => e.method === 'turn/start').at(-1);
+  const laterParams = JSON.parse(laterTurnStart.line).params;
+  assert.equal(laterParams.model, 'o3');
+  assert.equal(laterParams.effort, 'medium', 'codexSendText must dynamically resolve o3 default effort (medium), not stale high');
+  assert.equal(h.session().model?.value, 'o3');
+
+  // fork-summary 支持同时指定新模型与推理强度
+  const forked = await h.request(`/stages/${h.stageId}/fork-summary?attempt=5`, {
+    requestId: randomUUID(), model: 'o3', effort: 'high', note: '换清爽上下文用 o3',
+  });
+  assert.equal(forked.status, 202, JSON.stringify(forked.body));
+  await h.settled(6, 'codex');
+  assert.equal(h.session().model?.requested, 'o3');
+  assert.equal(h.session().effort?.requested, 'high');
+
+  // 删除 Claude 原生会话文件后，nativeAgents 不再误报 Claude 可接回
+  const claudeFile = join(h.root, 'claude-home', 'projects', '-cockpit-fixture', `${claudeFirst.sessionId}.jsonl`);
+  assert.equal(existsSync(claudeFile), true);
+  unlinkSync(claudeFile);
+  h.local.sessionCache.clear();
+  const afterDelete = h.session();
+  assert.equal(afterDelete.nativeAgents?.claude, undefined, 'nativeAgents must drop agents whose native session file is missing');
 });

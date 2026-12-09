@@ -1076,17 +1076,30 @@ export const InterventionCategorySchema = z.enum(['called', 'proactive', 'accept
 export const InterventionCorrectionSchema = z.object({ category: InterventionCategorySchema, subtype: z.string().trim().min(1).max(100), reason: z.string().trim().max(2000).optional() }).strict().meta({ id: 'InterventionCorrection' });
 export const SessionEscapeSchema = z.object({ mode: z.enum(['now', 'wait', 'interrupt']) }).strict().meta({ id: 'SessionEscape' });
 export const LocalEscapeResultSchema = z.object({ accepted: z.boolean(), pending: z.boolean(), mode: z.enum(['now', 'wait', 'interrupt']), command: z.string(), worktree: z.string(), sessionId: z.string() }).meta({ id: 'LocalEscapeResult' });
-/** 本会话交接：同一会话里换成另一个 Agent 接着做，按 requestId 幂等；补充说明与附件随目标 Agent 的第一条输入送达 */
-export const SessionSwitchSchema = z.object({ requestId: z.string().uuid(), agentId: z.string().min(1).max(64), note: z.string().trim().max(8000).optional(),
-  attachments: z.array(z.string().min(1).max(128)).max(10).optional() }).strict().meta({ id: 'SessionSwitch' });
+/** 本会话交接：同一会话里换成另一个 Agent 接着做，按 requestId 幂等；支持指定目标模型与思考强度；补充说明与附件随目标 Agent 的第一条输入送达 */
+export const SessionSwitchSchema = z.object({
+  requestId: z.string().uuid(),
+  agentId: z.string().min(1).max(64),
+  model: z.string().trim().min(1).max(160).regex(SESSION_MODEL_PATTERN, '模型名称不能包含空白或控制字符').optional(),
+  effort: z.string().trim().min(1).max(32).regex(SESSION_EFFORT_PATTERN, '思考强度格式无效').optional(),
+  note: z.string().trim().max(8000).optional(),
+  attachments: z.array(z.string().min(1).max(128)).max(10).optional(),
+}).strict().meta({ id: 'SessionSwitch' });
 /** 带摘要新开会话（NX-04）：同一个 Agent 在同一 worktree 开新的原生会话，第一条输入是本会话的结构化摘要 */
-export const SessionForkSummarySchema = z.object({ requestId: z.string().uuid(), note: z.string().trim().max(8000).optional() }).strict().meta({ id: 'SessionForkSummary' });
+export const SessionForkSummarySchema = z.object({
+  requestId: z.string().uuid(),
+  model: z.string().trim().min(1).max(160).regex(SESSION_MODEL_PATTERN, '模型名称不能包含空白或控制字符').optional(),
+  effort: z.string().trim().min(1).max(32).regex(SESSION_EFFORT_PATTERN, '思考强度格式无效').optional(),
+  note: z.string().trim().max(8000).optional(),
+}).strict().meta({ id: 'SessionForkSummary' });
 export const SessionSwitchResultSchema = z.object({ accepted: z.boolean(), pending: z.boolean() }).meta({ id: 'SessionSwitchResult' });
 export const SessionSwitchCancelSchema = z.object({ cancelled: z.boolean() }).meta({ id: 'SessionSwitchCancel' });
 export const SessionHandoffSchema = z.object({
   requestId: z.string().uuid(),
   agentId: z.string().min(1).max(64),
   round: z.number().int().min(1),
+  model: z.string().trim().min(1).max(160).regex(SESSION_MODEL_PATTERN, '模型名称不能包含空白或控制字符').optional(),
+  effort: z.string().trim().min(1).max(32).regex(SESSION_EFFORT_PATTERN, '思考强度格式无效').optional(),
   note: z.string().trim().max(8000).optional(),
   workspaceMode: z.literal('worktree').optional().describe('Local 会话转出到同项目独立 Worktree 时传入 worktree'),
   includeLocalDirty: z.boolean().optional().describe('Local → Worktree 转出时是否一并带入主仓库当前未提交改动；缺省 false（基于干净 HEAD）'),
@@ -1406,7 +1419,7 @@ export const SessionRoundSchema = z.object({ number: z.number().int(), inputs: z
   diff: z.object({ attempt: z.number().int(), index: z.number().int(), files: z.number().int(), additions: z.number().int(), deletions: z.number().int(), fileList: z.array(LocalDiffFileSchema).optional(), error: z.string().optional() }).optional(),
   intervention: z.object({ id: z.number().int(), category: InterventionCategorySchema, subtype: z.string(), reason: z.string().optional() }).optional(),
   agent: z.object({ id: z.string(), engine: z.string() }).optional(),
-  handoff: z.object({ fromAgentId: z.string().optional(), toAgentId: z.string(), fromAttempt: z.number().int(), note: z.string().optional(), at: z.string(), resumedNative: z.boolean().optional(), fresh: z.boolean().optional().describe('带摘要新开会话：同一个 Agent 换了干净的上下文') }).optional(),
+  handoff: z.object({ fromAgentId: z.string().optional(), toAgentId: z.string(), fromAttempt: z.number().int(), model: z.string().optional(), effort: z.string().optional(), note: z.string().optional(), at: z.string(), resumedNative: z.boolean().optional(), fresh: z.boolean().optional().describe('带摘要新开会话：同一个 Agent 换了干净的上下文') }).optional(),
   steps: z.array(z.object({ kind: z.enum(['text', 'reasoning', 'read', 'search', 'edit', 'command', 'compact', 'goal_check', 'other']), id: z.string(), name: z.string(), text: z.string().optional(), input: z.record(z.string(), z.unknown()).optional(), output: z.string().optional(), status: z.enum(['running', 'ok', 'failed']).optional() })),
   error: SessionRoundErrorSchema.optional(),
 }).meta({ id: 'SessionRound' });
@@ -1449,8 +1462,15 @@ export const SessionSchema = z.object({
   }).optional().describe('本机会话因空闲、LRU 上限、切号、升级、配置更新或手动操作已优雅休眠，发消息、命令或交接时透明恢复'),
   retireAfterTurn: z.boolean().optional().describe('当前轮次结束后将自动回收该常驻进程（切号、版本升级、配置更新、LRU 或手动休眠）'),
   retireReason: z.enum(['idle', 'account_changed', 'manual', 'lru', 'version_changed', 'config_changed']).optional().describe('本轮结束后自动回收常驻进程的原因'),
-  pendingSwitch: z.object({ requestId: z.string(), agentId: z.string(), fromAgentId: z.string().optional(), note: z.string().optional(), requestedAt: z.string(), blocked: z.string().optional(), fresh: z.boolean().optional().describe('带摘要新开会话') }).optional()
+  pendingSwitch: z.object({ requestId: z.string(), agentId: z.string(), fromAgentId: z.string().optional(), model: z.string().optional(), effort: z.string().optional(), note: z.string().optional(), requestedAt: z.string(), blocked: z.string().optional(), fresh: z.boolean().optional().describe('带摘要新开会话') }).optional()
     .describe('已登记、等这一轮结束后执行的本会话交接；blocked 为这一轮已结束、但 worktree 状态不允许交接（如 rebase 做到一半）的原因，处理好后自动交接'),
+  nativeAgents: z.record(z.string(), z.object({
+    attempt: z.number().int().positive(),
+    engine: z.string().optional(),
+    lastRound: z.number().int().positive().optional(),
+    model: z.string().optional(),
+    effort: z.string().optional(),
+  })).optional().describe('本会话尝试链上各参与过且保留原生会话的 Agent 最近一次记录（含上次使用的模型与推理强度）'),
   pendingInputs: z.array(SessionInputSchema), approvals: z.array(StageApprovalSchema),
   rounds: z.array(SessionRoundSchema),
   systemEvents: z.array(SessionSystemEventSchema).optional(),

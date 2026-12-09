@@ -16,7 +16,7 @@ import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { AuthError, StreamGoneError, StreamUnsupportedError, streamSessionEvents } from '../sse.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
-import { adaptEffortForModel, adaptServiceTierForModel, agentDisplayName, agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitEngineId, type CockpitProjectAccountPolicy, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatQuotaReset, formatServiceTierCopy, formatServiceTierDisabledReason, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveModelServiceTierMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ProcessInventoryResponse, type ResolvedEffortMeta, type ResolvedServiceTierMeta, type SessionAttachment, type SessionDeletePreview, type SessionEffortState, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionModelState, type SessionRound, type SessionServiceTierState, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, type WorktreeTreeResponse, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
+import { adaptEffortForModel, adaptServiceTierForModel, agentDisplayName, agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitEngineId, type CockpitProjectAccountPolicy, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatQuotaReset, formatServiceTierCopy, formatServiceTierDisabledReason, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveModelServiceTierMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ProcessInventoryResponse, type ResolvedEffortMeta, type ResolvedServiceTierMeta, type SessionAttachment, type SessionDeletePreview, type SessionEffortState, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionModelState, type SessionNativeAgentInfo, type SessionRound, type SessionServiceTierState, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, type WorktreeTreeResponse, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
 import type { EnginesAccountsController } from './engines-accounts-controller.js';
 import { formatGoalElapsed, formatGoalTokenProgress, goalStatusLabel, mergeSessionRoundsByNumber, parseTokenBudgetInput, delegationStatusLabel, formatDelegationElapsed, isActiveDelegationStatus, isCollabCallbackText, normalizeCollaborationStrategyScopeUi, normalizeCollaborationStrategyUi, parseCollabCallbackSummary, partitionSessionDelegations, partitionSystemEvents, resolveEffectiveReviewers, reviewerEffortOptions, type DelegationRecord, type SessionCollaborationState, type StageCollaborationPatch } from '../cockpit.js';
 import { formatBudgetForInput, goalDockBarHtml, type GoalEditDraft } from './goal-bar.js';
@@ -51,7 +51,17 @@ import type { CollaborationReturnTarget, CollaborationReviewerSpec, Collaboratio
 import { questionCardHtml, readAllQuestionDrafts, readQuestionAnswers } from './question-card.js';
 import { callsign, esc, since } from './dom.js';
 import { agentEngineClass, agentEngineIcon, ARMIL_PLAN_CORE_ICON, CODE_BLOCK_ICONS, GOAL_ICONS, ICONS } from './icons.js';
-import { composerButton, handoffDividerText, switchMenu, type ComposerButtonMode } from '../session-switch.js';
+import {
+  composerButton,
+  formatHandoffSelectionSpec,
+  handoffDividerText,
+  pointInSafeTriangle,
+  resolveHandoffPayloadModelEffort,
+  switchMenu,
+  type ArmedHandoff,
+  type ComposerButtonMode,
+  type HandoffMode,
+} from '../session-switch.js';
 import { ComposerAttachments, composerAttachmentsHtml, inputAttachmentsHtml, transferFiles, type ComposerAttachment } from '../attachments.js';
 import { classifyHref, fileSizeLabel, isImagePath, linkifyText, looksLikeFilePath, parseFileRef, pathCrumbs, resolveRelativePath, splitUrlTail, stepFilePaths, type FileRef } from '../links.js';
 import { desktopOpener, isLoopbackCoreUrl, type ExternalFileApp, type NativeOpener } from '../native-open.js';
@@ -134,6 +144,12 @@ const ROUND_BUTTON_ICONS: Record<ComposerButtonMode, string> = (() => {
   const swap = svg('<path d="M3 5.4h9.4M10 2.9l2.5 2.5L10 7.9M13 10.6H3.6M6 8.1l-2.5 2.5L6 13.1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>');
   return { idle: up, send: up, append: up, interrupt: svg('<rect x="4.6" y="4.6" width="6.8" height="6.8" rx="1.4" fill="currentColor"/>'), switch: swap, 'switch-queued': swap };
 })();
+const HANDOFF_ICONS = {
+  chevRight: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>',
+  clock: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.8V8l2.2 1.4"/></svg>',
+  fork: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="3.8" r="1.6"/><circle cx="11.5" cy="3.8" r="1.6"/><circle cx="8" cy="12.2" r="1.6"/><path d="M4.5 5.4v1.4a2.2 2.2 0 0 0 2.2 2.2h2.6a2.2 2.2 0 0 0 2.2-2.2V5.4M8 9v1.6"/></svg>',
+  handoff: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5.5h9.5m0 0-2.5-2.3m2.5 2.3-2.5 2.3M13 10.5H3.5m0 0 2.5-2.3m-2.5 2.3 2.5 2.3"/></svg>',
+} as const;
 const RAIL_ICONS = {
   chat: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v6A2.5 2.5 0 0 1 13.5 14H8.5L4.5 17v-3.2A2.5 2.5 0 0 1 4 11.5v-6Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
   skills: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><path d="m10 2.8 1.9 4.4 4.7.5-3.5 3.2 1 4.7L10 13.2l-4.1 2.4 1-4.7-3.5-3.2 4.7-.5L10 2.8Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
@@ -1547,6 +1563,7 @@ interface CockpitSessionRefs {
   approvals: HTMLElement;
   collabBar: HTMLElement | null;
   goalBar: HTMLElement | null;
+  handoffPaletteHost: HTMLElement | null;
   switchStrip: HTMLElement;
   attachmentsSlot: HTMLElement | null;
   attachInput: HTMLInputElement | null;
@@ -1743,7 +1760,7 @@ export class CockpitApp {
   private dismissedThresholds = new Set<string>();
   private effortFallbackNotice = '';
   private effortDrag: {
-    scope: 'new' | 'session';
+    scope: 'new' | 'session' | 'handoff';
     track: HTMLElement;
     levels: string[];
     pointerId: number;
@@ -1774,8 +1791,23 @@ export class CockpitApp {
   private diffTrigger?: HTMLElement;
   private diffRequest = 0;
   private handoffRequest?: { key: string; requestId: string };
-  /** 本会话交接：已在菜单里选好、还没发出的目标（工作项 → Agent） */
-  private readonly switchTargets = new Map<string, string>();
+  /** 交接准备态：已在交接台点击「写交接要求…」挂起、等待随输入框一起提交的目标（工作项 → 交接配置） */
+  private readonly switchTargets = new Map<string, ArmedHandoff>();
+  /** 方案 B 双栏安全三角交接台的展开状态 */
+  private handoffPalette: {
+    workItemId: string;
+    mode: HandoffMode;
+    agentId: string;
+    modelChoice: string;
+    effortChoice?: string;
+    adaptNotice: string;
+    customOpen: boolean;
+    customDraft: string;
+    customError: string;
+  } | null = null;
+  private handoffHoverTimer?: ReturnType<typeof setTimeout>;
+  private handoffHoveredAgentId?: string;
+  private handoffPointerTrail: Array<{ x: number; y: number }> = [];
   /** 交接请求的幂等键：网络失败后重试沿用同一个 requestId */
   private switchRequest?: { key: string; requestId: string };
   private escapeOptions = false;
@@ -1837,7 +1869,7 @@ export class CockpitApp {
     | { kind: 'apply-conflict'; item: CockpitItem; files: string[]; message: string }
     | { kind: 'create-branch'; item: CockpitItem; name: string; error?: string }
     | { kind: 'discard-snapshot'; item: CockpitItem }
-    | { kind: 'local-to-worktree'; item: CockpitItem; agentId: string; includeLocalDirty: boolean; note: string; error?: string }
+    | { kind: 'local-to-worktree'; item: CockpitItem; agentId: string; model: string; effort: string; includeLocalDirty: boolean; note: string; error?: string }
     | { kind: 'project-cleanup'; projectId: string; projectName: string; loading: boolean; items: WorktreeInventoryItem[]; selected: string[]; forceConfirm: boolean; error?: string; resultNotice?: string }
     /** 路径输入弹层：添加项目；带 relocate 时是给失联项目重新定位文件夹 */
     | { kind: 'project-add-path'; path: string; inspecting: boolean; result?: CockpitProjectInspectResult; error?: string; relocate?: { projectId: string; projectName: string } }
@@ -2335,6 +2367,9 @@ export class CockpitApp {
     clearTimeout(this.hoverPrefetchTimer);
     this.hoverPrefetchTimer = undefined;
     this.hoverPrefetchTarget = undefined;
+    clearTimeout(this.handoffHoverTimer);
+    this.handoffHoverTimer = undefined;
+    this.handoffPointerTrail = [];
     this.prefetchInFlight.clear();
     if (this.scrollRaf !== undefined && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.scrollRaf);
     this.scrollRaf = undefined;
@@ -2484,6 +2519,7 @@ export class CockpitApp {
       approvals,
       collabBar: composeWrap.querySelector<HTMLElement>('[data-session-collab-bar]'),
       goalBar: composeWrap.querySelector<HTMLElement>('[data-session-goal-bar]'),
+      handoffPaletteHost: composeWrap.querySelector<HTMLElement>('[data-handoff-palette-host]'),
       switchStrip,
       attachmentsSlot: composeWrap.querySelector<HTMLElement>('[data-composer-attachments]'),
       attachInput: composeWrap.querySelector<HTMLInputElement>('[data-attach-input]'),
@@ -3041,6 +3077,7 @@ export class CockpitApp {
     this.collabPopoverScope = null;
     this.collabFocusedReviewerSlot = null;
     this.composerAddPopover = null;
+    this.closeHandoffPalette(false);
     if (this.pendingActiveDelegationsGuard && this.pendingActiveDelegationsGuard.workItemId !== id) {
       this.pendingActiveDelegationsGuard = undefined;
     }
@@ -4794,7 +4831,7 @@ export class CockpitApp {
   }
 
   private renderCaliperSectionHtml(params: {
-    scope: 'new' | 'session';
+    scope: 'new' | 'session' | 'handoff';
     effortMeta: ResolvedEffortMeta;
     canEditEffort: boolean;
     appliesNextTurn?: boolean;
@@ -4803,10 +4840,11 @@ export class CockpitApp {
     modelError?: string;
     effortError?: string;
     fallbackNotice?: string;
+    fixedLabel?: string;
   }): string {
     const {
       scope, effortMeta, canEditEffort, appliesNextTurn,
-      modelPending, effortPending, modelError, effortError, fallbackNotice,
+      modelPending, effortPending, modelError, effortError, fallbackNotice, fixedLabel,
     } = params;
     const levels = effortMeta.supported;
     const hasAdjustableEffort = levels.length > 1;
@@ -4817,7 +4855,7 @@ export class CockpitApp {
 
     if (!hasAdjustableEffort) {
       const whisper = fallbackNotice || (appliesNextTurn && modelPending ? '下一轮生效' : '');
-      return `<div class="cockpit-me-fixed"><span class="cockpit-caliper-label">推理强度</span><span class="cockpit-me-fixed-val" data-effort-current>固定推理</span></div>${whisper ? `<div class="cockpit-me-whisper" data-effort-whisper><span class="cockpit-me-whisper-dot" aria-hidden="true"></span><span>${esc(whisper)}</span></div>` : ''}${errorsHtml}`;
+      return `<div class="cockpit-me-fixed"><span class="cockpit-caliper-label">推理强度</span><span class="cockpit-me-fixed-val" data-effort-current>${esc(fixedLabel ?? '固定推理')}</span></div>${whisper ? `<div class="cockpit-me-whisper" data-effort-whisper><span class="cockpit-me-whisper-dot" aria-hidden="true"></span><span>${esc(whisper)}</span></div>` : ''}${errorsHtml}`;
     }
 
     const idx = Math.max(0, levels.indexOf(effortActive));
@@ -5473,8 +5511,22 @@ export class CockpitApp {
   }
   private sessionReplyPlaceholder(item: CockpitItem, engine: string, canWakeReply: boolean): string {
     const { session } = item;
-    const armedTarget = this.switchTargets.get(item.workItem.id);
-    if (armedTarget) return `写给 ${this.agentName(armedTarget)} 的交接要求（可选）`;
+    const armed = this.switchTargets.get(item.workItem.id);
+    if (armed) {
+      const targetAgent = this.agentsForItem(item).find(candidate => candidate.id === armed.agentId);
+      const native = armed.mode === 'inplace' ? item.session.nativeAgents?.[armed.agentId] : undefined;
+      const options = effectiveAgentModels(targetAgent, armed.modelChoice !== '__native__' ? armed.modelChoice : native?.model);
+      const spec = formatHandoffSelectionSpec({
+        options,
+        modelChoice: armed.modelChoice,
+        effortChoice: armed.effortChoice,
+        native,
+        agentDefaultModel: targetAgent?.defaultModel,
+      });
+      const targetName = this.agentName(armed.agentId);
+      const prefix = spec ? `写给 ${targetName}（${spec}）` : `写给 ${targetName} `;
+      return armed.mode === 'fork' ? `${prefix}的独立核对要求（可选）` : `${prefix}的交接要求（可选）`;
+    }
     if (this.isSessionGoalArmed(item)) return '输入目标与验收标准，发送后将持续推进直至达成…';
     const restartActionLabel = session.restart?.kind === 'switch' ? '重试交接' : '重新开始';
     return session.state === 'accepted'
@@ -5970,6 +6022,12 @@ export class CockpitApp {
         delete reusableRefs.threshold.dataset.thresholdKey;
         delete reusableRefs.switchSlot.dataset.switchKey;
         delete reusableRefs.switchStrip.dataset.stripKey;
+        if (reusableRefs.handoffPaletteHost) {
+          delete reusableRefs.handoffPaletteHost.dataset.paletteKey;
+          delete reusableRefs.handoffPaletteHost.dataset.paletteAgent;
+          reusableRefs.handoffPaletteHost.hidden = true;
+          reusableRefs.handoffPaletteHost.innerHTML = '';
+        }
         delete reusableRefs.contextSlot.dataset.contextKey;
         delete reusableRefs.composerAddWrap.dataset.addKey;
         if (reusableRefs.collabBar) { delete reusableRefs.collabBar.dataset.collabBarKey; delete reusableRefs.collabBar.dataset.collabNudge; }
@@ -6004,7 +6062,7 @@ export class CockpitApp {
         this.destroyEditorHost();
         this.destroyDiffHost();
         content.dataset.session = item.workItem.id;
-        content.innerHTML = `<div class="session-workspace" data-session-workspace><div class="session-chat-pane" data-session-chat-pane><header class="session-head" data-session-head></header><div class="session-banners" data-session-banners hidden></div><div class="session-log-shell"><div class="session-log" data-session-log tabindex="0" aria-label="按轮会话"></div><button type="button" class="session-scroll-bottom" data-session-scroll-bottom aria-label="回到底部" title="回到底部" hidden>${FLOW_ICONS.arrowDown}</button></div><div class="session-compose-wrap"><div data-session-threshold></div><div data-session-approvals></div><div class="collab-dock-slot" data-session-collab-bar hidden></div><div class="goal-dock-slot" data-session-goal-bar hidden></div><form data-session-compose><div class="cockpit-composer cockpit-composer-reply"><div class="composer-switch-strip" data-session-switch-strip hidden></div><div class="composer-attachments-slot" data-composer-attachments="${esc(item.workItem.id)}"></div><div class="composer-editor-wrap"><div id="session-input-editor" class="composer-editor" data-composer-editor="session" data-placeholder="" data-empty="true" data-maxlength="8000" role="textbox" aria-multiline="true" aria-label="给 Agent 的消息" contenteditable="true"></div><textarea id="session-input" class="composer-value-mirror" name="input" rows="2" maxlength="8000" tabindex="-1" aria-hidden="true"></textarea></div><div class="cockpit-composer-bar session-compose-actions"><div class="cockpit-composer-controls"><span class="cockpit-picker-anchor composer-add-anchor" data-composer-add-wrap="session"></span><input type="file" multiple hidden data-attach-input aria-hidden="true" tabindex="-1"><div class="session-switch-slot" data-session-switch></div><div class="session-collab-slot" data-session-collab></div><span class="cockpit-goal-session-wrap" data-session-goal-chip hidden></span></div><div class="session-actions cockpit-composer-submit"><span class="cockpit-speed-readout n" data-session-speed hidden></span><div data-session-context></div><span class="cockpit-me-control cockpit-session-compose-controls" data-session-compose-controls></span><button class="composer-round-btn" type="submit" data-session-primary data-mode="idle" aria-label="发送">${ROUND_BUTTON_ICONS.idle}</button></div></div></div><div class="session-compose-foot"><span class="setup-note" data-input-note></span><span class="session-compose-hints" data-session-compose-hints hidden></span></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form></div></div><div class="session-split-handle" data-workbench-resize role="separator" aria-orientation="vertical" aria-label="调整对话与工作台宽度" tabindex="0" title="拖动调整宽度，双击恢复默认宽度" hidden></div><section class="session-workbench-pane" data-session-workbench aria-label="文件与改动工作台" hidden><div class="wb-header" data-wb-header><div class="wb-tabs-bar" data-wb-tabs role="tablist" aria-label="已打开的文件与改动"></div><div class="wb-header-actions"><button type="button" class="wb-icon-btn" data-wb-toggle-tree aria-label="切换文件树" title="切换文件树" aria-pressed="false">${WB_ICONS.tree}</button><button type="button" class="wb-icon-btn" data-wb-maximize aria-label="展开工作台" title="展开工作台" aria-pressed="false">${WB_ICONS.expand}</button><button type="button" class="wb-icon-btn" data-wb-close aria-label="关闭工作台" title="关闭工作台（Esc）">${WB_ICONS.close}</button></div></div><div class="wb-body" data-wb-body><div class="wb-main" data-wb-main><aside class="wb-view session-diff" data-session-diff hidden role="tabpanel" tabindex="-1" aria-label="只读改动视图"></aside><aside class="wb-view session-diff session-file" data-session-file hidden role="tabpanel" tabindex="-1" aria-label="查看文件"></aside><aside class="wb-view wb-delegation" data-session-delegation hidden role="tabpanel" tabindex="-1" aria-label="子会话透视"></aside></div><aside class="wb-tree-pane" data-wb-tree-pane aria-label="工作区文件树" hidden></aside></div></section></div>`;
+        content.innerHTML = `<div class="session-workspace" data-session-workspace><div class="session-chat-pane" data-session-chat-pane><header class="session-head" data-session-head></header><div class="session-banners" data-session-banners hidden></div><div class="session-log-shell"><div class="session-log" data-session-log tabindex="0" aria-label="按轮会话"></div><button type="button" class="session-scroll-bottom" data-session-scroll-bottom aria-label="回到底部" title="回到底部" hidden>${FLOW_ICONS.arrowDown}</button></div><div class="session-compose-wrap"><div data-session-threshold></div><div data-session-approvals></div><div class="collab-dock-slot" data-session-collab-bar hidden></div><div class="goal-dock-slot" data-session-goal-bar hidden></div><form data-session-compose><div class="cockpit-composer cockpit-composer-reply"><div class="handoff-palette-host" data-handoff-palette-host hidden></div><div class="composer-switch-strip" data-session-switch-strip hidden></div><div class="composer-attachments-slot" data-composer-attachments="${esc(item.workItem.id)}"></div><div class="composer-editor-wrap"><div id="session-input-editor" class="composer-editor" data-composer-editor="session" data-placeholder="" data-empty="true" data-maxlength="8000" role="textbox" aria-multiline="true" aria-label="给 Agent 的消息" contenteditable="true"></div><textarea id="session-input" class="composer-value-mirror" name="input" rows="2" maxlength="8000" tabindex="-1" aria-hidden="true"></textarea></div><div class="cockpit-composer-bar session-compose-actions"><div class="cockpit-composer-controls"><span class="cockpit-picker-anchor composer-add-anchor" data-composer-add-wrap="session"></span><input type="file" multiple hidden data-attach-input aria-hidden="true" tabindex="-1"><div class="session-switch-slot" data-session-switch></div><div class="session-collab-slot" data-session-collab></div><span class="cockpit-goal-session-wrap" data-session-goal-chip hidden></span></div><div class="session-actions cockpit-composer-submit"><span class="cockpit-speed-readout n" data-session-speed hidden></span><div data-session-context></div><span class="cockpit-me-control cockpit-session-compose-controls" data-session-compose-controls></span><button class="composer-round-btn" type="submit" data-session-primary data-mode="idle" aria-label="发送">${ROUND_BUTTON_ICONS.idle}</button></div></div></div><div class="session-compose-foot"><span class="setup-note" data-input-note></span><span class="session-compose-hints" data-session-compose-hints hidden></span></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form></div></div><div class="session-split-handle" data-workbench-resize role="separator" aria-orientation="vertical" aria-label="调整对话与工作台宽度" tabindex="0" title="拖动调整宽度，双击恢复默认宽度" hidden></div><section class="session-workbench-pane" data-session-workbench aria-label="文件与改动工作台" hidden><div class="wb-header" data-wb-header><div class="wb-tabs-bar" data-wb-tabs role="tablist" aria-label="已打开的文件与改动"></div><div class="wb-header-actions"><button type="button" class="wb-icon-btn" data-wb-toggle-tree aria-label="切换文件树" title="切换文件树" aria-pressed="false">${WB_ICONS.tree}</button><button type="button" class="wb-icon-btn" data-wb-maximize aria-label="展开工作台" title="展开工作台" aria-pressed="false">${WB_ICONS.expand}</button><button type="button" class="wb-icon-btn" data-wb-close aria-label="关闭工作台" title="关闭工作台（Esc）">${WB_ICONS.close}</button></div></div><div class="wb-body" data-wb-body><div class="wb-main" data-wb-main><aside class="wb-view session-diff" data-session-diff hidden role="tabpanel" tabindex="-1" aria-label="只读改动视图"></aside><aside class="wb-view session-diff session-file" data-session-file hidden role="tabpanel" tabindex="-1" aria-label="查看文件"></aside><aside class="wb-view wb-delegation" data-session-delegation hidden role="tabpanel" tabindex="-1" aria-label="子会话透视"></aside></div><aside class="wb-tree-pane" data-wb-tree-pane aria-label="工作区文件树" hidden></aside></div></section></div>`;
         refs = this.captureSessionRefs(content, item.workItem.id);
         this.sessionRefs = refs;
         const cachedDom = this.sessionLogDomCache.get(item.workItem.id);
@@ -6396,7 +6454,12 @@ export class CockpitApp {
       this.renderGoalBar(item, engine, currentPermissionMode, goalBarSlot, composeWrapEl);
     }
     this.renderContextMeter(item, (refs?.contextSlot ?? content.querySelector<HTMLElement>('[data-session-context]'))!);
-    this.renderSwitch(item, (refs?.switchSlot ?? content.querySelector<HTMLElement>('[data-session-switch]'))!, (refs?.switchStrip ?? content.querySelector<HTMLElement>('[data-session-switch-strip]'))!);
+    this.renderSwitch(
+      item,
+      (refs?.switchSlot ?? content.querySelector<HTMLElement>('[data-session-switch]'))!,
+      (refs?.switchStrip ?? content.querySelector<HTMLElement>('[data-session-switch-strip]'))!,
+      refs?.handoffPaletteHost ?? content.querySelector<HTMLElement>('[data-handoff-palette-host]'),
+    );
     const collabSlot = refs?.collabSlot ?? content.querySelector<HTMLElement>('[data-session-collab]');
     if (collabSlot) this.renderSessionCollabControl(item, collabSlot);
     this.syncSessionComposerAddAndGoal(item, { replyDisabled, canWakeReply, engine });
@@ -8147,75 +8210,880 @@ export class CockpitApp {
     return `<span class="session-switch-avatar ${agentEngineClass(engine)}" aria-hidden="true">${agentEngineIcon(engine)}</span>`;
   }
 
-  /** 交接菜单向上展开；窄窗的导航在对话上方，可用高度比窗口高度小。 */
-  private fitSwitchMenu(details: HTMLDetailsElement): void {
-    const pane = details.closest('.session-chat-pane');
-    const menu = details.querySelector<HTMLElement>('.session-switch-menu');
-    if (!pane || !menu) return;
-    const bounds = pane.getBoundingClientRect();
-    const rect = menu.getBoundingClientRect();
-    const top = pane.querySelector('[data-session-head]')?.getBoundingClientRect().bottom ?? bounds.top;
-    menu.style.maxHeight = `${Math.max(0, rect.bottom - top - 4)}px`;
-    menu.style.maxWidth = `${Math.max(0, bounds.right - rect.left - 8)}px`;
+  /** 方案 B 双栏安全三角交接台尺寸与窄窗自适应（与输入框左缘齐平，永不越过顶栏或右侧边界） */
+  private fitHandoffPalette(): void {
+    const host = this.getSessionRefs()?.handoffPaletteHost ?? this.root.querySelector<HTMLElement>('[data-handoff-palette-host]');
+    const palette = host?.querySelector<HTMLElement>('[data-handoff-palette]');
+    const pane = host?.closest<HTMLElement>('.session-chat-pane');
+    const composer = host?.closest<HTMLElement>('.cockpit-composer');
+    if (!palette || !pane || !composer || host?.hidden) return;
+    const paneRect = pane.getBoundingClientRect();
+    const composerRect = composer.getBoundingClientRect();
+    const headBottom = pane.querySelector<HTMLElement>('[data-session-head]')?.getBoundingClientRect().bottom ?? paneRect.top;
+    const availH = composerRect.top - headBottom - 14;
+    if (composerRect.top > 0 || headBottom > 0) {
+      palette.style.maxHeight = `${Math.max(0, Math.round(availH))}px`;
+    }
+    const availW = paneRect.right > 0 ? paneRect.right - composerRect.left - 8 : 0;
+    if (availW > 0) {
+      palette.style.maxWidth = `${Math.max(0, Math.round(availW))}px`;
+    }
+    const measureW = composerRect.width > 0 ? composerRect.width : availW;
+    if (measureW > 0) {
+      palette.classList.toggle('is-narrow', measureW < 580);
+    }
   }
 
-  /** 会话当前能不能交接（本会话交接与另开会话共用；已休眠且可续接的会话同样支持直接交接） */
-  private switchAvailable(item: CockpitItem): boolean {
+  /** 会话在结构上是否允许交接（不含临时离线 / busy，避免请求在途时误清准备态或关闭交接台） */
+  private switchSupported(item: CockpitItem): boolean {
     const session = item.session;
     const activeOrParked = item.stage.status === 'claimed' || Boolean(session.hibernated && session.resume?.available);
-    return this.online && !this.busy && activeOrParked && !item.workItem.archivedAt
+    return activeOrParked && !item.workItem.archivedAt
       && session.state !== 'elsewhere' && session.state !== 'accepted';
   }
 
+  /** 会话当前能不能发起交接（本会话交接与另开会话共用；已休眠且可续接的会话同样支持直接交接） */
+  private switchAvailable(item: CockpitItem): boolean {
+    return this.online && !this.busy && this.switchSupported(item);
+  }
+
+  private clearHandoffHoverTimer(): void {
+    clearTimeout(this.handoffHoverTimer);
+    this.handoffHoverTimer = undefined;
+    this.handoffHoveredAgentId = undefined;
+  }
+
+  private closeHandoffPalette(restoreFocus = false): void {
+    this.clearHandoffHoverTimer();
+    this.handoffPointerTrail = [];
+    if (!this.handoffPalette) return;
+    if (this.effortDrag?.scope === 'handoff') this.cancelActiveEffortDrag();
+    this.handoffPalette = null;
+    if (restoreFocus) {
+      this.render();
+      this.root.querySelector<HTMLButtonElement>('[data-session-switch-toggle]')?.focus();
+    }
+  }
+
+  private defaultHandoffChoiceFor(item: CockpitItem, mode: HandoffMode, agentId: string): { modelChoice: string; effortChoice?: string } {
+    const agents = this.agentsForItem(item);
+    const currentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop;
+    const menu = switchMenu(item.session.rounds, agents, currentId, Boolean(item.session.history?.hasEarlier), item.session.nativeAgents);
+    const entry = menu.others.find(candidate => candidate.agent.id === agentId);
+    if (mode === 'inplace' && entry?.resumesNative) {
+      return { modelChoice: '__native__', effortChoice: undefined };
+    }
+    return { modelChoice: 'default', effortChoice: undefined };
+  }
+
+  private openHandoffPalette(item: CockpitItem, initial?: Partial<ArmedHandoff>): void {
+    if (!this.switchAvailable(item) || item.session.pendingSwitch) return;
+    const agents = this.agentsForItem(item);
+    const currentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop;
+    const menu = switchMenu(item.session.rounds, agents, currentId, Boolean(item.session.history?.hasEarlier), item.session.nativeAgents);
+    const forkEnabled = Boolean(item.session.handoffReady?.available && item.session.handoffReady.round);
+    const armed = this.switchTargets.get(item.workItem.id);
+    const seed = initial ?? armed;
+    const requestedMode: HandoffMode = seed?.mode === 'fork' && forkEnabled ? 'fork' : 'inplace';
+    const preferredAgent = seed?.agentId && menu.others.some(entry => entry.agent.id === seed.agentId)
+      ? seed.agentId
+      : (menu.others[0]?.agent.id ?? '');
+    const defaults = preferredAgent ? this.defaultHandoffChoiceFor(item, requestedMode, preferredAgent) : { modelChoice: 'default', effortChoice: undefined };
+    const useSeedModel = Boolean(seed && seed.agentId === preferredAgent && (seed.mode === requestedMode || !seed.mode));
+    const entry = menu.others.find(candidate => candidate.agent.id === preferredAgent);
+    let modelChoice = useSeedModel && seed?.modelChoice ? seed.modelChoice : defaults.modelChoice;
+    if (modelChoice === '__native__' && !(requestedMode === 'inplace' && entry?.resumesNative)) {
+      modelChoice = 'default';
+    }
+    const effortChoice = useSeedModel ? seed?.effortChoice : defaults.effortChoice;
+
+    this.clearHandoffHoverTimer();
+    this.handoffPointerTrail = [];
+    this.modelEffortPopover = null;
+    this.permissionPopover = null;
+    this.serviceTierPopover = null;
+    this.agentPopoverOpen = false;
+    this.projectPopoverOpen = false;
+    this.composerAddPopover = null;
+    this.collabPopoverScope = null;
+    this.collabFocusedReviewerSlot = null;
+    this.contextPopoverOpen = false;
+    this.sessionMoreMenuOpen = false;
+    this.sessionOverviewOpen = false;
+    this.newCustomModelOpen = false;
+    this.headerCustomModel.open = false;
+    if (this.railPopover) { this.railPopover = null; this.renderRailState(); }
+
+    this.handoffPalette = {
+      workItemId: item.workItem.id,
+      mode: requestedMode,
+      agentId: preferredAgent,
+      modelChoice,
+      ...(effortChoice ? { effortChoice } : {}),
+      adaptNotice: '',
+      customOpen: false,
+      customDraft: '',
+      customError: '',
+    };
+    this.render();
+    this.fitHandoffPalette();
+    const paletteEl = this.getSessionRefs(item.workItem.id)?.handoffPaletteHost?.querySelector<HTMLElement>('[data-handoff-palette]')
+      ?? this.root.querySelector<HTMLElement>('[data-handoff-palette]');
+    const initialFocus = paletteEl?.querySelector<HTMLElement>('[data-handoff-model].is-selected:not(:disabled)')
+      ?? paletteEl?.querySelector<HTMLElement>('[data-handoff-agent].is-active:not(:disabled)')
+      ?? paletteEl?.querySelector<HTMLElement>('[data-handoff-mode].is-active:not(:disabled)');
+    initialFocus?.focus({ preventScroll: true });
+  }
+
+  private toggleHandoffPalette(): void {
+    const item = this.current;
+    if (!item || !this.switchAvailable(item) || item.session.pendingSwitch) return;
+    if (this.handoffPalette?.workItemId === item.workItem.id) {
+      this.closeHandoffPalette(true);
+      return;
+    }
+    this.openHandoffPalette(item);
+  }
+
+  private setHandoffPaletteMode(mode: HandoffMode): void {
+    const item = this.current;
+    const palette = this.handoffPalette;
+    if (!item || !palette || palette.workItemId !== item.workItem.id) return;
+    const forkEnabled = Boolean(item.session.handoffReady?.available && item.session.handoffReady.round);
+    if (mode === 'fork' && !forkEnabled) return;
+    if (palette.mode === mode) return;
+    this.clearHandoffHoverTimer();
+    const defaults = palette.agentId ? this.defaultHandoffChoiceFor(item, mode, palette.agentId) : { modelChoice: 'default', effortChoice: undefined };
+    palette.mode = mode;
+    palette.modelChoice = defaults.modelChoice;
+    palette.effortChoice = defaults.effortChoice;
+    palette.adaptNotice = '';
+    palette.customOpen = false;
+    palette.customDraft = '';
+    palette.customError = '';
+    this.render();
+  }
+
+  private setHandoffPaletteAgent(agentId: string): void {
+    const item = this.current;
+    const palette = this.handoffPalette;
+    if (!item || !palette || palette.workItemId !== item.workItem.id) return;
+    if (palette.agentId === agentId) return;
+    const agents = this.agentsForItem(item);
+    const currentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop;
+    if (agentId === currentId || !agents.some(candidate => candidate.id === agentId)) return;
+    this.clearHandoffHoverTimer();
+    const defaults = this.defaultHandoffChoiceFor(item, palette.mode, agentId);
+    palette.agentId = agentId;
+    palette.modelChoice = defaults.modelChoice;
+    palette.effortChoice = defaults.effortChoice;
+    palette.adaptNotice = '';
+    palette.customOpen = false;
+    palette.customDraft = '';
+    palette.customError = '';
+    this.render();
+  }
+
+  private setHandoffPaletteModel(modelChoice: string): void {
+    const item = this.current;
+    const palette = this.handoffPalette;
+    if (!item || !palette || palette.workItemId !== item.workItem.id || !palette.agentId) return;
+    const agent = this.agentsForItem(item).find(candidate => candidate.id === palette.agentId);
+    const native = palette.mode === 'inplace' ? item.session.nativeAgents?.[palette.agentId] : undefined;
+    const prevChoice = palette.modelChoice;
+    palette.modelChoice = modelChoice;
+    palette.customOpen = false;
+    palette.customDraft = '';
+    palette.customError = '';
+
+    if (modelChoice === '__native__') {
+      palette.effortChoice = undefined;
+      palette.adaptNotice = '';
+      this.render();
+      return;
+    }
+
+    const options = effectiveAgentModels(agent, modelChoice !== 'default' ? modelChoice : undefined);
+    const effectiveModel = modelChoice === 'default' ? 'default' : modelChoice;
+    const nextMeta = resolveModelEffortMeta(options, effectiveModel, 'default');
+    const prevExplicitEffort = palette.effortChoice && palette.effortChoice !== 'default'
+      ? palette.effortChoice
+      : (prevChoice === '__native__' && native?.effort && native.effort !== 'default' ? native.effort : undefined);
+    const hadExplicitUserEffort = Boolean(palette.effortChoice && palette.effortChoice !== 'default');
+
+    if (hadExplicitUserEffort && prevExplicitEffort) {
+      const adapted = adaptEffortForModel(prevExplicitEffort, nextMeta.supported, nextMeta.defaultEffort);
+      if (adapted.adapted && adapted.from && adapted.to) {
+        palette.effortChoice = adapted.requested === 'default' ? undefined : adapted.requested;
+        palette.adaptNotice = adapted.to === 'default'
+          ? `原 ${adapted.from} 已回落至默认`
+          : `原 ${adapted.from} 已就近适配至 ${adapted.to}`;
+      } else {
+        palette.effortChoice = adapted.requested === 'default' ? undefined : adapted.requested;
+        palette.adaptNotice = '';
+      }
+    } else {
+      palette.effortChoice = undefined;
+      palette.adaptNotice = '';
+    }
+    this.render();
+  }
+
+  private setHandoffPaletteEffort(level: string): void {
+    const item = this.current;
+    const palette = this.handoffPalette;
+    if (!item || !palette || palette.workItemId !== item.workItem.id || !palette.agentId) return;
+    const hadNotice = Boolean(palette.adaptNotice);
+    palette.adaptNotice = '';
+    palette.effortChoice = level;
+
+    const host = this.getSessionRefs(item.workItem.id)?.handoffPaletteHost ?? this.root.querySelector<HTMLElement>('[data-handoff-palette-host]');
+    const track = host?.querySelector<HTMLElement>('[data-effort-track="handoff"]');
+    const agent = this.agentsForItem(item).find(candidate => candidate.id === palette.agentId);
+    const native = palette.mode === 'inplace' ? item.session.nativeAgents?.[palette.agentId] : undefined;
+    const effectiveModel = palette.modelChoice === '__native__' ? (native?.model || 'default') : palette.modelChoice;
+    const options = effectiveAgentModels(agent, effectiveModel !== 'default' ? effectiveModel : undefined);
+    const meta = resolveModelEffortMeta(options, effectiveModel, level);
+    if (track && meta.supported.length > 1 && !hadNotice) {
+      const idx = Math.max(0, meta.supported.indexOf(meta.active));
+      this.applyEffortVisual(track, meta.supported, idx / (meta.supported.length - 1), idx, false);
+      const resetBtn = host?.querySelector<HTMLButtonElement>('[data-handoff-reset]');
+      if (resetBtn) resetBtn.disabled = false;
+      if (host) delete host.dataset.paletteKey;
+      return;
+    }
+    this.render();
+  }
+
+  private resetHandoffPaletteDefaults(): void {
+    const item = this.current;
+    const palette = this.handoffPalette;
+    if (!item || !palette || palette.workItemId !== item.workItem.id || !palette.agentId) return;
+    const agents = this.agentsForItem(item);
+    const currentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop;
+    const menu = switchMenu(item.session.rounds, agents, currentId, Boolean(item.session.history?.hasEarlier), item.session.nativeAgents);
+    const entry = menu.others.find(candidate => candidate.agent.id === palette.agentId);
+    const isNativeInplace = palette.mode === 'inplace' && Boolean(entry?.resumesNative);
+    palette.modelChoice = 'default';
+    palette.effortChoice = isNativeInplace ? 'default' : undefined;
+    palette.adaptNotice = '';
+    palette.customOpen = false;
+    palette.customDraft = '';
+    palette.customError = '';
+    this.render();
+  }
+
+  private openHandoffCustomModel(): void {
+    const item = this.current;
+    const palette = this.handoffPalette;
+    if (!item || !palette || palette.workItemId !== item.workItem.id) return;
+    const agent = this.agentsForItem(item).find(candidate => candidate.id === palette.agentId);
+    if (!agent?.allowCustomModel) return;
+    const known = effectiveAgentModels(agent).some(opt => opt.value === palette.modelChoice);
+    palette.customOpen = true;
+    palette.customDraft = !known && palette.modelChoice !== '__native__' && palette.modelChoice !== 'default' ? palette.modelChoice : '';
+    palette.customError = '';
+    this.render();
+    const input = this.root.querySelector<HTMLInputElement>('[data-handoff-custom-input]');
+    if (input) { input.focus(); input.setSelectionRange(input.value.length, input.value.length); }
+  }
+
+  private confirmHandoffCustomModel(): void {
+    const palette = this.handoffPalette;
+    if (!palette) return;
+    const input = this.root.querySelector<HTMLInputElement>('[data-handoff-custom-input]');
+    const raw = (input ? input.value : palette.customDraft).trim();
+    if (!raw) {
+      this.cancelHandoffCustomModel();
+      return;
+    }
+    if (!isValidSessionModelDraft(raw)) {
+      palette.customDraft = raw;
+      palette.customError = '模型名称不能包含空白或控制字符';
+      this.render();
+      this.root.querySelector<HTMLInputElement>('[data-handoff-custom-input]')?.focus();
+      return;
+    }
+    this.setHandoffPaletteModel(raw);
+  }
+
+  private cancelHandoffCustomModel(): void {
+    const palette = this.handoffPalette;
+    if (!palette || !palette.customOpen) return;
+    palette.customOpen = false;
+    palette.customDraft = '';
+    palette.customError = '';
+    this.render();
+  }
+
+  private handleHandoffPalettePointerMove(event: MouseEvent): void {
+    const palette = this.handoffPalette;
+    if (!palette || palette.customOpen) return;
+    const host = this.getSessionRefs()?.handoffPaletteHost ?? this.root.querySelector<HTMLElement>('[data-handoff-palette-host]');
+    const paletteEl = host?.querySelector<HTMLElement>('[data-handoff-palette]');
+    if (!paletteEl || paletteEl.classList.contains('is-narrow')) return;
+
+    this.handoffPointerTrail.push({ x: event.clientX, y: event.clientY });
+    if (this.handoffPointerTrail.length > 4) this.handoffPointerTrail.shift();
+
+    const targetEl = event.target as Element | null;
+    if (targetEl?.closest('[data-handoff-right]')) {
+      this.clearHandoffHoverTimer();
+      return;
+    }
+    const row = targetEl?.closest<HTMLElement>('[data-handoff-agent]');
+    if (!row) {
+      this.clearHandoffHoverTimer();
+      return;
+    }
+    const nextAgentId = row.dataset.handoffAgent;
+    if (!nextAgentId || nextAgentId === palette.agentId) {
+      this.clearHandoffHoverTimer();
+      return;
+    }
+    const rightPane = paletteEl.querySelector<HTMLElement>('[data-handoff-right]');
+    if (!rightPane) return;
+    const rect = rightPane.getBoundingClientRect();
+    const prev = this.handoffPointerTrail[0];
+    const curr = { x: event.clientX, y: event.clientY };
+    const topCorner = { x: rect.left, y: rect.top };
+    const botCorner = { x: rect.left, y: rect.bottom };
+    const inSafe = Boolean(prev && curr.x > prev.x && pointInSafeTriangle(curr, prev, topCorner, botCorner));
+    this.clearHandoffHoverTimer();
+    this.handoffHoveredAgentId = nextAgentId;
+    this.handoffHoverTimer = setTimeout(() => {
+      this.handoffHoverTimer = undefined;
+      if (
+        this.handoffPalette === palette
+        && this.handoffHoveredAgentId === nextAgentId
+        && palette.agentId !== nextAgentId
+        && !palette.customOpen
+      ) {
+        this.handoffHoveredAgentId = undefined;
+        this.setHandoffPaletteAgent(nextAgentId);
+      }
+    }, inSafe ? 220 : 100);
+  }
+
+  /** 方案 B 双速操作之一：「写交接要求…」关闭浮层并将选好的 Agent/模型/强度挂到输入框确认条 */
+  private armHandoffFromPalette(): void {
+    const item = this.current;
+    const palette = this.handoffPalette;
+    if (!item || !palette || palette.workItemId !== item.workItem.id || !palette.agentId) return;
+    const ready = item.session.handoffReady;
+    const forkEnabled = Boolean(ready?.available && ready.round);
+    const mode: HandoffMode = palette.mode === 'fork' && forkEnabled ? 'fork' : 'inplace';
+    const armed: ArmedHandoff = {
+      mode,
+      agentId: palette.agentId,
+      modelChoice: palette.modelChoice,
+      ...(palette.effortChoice ? { effortChoice: palette.effortChoice } : {}),
+      ...(mode === 'fork' ? { attempt: item.stage.attempts, round: ready!.round! } : {}),
+    };
+    this.switchTargets.set(item.workItem.id, armed);
+    if (this.sessionGoalArmed.delete(item.workItem.id)) this.bumpSessionDraftRev(item.workItem.id);
+    this.composerAddPopover = null;
+    this.closeHandoffPalette(false);
+    this.render();
+    this.root.querySelector<HTMLElement>('[data-composer-editor="session"]')?.focus();
+  }
+
+  /** 方案 B 双速操作之二：「立即交接 / 立即另开会话 / 本轮后交接」直接按当前面板选择与输入框已有草稿提交 */
+  private commitHandoffFromPalette(): void {
+    const item = this.current;
+    const palette = this.handoffPalette;
+    if (!item || !palette || palette.workItemId !== item.workItem.id || !palette.agentId || !this.online || this.busy) return;
+    const ready = item.session.handoffReady;
+    const forkEnabled = Boolean(ready?.available && ready.round);
+    if (palette.mode === 'fork') {
+      if (!forkEnabled) return;
+      this.handoff(palette.agentId, item.stage.attempts, ready!.round!, palette.modelChoice, palette.effortChoice);
+      return;
+    }
+    const scope = item.workItem.id;
+    const blocked = this.attachmentBlock(scope);
+    if (blocked) { this.error = blocked; this.render(); return; }
+    const attachments = this.attachments.ids(scope);
+    const form = this.root.querySelector<HTMLFormElement>('[data-session-compose]');
+    const replyEditor = form?.querySelector<HTMLElement>('[data-composer-editor="session"]');
+    const input = form?.querySelector<HTMLTextAreaElement>('textarea');
+    const rawEditorVal = replyEditor ? readComposerValue(replyEditor) : (input?.value ?? '');
+    const text = (replyEditor ? ((input && input.value !== rawEditorVal) ? input.value : serializeComposerForSubmit(replyEditor)) : (input?.value ?? '')).trim();
+    const armed: ArmedHandoff = {
+      mode: 'inplace',
+      agentId: palette.agentId,
+      modelChoice: palette.modelChoice,
+      ...(palette.effortChoice ? { effortChoice: palette.effortChoice } : {}),
+    };
+    this.submitSwitch(item, armed, text, attachments);
+  }
+
+  private captureHandoffFocus(paletteEl: HTMLElement): { attr: string; value?: string } | null {
+    const active = document.activeElement as HTMLElement | null;
+    if (!active || !paletteEl.contains(active)) return null;
+    for (const [attr, prop] of [
+      ['data-handoff-model', 'handoffModel'],
+      ['data-handoff-agent', 'handoffAgent'],
+      ['data-handoff-mode', 'handoffMode'],
+      ['data-effort-pick', 'effortPick'],
+    ] as const) {
+      if (active.hasAttribute(attr)) return { attr, value: active.dataset[prop] };
+    }
+    for (const attr of ['data-effort-track', 'data-handoff-reset', 'data-handoff-custom-open', 'data-handoff-custom-input', 'data-handoff-arm', 'data-handoff-commit'] as const) {
+      if (active.hasAttribute(attr)) return { attr };
+    }
+    return null;
+  }
+
+  private restoreHandoffFocus(paletteEl: HTMLElement, token: { attr: string; value?: string } | null): void {
+    if (!token) return;
+    const match = token.value !== undefined
+      ? [...paletteEl.querySelectorAll<HTMLElement>(`[${token.attr}]`)].find(el => el.getAttribute(token.attr) === token.value && !el.hasAttribute('disabled'))
+      : paletteEl.querySelector<HTMLElement>(`[${token.attr}]:not(:disabled)`);
+    const fallback = paletteEl.querySelector<HTMLElement>('[data-handoff-model].is-selected:not(:disabled)')
+      ?? paletteEl.querySelector<HTMLElement>('[data-handoff-agent].is-active:not(:disabled)')
+      ?? paletteEl.querySelector<HTMLElement>('[data-handoff-mode].is-active:not(:disabled)');
+    (match ?? fallback)?.focus({ preventScroll: true });
+  }
+
+  private buildHandoffPaletteModel(
+    item: CockpitItem,
+    menu: ReturnType<typeof switchMenu>,
+    palette: NonNullable<CockpitApp['handoffPalette']>,
+  ): {
+    innerHtml: string;
+    structureSig: string;
+    modelChoice: string;
+    isResetDisabled: boolean;
+    effortMeta?: ResolvedEffortMeta;
+    canEditEffort: boolean;
+    adaptNotice: string;
+    isCustomUnknown: boolean;
+  } {
+    const session = item.session;
+    const currentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop;
+    const currentName = currentId ? this.agentName(currentId) : 'Agent';
+    const ready = session.handoffReady;
+    const forkEnabled = Boolean(ready?.available && ready.round);
+    const running = session.state === 'running';
+    const disabled = !this.online || this.busy;
+
+    const editor = this.getSessionRefs(item.workItem.id)?.replyEditor ?? this.root.querySelector<HTMLElement>('[data-composer-editor="session"]');
+    const mirror = this.getSessionRefs(item.workItem.id)?.input ?? this.root.querySelector<HTMLTextAreaElement>('[data-session-compose] textarea');
+    const draftNote = `${editor ? readComposerValue(editor) : ''}${mirror?.value ?? ''}`.trim();
+
+    const agentRows = menu.others.length
+      ? menu.others.map(entry => {
+          const active = entry.agent.id === palette.agentId;
+          const options = effectiveAgentModels(entry.agent, entry.native?.model);
+          const defaultSub = this.resolveDefaultModelSub(options, undefined, entry.agent.defaultModel);
+          const sub = palette.mode === 'fork'
+            ? (ready?.round ? `独立快照 · 第 ${ready.round} 轮` : '独立快照')
+            : entry.resumesNative
+              ? (entry.native?.lastRound !== undefined
+                ? (entry.native.model ? `接回第 ${entry.native.lastRound} 轮 · ${shortModelLabel(options, entry.native.model, entry.native.model)}` : `接回第 ${entry.native.lastRound} 轮`)
+                : (entry.native?.model ? `接回原会话 · ${shortModelLabel(options, entry.native.model, entry.native.model)}` : '接回原会话'))
+              : (defaultSub ? `新接手 · 默认 ${defaultSub}` : '新接手');
+          return `<button type="button" class="handoff-agent-row${active ? ' is-active' : ''}" role="option" aria-selected="${active ? 'true' : 'false'}" data-handoff-agent="${esc(entry.agent.id)}">
+            ${this.agentAvatar(entry.agent.id)}
+            <span class="handoff-agent-name">${esc(this.agentName(entry.agent.id))}</span>
+            <span class="handoff-agent-chev" aria-hidden="true">${HANDOFF_ICONS.chevRight}</span>
+            <span class="handoff-agent-sub">${esc(sub)}</span>
+          </button>`;
+        }).join('')
+      : '<p class="setup-note handoff-empty-note">还没有其他已接入的 Agent。</p>';
+
+    const leftFoot = running
+      ? `${HANDOFF_ICONS.clock}<span>本轮结束后自动交接</span>`
+      : palette.mode === 'fork'
+        ? '<span>不改动当前会话</span>'
+        : '<span>沿用当前权限档位</span>';
+
+    const targetEntry = menu.others.find(entry => entry.agent.id === palette.agentId);
+    let rightPaneHtml: string;
+    let isResetDisabled = true;
+    let effortMeta: ResolvedEffortMeta | undefined;
+    let isCustomUnknown = false;
+    const renderedModelValues: string[] = [];
+
+    if (!targetEntry) {
+      rightPaneHtml = `<div class="handoff-palette-right is-empty" data-handoff-right><p class="setup-note">先在设置里接入其他 Agent，即可在交接时自由切换模型与推理强度。</p></div>`;
+    } else {
+      const targetAgent = targetEntry.agent;
+      const isNativeInplace = palette.mode === 'inplace' && targetEntry.resumesNative;
+      const native = isNativeInplace ? targetEntry.native : undefined;
+      const extraModel = palette.modelChoice !== '__native__' && palette.modelChoice !== 'default'
+        ? palette.modelChoice
+        : native?.model;
+      const options = effectiveAgentModels(targetAgent, extraModel);
+      const defaultOption = options.find(opt => opt.value === 'default');
+      const defaultSub = this.resolveDefaultModelSub(options, undefined, targetAgent.defaultModel);
+
+      const effectiveModelForMeta = palette.modelChoice === '__native__'
+        ? (native?.model || 'default')
+        : palette.modelChoice;
+      const effectiveEffortForMeta = palette.effortChoice !== undefined
+        ? palette.effortChoice
+        : (palette.modelChoice === '__native__' && native?.effort ? native.effort : 'default');
+      effortMeta = resolveModelEffortMeta(options, effectiveModelForMeta, effectiveEffortForMeta);
+      isCustomUnknown = effectiveModelForMeta !== 'default'
+        && !(targetAgent.models ?? []).some(opt => opt.value === effectiveModelForMeta);
+
+      isResetDisabled = disabled || (isNativeInplace
+        ? ((palette.modelChoice === 'default' && (palette.effortChoice === undefined || palette.effortChoice === 'default'))
+          || (palette.modelChoice === '__native__' && palette.effortChoice === undefined && !native?.model && (!native?.effort || native.effort === 'default')))
+        : (palette.modelChoice === 'default' && (!palette.effortChoice || palette.effortChoice === 'default')));
+
+      const rows: string[] = [];
+      if (isNativeInplace) {
+        const nativeModelOpt = native?.model ? options.find(opt => opt.value === native.model) : defaultOption;
+        const nativeSub = native?.model || defaultSub || '原会话模型';
+        const active = palette.modelChoice === '__native__';
+        renderedModelValues.push('__native__');
+        rows.push(`<button type="button" class="handoff-model-row${active ? ' is-selected' : ''}" role="option" aria-selected="${active ? 'true' : 'false'}" data-handoff-model="__native__">
+          <span class="handoff-model-row-left"><span class="handoff-model-name">沿用上次</span><span class="handoff-model-hint">${esc(nativeSub)}</span></span>
+          <span class="handoff-model-row-right">${this.renderModelRowCapabilityHtml(nativeModelOpt, targetAgent.engine)}${active ? `<span class="cockpit-picker-check">${RAIL_ICONS.check}</span>` : ''}</span>
+        </button>`);
+      }
+
+      if (!isNativeInplace || native?.model) {
+        const active = palette.modelChoice === 'default';
+        renderedModelValues.push('default');
+        rows.push(`<button type="button" class="handoff-model-row${active ? ' is-selected' : ''}" role="option" aria-selected="${active ? 'true' : 'false'}" data-handoff-model="default">
+          <span class="handoff-model-row-left"><span class="handoff-model-name">默认</span>${defaultSub ? `<span class="handoff-model-hint">${esc(defaultSub)}</span>` : ''}</span>
+          <span class="handoff-model-row-right">${this.renderModelRowCapabilityHtml(defaultOption, targetAgent.engine)}${active ? `<span class="cockpit-picker-check">${RAIL_ICONS.check}</span>` : ''}</span>
+        </button>`);
+      }
+
+      const catalogModels = options.filter(opt => opt.value !== 'default' && (!isNativeInplace || opt.value !== native?.model));
+      const knownInCatalog = new Set<string>(['__native__', 'default', ...catalogModels.map(o => o.value)]);
+      for (const opt of catalogModels) {
+        const active = palette.modelChoice === opt.value;
+        const isUserCustom = !(targetAgent.models ?? []).some(base => base.value === opt.value);
+        renderedModelValues.push(opt.value);
+        rows.push(`<button type="button" class="handoff-model-row${active ? ' is-selected' : ''}" role="option" aria-selected="${active ? 'true' : 'false'}" data-handoff-model="${esc(opt.value)}">
+          <span class="handoff-model-row-left"><span class="handoff-model-name">${esc(opt.label)}</span>${isUserCustom ? '<span class="handoff-model-hint">自定义</span>' : ''}</span>
+          <span class="handoff-model-row-right">${this.renderModelRowCapabilityHtml(opt, targetAgent.engine)}${active ? `<span class="cockpit-picker-check">${RAIL_ICONS.check}</span>` : ''}</span>
+        </button>`);
+      }
+      if (!knownInCatalog.has(palette.modelChoice)) {
+        renderedModelValues.push(palette.modelChoice);
+        rows.push(`<button type="button" class="handoff-model-row is-selected" role="option" aria-selected="true" data-handoff-model="${esc(palette.modelChoice)}">
+          <span class="handoff-model-row-left"><span class="handoff-model-name">${esc(palette.modelChoice)}</span><span class="handoff-model-hint">自定义</span></span>
+          <span class="handoff-model-row-right"><span class="cockpit-picker-check">${RAIL_ICONS.check}</span></span>
+        </button>`);
+      }
+
+      const customFoot = targetAgent.allowCustomModel
+        ? `<div class="handoff-custom-wrap">${palette.customOpen
+            ? `<div class="handoff-custom-row"><input type="text" data-handoff-custom-input aria-label="自定义交接模型" value="${esc(palette.customDraft)}" placeholder="输入模型 ID（如 opus / gpt-5.4）" maxlength="160"${disabled ? ' disabled' : ''}><button type="button" data-handoff-custom-confirm aria-label="确认模型"${disabled ? ' disabled' : ''}>${RAIL_ICONS.check}</button><button type="button" data-handoff-custom-cancel aria-label="取消自定义">✕</button></div>${palette.customError ? `<div class="cockpit-effort-error" data-handoff-custom-error role="alert">${esc(palette.customError)}</div>` : ''}`
+            : `<button type="button" class="handoff-custom-trigger" data-handoff-custom-open${disabled ? ' disabled' : ''}>+ 自定义模型…</button>`
+          }</div>`
+        : '';
+
+      const caliperHtml = `<div class="cockpit-me-caliper-section handoff-caliper has-models" data-effort-popover="handoff">${this.renderCaliperSectionHtml({
+        scope: 'handoff',
+        effortMeta,
+        canEditEffort: !disabled,
+        fallbackNotice: palette.adaptNotice || undefined,
+        fixedLabel: isCustomUnknown ? '沿用模型默认' : '固定推理',
+      })}</div>`;
+
+      const rightTag = palette.mode === 'fork'
+        ? (ready?.round ? `· 独立快照 · 第 ${ready.round} 轮` : '· 独立快照')
+        : isNativeInplace
+          ? (native?.lastRound !== undefined ? `· 接回第 ${native.lastRound} 轮` : '· 接回原会话')
+          : '· 新接手';
+      const primaryLabel = palette.mode === 'fork'
+        ? (draftNote ? '带说明另开会话' : '立即另开会话')
+        : running
+          ? '本轮后交接'
+          : (draftNote ? '带说明交接' : '立即交接');
+      const primaryIcon = palette.mode === 'fork' ? HANDOFF_ICONS.fork : running ? HANDOFF_ICONS.clock : HANDOFF_ICONS.handoff;
+      const commitDisabled = disabled || (palette.mode === 'fork' && !forkEnabled);
+
+      rightPaneHtml = `<div class="handoff-palette-right" data-handoff-right>
+        <div class="handoff-right-head">
+          <span class="handoff-right-agent">${this.agentAvatar(targetAgent.id)}<span>${esc(this.agentName(targetAgent.id))}</span><span class="handoff-right-tag">${esc(rightTag)}</span></span>
+          <button type="button" class="handoff-reset-btn" data-handoff-reset${isResetDisabled ? ' disabled' : ''}>恢复默认</button>
+        </div>
+        <div class="handoff-models-list" role="listbox" aria-label="选择目标模型">${rows.join('')}</div>
+        ${customFoot}
+        ${caliperHtml}
+        <div class="handoff-footer">
+          <button type="button" class="handoff-btn-secondary" data-handoff-arm${commitDisabled ? ' disabled' : ''}>写交接要求…</button>
+          <button type="button" class="handoff-btn-primary" data-handoff-commit${commitDisabled ? ' disabled' : ''}>${primaryIcon}<span>${esc(primaryLabel)}</span></button>
+        </div>
+      </div>`;
+    }
+
+    const forkTitle = forkEnabled
+      ? `新开独立 worktree 会话（基于第 ${ready!.round} 轮快照）`
+      : (ready?.reason ?? '当前没有可转交的完整快照');
+
+    const currentRoundTag = menu.current?.detail?.replace(/^正在做\s*·\s*/, '') ?? '';
+    const innerHtml = `<div class="handoff-palette-left" data-handoff-left>
+        <div class="handoff-mode-seg" role="radiogroup" aria-label="交接方式">
+          <button type="button" class="handoff-mode-btn${palette.mode === 'inplace' ? ' is-active' : ''}" role="radio" aria-checked="${palette.mode === 'inplace' ? 'true' : 'false'}" data-handoff-mode="inplace">本会话</button>
+          <button type="button" class="handoff-mode-btn${palette.mode === 'fork' ? ' is-active' : ''}" role="radio" aria-checked="${palette.mode === 'fork' ? 'true' : 'false'}" data-handoff-mode="fork" title="${esc(forkTitle)}"${forkEnabled ? '' : ' disabled'}>另开会话</button>
+        </div>
+        <div class="handoff-palette-source"><span class="handoff-source-label">当前 ·</span>${currentId ? this.agentAvatar(currentId) : ''}<span class="handoff-source-name">${esc(currentName)}</span>${currentRoundTag && currentRoundTag !== '正在做' ? `<span class="handoff-source-detail">${esc(currentRoundTag)}</span>` : ''}</div>
+        <div class="handoff-palette-agents" role="listbox" aria-label="目标 Agent">${agentRows}</div>
+        ${!forkEnabled && ready?.reason ? `<div class="handoff-fork-reason" data-handoff-fork-reason>${esc(ready.reason)}</div>` : ''}
+        <div class="handoff-palette-left-foot">${leftFoot}</div>
+      </div>
+      ${rightPaneHtml}`;
+
+    const structureSig = JSON.stringify([
+      item.workItem.id, item.stage.attempts, session.state, currentId,
+      palette.mode, palette.agentId, palette.customOpen, palette.customError,
+      renderedModelValues, menu, ready, this.online, this.busy, Boolean(draftNote),
+    ]);
+
+    return {
+      innerHtml,
+      structureSig,
+      modelChoice: palette.modelChoice,
+      isResetDisabled,
+      effortMeta,
+      canEditEffort: !disabled,
+      adaptNotice: palette.adaptNotice,
+      isCustomUnknown,
+    };
+  }
+
+  private patchHandoffPaletteModelsInPlace(
+    paletteEl: HTMLElement,
+    model: ReturnType<CockpitApp['buildHandoffPaletteModel']>,
+  ): boolean {
+    const rows = [...paletteEl.querySelectorAll<HTMLButtonElement>('[data-handoff-model]')];
+    if (!rows.some(btn => btn.dataset.handoffModel === model.modelChoice)) return false;
+    for (const btn of rows) {
+      const selected = btn.dataset.handoffModel === model.modelChoice;
+      btn.classList.toggle('is-selected', selected);
+      btn.setAttribute('aria-selected', selected ? 'true' : 'false');
+      const right = btn.querySelector<HTMLElement>('.handoff-model-row-right');
+      const existingCheck = right?.querySelector<HTMLElement>('.cockpit-picker-check');
+      if (selected && !existingCheck && right) {
+        right.insertAdjacentHTML('beforeend', `<span class="cockpit-picker-check">${RAIL_ICONS.check}</span>`);
+      } else if (!selected && existingCheck) {
+        existingCheck.remove();
+      }
+    }
+    const resetBtn = paletteEl.querySelector<HTMLButtonElement>('[data-handoff-reset]');
+    if (resetBtn) {
+      const resetHadFocus = document.activeElement === resetBtn;
+      resetBtn.disabled = model.isResetDisabled;
+      if (resetHadFocus && model.isResetDisabled) {
+        paletteEl.querySelector<HTMLElement>('[data-handoff-model].is-selected:not(:disabled)')?.focus({ preventScroll: true });
+      }
+    }
+
+    const caliperSection = paletteEl.querySelector<HTMLElement>('[data-effort-popover="handoff"]');
+    if (caliperSection && model.effortMeta) {
+      const liveTrack = caliperSection.querySelector<HTMLElement>('[data-effort-track="handoff"]');
+      const levels = model.effortMeta.supported;
+      const canPatchTrack = Boolean(
+        liveTrack
+        && levels.length > 1
+        && liveTrack.dataset.effortLevels === levels.join(',')
+        && liveTrack.dataset.effortDisabled === String(!model.canEditEffort),
+      );
+      if (canPatchTrack && liveTrack) {
+        const idx = Math.max(0, levels.indexOf(model.effortMeta.active));
+        this.applyEffortVisual(liveTrack, levels, idx / (levels.length - 1), idx, model.effortMeta.isDefault);
+        const whisperEl = caliperSection.querySelector<HTMLElement>('[data-effort-whisper]');
+        if (model.adaptNotice) {
+          if (whisperEl) {
+            const textSpan = whisperEl.querySelector<HTMLElement>('span:last-child');
+            if (textSpan) textSpan.textContent = model.adaptNotice;
+          } else {
+            caliperSection.insertAdjacentHTML('beforeend', `<div class="cockpit-me-whisper" data-effort-whisper><span class="cockpit-me-whisper-dot" aria-hidden="true"></span><span>${esc(model.adaptNotice)}</span></div>`);
+          }
+        } else if (whisperEl) {
+          whisperEl.remove();
+        }
+      } else {
+        const focusToken = this.captureHandoffFocus(caliperSection);
+        caliperSection.innerHTML = this.renderCaliperSectionHtml({
+          scope: 'handoff',
+          effortMeta: model.effortMeta,
+          canEditEffort: model.canEditEffort,
+          fallbackNotice: model.adaptNotice || undefined,
+          fixedLabel: model.isCustomUnknown ? '沿用模型默认' : '固定推理',
+        });
+        this.restoreHandoffFocus(paletteEl, focusToken);
+      }
+    }
+    return true;
+  }
+
   /**
-   * 输入框左侧的交接入口「(头像) Claude 在做 │ ⇄ 交接」与菜单，以及输入框顶部的交接条。
-   * 菜单里选人只是「准备交接」：交接要求写在输入框里，按圆形按钮才发出；菜单底部保留另开会话（CK-09）。
+   * 输入框左侧的交接入口「(头像) Claude 在做 │ ⇄ 交接」、方案 B 双栏安全三角交接台与顶部交接确认条。
    */
-  private renderSwitch(item: CockpitItem, target: HTMLElement, strip: HTMLElement): void {
+  private renderSwitch(item: CockpitItem, target: HTMLElement, strip: HTMLElement, paletteHost?: HTMLElement | null): void {
     const session = item.session;
     const currentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop;
     const agents = this.agentsForItem(item);
+    const supported = this.switchSupported(item);
     const available = this.switchAvailable(item);
-    const armed = available ? this.switchTargets.get(item.workItem.id) : undefined;
-    if (!available) this.switchTargets.delete(item.workItem.id);
     const queued = session.pendingSwitch;
-    const menu = switchMenu(session.rounds, agents, currentId, Boolean(session.history?.hasEarlier));
     const ready = session.handoffReady;
-    const key = JSON.stringify([item.workItem.id, item.stage.attempts, currentId, armed, queued, available, menu, ready, this.busy]);
-    if (target.dataset.switchKey !== key) {
-      target.dataset.switchKey = key;
-      const open = target.querySelector('details')?.open;
+    const forkEnabled = Boolean(ready?.available && ready.round);
+    const menu = switchMenu(session.rounds, agents, currentId, Boolean(session.history?.hasEarlier), session.nativeAgents);
+
+    if (!supported) {
+      this.switchTargets.delete(item.workItem.id);
+      if (this.handoffPalette?.workItemId === item.workItem.id) this.closeHandoffPalette(false);
+    } else if (queued && this.handoffPalette?.workItemId === item.workItem.id) {
+      this.closeHandoffPalette(false);
+    }
+
+    let armed = supported && !queued ? this.switchTargets.get(item.workItem.id) : undefined;
+    if (armed && !menu.others.some(entry => entry.agent.id === armed!.agentId)) {
+      this.switchTargets.delete(item.workItem.id);
+      armed = undefined;
+    } else if (armed?.mode === 'fork' && !forkEnabled) {
+      this.switchTargets.delete(item.workItem.id);
+      armed = undefined;
+    }
+
+    const activePalette = supported && !queued && this.handoffPalette?.workItemId === item.workItem.id ? this.handoffPalette : null;
+    if (activePalette) {
+      if (activePalette.mode === 'fork' && !forkEnabled) {
+        activePalette.mode = 'inplace';
+        const defaults = activePalette.agentId ? this.defaultHandoffChoiceFor(item, 'inplace', activePalette.agentId) : { modelChoice: 'default', effortChoice: undefined };
+        activePalette.modelChoice = defaults.modelChoice;
+        activePalette.effortChoice = defaults.effortChoice;
+      }
+      if (activePalette.agentId && !menu.others.some(entry => entry.agent.id === activePalette.agentId)) {
+        const fallback = menu.others[0]?.agent.id ?? '';
+        const defaults = fallback ? this.defaultHandoffChoiceFor(item, activePalette.mode, fallback) : { modelChoice: 'default', effortChoice: undefined };
+        activePalette.agentId = fallback;
+        activePalette.modelChoice = defaults.modelChoice;
+        activePalette.effortChoice = defaults.effortChoice;
+      }
+    }
+
+    const paletteOpen = Boolean(activePalette);
+    const chipKey = JSON.stringify([item.workItem.id, item.stage.attempts, currentId, armed, queued, available, paletteOpen, this.busy]);
+    if (target.dataset.switchKey !== chipKey) {
+      target.dataset.switchKey = chipKey;
       const currentName = currentId ? this.agentName(currentId) : 'Agent';
       const avatar = currentId ? this.agentAvatar(currentId) : '';
       const chipLabel = queued?.fresh ? `${avatar}<span class="session-switch-who">${esc(currentName)}</span><span class="session-switch-action">这一轮后换新上下文</span>`
         : queued ? `${avatar}<span class="session-switch-who">${esc(currentName)}</span><span class="session-switch-arrow" aria-hidden="true">→</span>${this.agentAvatar(queued.agentId)}<span class="session-switch-who">${esc(this.agentName(queued.agentId))}</span><span class="session-switch-action">这一轮后接手</span>`
-        : armed ? `${avatar}<span class="session-switch-who">${esc(currentName)}</span><span class="session-switch-arrow" aria-hidden="true">→</span>${this.agentAvatar(armed)}<span class="session-switch-who">${esc(this.agentName(armed))}</span><span class="session-switch-action">接手</span>`
+        : armed ? `${avatar}<span class="session-switch-who">${esc(currentName)}</span><span class="session-switch-arrow" aria-hidden="true">→</span>${this.agentAvatar(armed.agentId)}<span class="session-switch-who">${esc(this.agentName(armed.agentId))}</span><span class="session-switch-action">${armed.mode === 'fork' ? '另开会话' : '接手'}</span>`
         : `${avatar}<span class="session-switch-who">${esc(currentName)} 在做</span>${available ? '<span class="session-switch-sep" aria-hidden="true"></span><span class="session-switch-action">⇄ 交接</span>' : ''}`;
-      if (!available || queued) {
+      if (!supported || queued) {
         target.innerHTML = `<span class="session-switch-chip is-static" aria-label="${esc(queued?.fresh ? '这一轮结束后带摘要新开会话' : queued ? `这一轮结束后交给 ${this.agentName(queued.agentId)}` : `${currentName} 在做`)}">${chipLabel}</span>`;
       } else {
-        const row = (entry: { agent: { id: string; name: string }; detail: string }, current = false) => current
-          ? `<div class="session-switch-row is-current" aria-disabled="true">${this.agentAvatar(entry.agent.id)}<span class="session-switch-name">${esc(this.agentName(entry.agent.id))}</span><small>${esc(entry.detail)}</small></div>`
-          : `<button class="session-switch-row" type="button" role="menuitemradio" aria-checked="${armed === entry.agent.id}" data-session-switch-agent="${esc(entry.agent.id)}">${this.agentAvatar(entry.agent.id)}<span class="session-switch-name">${esc(this.agentName(entry.agent.id))}</span><small>${esc(entry.detail)}</small></button>`;
-        const forkEnabled = Boolean(ready?.available && ready.round);
-        const fork = menu.others.length ? `<div class="session-switch-fork"><p class="session-switch-subtitle">另开会话交给…（独立核对）</p><p class="setup-note">${esc(forkEnabled ? `新的 worktree 与会话，带上第 ${ready!.round} 轮的对话、结论与完整快照；这里的会话不变。输入框里的内容作为补充说明。` : ready?.reason ?? '当前没有可转交的完整快照。')}</p><div class="session-switch-fork-targets">${menu.others.map(entry => `<button class="btn-ghost" type="button" data-session-handoff-agent="${esc(entry.agent.id)}" data-handoff-attempt="${item.stage.attempts}" data-handoff-round="${ready?.round ?? 0}"${forkEnabled ? '' : ' disabled'}>${esc(this.agentName(entry.agent.id))}</button>`).join('')}</div></div>` : '';
-        target.innerHTML = `<details class="session-switch"${open ? ' open' : ''}><summary class="session-switch-chip" aria-label="交接：${esc(currentName)} 在做">${chipLabel}</summary><div class="session-switch-menu" role="menu" aria-label="把这段对话交给…"><p class="session-switch-title">把这段对话交给…</p>${menu.current ? row(menu.current, true) : ''}${menu.others.map(entry => row(entry)).join('') || '<p class="setup-note">还没有其他已接入的 Agent。</p>'}${fork}</div></details>`;
+        const existingToggle = target.querySelector<HTMLButtonElement>('[data-session-switch-toggle]');
+        if (existingToggle) {
+          existingToggle.className = `session-switch-chip${paletteOpen ? ' is-open' : ''}${armed ? ' is-armed' : ''}`;
+          existingToggle.setAttribute('aria-expanded', paletteOpen ? 'true' : 'false');
+          existingToggle.setAttribute('aria-label', `交接：${currentName} 在做`);
+          existingToggle.disabled = !available;
+          existingToggle.innerHTML = chipLabel;
+        } else {
+          target.innerHTML = `<div class="session-switch"><button type="button" class="session-switch-chip${paletteOpen ? ' is-open' : ''}${armed ? ' is-armed' : ''}" data-session-switch-toggle aria-haspopup="dialog" aria-expanded="${paletteOpen ? 'true' : 'false'}" aria-label="交接：${esc(currentName)} 在做"${!available ? ' disabled' : ''}>${chipLabel}</button></div>`;
+        }
       }
     }
-    const stripKey = JSON.stringify([armed, queued, menu.others.find(entry => entry.agent.id === armed)?.resumesNative, this.busy, this.online]);
+
+    const composerEl = strip.closest<HTMLElement>('.cockpit-composer');
+    if (composerEl) {
+      composerEl.classList.toggle('is-handoff-open', paletteOpen);
+      composerEl.classList.toggle('is-handoff-armed', Boolean(armed));
+    }
+
+    if (paletteHost) {
+      if (!activePalette) {
+        if (!paletteHost.hidden || paletteHost.innerHTML) {
+          paletteHost.hidden = true;
+          paletteHost.innerHTML = '';
+          delete paletteHost.dataset.paletteKey;
+          delete paletteHost.dataset.paletteAgent;
+        }
+      } else if (this.effortDrag?.scope !== 'handoff') {
+        const paletteKey = JSON.stringify([
+          item.workItem.id, item.stage.attempts, session.state, currentId,
+          activePalette.mode, activePalette.agentId, activePalette.modelChoice, activePalette.effortChoice ?? '',
+          activePalette.adaptNotice, activePalette.customOpen, activePalette.customError,
+          menu, ready, this.online, this.busy,
+          this.composerHasContent(),
+        ]);
+        paletteHost.hidden = false;
+        if (paletteHost.dataset.paletteKey !== paletteKey) {
+          const prevAgent = paletteHost.dataset.paletteAgent;
+          const existingPalette = paletteHost.querySelector<HTMLElement>('[data-handoff-palette]');
+          const prevScrollTop = existingPalette?.querySelector<HTMLElement>('.handoff-models-list')?.scrollTop ?? 0;
+          const model = this.buildHandoffPaletteModel(item, menu, activePalette);
+          paletteHost.dataset.paletteKey = paletteKey;
+          paletteHost.dataset.paletteAgent = activePalette.agentId;
+          if (existingPalette && existingPalette.dataset.structureSig === model.structureSig && this.patchHandoffPaletteModelsInPlace(existingPalette, model)) {
+            // 仅切换模型 / 强度时原地补丁：零销毁模型按钮 DOM、不丢焦点、不重播入场动画
+          } else if (existingPalette) {
+            // 切换 Agent / 模式 / 自定义框时保留外层 .handoff-palette 壳，避免重播入场动画并按稳定标识恢复焦点
+            const focusToken = this.captureHandoffFocus(existingPalette);
+            existingPalette.dataset.structureSig = model.structureSig;
+            existingPalette.innerHTML = model.innerHtml;
+            const listEl = existingPalette.querySelector<HTMLElement>('.handoff-models-list');
+            if (listEl && prevAgent === activePalette.agentId && prevScrollTop > 0) {
+              listEl.scrollTop = prevScrollTop;
+            }
+            this.fitHandoffPalette();
+            this.restoreHandoffFocus(existingPalette, focusToken);
+          } else {
+            paletteHost.innerHTML = `<div class="handoff-palette" data-handoff-palette role="dialog" aria-label="交接与模型配置" data-structure-sig="${esc(model.structureSig)}">${model.innerHtml}</div>`;
+            this.fitHandoffPalette();
+          }
+        }
+      }
+    }
+
+    const armedEntry = armed ? menu.others.find(entry => entry.agent.id === armed.agentId) : undefined;
+    const stripKey = JSON.stringify([armed, queued, armedEntry?.resumesNative, armedEntry?.native, session.state, this.busy, this.online]);
     if (strip.dataset.stripKey !== stripKey) {
       strip.dataset.stripKey = stripKey;
       strip.hidden = !armed && !queued;
       const disabled = this.busy || !this.online ? ' disabled' : '';
-      // 交接暂缓（worktree 里有没做完的 git 操作）时写明原因：处理好后核心自动交接，也可以取消
-      strip.innerHTML = queued
-        ? `<span class="composer-switch-icon" aria-hidden="true">⇄</span><span>${queued.blocked
-          ? `交给 <strong>${esc(this.agentName(queued.agentId))}</strong> 的交接暂缓：${esc(queued.blocked)}`
-          : queued.fresh ? `这一轮结束后带摘要新开会话，<strong>${esc(this.agentName(queued.agentId))}</strong> 换干净的上下文接着做`
-          : `这一轮结束后交给 <strong>${esc(this.agentName(queued.agentId))}</strong> 接着做${queued.note ? `：${esc(queued.note)}` : ''}`}</span><button class="btn-ghost" type="button" data-session-switch-dequeue${disabled}>${queued.fresh ? '取消' : '取消交接'}</button>`
-        : armed
-          ? `<span class="composer-switch-icon" aria-hidden="true">⇄</span><span>交给 <strong>${esc(this.agentName(armed))}</strong> 接着做 · ${menu.others.find(entry => entry.agent.id === armed)?.resumesNative ? '接回它原来的会话' : '带上这段对话开新会话'} · 沿用当前权限档位</span><button class="btn-ghost" type="button" data-session-switch-cancel aria-keyshortcuts="Escape" title="取消（Esc）">取消</button>`
-          : '';
+      if (queued) {
+        const queuedSpecParts = [
+          queued.model && queued.model !== 'default' ? queued.model : undefined,
+          queued.effort && queued.effort !== 'default' ? queued.effort : undefined,
+        ].filter((v): v is string => Boolean(v));
+        const queuedSpecHtml = queuedSpecParts.length ? ` <code class="composer-switch-spec">${esc(queuedSpecParts.join(' · '))}</code>` : '';
+        // 交接暂缓（worktree 里有没做完的 git 操作）时写明原因：处理好后核心自动交接，也可以取消
+        strip.innerHTML = `<span class="composer-switch-icon" aria-hidden="true">⇄</span><span>${queued.blocked
+          ? `交给 <strong>${esc(this.agentName(queued.agentId))}</strong>${queuedSpecHtml} 的交接暂缓：${esc(queued.blocked)}`
+          : queued.fresh ? `这一轮结束后带摘要新开会话，<strong>${esc(this.agentName(queued.agentId))}</strong>${queuedSpecHtml} 换干净的上下文接着做`
+          : `这一轮结束后交给 <strong>${esc(this.agentName(queued.agentId))}</strong>${queuedSpecHtml} 接着做${queued.note ? `：${esc(queued.note)}` : ''}`}</span><button class="btn-ghost" type="button" data-session-switch-dequeue${disabled}>${queued.fresh ? '取消' : '取消交接'}</button>`;
+      } else if (armed && armedEntry) {
+        const targetAgent = armedEntry.agent;
+        const native = armed.mode === 'inplace' ? armedEntry.native : undefined;
+        const options = effectiveAgentModels(targetAgent, armed.modelChoice !== '__native__' ? armed.modelChoice : native?.model);
+        const spec = formatHandoffSelectionSpec({
+          options,
+          modelChoice: armed.modelChoice,
+          effortChoice: armed.effortChoice,
+          native,
+          agentDefaultModel: targetAgent.defaultModel,
+        });
+        const prefix = armed.mode === 'fork'
+          ? '另开会话交给'
+          : session.state === 'running'
+            ? '本轮后交给'
+            : '交给';
+        const contextNote = armed.mode === 'fork'
+          ? `独立快照${armed.round ? ` · 第 ${armed.round} 轮` : ''}`
+          : armedEntry.resumesNative
+            ? '接回它原来的会话 · 沿用当前权限档位'
+            : '带上这段对话开新会话 · 沿用当前权限档位';
+        strip.innerHTML = `${this.agentAvatar(armed.agentId)}<span class="composer-switch-summary">${prefix} <strong>${esc(this.agentName(armed.agentId))}</strong>${spec ? ` <code class="composer-switch-spec">${esc(spec)}</code>` : ''} <span class="composer-switch-meta">· ${esc(contextNote)}</span></span><span class="composer-switch-actions"><button class="btn-ghost" type="button" data-session-switch-edit${disabled}>改模型</button><button class="btn-ghost" type="button" data-session-switch-cancel aria-keyshortcuts="Escape" title="取消（Esc）">取消</button></span>`;
+      } else {
+        strip.innerHTML = '';
+      }
     }
     // 准备交接时模型与权限按钮属于当前 Agent，先收起，免得误以为是给目标 Agent 选
     const controls = this.getSessionRefs(item.workItem.id)?.composeControls ?? this.root.querySelector<HTMLElement>('[data-session-compose-controls]');
@@ -8240,28 +9108,19 @@ export class CockpitApp {
     const armed = this.switchTargets.get(item.workItem.id);
     const queued = item.session.pendingSwitch;
     const goalArmed = !armed && !queued && this.isSessionGoalArmed(item);
-    const state = composerButton({ state: item.session.state, hasContent: this.composerHasContent(), canInterrupt: item.stage.status === 'claimed',
-      ...(armed ? { target: this.agentName(armed) } : {}), ...(queued ? { queuedTarget: this.agentName(queued.agentId) } : {}), ...(goalArmed ? { goalArmed: true } : {}) });
+    const state = composerButton({
+      state: item.session.state,
+      hasContent: this.composerHasContent(),
+      canInterrupt: item.stage.status === 'claimed',
+      ...(armed ? { target: this.agentName(armed.agentId), fork: armed.mode === 'fork' } : {}),
+      ...(queued ? { queuedTarget: this.agentName(queued.agentId) } : {}),
+      ...(goalArmed ? { goalArmed: true } : {}),
+    });
     if (button.dataset.mode !== state.mode) { button.dataset.mode = state.mode; button.innerHTML = ROUND_BUTTON_ICONS[state.mode]; }
     button.type = state.type;
     button.title = state.title;
     button.setAttribute('aria-label', state.ariaLabel);
     button.disabled = button.dataset.replyDisabled === 'true' || state.mode === 'idle';
-  }
-
-  /** 菜单里选好交接目标：只是准备，交接要求写在输入框里再发出；再点同一个人取消 */
-  private armSwitch(agentId: string): void {
-    const item = this.current;
-    if (!item) return;
-    if (this.switchTargets.get(item.workItem.id) === agentId) this.switchTargets.delete(item.workItem.id);
-    else {
-      this.switchTargets.set(item.workItem.id, agentId);
-      if (this.sessionGoalArmed.delete(item.workItem.id)) this.bumpSessionDraftRev(item.workItem.id);
-    }
-    this.composerAddPopover = null;
-    this.root.querySelector('[data-session-switch] details')?.removeAttribute('open');
-    this.render();
-    this.root.querySelector<HTMLElement>('[data-composer-editor="session"]')?.focus();
   }
 
   private disarmSwitch(): boolean {
@@ -8271,25 +9130,53 @@ export class CockpitApp {
   }
 
   /** 发出本会话交接：输入框内容作为交接要求，附件随目标 Agent 的第一条输入送达；网络失败重试沿用同一 requestId */
-  private submitSwitch(item: CockpitItem, agentId: string, note: string, attachments: string[]): void {
-    const key = JSON.stringify([item.stage.id, item.stage.attempts, agentId, note, attachments]);
+  private submitSwitch(item: CockpitItem, armed: ArmedHandoff, note: string, attachments: string[]): void {
+    const agents = this.agentsForItem(item);
+    const currentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop;
+    const menu = switchMenu(item.session.rounds, agents, currentId, Boolean(item.session.history?.hasEarlier), item.session.nativeAgents);
+    const entry = menu.others.find(candidate => candidate.agent.id === armed.agentId);
+    const { model, effort } = resolveHandoffPayloadModelEffort({
+      mode: 'inplace',
+      resumesNative: Boolean(entry?.resumesNative),
+      modelChoice: armed.modelChoice,
+      effortChoice: armed.effortChoice,
+    });
+    const scope = item.workItem.id;
+    const submittedRev = this.sessionDraftRev.get(scope) ?? 0;
+    const key = JSON.stringify([item.stage.id, item.stage.attempts, armed.agentId, model ?? '', effort ?? '', note, attachments]);
     if (this.switchRequest?.key !== key) this.switchRequest = { key, requestId: globalThis.crypto.randomUUID() };
     const requestId = this.switchRequest.requestId;
-    void this.runGuardedLifecycleAction(item.workItem.id, '切换 Agent', async stop => {
+    void this.runGuardedLifecycleAction(scope, '切换 Agent', async stop => {
       await this.client.switchSession(
         item.stage.id,
         item.stage.attempts,
-        { requestId, agentId, ...(note ? { note } : {}), ...(attachments.length ? { attachments } : {}) },
+        {
+          requestId,
+          agentId: armed.agentId,
+          ...(model ? { model } : {}),
+          ...(effort ? { effort } : {}),
+          ...(note ? { note } : {}),
+          ...(attachments.length ? { attachments } : {}),
+        },
         stop ? { stopActiveDelegations: true } : undefined,
       );
       this.switchRequest = undefined;
-      this.switchTargets.delete(item.workItem.id);
-      this.drafts.delete(item.workItem.id); this.bumpSessionDraftRev(item.workItem.id); this.attachments.clear(item.workItem.id);
-      const form = this.root.querySelector<HTMLFormElement>('[data-session-compose]');
-      const replyEditor = form?.querySelector<HTMLElement>('[data-composer-editor="session"]');
-      const input = form?.querySelector<HTMLTextAreaElement>('textarea');
-      if (input) input.value = '';
-      if (replyEditor) { setComposerValue(replyEditor, '', []); resetComposerUndo(replyEditor, ''); }
+      this.switchTargets.delete(scope);
+      if (this.handoffPalette?.workItemId === scope) this.closeHandoffPalette(false);
+      const sameRev = (this.sessionDraftRev.get(scope) ?? 0) === submittedRev;
+      if (sameRev) {
+        this.drafts.delete(scope);
+        this.bumpSessionDraftRev(scope);
+        this.attachments.clear(scope);
+        if (this.selected === scope) {
+          const refs = this.getSessionRefs(scope);
+          const form = this.root.querySelector<HTMLFormElement>('[data-session-compose]');
+          const replyEditor = refs ? refs.replyEditor : form?.querySelector<HTMLElement>('[data-composer-editor="session"]');
+          const input = refs ? refs.input : form?.querySelector<HTMLTextAreaElement>('textarea');
+          if (input) input.value = '';
+          if (replyEditor) { setComposerValue(replyEditor, '', []); resetComposerUndo(replyEditor, ''); }
+        }
+      }
       await this.refresh();
     });
   }
@@ -8302,11 +9189,11 @@ export class CockpitApp {
   }
 
   /** 另开会话交给…（CK-09）：新 worktree 与新会话，补充说明取输入框里的内容 */
-  private handoff(agentId: string, attempt: number, round: number): void {
+  private handoff(agentId: string, attempt: number, round: number, modelChoice = 'default', effortChoice?: string): void {
     const item = this.current;
     if (!item || !this.online || this.busy) return;
     this.guardWorkbenchUnsaved(() => {
-      void this.executeHandoff(agentId, attempt, round);
+      void this.executeHandoff(agentId, attempt, round, modelChoice, effortChoice);
     }, {
       desc: '转交并切换会话前是否保存以下文件的修改？',
       saveLabel: '保存并继续',
@@ -8314,23 +9201,51 @@ export class CockpitApp {
     });
   }
 
-  private async executeHandoff(agentId: string, attempt: number, round: number): Promise<void> {
+  private async executeHandoff(agentId: string, attempt: number, round: number, modelChoice = 'default', effortChoice?: string): Promise<void> {
     const item = this.current;
     if (!item || !this.online || this.busy) return;
     const editor = this.root.querySelector<HTMLElement>('[data-composer-editor="session"]');
     const note = (editor ? readComposerValue(editor) : this.root.querySelector<HTMLTextAreaElement>('[data-session-compose] textarea')?.value ?? '').trim();
-    const key = JSON.stringify([item.stage.id, attempt, round, agentId, note]);
+    const { model, effort } = resolveHandoffPayloadModelEffort({
+      mode: 'fork',
+      resumesNative: false,
+      modelChoice,
+      effortChoice,
+    });
+    const scope = item.workItem.id;
+    const submittedRev = this.sessionDraftRev.get(scope) ?? 0;
+    const key = JSON.stringify([item.stage.id, attempt, round, agentId, model ?? '', effort ?? '', note]);
     if (this.handoffRequest?.key !== key) this.handoffRequest = { key, requestId: globalThis.crypto.randomUUID() };
     const requestId = this.handoffRequest.requestId;
-    await this.runGuardedLifecycleAction(item.workItem.id, '另开会话转交', async stop => {
+    await this.runGuardedLifecycleAction(scope, '另开会话转交', async stop => {
       const result = await this.client.handoffSession(
         item.stage.id,
         attempt,
-        { requestId, agentId, round, ...(note ? { note } : {}) },
+        {
+          requestId,
+          agentId,
+          round,
+          ...(model ? { model } : {}),
+          ...(effort ? { effort } : {}),
+          ...(note ? { note } : {}),
+        },
         stop ? { stopActiveDelegations: true } : undefined,
       );
-      this.handoffRequest = undefined; this.drafts.delete(item.workItem.id); this.bumpSessionDraftRev(item.workItem.id);
-      if (editor) { setComposerValue(editor, '', []); resetComposerUndo(editor, ''); }
+      this.handoffRequest = undefined;
+      this.switchTargets.delete(scope);
+      if (this.handoffPalette?.workItemId === scope) this.closeHandoffPalette(false);
+      const sameRev = (this.sessionDraftRev.get(scope) ?? 0) === submittedRev;
+      if (sameRev) {
+        this.drafts.delete(scope);
+        this.bumpSessionDraftRev(scope);
+        if (this.selected === scope) {
+          const refs = this.getSessionRefs(scope);
+          const replyEditor = refs ? refs.replyEditor : editor;
+          const input = refs ? refs.input : this.root.querySelector<HTMLTextAreaElement>('[data-session-compose] textarea');
+          if (input) input.value = '';
+          if (replyEditor) { setComposerValue(replyEditor, '', []); resetComposerUndo(replyEditor, ''); }
+        }
+      }
       await this.refresh(); this.select(result.workItem.id);
     });
   }
@@ -9241,7 +10156,7 @@ export class CockpitApp {
   private async openDiff(round?: number, file?: string, trigger?: HTMLElement): Promise<void> {
     const item = this.current;
     if (!item || this.busy || !this.online) return;
-    this.root.querySelector('[data-session-switch] details')?.removeAttribute('open');
+    this.closeHandoffPalette(false);
     const request = ++this.diffRequest;
     if (trigger) this.diffTrigger = trigger;
     await this.action(async () => {
@@ -10685,7 +11600,7 @@ export class CockpitApp {
       dot.classList.toggle('is-filled', i < snapIdx);
       dot.classList.toggle('is-current', i === snapIdx);
     }
-    const anchor = track.closest<HTMLElement>('.cockpit-me-anchor');
+    const anchor = track.closest<HTMLElement>('.cockpit-me-anchor, [data-handoff-palette]');
     if (!anchor) return;
     const currentEl = anchor.querySelector<HTMLElement>('[data-effort-current]');
     if (currentEl) currentEl.textContent = active;
@@ -10725,7 +11640,7 @@ export class CockpitApp {
 
   private startEffortDrag(track: HTMLElement, event: PointerEvent): void {
     if (event.button !== 0 || track.dataset.effortDisabled === 'true') return;
-    const scope = track.dataset.effortTrack as 'new' | 'session';
+    const scope = track.dataset.effortTrack as 'new' | 'session' | 'handoff';
     const levels = (track.dataset.effortLevels ?? '').split(',').filter(Boolean);
     if (levels.length <= 1) return;
     const rect = track.getBoundingClientRect();
@@ -10801,7 +11716,11 @@ export class CockpitApp {
     }
   }
 
-  private selectEffort(scope: 'new' | 'session', level: string): void {
+  private selectEffort(scope: 'new' | 'session' | 'handoff', level: string): void {
+    if (scope === 'handoff') {
+      this.setHandoffPaletteEffort(level);
+      return;
+    }
     const hadNotice = Boolean(this.effortFallbackNotice);
     this.effortFallbackNotice = '';
     if (scope === 'new') {
@@ -11025,10 +11944,6 @@ export class CockpitApp {
     }, { signal });
     this.root.addEventListener('toggle', event => {
       const details = event.target as HTMLDetailsElement;
-      if (details.matches?.('details.session-switch')) {
-        if (details.open) this.fitSwitchMenu(details);
-        return;
-      }
       if (details.matches?.('[data-ended-drawer]')) { this.endedOpen = details.open; return; }
       if (details.matches?.('details[data-dlg-conclusion]')) {
         const dlgId = details.dataset.dlgConclusion!;
@@ -11195,6 +12110,15 @@ export class CockpitApp {
       }
       if (this.composerAddPopover && !(event.target as Element).closest?.('.composer-add-anchor')) {
         this.closeComposerAddPopover();
+      }
+      if (
+        !suppressOutsideEffortClose
+        && this.handoffPalette
+        && !(event.target as Element).closest?.('[data-handoff-palette-host]')
+        && !(event.target as Element).closest?.('[data-session-switch-toggle]')
+      ) {
+        this.closeHandoffPalette(false);
+        this.render();
       }
       const clickedEditor = (event.target as Element).closest?.<HTMLElement>('[data-composer-editor]');
       if (this.slashCtrl.isOpen && !(event.target as Element).closest?.('[data-slash-popover]') && !clickedEditor && !(event.target as Element).matches?.('textarea[name="goal"], textarea[name="input"]')) {
@@ -11415,6 +12339,7 @@ export class CockpitApp {
         this.agentPopoverOpen = false;
         this.modelEffortPopover = null;
         this.composerAddPopover = null;
+        this.closeHandoffPalette(false);
         this.newCustomModelOpen = false;
         this.headerCustomModel.open = false;
         this.railPopover = null;
@@ -11485,6 +12410,7 @@ export class CockpitApp {
           this.serviceTierPopover = null;
           this.agentPopoverOpen = false;
           this.composerAddPopover = null;
+          this.closeHandoffPalette(false);
           if (this.railPopover) { this.railPopover = null; this.renderRailState(); }
         }
         this.render();
@@ -11496,11 +12422,11 @@ export class CockpitApp {
         return;
       }
       if (target.dataset.effortPick && target.dataset.effortScope) {
-        this.selectEffort(target.dataset.effortScope as 'new' | 'session', target.dataset.effortPick);
+        this.selectEffort(target.dataset.effortScope as 'new' | 'session' | 'handoff', target.dataset.effortPick);
         return;
       }
       if (target.dataset.effortReset) {
-        this.selectEffort(target.dataset.effortReset as 'new' | 'session', 'default');
+        this.selectEffort(target.dataset.effortReset as 'new' | 'session' | 'handoff', 'default');
         return;
       }
       if (target.hasAttribute('data-rail-toggle-nav')) {
@@ -12264,9 +13190,19 @@ export class CockpitApp {
           this.render();
         }
       }
-      if (target.dataset.sessionSwitchAgent) this.armSwitch(target.dataset.sessionSwitchAgent);
-      if (target.hasAttribute('data-session-switch-cancel')) this.disarmSwitch();
-      if (target.hasAttribute('data-session-switch-dequeue') && this.current) this.cancelQueuedSwitch(this.current);
+      if (target.hasAttribute('data-session-switch-toggle')) { this.toggleHandoffPalette(); return; }
+      if (target.dataset.handoffMode === 'inplace' || target.dataset.handoffMode === 'fork') { this.setHandoffPaletteMode(target.dataset.handoffMode); return; }
+      if (target.dataset.handoffAgent) { this.setHandoffPaletteAgent(target.dataset.handoffAgent); return; }
+      if (target.dataset.handoffModel) { this.setHandoffPaletteModel(target.dataset.handoffModel); return; }
+      if (target.hasAttribute('data-handoff-reset')) { this.resetHandoffPaletteDefaults(); return; }
+      if (target.hasAttribute('data-handoff-custom-open')) { this.openHandoffCustomModel(); return; }
+      if (target.hasAttribute('data-handoff-custom-confirm')) { this.confirmHandoffCustomModel(); return; }
+      if (target.hasAttribute('data-handoff-custom-cancel')) { this.cancelHandoffCustomModel(); return; }
+      if (target.hasAttribute('data-handoff-arm')) { this.armHandoffFromPalette(); return; }
+      if (target.hasAttribute('data-handoff-commit')) { this.commitHandoffFromPalette(); return; }
+      if (target.hasAttribute('data-session-switch-edit') && this.current) { this.openHandoffPalette(this.current); return; }
+      if (target.hasAttribute('data-session-switch-cancel')) { this.disarmSwitch(); return; }
+      if (target.hasAttribute('data-session-switch-dequeue') && this.current) { this.cancelQueuedSwitch(this.current); return; }
       if (target.hasAttribute('data-context-dismiss')) {
         this.dismissedThresholds.add(target.dataset.contextDismiss!);
         if (this.current) this.renderContextThreshold(this.current, this.root.querySelector<HTMLElement>('[data-session-threshold]')!);
@@ -12515,6 +13451,14 @@ export class CockpitApp {
       if (input.name === 'permissionMode') this.newPermissionMode = input.value as typeof this.newPermissionMode;
       if (input.hasAttribute('data-new-model-input')) this.newCustomModelDraft = input.value;
       if (input.hasAttribute('data-session-model-input')) this.headerCustomModel.draft = input.value;
+      if (input.hasAttribute('data-handoff-custom-input') && this.handoffPalette) {
+        this.handoffPalette.customDraft = input.value;
+        if (this.handoffPalette.customError) {
+          this.handoffPalette.customError = '';
+          const errEl = input.closest('[data-handoff-palette]')?.querySelector<HTMLElement>('[data-handoff-custom-error]');
+          if (errEl) errEl.remove();
+        }
+      }
       if (input.name === 'input' && this.selected) {
         this.setSessionDraft(this.selected, input.value);
         if (this.current) this.syncSessionComposerAddAndGoal(this.current);
@@ -12658,14 +13602,24 @@ export class CockpitApp {
         if (this.agentPopoverOpen) this.positionAgentPopover();
         if (this.collabPopoverScope) this.positionCollabPopover(this.collabPopoverScope);
         if (this.slashCtrl.isOpen) this.slashCtrl.positionPopover();
-        const switchMenu = this.root.querySelector<HTMLDetailsElement>('details.session-switch[open]');
-        if (switchMenu) this.fitSwitchMenu(switchMenu);
+        if (this.handoffPalette) this.fitHandoffPalette();
       };
       if (typeof requestAnimationFrame === 'function') {
         if (this.resizeRaf === undefined) this.resizeRaf = requestAnimationFrame(flushResize);
       } else {
         flushResize();
       }
+    }, { signal });
+    this.root.addEventListener('mousemove', event => {
+      if (!this.handoffPalette) return;
+      if (!(event.target as Element | null)?.closest?.('[data-handoff-palette]')) {
+        this.clearHandoffHoverTimer();
+        return;
+      }
+      this.handleHandoffPalettePointerMove(event);
+    }, { signal });
+    this.root.addEventListener('mouseleave', () => {
+      this.clearHandoffHoverTimer();
     }, { signal });
     // 悬停预取 summaryOnly 会话详情至 LRU，点击切会话实现零等待直出
     this.root.addEventListener('pointerover', event => {
@@ -12823,8 +13777,61 @@ export class CockpitApp {
         return;
       }
       if ((event.target as HTMLSelectElement).hasAttribute?.('data-l2w-agent') && this.confirmDialog?.kind === 'local-to-worktree') {
+        const dlg = this.confirmDialog;
+        const nextAgentId = (event.target as HTMLSelectElement).value;
+        const { item } = dlg;
+        const currentAgentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop;
+        const carryModel = nextAgentId === currentAgentId && item.session.model?.requested && item.session.model.requested !== 'default'
+          ? item.session.model.requested
+          : 'default';
+        const carryEffort = nextAgentId === currentAgentId && item.session.effort?.requested && item.session.effort.requested !== 'default'
+          ? item.session.effort.requested
+          : 'default';
+        const hadError = Boolean(dlg.error);
+        this.confirmDialog = { ...dlg, agentId: nextAgentId, model: carryModel, effort: carryEffort, error: undefined };
+        const dialog = (event.target as Element).closest<HTMLElement>('[data-session-confirm]');
+        const modelRow = dialog?.querySelector<HTMLElement>('[data-l2w-model-row]');
+        if (modelRow) {
+          const disabled = this.busy || !this.online ? ' disabled' : '';
+          const parts = this.renderLocalToWorktreeModelRowParts(item, nextAgentId, carryModel, carryEffort, disabled);
+          modelRow.classList.toggle('has-effort', parts.hasEffort);
+          modelRow.innerHTML = parts.html;
+        }
+        if (hadError) {
+          const errEl = dialog?.querySelector<HTMLElement>('[data-l2w-error]');
+          if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
+          this.confirmDialogKey = this.confirmDialogRenderKey();
+        }
+        return;
+      }
+      if ((event.target as HTMLSelectElement).hasAttribute?.('data-l2w-model') && this.confirmDialog?.kind === 'local-to-worktree') {
+        const dlg = this.confirmDialog;
+        const nextModel = (event.target as HTMLSelectElement).value || 'default';
+        const agent = this.agentsForItem(dlg.item).find(candidate => candidate.id === dlg.agentId);
+        const options = effectiveAgentModels(agent, nextModel !== 'default' ? nextModel : undefined);
+        const meta = resolveModelEffortMeta(options, nextModel, dlg.effort);
+        const adapted = adaptEffortForModel(dlg.effort, meta.supported, meta.defaultEffort);
+        const hadError = Boolean(dlg.error);
+        this.confirmDialog = { ...dlg, model: nextModel, effort: adapted.requested, error: undefined };
+        const dialog = (event.target as Element).closest<HTMLElement>('[data-session-confirm]');
+        const modelRow = dialog?.querySelector<HTMLElement>('[data-l2w-model-row]');
+        if (modelRow) {
+          const disabled = this.busy || !this.online ? ' disabled' : '';
+          const parts = this.renderLocalToWorktreeModelRowParts(dlg.item, dlg.agentId, nextModel, adapted.requested, disabled);
+          modelRow.classList.toggle('has-effort', parts.hasEffort);
+          modelRow.innerHTML = parts.html;
+        }
+        if (hadError) {
+          const errEl = dialog?.querySelector<HTMLElement>('[data-l2w-error]');
+          if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
+          this.confirmDialogKey = this.confirmDialogRenderKey();
+        }
+        return;
+      }
+      if ((event.target as HTMLSelectElement).hasAttribute?.('data-l2w-effort') && this.confirmDialog?.kind === 'local-to-worktree') {
         const hadError = Boolean(this.confirmDialog.error);
-        this.confirmDialog = { ...this.confirmDialog, agentId: (event.target as HTMLSelectElement).value, error: undefined };
+        const nextEffort = (event.target as HTMLSelectElement).value || 'default';
+        this.confirmDialog = { ...this.confirmDialog, effort: nextEffort, error: undefined };
         if (hadError) {
           const errEl = (event.target as Element).closest('[data-session-confirm]')?.querySelector<HTMLElement>('[data-l2w-error]');
           if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
@@ -13038,8 +14045,12 @@ export class CockpitApp {
       } else if (target?.matches('[data-session-model-input]')) {
         if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); this.confirmSessionCustomModel(); }
         else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); this.cancelSessionCustomModel(); }
+      } else if (target?.matches('[data-handoff-custom-input]')) {
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); this.confirmHandoffCustomModel(); }
+        else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); this.cancelHandoffCustomModel(); }
       } else if (target?.matches('[data-effort-track]')) {
-        const scope = target.getAttribute('data-effort-track') as 'new' | 'session';
+        const scope = target.getAttribute('data-effort-track') as 'new' | 'session' | 'handoff';
         const levels = (target.getAttribute('data-effort-levels') ?? '').split(',').filter(Boolean);
         const currentIdx = Math.max(0, Number(target.getAttribute('aria-valuenow') ?? 0));
         if (levels.length > 1) {
@@ -13064,6 +14075,39 @@ export class CockpitApp {
             : event.key === 'ArrowDown' ? (idx + 1 + items.length) % items.length
             : (idx - 1 + items.length) % items.length;
           items[next]?.focus();
+        }
+      } else if (target?.closest('[data-handoff-palette]')) {
+        const paletteEl = target.closest<HTMLElement>('[data-handoff-palette]')!;
+        if (target.matches('[data-handoff-agent]') && ['ArrowDown', 'ArrowUp', 'Home', 'End', 'ArrowRight'].includes(event.key)) {
+          event.preventDefault();
+          if (event.key === 'ArrowRight') {
+            (paletteEl.querySelector<HTMLButtonElement>('[data-handoff-model].is-selected') ?? paletteEl.querySelector<HTMLButtonElement>('[data-handoff-model]'))?.focus();
+          } else {
+            const rows = [...paletteEl.querySelectorAll<HTMLButtonElement>('[data-handoff-agent]')];
+            const idx = rows.indexOf(target as HTMLButtonElement);
+            if (rows.length) {
+              const next = event.key === 'Home' ? 0 : event.key === 'End' ? rows.length - 1
+                : (idx + (event.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length;
+              const nextId = rows[next]?.dataset.handoffAgent;
+              if (nextId) {
+                this.setHandoffPaletteAgent(nextId);
+                [...this.root.querySelectorAll<HTMLButtonElement>('[data-handoff-agent]')].find(el => el.dataset.handoffAgent === nextId)?.focus();
+              }
+            }
+          }
+        } else if (target.matches('[data-handoff-model]') && ['ArrowDown', 'ArrowUp', 'Home', 'End', 'ArrowLeft'].includes(event.key)) {
+          event.preventDefault();
+          if (event.key === 'ArrowLeft') {
+            paletteEl.querySelector<HTMLButtonElement>('[data-handoff-agent].is-active')?.focus();
+          } else {
+            const items = [...paletteEl.querySelectorAll<HTMLButtonElement>('[data-handoff-model]')];
+            const idx = items.indexOf(target as HTMLButtonElement);
+            if (items.length) {
+              const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+                : (idx + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+              items[next]?.focus();
+            }
+          }
         }
       } else if (target?.closest('[data-model-popover]')) {
         const popover = target.closest<HTMLElement>('[data-model-popover]')!;
@@ -13264,7 +14308,16 @@ export class CockpitApp {
         const attachments = this.attachments.ids(scope);
         // 准备交接时，按圆形按钮发出的是交接：输入框内容是给目标 Agent 的交接要求（可以不写）
         const switchTarget = this.switchTargets.get(scope);
-        if (switchTarget) { this.submitSwitch(item, switchTarget, text, attachments); return; }
+        if (switchTarget) {
+          if (switchTarget.mode === 'fork') {
+            const round = switchTarget.round ?? item.session.handoffReady?.round ?? item.session.rounds.at(-1)?.number ?? 0;
+            const attempt = switchTarget.attempt ?? item.stage.attempts;
+            if (round >= 1) this.handoff(switchTarget.agentId, attempt, round, switchTarget.modelChoice, switchTarget.effortChoice);
+          } else {
+            this.submitSwitch(item, switchTarget, text, attachments);
+          }
+          return;
+        }
         const goalDraftArmed = this.sessionGoalArmed.has(scope);
         if (!text && !attachments.length) {
           if (goalDraftArmed) {
@@ -13557,7 +14610,16 @@ export class CockpitApp {
           return;
         }
       }
-      if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { const form = (event.target as Element).closest<HTMLFormElement>('form'); if (form) { event.preventDefault(); this.slashCtrl.close(); if (!form.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled) form.requestSubmit(); } }
+      if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+        if (this.handoffPalette && (event.target as Element | null)?.closest?.('[data-handoff-palette]')) {
+          event.preventDefault();
+          if (this.handoffPalette.customOpen) this.confirmHandoffCustomModel();
+          else this.commitHandoffFromPalette();
+          return;
+        }
+        const form = (event.target as Element).closest<HTMLFormElement>('form');
+        if (form) { event.preventDefault(); this.slashCtrl.close(); if (!form.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled) form.requestSubmit(); }
+      }
       if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
         const currentButton = (event.target as Element).closest<HTMLButtonElement>('[data-cockpit-nav] [data-session]');
         if (currentButton) {
@@ -13591,11 +14653,17 @@ export class CockpitApp {
           return;
         }
         if (this.composerAddPopover) { this.closeComposerAddPopover(true); return; }
+        if (this.handoffPalette) {
+          if (this.handoffPalette.customOpen) { this.cancelHandoffCustomModel(); return; }
+          this.closeHandoffPalette(true);
+          return;
+        }
         if (this.collabPopoverScope) {
           const prev = this.collabPopoverScope;
           this.collabPopoverScope = null;
     this.collabFocusedReviewerSlot = null;
     this.composerAddPopover = null;
+    this.closeHandoffPalette(false);
           if (prev === 'new') this.syncNewCollabControl();
           else this.render();
           this.root.querySelector<HTMLElement>(`[data-collab-open-popover="${prev}"]`)?.focus();
@@ -13636,9 +14704,7 @@ export class CockpitApp {
         if (!event.defaultPrevented && !(event.target as Element | null)?.closest?.('.cm-search')) {
           if (!this.closeFile() && !this.closeDelegationWorkbench()) this.closeDiff();
         }
-        const menu = this.root.querySelector<HTMLDetailsElement>('[data-session-switch] details[open]');
-        if (menu) { menu.open = false; menu.querySelector<HTMLElement>('summary')?.focus(); }
-        else this.disarmSwitch();
+        if (this.disarmSwitch()) return;
       }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
         const active = activeWorkbenchTab(this.workbench);
@@ -15522,10 +16588,14 @@ export class CockpitApp {
   private openLocalToWorktreeDialog(item: CockpitItem): void {
     const open = () => {
       const currentAgentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop ?? this.agentsForItem(item)[0]?.id ?? '';
+      const initialModel = item.session.model?.requested?.trim() || 'default';
+      const initialEffort = item.session.effort?.requested?.trim().toLowerCase() || 'default';
       this.confirmDialog = {
         kind: 'local-to-worktree',
         item,
         agentId: currentAgentId,
+        model: initialModel,
+        effort: initialEffort,
         includeLocalDirty: false,
         note: '',
       };
@@ -15548,11 +16618,13 @@ export class CockpitApp {
     const { item } = this.confirmDialog;
     const dialog = this.root.querySelector<HTMLDialogElement>('[data-session-confirm]');
     const agentId = dialog?.querySelector<HTMLSelectElement>('[data-l2w-agent]')?.value ?? this.confirmDialog.agentId;
+    const model = (dialog?.querySelector<HTMLSelectElement>('[data-l2w-model]')?.value ?? this.confirmDialog.model ?? 'default').trim() || 'default';
+    const effort = (dialog?.querySelector<HTMLSelectElement>('[data-l2w-effort]')?.value ?? this.confirmDialog.effort ?? 'default').trim().toLowerCase() || 'default';
     const includeLocalDirty = dialog?.querySelector<HTMLInputElement>('[data-l2w-include-dirty]')?.checked ?? this.confirmDialog.includeLocalDirty;
     const rawNote = dialog?.querySelector<HTMLTextAreaElement>('[data-l2w-note]')?.value ?? this.confirmDialog.note;
     const note = rawNote.trim();
     // 在校验错误或进入 busy 重画前先持久化草稿，避免用户输入丢失
-    this.confirmDialog = { ...this.confirmDialog, agentId, includeLocalDirty, note: rawNote, error: undefined };
+    this.confirmDialog = { ...this.confirmDialog, agentId, model, effort, includeLocalDirty, note: rawNote, error: undefined };
     const round = item.session.rounds.at(-1)?.number ?? item.session.handoffReady?.round ?? 0;
     if (!agentId) {
       this.confirmDialog = { ...this.confirmDialog, error: '请选择执行 Agent' };
@@ -15566,7 +16638,7 @@ export class CockpitApp {
       this.renderConfirmDialog();
       return;
     }
-    const key = JSON.stringify(['l2w', item.stage.id, item.stage.attempts, round, agentId, includeLocalDirty, note]);
+    const key = JSON.stringify(['l2w', item.stage.id, item.stage.attempts, round, agentId, model, effort, includeLocalDirty, note]);
     if (this.handoffRequest?.key !== key) this.handoffRequest = { key, requestId: globalThis.crypto.randomUUID() };
     const requestId = this.handoffRequest.requestId;
     const executeHandoff = async (stopActiveDelegations: boolean) => {
@@ -15580,6 +16652,8 @@ export class CockpitApp {
           workspaceMode: 'worktree',
           includeLocalDirty,
           allowSameAgent: true,
+          ...(model !== 'default' ? { model } : {}),
+          ...(effort !== 'default' ? { effort } : {}),
           ...(note ? { note } : {}),
         },
         stopActiveDelegations ? { stopActiveDelegations: true } : undefined,
@@ -15811,7 +16885,7 @@ export class CockpitApp {
         return JSON.stringify([
           dlg.kind,
           dlg.item.workItem.id,
-          (this.data?.agents ?? []).map(agent => [agent.id, agentDisplayName(agent)]),
+          (this.data?.agents ?? []).map(agent => [agent.id, agentDisplayName(agent), agent.models]),
           dlg.error ?? '',
           this.online,
           this.busy,
@@ -15913,6 +16987,40 @@ export class CockpitApp {
       runBtn.textContent = `清理所选项（${selectedItems.length}）`;
     }
     this.confirmDialogKey = this.confirmDialogRenderKey();
+  }
+
+  private renderLocalToWorktreeModelRowParts(
+    item: CockpitItem,
+    agentId: string,
+    model: string,
+    effort: string,
+    disabled: string,
+  ): { hasEffort: boolean; html: string } {
+    const selectedAgent = this.agentsForItem(item).find(candidate => candidate.id === agentId);
+    const modelOptions = effectiveAgentModels(selectedAgent, model !== 'default' ? model : undefined);
+    const modelSelectHtml = modelOptions.map(opt => {
+      const label = opt.value === 'default' ? (selectedAgent?.defaultModel ? `默认 (${selectedAgent.defaultModel})` : '默认') : opt.label;
+      return `<option value="${esc(opt.value)}"${opt.value === model ? ' selected' : ''}>${esc(label)}</option>`;
+    }).join('');
+    const effortMeta = resolveModelEffortMeta(modelOptions, model, effort);
+    const hasEffort = effortMeta.supported.length > 1;
+    const effortFieldHtml = hasEffort
+      ? `<label class="cockpit-branch-field">
+          <span>推理强度</span>
+          <select class="cockpit-branch-input" data-l2w-effort${disabled}>
+            <option value="default"${effort === 'default' ? ' selected' : ''}>默认${effortMeta.defaultEffort ? ` (${esc(effortMeta.defaultEffort)})` : ''}</option>
+            ${effortMeta.supported.map(lv => `<option value="${esc(lv)}"${lv === effort ? ' selected' : ''}>${esc(lv)}</option>`).join('')}
+          </select>
+        </label>`
+      : '';
+    return {
+      hasEffort,
+      html: `<label class="cockpit-branch-field">
+          <span>模型</span>
+          <select class="cockpit-branch-input" data-l2w-model${disabled}>${modelSelectHtml}</select>
+        </label>
+        ${effortFieldHtml}`,
+    };
   }
 
   private renderConfirmDialog(): void {
@@ -16065,13 +17173,14 @@ export class CockpitApp {
         </div>
       </div>`;
     } else if (this.confirmDialog.kind === 'local-to-worktree') {
-      const { item, agentId, includeLocalDirty, note, error } = this.confirmDialog;
+      const { item, agentId, model, effort, includeLocalDirty, note, error } = this.confirmDialog;
       const currentAgentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop;
       const agents = this.agentsForItem(item);
       const agentOptions = agents.map(agent => {
         const suffix = agent.id === currentAgentId ? '（保持当前 Agent）' : '';
         return `<option value="${esc(agent.id)}"${agent.id === agentId ? ' selected' : ''}>${esc(agentDisplayName(agent))}${suffix}</option>`;
       }).join('');
+      const modelRow = this.renderLocalToWorktreeModelRowParts(item, agentId, model, effort, disabled);
       dialog.innerHTML = `<form class="cockpit-confirm-card" data-local-to-worktree-form data-local-to-worktree-dialog>
         <h2>转到独立 Worktree 继续</h2>
         <p class="cockpit-confirm-target"><span class="n">#${esc(callsign(item.workItem.id))}</span> ${esc(item.workItem.title)}</p>
@@ -16080,6 +17189,7 @@ export class CockpitApp {
           <span>执行 Agent</span>
           <select class="cockpit-branch-input" data-l2w-agent${disabled}>${agentOptions}</select>
         </label>
+        <div class="cockpit-l2w-model-row${modelRow.hasEffort ? ' has-effort' : ''}" data-l2w-model-row>${modelRow.html}</div>
         <label class="cockpit-confirm-check cockpit-l2w-check">
           <input type="checkbox" data-l2w-include-dirty${includeLocalDirty ? ' checked' : ''}${disabled}>
           <span>带入主仓库当前未提交改动（不勾选则基于干净 HEAD 创建）</span>
@@ -16644,19 +17754,20 @@ export class CockpitApp {
     this.collabPopoverScope = null;
     this.collabFocusedReviewerSlot = null;
     this.composerAddPopover = null;
+    this.closeHandoffPalette(false);
     if (prevCollabScope === 'new') this.syncNewCollabControl();
     else if (prevCollabScope === 'session' && this.current) {
       const collabSlot = this.root.querySelector<HTMLElement>('[data-session-collab]');
       if (collabSlot) this.renderSessionCollabControl(this.current, collabSlot);
     }
-    for (const el of this.root.querySelectorAll<HTMLElement>('[data-me-popover], [data-permission-popover], [data-service-tier-popover], [data-agent-popover], [data-project-popover], [data-rail-popover], [data-composer-add-popover]')) {
+    for (const el of this.root.querySelectorAll<HTMLElement>('[data-me-popover], [data-permission-popover], [data-service-tier-popover], [data-agent-popover], [data-project-popover], [data-rail-popover], [data-composer-add-popover], [data-handoff-palette-host]')) {
       el.hidden = true;
     }
-    for (const btn of this.root.querySelectorAll<HTMLElement>('[data-model-toggle], [data-permission-toggle], [data-service-tier-toggle], [data-agent-toggle], [data-project-pick-toggle], [data-rail-popover-toggle], [data-composer-add-toggle]')) {
+    for (const btn of this.root.querySelectorAll<HTMLElement>('[data-model-toggle], [data-permission-toggle], [data-service-tier-toggle], [data-agent-toggle], [data-project-pick-toggle], [data-rail-popover-toggle], [data-composer-add-toggle], [data-session-switch-toggle]')) {
       btn.classList.remove('is-open');
       if (btn.hasAttribute('aria-expanded')) btn.setAttribute('aria-expanded', 'false');
     }
-    for (const wrap of this.root.querySelectorAll<HTMLElement>('[data-new-project-wrap], [data-new-agent-wrap], [data-new-permission-wrap], [data-new-service-tier-wrap], [data-new-model-wrap], [data-session-compose-controls], [data-composer-add-wrap]')) {
+    for (const wrap of this.root.querySelectorAll<HTMLElement>('[data-new-project-wrap], [data-new-agent-wrap], [data-new-permission-wrap], [data-new-service-tier-wrap], [data-new-model-wrap], [data-session-compose-controls], [data-composer-add-wrap], [data-session-switch], [data-handoff-palette-host]')) {
       delete wrap.dataset.projectKey;
       delete wrap.dataset.agentKey;
       delete wrap.dataset.permissionKey;
@@ -16664,6 +17775,8 @@ export class CockpitApp {
       delete wrap.dataset.modelKey;
       delete wrap.dataset.controlsKey;
       delete wrap.dataset.addKey;
+      delete wrap.dataset.switchKey;
+      delete wrap.dataset.paletteKey;
     }
   }
 

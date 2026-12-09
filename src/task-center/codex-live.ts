@@ -467,17 +467,22 @@ export function codexGetGoal(inbox: AttemptInbox, controlDir: string, actor = 'c
   });
 }
 
-function resolveTurnModel(requested: string | undefined, state: Pick<CodexState, 'initialModel' | 'model'>): string | undefined {
+function resolveTurnModel(requested: string | undefined, state: Pick<CodexState, 'initialModel' | 'model'>, defaultModel?: string): string | undefined {
   if (!requested) return undefined;
   if (requested === 'default') {
-    return state.initialModel && state.model !== state.initialModel ? state.initialModel : undefined;
+    const target = defaultModel?.trim() || state.initialModel;
+    return target && state.model !== target ? target : undefined;
   }
   return requested;
 }
 
-function resolveTurnEffort(requested: string | undefined): string | undefined {
+function resolveTurnEffort(requested: string | undefined, defaultEffort?: string): string | undefined {
   const clean = requested?.trim().toLowerCase();
-  return !clean || clean === 'default' ? undefined : clean;
+  if (!clean || clean === 'default') {
+    const fallback = defaultEffort?.trim().toLowerCase();
+    return fallback && fallback !== 'default' ? fallback : undefined;
+  }
+  return clean;
 }
 
 function normalizeCodexServiceTierValue(raw: unknown): string | null {
@@ -655,6 +660,7 @@ export function codexSendText(
   deliveryKey?: string,
   serviceTier?: string,
   forceNewTurn = false,
+  defaults?: { defaultModel?: string; defaultEffort?: string },
 ): number {
   const state = readCodexState(controlDir);
   if (!state.threadId) throw new Error('Codex 的会话还没建立好，请稍后再发');
@@ -669,8 +675,8 @@ export function codexSendText(
   const input = textInput(text, attachments, skills);
   if (!forceNewTurn && state.turnId) return inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId: state.threadId, expectedTurnId: state.turnId, input }), { ...meta, method: 'turn/steer' });
   if (!inbox.takenOver() && !codexBusy(inbox, state)) throw new Error('这次执行已经给出结论或已结束，补充的消息不会再送达');
-  const turnModel = resolveTurnModel(model, state);
-  const turnEffort = resolveTurnEffort(effort);
+  const turnModel = resolveTurnModel(model, state, defaults?.defaultModel);
+  const turnEffort = resolveTurnEffort(effort, defaults?.defaultEffort);
   const turnServiceTier = resolveTurnServiceTier(serviceTier, state);
   return inbox.send(seq => codexRequestLine(seq, 'turn/start', {
     threadId: state.threadId, input, approvalPolicy: approvalPolicy ?? policyFor(inbox),
@@ -765,6 +771,8 @@ export class CodexDriver {
       model?: () => string | undefined;
       effort?: () => string | undefined;
       serviceTier?: () => string | undefined;
+      defaultModel?: () => string | undefined;
+      defaultEffort?: () => string | undefined;
       onSkillsChanged?: () => void;
       /** 驾驶舱本机会话恢复线程时主动发一次 thread/goal/get 同步原生目标状态（Docker 工厂不启用） */
       syncGoalOnResume?: boolean;
@@ -868,7 +876,7 @@ export class CodexDriver {
           ? String((message.result?.thread as { model?: unknown }).model).trim() || undefined
           : undefined;
       const model = resultModel ?? this.state.model ?? this.previousState.model;
-      const initialModel = this.state.initialModel ?? this.previousState.initialModel ?? resultModel;
+      const initialModel = this.state.initialModel ?? this.previousState.initialModel ?? this.options.defaultModel?.() ?? resultModel;
       const hasResultServiceTier = Boolean(message.result && Object.hasOwn(message.result, 'serviceTier'));
       const resultServiceTier = hasResultServiceTier
         ? normalizeCodexServiceTierValue(message.result?.serviceTier)
@@ -1104,8 +1112,8 @@ export class CodexDriver {
       return;
     }
     const sandboxPolicy = this.options.sandboxPolicy?.();
-    const turnModel = resolveTurnModel(this.options.model?.(), this.state);
-    const turnEffort = resolveTurnEffort(this.options.effort?.());
+    const turnModel = resolveTurnModel(this.options.model?.(), this.state, this.options.defaultModel?.());
+    const turnEffort = resolveTurnEffort(this.options.effort?.(), this.options.defaultEffort?.());
     const turnServiceTier = resolveTurnServiceTier(this.options.serviceTier?.(), this.state);
     const attachments = prompt.attachments ?? [];
     const skills = prompt.skills ?? [];
@@ -1136,8 +1144,8 @@ export class CodexDriver {
     const input = Array.isArray(blocks) ? blocks : textInput(entry.text ?? '');
     const meta = { actor: entry.actor ?? 'core', text: entry.text ?? '', kind: 'retry' as const, retryOf: entry.seq, ...(entry.attachments?.length ? { attachments: entry.attachments } : {}) };
     const sandboxPolicy = this.options.sandboxPolicy?.();
-    const turnModel = resolveTurnModel(this.options.model?.(), this.state);
-    const turnEffort = resolveTurnEffort(this.options.effort?.());
+    const turnModel = resolveTurnModel(this.options.model?.(), this.state, this.options.defaultModel?.());
+    const turnEffort = resolveTurnEffort(this.options.effort?.(), this.options.defaultEffort?.());
     const turnServiceTier = resolveTurnServiceTier(this.options.serviceTier?.(), this.state);
     if (turnId) this.inbox.send(seq => codexRequestLine(seq, 'turn/steer', { threadId, expectedTurnId: turnId, input }), { ...meta, method: 'turn/steer' });
     else if (this.inbox.takenOver()) this.inbox.send(seq => codexRequestLine(seq, 'turn/start', {

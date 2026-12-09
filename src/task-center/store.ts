@@ -1289,7 +1289,12 @@ export class TaskStore {
           ...(Object.keys(existing.sessionSource ?? {}) as Array<keyof SessionHandoffSource>),
         ]);
         const mismatch = [...keys].some(key => existing.sessionSource?.[key] !== source[key]);
-        if (mismatch || existing.requestedAgents?.develop !== input.requestedAgents?.develop)
+        if (
+          mismatch
+          || existing.requestedAgents?.develop !== input.requestedAgents?.develop
+          || existing.model !== input.model
+          || existing.effort !== input.effort
+        )
           throw new WorkItemControlError(409, '转交请求标识已用于另一项操作，请刷新后重试');
         result = existing; return;
       }

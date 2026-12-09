@@ -593,7 +593,7 @@ test('Desktop UX: hibernated sessions keep calm status, enabled composer, switch
   assert.ok(input && editor, 'composer rendered for hibernated session');
   assert.equal(input.disabled, false, 'hibernated session composer textarea MUST remain enabled');
   assert.equal(editor.getAttribute('contenteditable'), 'true', 'hibernated session contenteditable MUST remain editable');
-  assert.ok(root.querySelector('[data-session-switch] details'), 'switch dropdown MUST stay enabled on hibernated session');
+  assert.ok(root.querySelector('[data-session-switch-toggle]') && !root.querySelector('[data-session-switch-toggle]').disabled, 'switch trigger MUST stay enabled on hibernated session');
   assert.ok(root.querySelector('[data-context-threshold="warn"]'), 'context threshold bar MUST stay actionable on hibernated session');
   assert.equal(root.querySelector('.session-recovery'), null, 'hibernated resumable session MUST NOT show scary interrupted recovery banner');
 
