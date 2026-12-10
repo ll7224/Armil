@@ -551,8 +551,8 @@
 .cockpit-engine-strip-btn { display: inline-flex; align-items: center; gap: 5px; padding: 2px 4px; border: 0; border-radius: 4px; background: transparent; color: var(--run); font-size: 11.5px; }
 .cockpit-engine-strip-btn:hover:not(:disabled) { background: var(--run-soft); }
 
-/* 左侧会话导航：顶部微浮新建入口 + 中部光学对齐项目树 + 底部静默归档 */
-.cockpit-nav { display: flex; flex-direction: column; min-height: 0; background: var(--cockpit-chrome-bg); border-right: 1px solid var(--cockpit-nav-border); overflow: hidden; contain: layout style; }
+/* 左侧会话导航：顶部微浮新建入口 + 中部光学对齐项目树 + 底部静默归档；不设 contain: layout 以免捕获 fixed 浮层 */
+.cockpit-nav { display: flex; flex-direction: column; min-height: 0; background: var(--cockpit-chrome-bg); border-right: 1px solid var(--cockpit-nav-border); overflow: hidden; contain: style; }
 .cockpit-nav-head { display: flex; align-items: center; gap: var(--space-2); padding: 10px var(--space-3) 6px; border-bottom: 0; flex: none; }
 .cockpit-nav-new {
   flex: 1;
@@ -1237,7 +1237,7 @@
 .cockpit-local-note { margin-top: 14px; color: var(--ink-3); font-size: 12px; line-height: 1.5; }
 
 /* 会话阅读区、Codex 风格悬浮渐变单行头部与紧凑图标按钮 */
-.session-head { position: absolute; top: 0; left: 0; right: 0; z-index: 12; padding: var(--space-3) var(--space-6) 28px; border-bottom: 0; background: var(--head-fade); pointer-events: none; contain: layout style; }
+.session-head { position: absolute; top: 0; left: 0; right: 0; z-index: 12; padding: var(--space-3) var(--space-6) 28px; border-bottom: 0; background: var(--head-fade); pointer-events: none; contain: style; }
 .session-title-row { position: relative; display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: var(--space-4); min-width: 0; }
 .session-title-row h1, .session-head-title { flex: 1 1 0; min-width: 0; margin: 0; font: 600 15px/1.35 var(--ui); color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: auto; }
 .session-head-actions { display: inline-flex; flex-wrap: nowrap; align-items: center; justify-content: flex-end; gap: var(--space-1); flex: none; pointer-events: auto; }
@@ -1250,7 +1250,7 @@
 .session-head-icon-btn:disabled { opacity: 0.42; cursor: not-allowed; }
 .session-head-dot { position: absolute; top: 4px; right: 4px; width: 5px; height: 5px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 1.5px var(--canvas); pointer-events: none; }
 .session-more-anchor { position: relative; display: inline-flex; align-items: center; }
-.session-more-menu { position: absolute; top: calc(100% + 6px); right: 0; z-index: 40; width: 256px; max-width: calc(100vw - 32px); padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--canvas); color: var(--text-primary); box-shadow: var(--popover-shadow); display: grid; gap: var(--space-1); }
+.session-more-menu { position: absolute; top: calc(100% + 6px); right: 0; z-index: 40; width: 256px; max-width: calc(100vw - 32px); max-height: calc(100dvh - 96px); overflow-y: auto; overscroll-behavior: contain; padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--canvas); color: var(--text-primary); box-shadow: var(--popover-shadow); display: grid; gap: var(--space-1); }
 .session-more-menu[hidden] { display: none; }
 .session-more-info.session-meta { display: grid; gap: 8px; padding: 6px 8px 8px; margin-top: 0; font-size: 12px; color: var(--text-secondary); }
 .session-more-info-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; }
@@ -1319,8 +1319,8 @@
 .session-recovery span { flex: 1 1 260px; white-space: pre-wrap; }
 .session-handoff-command { flex: 1 1 100%; max-width: 100%; overflow: auto; padding: 6px 8px; background: var(--sunk); border-radius: 4px; color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; }
 .session-recovery button { flex: none; }
-/* 对话阅读区 */
-.session-log-shell { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+/* 对话阅读区（布局隔离收敛在日志容器，不覆盖底部输入框及其 fixed 浮层） */
+.session-log-shell { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; contain: layout style; }
 /* 浏览器自带的滚动锚定关掉：跟随最新与保持阅读位置由 session-log-scroll.ts 统一处理，两套同时调整会叠加 */
 .session-log { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain; padding: 64px var(--space-9) var(--space-9); scroll-padding-bottom: var(--space-9); }
 .session-scroll-bottom { position: absolute; left: 50%; bottom: var(--space-4); z-index: 3; transform: translateX(-50%); width: 32px; height: 32px; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-max); background: var(--canvas); color: var(--text-primary); display: inline-grid; place-items: center; box-shadow: var(--popover-shadow); transition: background-color 140ms var(--ease), transform 140ms var(--ease); }
@@ -1929,7 +1929,8 @@ button.session-switch-chip:focus-visible { outline: 2px solid var(--accent); out
 /* 会话双栏分屏工作台（NX-07）：左侧对话流始终可见，右侧可拖拽分屏查看代码与 Diff，极窄窗口才兜底全宽 */
 .session-workspace { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: row; overflow: hidden; }
 .session-workspace.is-wb-resizing { user-select: none; -webkit-user-select: none; cursor: col-resize; }
-.session-chat-pane { position: relative; flex: 1 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; contain: layout style; background: var(--canvas); }
+/* 注意：不可在此设置 contain: layout/paint，否则会成为 composer 内 position: fixed 浮层的包含块并被 overflow: hidden 裁切 */
+.session-chat-pane { position: relative; flex: 1 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; contain: style; background: var(--canvas); }
 .session-workspace.is-wb-open .session-chat-pane { min-width: 340px; }
 .session-workspace.is-wb-open .session-head { padding: var(--space-3) var(--space-4) var(--space-6); }
 .session-workspace.is-wb-open .session-banners { padding: 56px var(--space-6) var(--space-2); }
@@ -1946,7 +1947,8 @@ button.session-switch-chip:focus-visible { outline: 2px solid var(--accent); out
 .session-split-handle:focus-visible::before,
 .session-workspace.is-wb-resizing .session-split-handle::before { transform: scaleX(1); background: var(--accent); }
 
-.session-workbench-pane { flex: 0 0 var(--workbench-w, 46%); min-width: 320px; max-width: 72%; min-height: 0; display: flex; flex-direction: column; overflow: hidden; contain: layout style; background: var(--canvas); }
+/* 不设 contain: layout 以免捕获编辑器内 fixed 浮层/提示；文件树滚动体自身做 layout 隔离 */
+.session-workbench-pane { flex: 0 0 var(--workbench-w, 46%); min-width: 320px; max-width: 72%; min-height: 0; display: flex; flex-direction: column; overflow: hidden; contain: style; background: var(--canvas); }
 .session-workbench-pane[hidden] { display: none; }
 .session-workspace.is-wb-maximized .session-workbench-pane { flex: 1 1 100%; max-width: none; min-width: 0; }
 
@@ -1993,7 +1995,7 @@ button.session-switch-chip:focus-visible { outline: 2px solid var(--accent); out
 .wb-tree-scope .wb-seg-btn { display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 22px; font-size: 11.5px; }
 .wb-tree-scope .wb-seg-btn .n { font-size: 11px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .wb-tree-scope .wb-seg-btn.is-active { background: var(--surface); color: var(--text-primary); font-weight: 600; box-shadow: none; }
-.wb-tree-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 6px 0 var(--space-4); }
+.wb-tree-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; contain: layout style; padding: 6px 0 var(--space-4); }
 .wb-tree-note { margin: 0; padding: var(--space-2) var(--space-3); font-size: 11.5px; color: var(--text-secondary); }
 .wb-tree-list { list-style: none; margin: 0; padding: 0 var(--space-1); display: flex; flex-direction: column; gap: 1px; }
 .wb-tree-list > li { content-visibility: auto; contain-intrinsic-size: 26px; }
@@ -2083,7 +2085,7 @@ button.session-switch-chip:focus-visible { outline: 2px solid var(--accent); out
 
 .wb-open-anchor { position: relative; display: inline-flex; align-items: center; }
 .wb-open-trigger.is-open { border-color: var(--accent); background: var(--accent-soft); color: var(--text-primary); }
-.wb-open-menu { position: absolute; top: calc(100% + 6px); right: 0; z-index: 30; min-width: 176px; padding: var(--space-1); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--canvas); box-shadow: var(--popover-shadow); display: grid; gap: 2px; }
+.wb-open-menu { position: absolute; top: calc(100% + 6px); right: 0; z-index: 30; min-width: 176px; max-height: calc(100dvh - 96px); overflow-y: auto; overscroll-behavior: contain; padding: var(--space-1); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--canvas); box-shadow: var(--popover-shadow); display: grid; gap: 2px; }
 .wb-open-menu[hidden] { display: none; }
 .wb-open-menu-item { display: flex; align-items: center; width: 100%; padding: 8px 12px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text-primary); font: 500 13px/1.3 var(--ui); text-align: left; white-space: nowrap; cursor: pointer; transition: background-color 120ms var(--ease); }
 .wb-open-menu-item:hover, .wb-open-menu-item:focus-visible { background: var(--surface-hover); outline: none; }
@@ -5018,7 +5020,7 @@ button.session-switch-chip:focus-visible { outline: 2px solid var(--accent); out
   z-index: 52;
   width: 328px;
   max-width: min(328px, 100%);
-  max-height: calc(100vh - 88px);
+  max-height: calc(100dvh - 108px);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--canvas);
