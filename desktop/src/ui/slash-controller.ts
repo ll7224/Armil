@@ -25,6 +25,7 @@ import {
   setComposerValue,
 } from './composer-editor.js';
 import { buildSlashPopoverView, type SlashFlatRow } from './slash-popover.js';
+import { applyFixedViewportCoords } from './popover-position.js';
 
 export interface SlashCapabilities {
   agentId: string;
@@ -340,11 +341,10 @@ export class SlashController {
     const width = Math.min(Math.max(rect.width || 480, 320), Math.max(320, viewW - 24));
     popoverEl.style.width = `${width}px`;
     const left = Math.max(12, Math.min(rect.left || 64, viewW - width - 12));
-    popoverEl.style.left = `${left}px`;
     const popHeight = popoverEl.offsetHeight || 260;
     const baseTop = rect.top > 0 ? rect.top : viewH - 140;
     const top = Math.max(12, Math.min(baseTop - popHeight - 8, viewH - popHeight - 12));
-    popoverEl.style.top = `${top}px`;
+    applyFixedViewportCoords(popoverEl, { left, top }, { width: viewW, height: viewH });
   }
 
   private moveActive(delta: number): void {

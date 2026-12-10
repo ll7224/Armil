@@ -50,6 +50,7 @@ import type { MobileSettingsController } from './mobile-settings.js';
 import type { CollaborationReturnTarget, CollaborationReviewerSpec, CollaborationStrategy, CollaborationStrategyScope, CoreRestartRunningSession, SessionCollaborationPolicy, SessionCollaborationPolicyInput, TaskEvent, WorkspaceMode } from '../types.js';
 import { questionCardHtml, readAllQuestionDrafts, readQuestionAnswers } from './question-card.js';
 import { callsign, esc, since } from './dom.js';
+import { applyFixedViewportCoords } from './popover-position.js';
 import { agentEngineClass, agentEngineIcon, ARMIL_PLAN_CORE_ICON, CODE_BLOCK_ICONS, GOAL_ICONS, ICONS } from './icons.js';
 import {
   composerButton,
@@ -1686,11 +1687,15 @@ export class CockpitApp {
   private readonly prefetchInFlight = new Set<string>();
   private scrollRaf?: number;
   private pendingScrollLog?: HTMLElement;
+  private pendingScrollPopoverSync = false;
   /** 会话日志的滚动保持：跟随最新输出，或在用户往上翻时保持视口内容不动（见 session-log-scroll.ts） */
   private sessionScroll?: SessionLogScroll;
   /** 代码块复制按钮「已复制」提示的复原计时器（按钮被重绘移除后随 WeakMap 一起回收） */
   private readonly codeCopyTimers = new WeakMap<HTMLButtonElement, ReturnType<typeof setTimeout>>();
   private resizeRaf?: number;
+  private popoverRepositionRaf?: number;
+  private popoverResizeObserver?: ResizeObserver;
+  private observedPopoverComposer?: HTMLElement;
   /** 最近访问会话的离屏日志 DOM Fragment LRU（上限 6），切回会话零 HTML/Markdown 重解析瞬开 */
   private readonly sessionLogDomCache = new Map<string, { attempt: number; logKey: string; diffLinksDisabled: string; fragment: DocumentFragment }>();
   private sessionStreamAbort?: AbortController;
@@ -2374,10 +2379,16 @@ export class CockpitApp {
     if (this.scrollRaf !== undefined && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.scrollRaf);
     this.scrollRaf = undefined;
     this.pendingScrollLog = undefined;
+    this.pendingScrollPopoverSync = false;
     this.sessionScroll?.dispose();
     this.sessionScroll = undefined;
     if (this.resizeRaf !== undefined && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.resizeRaf);
     this.resizeRaf = undefined;
+    if (this.popoverRepositionRaf !== undefined && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.popoverRepositionRaf);
+    this.popoverRepositionRaf = undefined;
+    this.popoverResizeObserver?.disconnect();
+    this.popoverResizeObserver = undefined;
+    this.observedPopoverComposer = undefined;
     this.stopSessionStream();
     this.stopChildDelegationStream();
     this.enginesCtrl?.destroy();
@@ -3775,10 +3786,14 @@ export class CockpitApp {
     const inEngines = this.activeView === 'engines';
     const inSubView = inSkills || inEngines;
     const body = shell ? shell.body : this.root.querySelector<HTMLElement>('[data-cockpit-body]');
+    const prevNavCollapsed = body?.classList.contains('is-nav-collapsed') ?? false;
     if (body) {
       body.classList.toggle('is-skills-view', inSkills);
       body.classList.toggle('is-engines-view', inEngines);
       body.classList.toggle('is-nav-collapsed', !inSubView && this.navCollapsed);
+    }
+    if (body && body.classList.contains('is-nav-collapsed') !== prevNavCollapsed && this.hasOpenPositionedPopover()) {
+      this.schedulePopoverReposition();
     }
     const skillsHost = shell ? shell.skillsHost : this.root.querySelector<HTMLElement>('[data-cockpit-skills-host]');
     if (skillsHost) skillsHost.hidden = !inSkills;
@@ -4423,12 +4438,16 @@ export class CockpitApp {
     wrap.dataset.projectKey = key;
     wrap.innerHTML = this.renderNewProjectControl(disabled);
     if (this.projectPopoverOpen) {
-      this.positionViewportPopover(
-        this.root.querySelector<HTMLElement>('[data-project-popover]'),
-        this.root.querySelector<HTMLElement>('[data-project-pick-toggle]'),
-        { fallbackWidth: 224, fallbackHeight: 160 },
-      );
+      this.positionProjectPopover();
     }
+  }
+
+  private positionProjectPopover(): void {
+    this.positionViewportPopover(
+      this.root.querySelector<HTMLElement>('[data-project-popover]'),
+      this.root.querySelector<HTMLElement>('[data-project-pick-toggle]'),
+      { fallbackWidth: 240, fallbackHeight: 160 },
+    );
   }
 
   private closeProjectPopover(restoreFocus = false): void {
@@ -4487,20 +4506,142 @@ export class CockpitApp {
     if (this.agentPopoverOpen) this.positionAgentPopover();
   }
 
+  private hasOpenPositionedPopover(): boolean {
+    return Boolean(
+      this.modelEffortPopover
+      || this.composerAddPopover
+      || this.permissionPopover
+      || this.serviceTierPopover
+      || this.agentPopoverOpen
+      || this.projectPopoverOpen
+      || this.collabPopoverScope
+      || this.slashCtrl.isOpen
+      || this.handoffPalette
+      || this.sessionOverviewOpen
+      || this.sessionMoreMenuOpen,
+    );
+  }
+
+  private repositionOpenPopovers(opts: { scrollSelected?: boolean } = {}): void {
+    if (this.lifetime.signal.aborted) return;
+    if (this.modelEffortPopover) this.positionModelEffortPopover(this.modelEffortPopover, { scrollSelected: opts.scrollSelected ?? false });
+    if (this.composerAddPopover) this.positionComposerAddPopover(this.composerAddPopover);
+    if (this.permissionPopover) this.positionPermissionPopover(this.permissionPopover);
+    if (this.serviceTierPopover) this.positionServiceTierPopover(this.serviceTierPopover);
+    if (this.agentPopoverOpen) this.positionAgentPopover();
+    if (this.projectPopoverOpen) this.positionProjectPopover();
+    if (this.collabPopoverScope) this.positionCollabPopover(this.collabPopoverScope);
+    if (this.slashCtrl.isOpen) this.slashCtrl.positionPopover();
+    if (this.handoffPalette) this.fitHandoffPalette();
+    if (this.sessionOverviewOpen || this.sessionMoreMenuOpen) this.fitSessionHeaderPopovers();
+  }
+
+  /** 约束会话顶栏绝对定位浮层（概览与「⋯」菜单）在当前 chat pane 可见区域内，避免矮窗口或顶栏更新条下被 overflow:hidden 裁切 */
+  private fitSessionHeaderPopovers(): void {
+    const pane = this.root.querySelector<HTMLElement>('.session-chat-pane');
+    if (!pane) return;
+    const paneRect = pane.getBoundingClientRect();
+    const vh = typeof window !== 'undefined' ? (window.innerHeight || document.documentElement.clientHeight || 0) : 0;
+    const vw = typeof window !== 'undefined' ? (window.innerWidth || document.documentElement.clientWidth || 0) : 0;
+    const maxBottom = paneRect.height > 0
+      ? (vh > 0 ? Math.min(paneRect.bottom, vh) : paneRect.bottom) - 12
+      : (vh > 0 ? vh - 12 : 0);
+    const minLeft = paneRect.width > 0 ? Math.max(12, paneRect.left + 8) : 12;
+    const maxRight = paneRect.width > 0
+      ? (vw > 0 ? Math.min(vw - 12, paneRect.right - 8) : paneRect.right - 8)
+      : (vw > 0 ? vw - 12 : 0);
+
+    for (const sel of ['[data-session-overview-popover]', '[data-session-more-menu]']) {
+      const pop = this.root.querySelector<HTMLElement>(sel);
+      if (!pop || pop.hidden) continue;
+      pop.style.removeProperty('max-height');
+      pop.style.removeProperty('max-width');
+      pop.style.removeProperty('right');
+      const availW = maxRight > minLeft ? Math.floor(maxRight - minLeft) : 0;
+      if (availW > 0 && paneRect.width > 0) {
+        pop.style.maxWidth = `${availW}px`;
+      }
+      const rect = pop.getBoundingClientRect();
+      if (maxBottom > 0 && rect.top > 0) {
+        const availH = Math.max(120, Math.floor(maxBottom - rect.top));
+        pop.style.maxHeight = `${availH}px`;
+      }
+      if (rect.width > 0 && rect.left < minLeft && maxRight > minLeft) {
+        const shiftRight = Math.min(minLeft - rect.left, Math.max(0, maxRight - rect.right));
+        if (shiftRight > 0) pop.style.right = `${-Math.round(shiftRight)}px`;
+      }
+    }
+  }
+
+  private schedulePopoverReposition(): void {
+    if (!this.hasOpenPositionedPopover()) return;
+    const flush = () => {
+      this.popoverRepositionRaf = undefined;
+      this.repositionOpenPopovers({ scrollSelected: false });
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      if (this.popoverRepositionRaf === undefined) this.popoverRepositionRaf = requestAnimationFrame(flush);
+    } else {
+      flush();
+    }
+  }
+
+  private ensurePopoverResizeObserver(): void {
+    if (this.popoverResizeObserver || typeof ResizeObserver !== 'function') return;
+    this.popoverResizeObserver = new ResizeObserver(() => {
+      if (this.hasOpenPositionedPopover()) this.schedulePopoverReposition();
+    });
+    const content = this.getShellRefs()?.content ?? this.root.querySelector<HTMLElement>('[data-cockpit-content]');
+    if (content) this.popoverResizeObserver.observe(content);
+  }
+
+  private observeComposerForPopovers(composer: HTMLElement | null): void {
+    if (!composer) return;
+    this.ensurePopoverResizeObserver();
+    if (!this.popoverResizeObserver || this.observedPopoverComposer === composer) return;
+    if (this.observedPopoverComposer) {
+      try { this.popoverResizeObserver.unobserve(this.observedPopoverComposer); } catch { /* ignore */ }
+    }
+    this.observedPopoverComposer = composer;
+    this.popoverResizeObserver.observe(composer);
+  }
+
   private positionViewportPopover(
     popover: HTMLElement | null,
     trigger: HTMLElement | null,
     opts: { preferRight?: boolean; fallbackWidth?: number; fallbackHeight?: number } = {},
   ): void {
     if (!popover || popover.hidden || !trigger) return;
+    const composer = trigger.closest<HTMLElement>('.cockpit-composer');
+    if (composer) this.observeComposerForPopovers(composer);
     const bounds = trigger.getBoundingClientRect();
     const width = popover.offsetWidth || opts.fallbackWidth || 0;
     const height = popover.offsetHeight || opts.fallbackHeight || 0;
+    const vw = typeof window !== 'undefined' ? (window.innerWidth || document.documentElement.clientWidth || 0) : 0;
+    const vh = typeof window !== 'undefined' ? (window.innerHeight || document.documentElement.clientHeight || 0) : 0;
     const alignRight = Boolean(opts.preferRight) && typeof bounds.right === 'number';
     const preferredLeft = alignRight ? bounds.right - width : bounds.left;
-    // 固定到视口，避免新建表单的滚动容器裁掉浮层；尺寸不受入场动画缩放影响。
-    popover.style.left = `${Math.max(12, Math.min(preferredLeft, window.innerWidth - 12 - width))}px`;
-    popover.style.top = `${Math.max(12, Math.min(bounds.top - height - 8, window.innerHeight - 12 - height))}px`;
+    const left = vw > 0 ? Math.max(12, Math.min(preferredLeft, vw - 12 - width)) : Math.max(12, preferredLeft);
+    const aboveTop = bounds.top - height - 8;
+    const hasBottom = typeof bounds.bottom === 'number' && bounds.bottom > bounds.top;
+    let top: number;
+    let placedBelow = false;
+    if (aboveTop >= 12 || !hasBottom) {
+      top = vh > 0 ? Math.max(12, Math.min(aboveTop, vh - 12 - height)) : Math.max(12, aboveTop);
+    } else {
+      const belowTop = bounds.bottom + 8;
+      const availAbove = Math.max(0, bounds.top - 20);
+      const availBelow = vh > 0 ? Math.max(0, vh - 12 - belowTop) : height;
+      if (availBelow >= height || availBelow > availAbove) {
+        placedBelow = true;
+        top = vh > 0 ? Math.max(12, Math.min(belowTop, vh - 12 - height)) : belowTop;
+      } else {
+        top = vh > 0 ? Math.max(12, Math.min(aboveTop, vh - 12 - height)) : Math.max(12, aboveTop);
+      }
+    }
+    popover.style.transformOrigin = `${placedBelow ? 'top' : 'bottom'} ${alignRight ? 'right' : 'left'}`;
+    // 固定到视口，避免新建表单的滚动容器裁掉浮层；尺寸不受入场动画缩放影响，同时防包含块原点偏移。
+    applyFixedViewportCoords(popover, { left, top }, { width: vw, height: vh });
   }
 
   private handleListboxPopoverKeydown(
@@ -4791,26 +4932,48 @@ export class CockpitApp {
     });
   }
 
-  private positionModelEffortPopover(scope: 'new' | 'session'): void {
+  private positionModelEffortPopover(scope: 'new' | 'session', opts: { scrollSelected?: boolean } = {}): void {
     const popover = this.root.querySelector<HTMLElement>(`[data-me-popover="${scope}"]`);
     if (!popover || popover.hidden) return;
+    const composer = popover.closest<HTMLElement>('.cockpit-composer');
+    if (composer) this.observeComposerForPopovers(composer);
     const preferRight = Boolean(popover.closest('.cockpit-composer-submit'));
     popover.classList.toggle('is-align-right', preferRight);
     popover.classList.remove('is-align-left');
     popover.style.removeProperty('right');
     popover.style.removeProperty('left');
+    popover.style.removeProperty('max-width');
     if (typeof window !== 'undefined') {
+      const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+      const clipPane = popover.closest<HTMLElement>('.session-chat-pane, .cockpit-new');
+      const clipRect = clipPane?.getBoundingClientRect();
+      const hasClip = Boolean(clipRect && clipRect.width > 0 && clipRect.right > clipRect.left);
+      const minLeft = hasClip ? Math.max(12, clipRect!.left + 8) : 12;
+      const maxRight = hasClip
+        ? (vw > 0 ? Math.min(vw - 12, clipRect!.right - 8) : clipRect!.right - 8)
+        : (vw > 0 ? vw - 12 : 0);
+      const maxAvailWidth = maxRight > minLeft ? Math.floor(maxRight - minLeft) : 0;
+      if (hasClip && maxAvailWidth > 0 && maxAvailWidth < 344) {
+        popover.style.maxWidth = `${maxAvailWidth}px`;
+      }
       const rect = popover.getBoundingClientRect();
-      if (rect.width > 0) {
-        if (preferRight && rect.left < 12) {
-          const shiftRight = Math.min(12 - rect.left, Math.max(0, window.innerWidth - 12 - rect.right));
+      if (rect.width > 0 && maxRight > minLeft) {
+        if (preferRight && rect.left < minLeft) {
+          const shiftRight = Math.min(minLeft - rect.left, Math.max(0, maxRight - rect.right));
           if (shiftRight > 0) popover.style.right = `${-Math.round(shiftRight)}px`;
-        } else if (!preferRight && rect.right > window.innerWidth - 12) {
+        } else if (!preferRight && rect.right > maxRight) {
           popover.classList.add('is-align-right');
+          const after = popover.getBoundingClientRect();
+          if (after.width > 0 && after.left < minLeft) {
+            const shiftRight = Math.min(minLeft - after.left, Math.max(0, maxRight - after.right));
+            if (shiftRight > 0) popover.style.right = `${-Math.round(shiftRight)}px`;
+          }
         }
       }
     }
-    popover.querySelector<HTMLElement>('[data-model-list] .cockpit-picker-option.is-selected')?.scrollIntoView?.({ block: 'nearest' });
+    if (opts.scrollSelected !== false) {
+      popover.querySelector<HTMLElement>('[data-model-list] .cockpit-picker-option.is-selected')?.scrollIntoView?.({ block: 'nearest' });
+    }
   }
 
   private renderEffortTicksHtml(levels: readonly string[], activeIdx: number, syncing = false): string {
@@ -5372,6 +5535,7 @@ export class CockpitApp {
     if (!popover || popover.hidden) return;
     const composer = popover.closest<HTMLElement>('.cockpit-composer');
     if (!composer) return;
+    this.observeComposerForPopovers(composer);
     const rect = composer.getBoundingClientRect();
     if (!rect || rect.width <= 0) return;
     const dock = scope === 'session'
@@ -5386,31 +5550,31 @@ export class CockpitApp {
     const left = vw > 0 ? Math.max(12, Math.min(rect.left, vw - 12 - width)) : rect.left;
     popover.style.maxHeight = '';
     popover.style.width = `${Math.round(width)}px`;
-    popover.style.left = `${Math.round(left)}px`;
     const naturalHeight = popover.scrollHeight || popover.offsetHeight || 132;
     const minSlotHeight = 56;
     const availableAbove = Math.max(0, anchorTop - 20);
     const availableBelow = vh > 0 ? Math.max(0, vh - 12 - (rect.bottom + 8)) : 0;
+    let top: number;
     if (availableAbove >= naturalHeight) {
       popover.dataset.placement = 'above';
       popover.style.transformOrigin = 'bottom center';
-      popover.style.top = `${Math.round(anchorTop - naturalHeight - 8)}px`;
+      top = anchorTop - naturalHeight - 8;
     } else if (availableBelow >= naturalHeight) {
       popover.dataset.placement = 'below';
       popover.style.transformOrigin = 'top center';
-      popover.style.top = `${Math.round(rect.bottom + 8)}px`;
+      top = rect.bottom + 8;
     } else if (availableAbove >= minSlotHeight && availableAbove >= availableBelow) {
       const capped = Math.floor(availableAbove);
       popover.dataset.placement = 'above';
       popover.style.transformOrigin = 'bottom center';
       popover.style.maxHeight = `${capped}px`;
-      popover.style.top = `${Math.max(12, Math.round(anchorTop - capped - 8))}px`;
+      top = Math.max(12, anchorTop - capped - 8);
     } else if (availableBelow >= minSlotHeight) {
       const capped = Math.floor(availableBelow);
       popover.dataset.placement = 'below';
       popover.style.transformOrigin = 'top center';
       popover.style.maxHeight = `${capped}px`;
-      popover.style.top = `${Math.round(rect.bottom + 8)}px`;
+      top = rect.bottom + 8;
     } else {
       // 上下两侧均不足以展示一行菜单：切为带限高滚动的独立浮动选择面板（优先置于 Dock 下方，避免覆盖 Dock）
       const dockBottom = dockRect && dockRect.height > 0
@@ -5425,15 +5589,16 @@ export class CockpitApp {
         popover.style.transformOrigin = 'bottom center';
         popover.style.maxHeight = `${cap}px`;
         const preferredTop = Math.round(rect.bottom - 48 - renderedH);
-        popover.style.top = `${Math.max(minTopBelowDock, Math.min(preferredTop, vh - 12 - renderedH))}px`;
+        top = Math.max(minTopBelowDock, Math.min(preferredTop, vh - 12 - renderedH));
       } else {
         const cap = vh > 0 ? Math.max(48, Math.floor(vh - 24)) : Math.max(48, Math.floor(naturalHeight));
         const renderedH = Math.min(naturalHeight, cap);
         popover.style.transformOrigin = 'center center';
         popover.style.maxHeight = `${cap}px`;
-        popover.style.top = `${Math.max(12, Math.round(((vh || renderedH + 24) - renderedH) / 2))}px`;
+        top = Math.max(12, ((vh || renderedH + 24) - renderedH) / 2);
       }
     }
+    applyFixedViewportCoords(popover, { left, top }, { width: vw, height: vh });
   }
 
   private closeComposerAddPopover(restoreFocus = false): void {
@@ -6266,6 +6431,9 @@ export class CockpitApp {
         const bannersHtml = `${originHtml}${rotationBannerHtml}${noticeHtml}${hookErrorHtml}${unloadedBanner}${resume}`;
         bannersEl.innerHTML = bannersHtml;
         bannersEl.hidden = !bannersHtml;
+      }
+      if (this.sessionOverviewOpen || this.sessionMoreMenuOpen) {
+        this.fitSessionHeaderPopovers();
       }
     }
     const controlsEl = (refs?.composeControls ?? content.querySelector<HTMLElement>('[data-session-compose-controls]'))!;
@@ -8217,6 +8385,7 @@ export class CockpitApp {
     const pane = host?.closest<HTMLElement>('.session-chat-pane');
     const composer = host?.closest<HTMLElement>('.cockpit-composer');
     if (!palette || !pane || !composer || host?.hidden) return;
+    this.observeComposerForPopovers(composer);
     const paneRect = pane.getBoundingClientRect();
     const composerRect = composer.getBoundingClientRect();
     const headBottom = pane.querySelector<HTMLElement>('[data-session-head]')?.getBoundingClientRect().bottom ?? paneRect.top;
@@ -9307,6 +9476,7 @@ export class CockpitApp {
         : clampNavWidthPx(nextWidth, rect.width);
       this.navWidthPx = clamped;
       body.style.setProperty('--nav-w', `${clamped}px`);
+      if (this.hasOpenPositionedPopover()) this.repositionOpenPopovers({ scrollSelected: false });
     };
     const onMove = (moveEvent: PointerEvent) => {
       pendingClientX = moveEvent.clientX;
@@ -9378,6 +9548,7 @@ export class CockpitApp {
     this.workbench = next;
     this.syncWorkbenchResponsiveNav(wasOpen, next.open);
     this.renderWorkbench();
+    if (this.hasOpenPositionedPopover()) this.schedulePopoverReposition();
     const nextActive = activeWorkbenchTab(next);
     const treeEligible = nextActive?.kind === 'file' || nextActive?.kind === 'diff';
     if (next.open && treeEligible && this.wbTreeOpen && !this.wbTreeData && !this.wbTreeLoading) {
@@ -10018,6 +10189,7 @@ export class CockpitApp {
       const clamped = persist ? saveWorkbenchWidthPct(pct) : clampWorkbenchWidthPct(pct);
       this.workbenchWidthPct = clamped;
       workspace.style.setProperty('--workbench-w', `${clamped}%`);
+      if (this.hasOpenPositionedPopover()) this.repositionOpenPopovers({ scrollSelected: false });
     };
     const onMove = (moveEvent: PointerEvent) => {
       pendingClientX = moveEvent.clientX;
@@ -10358,6 +10530,8 @@ export class CockpitApp {
     if (!popover) return;
     const anchor = this.root.querySelector<HTMLElement>(`[data-collab-open-popover="${scope}"]`)
       ?? this.root.querySelector<HTMLElement>(`[data-collab-control="${scope}"]`);
+    const composer = anchor?.closest<HTMLElement>('.cockpit-composer') ?? popover.closest<HTMLElement>('.cockpit-composer');
+    if (composer) this.observeComposerForPopovers(composer);
     const vw = window.innerWidth || document.documentElement.clientWidth || 0;
     const vh = window.innerHeight || document.documentElement.clientHeight || 0;
     const anchorRect = anchor?.getBoundingClientRect();
@@ -10373,9 +10547,8 @@ export class CockpitApp {
     const maxHeight = Math.min(560, Math.max(220, anchorRect.top - pad * 2));
     popover.classList.add('is-fixed-pos');
     popover.style.width = `${Math.round(width)}px`;
-    popover.style.left = `${Math.round(left)}px`;
-    popover.style.bottom = `${Math.round(bottom)}px`;
     popover.style.maxHeight = `${Math.round(maxHeight)}px`;
+    applyFixedViewportCoords(popover, { left, bottom }, { width: vw, height: vh });
   }
 
   /** B+C 融合：打开或切换右侧分屏工作台内的「协作链路」总览标签页 */
@@ -13563,25 +13736,21 @@ export class CockpitApp {
         if (this.sessionScroll?.log === el) this.sessionScroll.onScroll();
         if (el.scrollTop <= 12 && this.current) this.loadOlderRounds(this.current);
       }
-      const needsPopoverSync = Boolean(
-        this.permissionPopover
-        || this.serviceTierPopover
-        || this.agentPopoverOpen
-        || (this.collabPopoverScope && !(event.target instanceof Element && event.target.closest?.('[data-collab-popover]')))
-        || this.slashCtrl.isOpen,
-      );
+      const scrollInsidePopover = Boolean(el?.closest?.(
+        '[data-collab-popover], [data-composer-add-popover], [data-permission-popover], [data-service-tier-popover], [data-agent-popover], [data-project-popover], [data-me-popover], [data-slash-popover], [data-handoff-palette], [data-session-overview-popover], [data-session-more-menu]',
+      ));
+      const needsPopoverSync = !scrollInsidePopover && this.hasOpenPositionedPopover();
+      if (needsPopoverSync) this.pendingScrollPopoverSync = true;
       if (!isLog && !needsPopoverSync) return;
       const flushScroll = () => {
         this.scrollRaf = undefined;
         if (this.lifetime.signal.aborted) return;
         const scrollLog = this.pendingScrollLog;
         this.pendingScrollLog = undefined;
+        const syncPopovers = this.pendingScrollPopoverSync;
+        this.pendingScrollPopoverSync = false;
         if (scrollLog && scrollLog.isConnected) this.syncScrollBottomButton(scrollLog);
-        if (this.permissionPopover) this.positionPermissionPopover(this.permissionPopover);
-        if (this.serviceTierPopover) this.positionServiceTierPopover(this.serviceTierPopover);
-        if (this.agentPopoverOpen) this.positionAgentPopover();
-        if (this.collabPopoverScope) this.positionCollabPopover(this.collabPopoverScope);
-        if (this.slashCtrl.isOpen) this.slashCtrl.positionPopover();
+        if (syncPopovers) this.repositionOpenPopovers({ scrollSelected: false });
       };
       if (typeof requestAnimationFrame === 'function') {
         if (this.scrollRaf === undefined) this.scrollRaf = requestAnimationFrame(flushScroll);
@@ -13589,20 +13758,13 @@ export class CockpitApp {
         flushScroll();
       }
     }, { signal, passive: true, capture: true });
+    this.ensurePopoverResizeObserver();
     window.addEventListener('resize', () => {
       if (this.contextMenu) this.closeContextMenu();
       if (this.projectMenu) this.closeProjectMenu();
       const flushResize = () => {
         this.resizeRaf = undefined;
-        if (this.lifetime.signal.aborted) return;
-        if (this.modelEffortPopover) this.positionModelEffortPopover(this.modelEffortPopover);
-        if (this.composerAddPopover) this.positionComposerAddPopover(this.composerAddPopover);
-        if (this.permissionPopover) this.positionPermissionPopover(this.permissionPopover);
-        if (this.serviceTierPopover) this.positionServiceTierPopover(this.serviceTierPopover);
-        if (this.agentPopoverOpen) this.positionAgentPopover();
-        if (this.collabPopoverScope) this.positionCollabPopover(this.collabPopoverScope);
-        if (this.slashCtrl.isOpen) this.slashCtrl.positionPopover();
-        if (this.handoffPalette) this.fitHandoffPalette();
+        this.repositionOpenPopovers({ scrollSelected: false });
       };
       if (typeof requestAnimationFrame === 'function') {
         if (this.resizeRaf === undefined) this.resizeRaf = requestAnimationFrame(flushResize);
@@ -15886,8 +16048,7 @@ export class CockpitApp {
       row('remove', '从列表移除', '', false, ' is-danger'),
     ].join('');
     menu.hidden = false;
-    menu.style.left = `${x}px`;
-    menu.style.top = `${y}px`;
+    applyFixedViewportCoords(menu, { left: x, top: y });
     if (typeof window !== 'undefined') {
       const rect = menu.getBoundingClientRect();
       const pad = 8;
@@ -15895,8 +16056,10 @@ export class CockpitApp {
       const height = rect.height || 80;
       const maxX = Math.max(pad, window.innerWidth - width - pad);
       const maxY = Math.max(pad, window.innerHeight - height - pad);
-      menu.style.left = `${Math.max(pad, Math.min(x, maxX))}px`;
-      menu.style.top = `${Math.max(pad, Math.min(y, maxY))}px`;
+      applyFixedViewportCoords(menu, {
+        left: Math.max(pad, Math.min(x, maxX)),
+        top: Math.max(pad, Math.min(y, maxY)),
+      });
     }
   }
 
@@ -16747,8 +16910,7 @@ export class CockpitApp {
     rows.push(`<button type="button" class="cockpit-menu-row cockpit-context-item is-danger" role="menuitem" data-context-action="delete"${disabled}>${RAIL_ICONS.trash}<span>删除…</span></button>`);
     menu.innerHTML = rows.join('');
     menu.hidden = false;
-    menu.style.left = `${this.contextMenu.x}px`;
-    menu.style.top = `${this.contextMenu.y}px`;
+    applyFixedViewportCoords(menu, { left: this.contextMenu.x, top: this.contextMenu.y });
     if (typeof window !== 'undefined') {
       const rect = menu.getBoundingClientRect();
       const pad = 8;
@@ -16756,8 +16918,10 @@ export class CockpitApp {
       const height = rect.height || 84;
       const maxX = Math.max(pad, window.innerWidth - width - pad);
       const maxY = Math.max(pad, window.innerHeight - height - pad);
-      menu.style.left = `${Math.max(pad, Math.min(this.contextMenu.x, maxX))}px`;
-      menu.style.top = `${Math.max(pad, Math.min(this.contextMenu.y, maxY))}px`;
+      applyFixedViewportCoords(menu, {
+        left: Math.max(pad, Math.min(this.contextMenu.x, maxX)),
+        top: Math.max(pad, Math.min(this.contextMenu.y, maxY)),
+      });
     }
   }
 
