@@ -1,4 +1,5 @@
-import { accountApiPaths, accountPreview, poolSummary, rotationNotice, sessionAccount, usageSummary } from './cockpit-account-contract.js';
+import { accountApiPaths, accountPreview, engineCapabilities, engineModelPrefs, poolSummary, rotationNotice, sessionAccount, usageSummary } from './cockpit-account-contract.js';
+import { ENGINE_ID_PATTERN } from './engines/index.js';
 import { CoordinationActionInput, CoordinationConversationInput, CoordinationMessageInput } from './coordination-contract.js';
 /**
  * 管理 API 契约 (API Contract)
@@ -928,8 +929,9 @@ export const CockpitQuotaWindowSchema = z.object({
   resetsAt: z.string().optional(),
 });
 export const CockpitEngineStatusSchema = z.object({
-  activeAccountId:z.string().optional(), activeAccountName:z.string().optional(), enabled:z.boolean().optional(), installed:z.boolean().optional(), accountsPreview:z.array(accountPreview).optional(), poolSummary:poolSummary.optional(), usageSummary:usageSummary.optional(),
-  engine: z.enum(['claude-code', 'codex', 'agy']),
+  activeAccountId: z.string().optional(), activeAccountName: z.string().optional(), enabled: z.boolean().optional(), installed: z.boolean().optional(), accountsPreview: z.array(accountPreview).optional(), poolSummary: poolSummary.optional(), usageSummary: usageSummary.optional(),
+  displayName: z.string().optional(), shortName: z.string().optional(), iconKey: z.string().optional(), protocol: z.enum(['claude-stream', 'codex-rpc', 'acp', 'pi-rpc']).optional(), category: z.string().optional(), sortOrder: z.number().int().optional(), safetyTier: z.enum(['L1-sandbox', 'L2-host-gate', 'L3-snapshot']).optional(), capabilities: engineCapabilities.optional(), modelPrefs: engineModelPrefs.optional(),
+  engine: z.string().regex(ENGINE_ID_PATTERN),
   version: z.string().optional(),
   routeKind: z.enum(['official', 'relay', 'api-key', 'unknown']),
   routeLabel: z.string(),
@@ -957,7 +959,7 @@ export const CockpitEngineStatusSchema = z.object({
   error: z.string().optional(),
 }).meta({ id: 'CockpitEngineStatus' });
 export const CockpitEngineRefreshSchema = z.object({
-  engine: z.enum(['claude-code', 'codex', 'agy']).optional(),
+  engine: z.string().regex(ENGINE_ID_PATTERN).optional(),
   maxAgeMs: z.number().int().min(1_000).max(24 * 60 * 60_000).optional().describe('按需懒刷新阈值（毫秒）：传入时仅重探上次检查早于该时长或尚未探测的引擎，新鲜引擎直接复用缓存'),
 }).strict().meta({ id: 'CockpitEngineRefresh' });
 export const CockpitEngineRefreshResponseSchema = z.object({
@@ -966,7 +968,7 @@ export const CockpitEngineRefreshResponseSchema = z.object({
 export const SessionModelStateSchema = z.object({
   requested: z.string().describe('用户期望或会话记录的模型（缺省 default）'),
   value: z.string().optional().describe('CLI / ACP 运行时当前生效的模型 ID'),
-  source: z.enum(['claude', 'codex', 'acp']).optional(),
+  source: z.enum(['claude', 'codex', 'acp', 'pi-rpc']).optional(),
   options: z.array(SessionModelOptionSchema).optional().describe('运行时探测到的该引擎实时模型列表'),
   switchable: z.boolean(),
   pending: z.boolean().optional().describe('新模型请求已发出，正在等待控制面确认或下一轮生效'),
@@ -1092,7 +1094,11 @@ export const SessionForkSummarySchema = z.object({
   effort: z.string().trim().min(1).max(32).regex(SESSION_EFFORT_PATTERN, '思考强度格式无效').optional(),
   note: z.string().trim().max(8000).optional(),
 }).strict().meta({ id: 'SessionForkSummary' });
-export const SessionSwitchResultSchema = z.object({ accepted: z.boolean(), pending: z.boolean() }).meta({ id: 'SessionSwitchResult' });
+export const SessionSwitchResultSchema = z.object({
+  accepted: z.boolean(),
+  pending: z.boolean(),
+  degradations: z.array(z.string()).optional(),
+}).meta({ id: 'SessionSwitchResult' });
 export const SessionSwitchCancelSchema = z.object({ cancelled: z.boolean() }).meta({ id: 'SessionSwitchCancel' });
 export const SessionHandoffSchema = z.object({
   requestId: z.string().uuid(),
@@ -1105,7 +1111,11 @@ export const SessionHandoffSchema = z.object({
   includeLocalDirty: z.boolean().optional().describe('Local → Worktree 转出时是否一并带入主仓库当前未提交改动；缺省 false（基于干净 HEAD）'),
   allowSameAgent: z.boolean().optional().describe('仅 Local → Worktree 转出时可设为 true 以沿用同一 Agent'),
 }).strict().meta({ id: 'SessionHandoff' });
-export const SessionHandoffResponseSchema = z.object({ created: z.boolean(), workItem: WorkItemDetailSchema }).meta({ id: 'SessionHandoffResponse' });
+export const SessionHandoffResponseSchema = z.object({
+  created: z.boolean(),
+  workItem: WorkItemDetailSchema,
+  degradations: z.array(z.string()).optional(),
+}).meta({ id: 'SessionHandoffResponse' });
 export const InterventionSchema = z.object({
   id: z.number().int(), sourceKey: z.string(), projectId: z.string(), workItemId: z.string(), stageId: z.string().optional(), attempt: z.number().int().optional(),
   agentId: z.string().optional(), category: InterventionCategorySchema, subtype: z.string(),
@@ -1427,7 +1437,7 @@ export const SessionHistoryPageSchema = z.object({ stageId: z.string(), attempt:
 export const SessionContextUsageSchema = z.object({
   usedTokens: z.number().int().nonnegative(),
   contextWindowTokens: z.number().int().positive().optional(),
-  source: z.enum(['claude', 'codex', 'acp']).optional(),
+  source: z.enum(['claude', 'codex', 'acp', 'pi-rpc']).optional(),
   updatedAt: z.string().optional(),
   inputTokens: z.number().int().nonnegative().optional().describe('最近一次请求的提示 token，已归一为含缓存读写（Anthropic / agy 输入不含缓存，Codex 输入已含）'),
   outputTokens: z.number().int().nonnegative().optional(),

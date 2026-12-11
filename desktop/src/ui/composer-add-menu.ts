@@ -23,6 +23,8 @@ export interface ComposerAddControlState {
   };
   /** 仅进行中会话：如准备交接时禁用目标入口并给出简短原因 */
   goalDisabledReason?: string;
+  /** 当前引擎是否支持原生/标记目标模式（false 时按能力隐藏，不留灰置占位） */
+  goalSupported?: boolean;
 }
 
 export interface ComposerGoalActiveChipState {
@@ -36,20 +38,22 @@ function firstLinePreview(text: string): string {
 }
 
 export function composerAddControlHtml(state: ComposerAddControlState): string {
-  const { scope, open, disabled, goalArmed, existingGoal, goalDisabledReason } = state;
+  const { scope, open, disabled, goalArmed, existingGoal, goalDisabledReason, goalSupported = true } = state;
   const effectiveOpen = open && !disabled;
   const popoverId = `composer-add-popover-${scope}`;
   const disabledAttr = disabled ? ' disabled' : '';
 
-  let goalItemHtml: string;
-  if (goalDisabledReason) {
-    goalItemHtml = `<button type="button" class="composer-add-item is-disabled" role="menuitem" data-composer-add-goal="${scope}" data-goal-action="disabled" data-composer-add-disabled="true" tabindex="-1" disabled><span class="composer-add-item-icon" aria-hidden="true">${GOAL_ICONS.goalSmall}</span><span class="composer-add-item-body"><span class="composer-add-item-title">目标</span><span class="composer-add-item-desc">${esc(goalDisabledReason)}</span></span></button>`;
-  } else if (existingGoal) {
-    const statusText = goalStatusLabel(existingGoal.status);
-    const preview = firstLinePreview(existingGoal.objective);
-    goalItemHtml = `<button type="button" class="composer-add-item is-selected" role="menuitem" data-composer-add-goal="${scope}" data-goal-action="inspect" tabindex="-1"${disabledAttr}><span class="composer-add-item-icon" aria-hidden="true">${GOAL_ICONS.goalSmall}</span><span class="composer-add-item-body"><span class="composer-add-item-title">目标</span><span class="composer-add-item-desc">${esc(preview)}</span></span><span class="composer-add-item-status">${esc(statusText)} · 展开查看</span></button>`;
-  } else {
-    goalItemHtml = `<button type="button" class="composer-add-item${goalArmed ? ' is-selected' : ''}" role="menuitemcheckbox" aria-checked="${goalArmed ? 'true' : 'false'}" data-composer-add-goal="${scope}" data-goal-action="toggle" tabindex="-1"${disabledAttr}><span class="composer-add-item-icon" aria-hidden="true">${GOAL_ICONS.goalSmall}</span><span class="composer-add-item-body"><span class="composer-add-item-title">目标</span><span class="composer-add-item-desc">设置要持续追求的目标</span></span>${goalArmed ? `<span class="composer-add-item-check" aria-hidden="true">${COMPOSER_ADD_ICONS.check}</span>` : ''}</button>`;
+  let goalItemHtml = '';
+  if (goalSupported || existingGoal) {
+    if (goalDisabledReason) {
+      goalItemHtml = `<button type="button" class="composer-add-item is-disabled" role="menuitem" data-composer-add-goal="${scope}" data-goal-action="disabled" data-composer-add-disabled="true" tabindex="-1" disabled><span class="composer-add-item-icon" aria-hidden="true">${GOAL_ICONS.goalSmall}</span><span class="composer-add-item-body"><span class="composer-add-item-title">目标</span><span class="composer-add-item-desc">${esc(goalDisabledReason)}</span></span></button>`;
+    } else if (existingGoal) {
+      const statusText = goalStatusLabel(existingGoal.status);
+      const preview = firstLinePreview(existingGoal.objective);
+      goalItemHtml = `<button type="button" class="composer-add-item is-selected" role="menuitem" data-composer-add-goal="${scope}" data-goal-action="inspect" tabindex="-1"${disabledAttr}><span class="composer-add-item-icon" aria-hidden="true">${GOAL_ICONS.goalSmall}</span><span class="composer-add-item-body"><span class="composer-add-item-title">目标</span><span class="composer-add-item-desc">${esc(preview)}</span></span><span class="composer-add-item-status">${esc(statusText)} · 展开查看</span></button>`;
+    } else {
+      goalItemHtml = `<button type="button" class="composer-add-item${goalArmed ? ' is-selected' : ''}" role="menuitemcheckbox" aria-checked="${goalArmed ? 'true' : 'false'}" data-composer-add-goal="${scope}" data-goal-action="toggle" tabindex="-1"${disabledAttr}><span class="composer-add-item-icon" aria-hidden="true">${GOAL_ICONS.goalSmall}</span><span class="composer-add-item-body"><span class="composer-add-item-title">目标</span><span class="composer-add-item-desc">设置要持续追求的目标</span></span>${goalArmed ? `<span class="composer-add-item-check" aria-hidden="true">${COMPOSER_ADD_ICONS.check}</span>` : ''}</button>`;
+    }
   }
 
   return `<button type="button" class="cockpit-ghost-btn composer-add-trigger${effectiveOpen ? ' is-open' : ''}${disabled ? ' is-disabled' : ''}" data-composer-add-toggle="${scope}" aria-label="添加图片、文件或模式" aria-haspopup="menu" aria-expanded="${effectiveOpen ? 'true' : 'false'}" aria-controls="${popoverId}" title="添加图片、文件或开启目标模式"${disabledAttr}>${COMPOSER_ADD_ICONS.plus}</button><div id="${popoverId}" class="composer-add-popover" data-composer-add-popover="${scope}" role="menu" aria-label="添加与模式"${effectiveOpen ? '' : ' hidden'}><div class="composer-add-section">添加</div><div class="composer-add-list"><button type="button" class="composer-add-item" role="menuitem" data-attach data-composer-add-attach="${scope}" tabindex="-1"${disabledAttr}><span class="composer-add-item-icon" aria-hidden="true">${COMPOSER_ADD_ICONS.paperclip}</span><span class="composer-add-item-body"><span class="composer-add-item-title">图片与文件</span><span class="composer-add-item-desc composer-add-item-tail">支持粘贴截图或拖入</span></span></button>${goalItemHtml}</div></div>`;

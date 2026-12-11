@@ -29,6 +29,9 @@ import { ADVICE_GROUPS, CoordinationError, CoordinationLabelInput, CoordinationP
 import type { CoordinationService } from './coordination.js';
 import { POLICY_CATALOG, PolicyError, type PolicyEngine } from './policies.js';
 import { parseActivity, TAKEOVER_UNAVAILABLE } from './activity.js';
+import { AcpRegistrySyncService, DEFAULT_AGENT_CATALOG } from './engines/index.js';
+import { CollaborationPresetStore } from './collaboration-presets.js';
+import { computeHandoffPreflight } from './handoff-preflight.js';
 import type { LocalEscapeMode, LocalStageExecutor } from './local-executor.js';
 import { resolveWorktreeSettings, validateLocalProjectPath, writeWorktreePrefs, type WorktreePolicySettings } from './local-worktrees.js';
 import { MAX_TEXT_BYTES, WorktreeFileError } from './session-files.js';
@@ -135,13 +138,14 @@ function isDeviceAllowedRoute(method: string, path: string): boolean {
   if (/^\/api\/v1\/attachments\/[^/]+$/.test(path) && method === 'GET') return true;
   if (path === '/api/v1/cockpit' && method === 'GET') return true;
   if (path === '/api/v1/cockpit/engines' && method === 'GET') return true;
+  if (path === '/api/v1/cockpit/collaboration-presets' && method === 'GET') return true;
   if (path === '/api/v1/cockpit/skills' && method === 'GET') return true;
   if (path === '/api/v1/cockpit/slash-catalog' && method === 'GET') return true;
   if (/^\/api\/v1\/cockpit\/sessions\/[^/]+$/.test(path) && method === 'GET') return true;
   if (/^\/api\/v1\/cockpit\/sessions\/[^/]+\/stream$/.test(path) && method === 'GET') return true;
   if (/^\/api\/v1\/cockpit\/sessions\/[^/]+\/(worktree\/apply|archive|switch-account|confirm-rotation)$/.test(path) && method === 'POST') return true;
   if (path === '/api/v1/work-items' && method === 'POST') return true;
-  if (/^\/api\/v1\/stages\/[^/]+\/(diffs|session-history|activity|files(?:\/(raw|tree))?|delegations)$/.test(path) && method === 'GET') return true;
+  if (/^\/api\/v1\/stages\/[^/]+\/(diffs|session-history|activity|files(?:\/(raw|tree))?|delegations|handoff-preflight)$/.test(path) && method === 'GET') return true;
   if (/^\/api\/v1\/stages\/[^/]+\/(input|command|interrupt|model|effort|service-tier|switch|fork-summary|permission-mode|accept|goal(?:\/(pause|resume))?|collaboration\/(pause|extend-limit)|delegations\/dispatch)$/.test(path) && method === 'POST') return true;
   if (/^\/api\/v1\/stages\/[^/]+\/(switch|goal)$/.test(path) && method === 'DELETE') return true;
   if (/^\/api\/v1\/stages\/[^/]+\/collaboration$/.test(path) && method === 'PATCH') return true;
@@ -221,6 +225,8 @@ export interface TaskCenterApiDeps {
     dataDir?: string;
     worktreeDefaults?: Partial<WorktreePolicySettings>;
     delegationCoordinator?: DelegationCoordinator;
+    registrySync?: AcpRegistrySyncService;
+    collaborationPresets?: CollaborationPresetStore;
   };
   /** 驾驶舱会话的附件存储；没有时上传接口返回 409，发布与发消息不接受附件 */
   attachments?: AttachmentStore;
@@ -596,6 +602,12 @@ function sseStreams(tokens: Pick<AdminTokenStore, 'verify'>): SseStreams {
 /** 构造管理 API 的请求处理函数（不含监听），便于测试直接挂到任意 server 上 */
 export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListener {
   const { store, tokens, ledger, projectRegistry } = deps;
+  const registrySync = deps.cockpit
+    ? (deps.cockpit.registrySync ?? new AcpRegistrySyncService({ dataDir: deps.cockpit.dataDir ?? deps.cockpit.executor?.dataDir }))
+    : undefined;
+  const collaborationPresets = deps.cockpit
+    ? (deps.cockpit.collaborationPresets ?? new CollaborationPresetStore(store.getDatabase()))
+    : undefined;
   /** 按 stageId 串行化输入 / 失败重试临界区，防止并发唤醒或双重试竞态 */
   const stageInputLocks = new Map<string, Promise<void>>();
   const withStageInputLock = async <T>(stageId: string, fn: () => Promise<T>): Promise<T> => {
@@ -909,6 +921,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           pushRelay: true,
           collaborationV2: true,
           coreRestart: true,
+          dynamicEngines: true,
+          mcpCollaboration: true,
         },
         runtime,
       });
@@ -1563,10 +1577,36 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         ...(defaultProjectId ? { defaultProjectId } : {}),
         projects: projectViews,
         agents: cockpit.agents.map(({ id, role, engine, model, models, permissionMode }) => {
-          const catalog = cockpit.modelCatalog?.catalogForAgent({ engine, model, models })
-            ?? (isSessionModelEngine(engine) ? mergeAgentModelCatalog({ engine, agentModel: model, agentModels: models }) : undefined);
+          const engineCatalog = cockpit.engineAccounts?.catalog ?? DEFAULT_AGENT_CATALOG;
+          const engineRec = cockpit.engineAccounts?.hasEngine(engine) ? cockpit.engineAccounts.getEngine(engine) : undefined;
+          const spec = engineCatalog.get(engine);
+          const capabilities = engineCatalog.capabilitiesFor(engine);
+          const catalog = cockpit.modelCatalog?.catalogForAgent({
+            engine,
+            model,
+            models,
+            modelPrefs: engineRec?.modelPrefs,
+            allowCustomOverride: capabilities.allowCustomModel,
+          }) ?? (isSessionModelEngine(engine)
+            ? mergeAgentModelCatalog({
+              engine,
+              agentModel: model,
+              agentModels: models,
+              modelPrefs: engineRec?.modelPrefs,
+              allowCustomOverride: capabilities.allowCustomModel,
+            })
+            : undefined);
           return {
-            id, name: engine === 'agy' && role.trim().toLowerCase() === 'agy' ? 'Antigravity' : role, engine,
+            id,
+            name: engine === 'agy' && role.trim().toLowerCase() === 'agy' ? 'Antigravity' : role,
+            engine,
+            displayName: engineRec?.displayName ?? spec?.meta.displayName ?? role,
+            shortName: spec?.meta.shortName ?? engineRec?.displayName ?? role,
+            iconKey: spec?.meta.iconKey ?? 'custom',
+            protocol: engineRec?.protocol ?? spec?.protocol ?? 'acp',
+            category: spec?.meta.category ?? 'custom',
+            safetyTier: capabilities.collaboration.safetyTier,
+            capabilities,
             permissionMode: normalizePermissionMode(engine, permissionMode ?? 'auto'),
             projectIds: [...cockpitAgentProjects(id)],
             ...(catalog ? { defaultModel: catalog.defaultModel, models: catalog.options, allowCustomModel: catalog.allowCustom } : {}),
@@ -2304,6 +2344,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         accountPool: deps.cockpit.accountPool,
         modelCatalog: deps.cockpit.modelCatalog,
         skillCatalog: deps.cockpit.skillCatalog,
+        registrySync,
+        collaborationPresets,
         pricing: deps.cockpit.pricing,
         defaultProject: () => cockpitProjectConfig(getCockpitDefaultProjectId()),
         readJsonBody: async incoming => {
@@ -2348,6 +2390,12 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const parsed = CockpitEngineRefreshSchema.safeParse(rawBody);
       if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '请求无效');
       const configuredEngines = [...new Set(cockpit.agents.map(agent => agent.engine).filter(isSessionModelEngine))];
+      if (parsed.data.engine) {
+        const known = configuredEngines.includes(parsed.data.engine)
+          || Boolean(cockpit.engineAccounts?.hasEngine(parsed.data.engine))
+          || DEFAULT_AGENT_CATALOG.has(parsed.data.engine);
+        if (!known) throw new HttpError(400, `未知引擎：${parsed.data.engine}`);
+      }
       const targets = parsed.data.engine ? [parsed.data.engine] : configuredEngines;
       const engines = cockpit.modelCatalog
         ? await cockpit.modelCatalog.refresh(targets, parsed.data.maxAgeMs ? { maxAgeMs: parsed.data.maxAgeMs } : undefined)
@@ -3156,7 +3204,20 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           ADMIN_ACTOR,
           { allowSameAgent: canUseSameAgent },
         );
-        return send(res, result.created ? 201 : 200, { created: result.created, workItem: workItemView(result.workItem.id) });
+        const preflight = computeHandoffPreflight({
+          sourceEngine: sourceAgent?.engine ?? 'claude-code',
+          targetEngine: agent.engine,
+          mode: 'fork',
+          hasImages: Boolean(item.attachments?.some(a => a.kind === 'image') || sourceSession.rounds.some(r => r.inputs.some(inp => inp.attachments?.some(a => a.kind === 'image')))),
+          hasActiveGoal: Boolean(sourceSession.goal && sourceSession.goal.status !== 'complete'),
+          catalog: cockpit.engineAccounts?.catalog ?? DEFAULT_AGENT_CATALOG,
+        });
+        const degradations = preflight.degradations.map(d => d.message);
+        return send(res, result.created ? 201 : 200, {
+          created: result.created,
+          workItem: workItemView(result.workItem.id),
+          ...(degradations.length ? { degradations } : {}),
+        });
       } catch (error) {
         if (error instanceof WorkItemControlError) throw error;
         throw new HttpError(409, (error as Error).message);
@@ -3195,6 +3256,40 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         stageId: stage.id, attempt: stage.attempts, agentId: stage.agentId ?? agent?.id, category: 'escape', subtype: parsed.data.mode,
         permissionMode: before.permissionMode, actor: ADMIN_ACTOR });
       return send(res, 202, result);
+    }
+    const handoffPreflightMatch = /^\/api\/v1\/stages\/([^/]+)\/handoff-preflight$/.exec(path);
+    if (handoffPreflightMatch && method === 'GET') {
+      const stage = store.getStageTask(decodeURIComponent(handoffPreflightMatch[1]));
+      if (!stage) throw new HttpError(404, '阶段不存在');
+      const item = store.getWorkItem(stage.workItemId);
+      if (!deps.cockpit || item?.template !== 'session' || !getCockpitProjectSet().has(item.projectId)) {
+        throw new HttpError(409, '仅本机驾驶舱会话支持交接预检');
+      }
+      const targetAgentId = url.searchParams.get('agentId')?.trim();
+      const rawMode = url.searchParams.get('mode')?.trim();
+      const mode = rawMode === 'fork' ? 'fork' : 'inplace';
+      if (!targetAgentId) throw new HttpError(400, '缺少 agentId 查询参数');
+      const targetAgent = deps.cockpit.agents.find(candidate => candidate.id === targetAgentId);
+      if (!targetAgent) throw new HttpError(404, `目标 Agent 不存在：${targetAgentId}`);
+      const sourceAgentId = stage.agentId ?? item.requestedAgents?.develop;
+      const sourceAgent = sourceAgentId ? deps.cockpit.agents.find(candidate => candidate.id === sourceAgentId) : undefined;
+      const currentSession = sessionForWorkItem(deps.cockpit, item, stage);
+      const hasImages = Boolean(
+        item.attachments?.some(a => a.kind === 'image')
+        || currentSession.rounds.some(r => r.inputs.some(inp => inp.attachments?.some(a => a.kind === 'image'))),
+      );
+      const hasActiveGoal = Boolean(currentSession.goal && currentSession.goal.status !== 'complete');
+      const hasNativeTargetSession = Boolean((currentSession as { nativeAgents?: Record<string, unknown> }).nativeAgents?.[targetAgent.id]);
+      const result = computeHandoffPreflight({
+        sourceEngine: sourceAgent?.engine ?? 'claude-code',
+        targetEngine: targetAgent.engine,
+        mode,
+        hasImages,
+        hasActiveGoal,
+        hasNativeTargetSession,
+        catalog: deps.cockpit.engineAccounts?.catalog ?? DEFAULT_AGENT_CATALOG,
+      });
+      return send(res, 200, result);
     }
     const sessionSwitch = /^\/api\/v1\/stages\/([^/]+)\/switch$/.exec(path);
     if (sessionSwitch && method === 'DELETE') {
@@ -3244,11 +3339,28 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       } catch (error) {
         throw new HttpError(400, (error as Error).message);
       }
+      const sourceAgentId = stage.agentId ?? item.requestedAgents?.develop;
+      const sourceAgent = sourceAgentId ? deps.cockpit.agents.find(candidate => candidate.id === sourceAgentId) : undefined;
+      const currentSessionForPreflight = sessionForWorkItem(deps.cockpit, item, stage);
+      const switchPreflight = computeHandoffPreflight({
+        sourceEngine: sourceAgent?.engine ?? 'claude-code',
+        targetEngine: target.engine,
+        mode: 'inplace',
+        hasImages: Boolean(
+          item.attachments?.some(a => a.kind === 'image')
+          || currentSessionForPreflight.rounds.some(r => r.inputs.some(inp => inp.attachments?.some(a => a.kind === 'image'))),
+        ),
+        hasActiveGoal: Boolean(currentSessionForPreflight.goal && currentSessionForPreflight.goal.status !== 'complete'),
+        hasNativeTargetSession: Boolean((currentSessionForPreflight as { nativeAgents?: Record<string, unknown> }).nativeAgents?.[target.id]),
+        catalog: deps.cockpit.engineAccounts?.catalog ?? DEFAULT_AGENT_CATALOG,
+      });
+      const degradations = switchPreflight.degradations.map(d => d.message);
       const attachments = resolveAttachments(deps.attachments, parsed.data.attachments);
       const switchReq = {
         requestId: parsed.data.requestId,
         agentId: target.id,
         actor,
+        ...(switchPreflight.forceFreshBriefing ? { skipNativeResume: true } : {}),
         ...(validatedModel !== undefined ? { model: validatedModel } : {}),
         ...(validatedEffort !== undefined ? { effort: validatedEffort } : {}),
         ...(parsed.data.note ? { note: parsed.data.note } : {}),
@@ -3279,14 +3391,14 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           throw new HttpError(409, (error as Error).message);
         }
         deps.cockpit.executor.notifySessionChange?.(stage.id);
-        return send(res, 202, { accepted: true, pending: false });
+        return send(res, 202, { accepted: true, pending: false, ...(degradations.length ? { degradations } : {}) });
       }
       let result;
       try {
         result = deps.cockpit.executor.requestSwitch(stage, switchReq);
       } catch (error) { throw new HttpError(409, (error as Error).message); }
       deps.cockpit.executor.notifySessionChange?.(stage.id);
-      return send(res, 202, { accepted: true, ...result });
+      return send(res, 202, { accepted: true, ...result, ...(degradations.length ? { degradations } : {}) });
     }
     // 带摘要新开会话（NX-04）：走本会话交接的同一条路，目标是当前 Agent 自己、开新的原生会话
     const forkSummary = /^\/api\/v1\/stages\/([^/]+)\/fork-summary$/.exec(path);

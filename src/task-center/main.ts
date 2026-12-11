@@ -116,7 +116,7 @@ const engineAccounts = nativeLocal ? new EngineAccountRegistry({
   localCommands: extractLocalCommandsFromConfig(config),
   store,
 }) : undefined;
-const cliScanner = nativeLocal ? new CliScanner() : undefined;
+const cliScanner = nativeLocal ? new CliScanner({ catalog: engineAccounts?.catalog }) : undefined;
 /**
  * Agent 池与执行器：direct 引擎经代理直连模型 API；CLI 引擎按配置在 Docker Worker 中运行，或用模拟执行器。
  * Docker 不可用时 CLI 类阶段停在就绪并展示原因，绝不退回宿主机直接执行；每分钟重新自检一次。
@@ -288,7 +288,9 @@ const scheduler = new TaskScheduler(store, executor, () => projectRegistry.allPr
   // 只有在 Worker 中运行的 CLI 引擎依赖 Docker；direct 与核心内置步骤不受影响
   // 有在线的远端机器时，本机 Docker 不可用也不妨碍 CLI 阶段（会派给远端）
   engineUnavailable: engine => nativeLocal
-    ? (engine === 'claude-code' || engine === 'agy' || engine === 'codex' || engine === 'core' ? undefined : '本机驾驶舱当前只接入 Claude Code、Codex 与 Antigravity')
+    ? (engine === 'core' || engine === 'claude-code' || engine === 'agy' || engine === 'codex' || engineAccounts?.catalog.has(engine)
+      ? undefined
+      : `本机驾驶舱尚未注册引擎：${engine}`)
     : (engine === 'direct' || engine === 'core' || remote?.anyOnline() ? undefined : dockerUnavailable),
   ...(remote ? { machines: remote } : {}),
   ...(cliSlots ? { cliSlots } : {}),

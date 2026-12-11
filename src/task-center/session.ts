@@ -256,7 +256,7 @@ export interface SessionContextUsage {
   usedTokens: number;
   /** 模型上下文窗口上限（token 数）；暂未上报上限时省略 */
   contextWindowTokens?: number;
-  source?: 'claude' | 'codex' | 'acp';
+  source?: 'claude' | 'codex' | 'acp' | 'pi-rpc';
   updatedAt?: string;
   /** 最近一次请求的提示 token（已归一：含缓存读写）；厂商没给细分时省略以下缓存字段 */
   inputTokens?: number;

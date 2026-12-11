@@ -131,9 +131,17 @@ let acked = readJson(path.join(receipts, 'ack.json'))?.seq ?? 0;
 const delivered = new Set(local ? readJson(path.join(receipts, 'ack.json'))?.delivered ?? [] : []);
 const promptOffsets = local ? { ...(readJson(path.join(receipts, 'ack.json'))?.offsets ?? {}) } : {};
 const localRecord = local ? readJson(path.join(dir, 'local.json')) : undefined;
+const localProtocol = localRecord?.protocol
+  ?? (localRecord?.engine === 'claude-code' ? 'claude-stream'
+    : localRecord?.engine === 'codex' ? 'codex-rpc'
+      : (localRecord?.engine === 'pi' || localRecord?.engine === 'omp') ? 'pi-rpc'
+        : 'acp');
+const isAcpProtocol = localProtocol === 'acp';
+const isPiRpcProtocol = localProtocol === 'pi-rpc';
 const snapshotRuntime = path.join(dir, 'local-snapshots.cjs');
 const snapshots = localRecord && fs.existsSync(snapshotRuntime) ? require(snapshotRuntime) : undefined;
 let promptId;
+let piPromptSeq;
 let outputOffset = 0;
 let roundNumber = 0;
 const requestMetricsPath = local ? path.join(receipts, 'request-metrics.jsonl') : undefined;
@@ -290,7 +298,7 @@ if (snapshots) {
         reqStartMs = null;
         codexOpenTools.clear();
       }
-    } else if (engine === 'agy' && event?.method === 'session/update') {
+    } else if (isAcpProtocol && event?.method === 'session/update') {
       const update = event.params?.update;
       if (update && typeof update === 'object') {
         const kind = update.sessionUpdate;
@@ -298,7 +306,7 @@ if (snapshots) {
         if (kind === 'tool_call') {
           if (reqStartMs !== null && promptId !== undefined && now > reqStartMs) {
             appendRequestMetric({
-              engine: 'agy',
+              engine,
               promptId,
               reqIndex: agyReqIdx++,
               startMs: reqStartMs,
@@ -319,7 +327,9 @@ if (snapshots) {
     }
     const ended = engine === 'claude-code' ? event?.type === 'result' && !event.parent_tool_use_id
       : engine === 'codex' ? event?.method === 'turn/completed'
-      : engine === 'agy' && promptId !== undefined && event?.id === promptId && !event.method && (event.result || event.error);
+      : isPiRpcProtocol
+        ? Boolean(piPromptSeq !== undefined && (event?.type === 'agent_end' || (event?.type === 'response' && event?.command === 'prompt' && event?.success === false)))
+      : isAcpProtocol && promptId !== undefined && event?.id === promptId && !event.method && (event.result || event.error);
     // 本地命令那一轮模型没动过 worktree，核心回放也不算轮次：照常发布 result，但不记快照、不占轮次编号。
     const localCommand = ended && engine === 'claude-code' && !sawClaudeBoundary && !sawClaudeModelOutput;
     if (ended && !localCommand) {
@@ -328,11 +338,11 @@ if (snapshots) {
         const apiMs = Number(event.duration_api_ms);
         flushClaudePendingMsg(claudeRoundReqCount === 0 && Number.isFinite(apiMs) && apiMs > 0 ? apiMs : undefined);
         reqStartMs = null;
-      } else if (engine === 'agy' && reqStartMs !== null && now > reqStartMs) {
+      } else if (isAcpProtocol && reqStartMs !== null && now > reqStartMs) {
         const rawResultOut = Number(event.result?.usage?.outputTokens ?? event.result?.usage?.output_tokens);
         const resultOut = Number.isFinite(rawResultOut) && rawResultOut > 0 ? Math.round(rawResultOut) : undefined;
         appendRequestMetric({
-          engine: 'agy',
+          engine,
           promptId,
           reqIndex: agyReqIdx++,
           startMs: reqStartMs,
@@ -343,10 +353,16 @@ if (snapshots) {
         });
         reqStartMs = null;
         agyOpenTools.clear();
+      } else if (isPiRpcProtocol) {
+        reqStartMs = null;
       }
-      const key = engine === 'codex' ? `codex:${event.params?.turn?.id}` : engine === 'agy' ? `agy:${promptId}` : `claude:${++roundNumber}`;
+      const key = engine === 'codex' ? `codex:${event.params?.turn?.id}`
+        : isPiRpcProtocol ? `pi:${piPromptSeq}`
+        : isAcpProtocol ? (engine === 'agy' ? `agy:${promptId}` : `acp:${promptId}`)
+        : `claude:${++roundNumber}`;
       snapshots.recordRound(dir, localRecord.worktree, key, outputOffset);
-      if (engine === 'agy') promptId = undefined;
+      if (isAcpProtocol) promptId = undefined;
+      if (isPiRpcProtocol) piPromptSeq = undefined;
     }
     if (ended && engine === 'claude-code') { sawClaudeBoundary = false; sawClaudeModelOutput = false; claudePendingMsg = null; reqStartMs = null; }
     // Publish the completion only after its immutable tree and receipt exist.
@@ -378,17 +394,22 @@ function pump() {
     if (!candidate || candidate.seq !== seq || typeof candidate.line !== 'string') break;
     if (delivered.has(seq)) continue;
     let parsed; try { parsed = JSON.parse(candidate.line); } catch {}
-    if (snapshots && localRecord.engine === 'agy' && promptId !== undefined && parsed?.method === 'session/prompt') { blocked = true; continue; }
+    if (snapshots && isAcpProtocol && promptId !== undefined && parsed?.method === 'session/prompt') { blocked = true; continue; }
+    if (snapshots && isPiRpcProtocol && piPromptSeq !== undefined && parsed?.type === 'prompt') { blocked = true; continue; }
     message = candidate; protocol = parsed; break;
   }
   if (message) {
     writing = true;
-    if (snapshots && localRecord.engine === 'agy' && protocol?.method === 'session/prompt') {
+    if (snapshots && isAcpProtocol && protocol?.method === 'session/prompt') {
       promptId = protocol.id;
       promptOffsets[String(message.seq)] = outputOffset;
       reqStartMs = Date.now();
       agyReqIdx = 0;
       agyOpenTools.clear();
+    } else if (snapshots && isPiRpcProtocol && protocol?.type === 'prompt') {
+      piPromptSeq = message.seq;
+      promptOffsets[String(message.seq)] = outputOffset;
+      reqStartMs = Date.now();
     }
     // 写入回调表示数据已交给 CLI 的 stdin 管道，这时才记回执
     cli.stdin.write(message.line.endsWith('\n') ? message.line : `${message.line}\n`, error => {

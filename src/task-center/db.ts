@@ -1720,6 +1720,124 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
   },
   // v66：本机驾驶舱会话可选初始速度档位（Codex priority/ultrafast、Claude fast，空表示标准/默认）
   { version: 66, sql: `ALTER TABLE work_items ADD COLUMN service_tier TEXT;` },
+  // v67：开放式多 Agent 平台地基（MA-01：local_engines 协议/排序/自定义档案/模型偏好 + env_profile 账号 + 协作分工预设表）
+  {
+    version: 67,
+    sql: `
+      CREATE TABLE local_engines_v67 (
+        engine TEXT PRIMARY KEY,
+        kind TEXT NOT NULL DEFAULT 'builtin-preset'
+          CHECK (kind IN ('native', 'builtin', 'builtin-preset', 'acp-preset', 'acp-registry', 'custom-acp', 'custom', 'pi-rpc')),
+        protocol TEXT NOT NULL DEFAULT 'acp'
+          CHECK (protocol IN ('claude-stream', 'codex-rpc', 'acp', 'pi-rpc')),
+        display_name TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        sort_order INTEGER NOT NULL DEFAULT 100,
+        custom_command_json TEXT,
+        custom_env_json TEXT,
+        spec_json TEXT,
+        model_prefs_json TEXT,
+        active_account_id TEXT,
+        rotation_enabled INTEGER NOT NULL DEFAULT 0,
+        rotation_strategy TEXT NOT NULL DEFAULT 'priority' CHECK (rotation_strategy IN ('priority', 'quota')),
+        rotation_preempt_percent INTEGER,
+        tos_acknowledged_at TEXT,
+        last_detected_path TEXT,
+        last_detected_version TEXT,
+        last_scanned_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      INSERT INTO local_engines_v67 (
+        engine, kind, protocol, display_name, enabled, sort_order,
+        custom_command_json, custom_env_json, active_account_id,
+        rotation_enabled, rotation_strategy, rotation_preempt_percent,
+        tos_acknowledged_at, last_detected_path, last_detected_version,
+        last_scanned_at, created_at, updated_at
+      )
+      SELECT
+        engine,
+        CASE WHEN engine IN ('claude-code', 'codex', 'agy') THEN 'native' ELSE kind END,
+        CASE engine
+          WHEN 'claude-code' THEN 'claude-stream'
+          WHEN 'codex' THEN 'codex-rpc'
+          ELSE 'acp'
+        END,
+        display_name,
+        enabled,
+        CASE engine WHEN 'claude-code' THEN 10 WHEN 'codex' THEN 20 WHEN 'agy' THEN 30 ELSE 100 END,
+        custom_command_json,
+        custom_env_json,
+        active_account_id,
+        rotation_enabled,
+        rotation_strategy,
+        rotation_preempt_percent,
+        tos_acknowledged_at,
+        last_detected_path,
+        last_detected_version,
+        last_scanned_at,
+        created_at,
+        updated_at
+      FROM local_engines;
+
+      DROP TABLE local_engines;
+      ALTER TABLE local_engines_v67 RENAME TO local_engines;
+
+      CREATE TABLE local_accounts_v67 (
+        id TEXT PRIMARY KEY,
+        engine TEXT NOT NULL REFERENCES local_engines(engine) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('host_default', 'oauth', 'relay', 'api_key', 'env_profile')),
+        label TEXT NOT NULL,
+        account_key TEXT,
+        account_label TEXT,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        route_kind TEXT NOT NULL DEFAULT 'unknown' CHECK (route_kind IN ('official', 'relay', 'api-key', 'unknown')),
+        route_label TEXT,
+        base_url TEXT,
+        auth_mode TEXT,
+        config_json TEXT,
+        secret_ref TEXT,
+        status TEXT NOT NULL DEFAULT 'ready' CHECK (status IN ('unauthenticated', 'ready', 'cooling', 'auth_expired')),
+        cooldown_until TEXT,
+        cooldown_reason TEXT,
+        last_error TEXT,
+        last_used_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        credential_slot TEXT
+      );
+
+      INSERT INTO local_accounts_v67 (
+        id, engine, kind, label, account_key, account_label, sort_order, enabled,
+        route_kind, route_label, base_url, auth_mode, config_json, secret_ref,
+        status, cooldown_until, cooldown_reason, last_error, last_used_at,
+        created_at, updated_at, credential_slot
+      )
+      SELECT
+        id, engine, kind, label, account_key, account_label, sort_order, enabled,
+        route_kind, route_label, base_url, auth_mode, config_json, secret_ref,
+        status, cooldown_until, cooldown_reason, last_error, last_used_at,
+        created_at, updated_at, credential_slot
+      FROM local_accounts;
+
+      DROP TABLE local_accounts;
+      ALTER TABLE local_accounts_v67 RENAME TO local_accounts;
+      CREATE INDEX idx_local_accounts_engine_order ON local_accounts(engine, enabled, sort_order, created_at);
+
+      CREATE TABLE collaboration_presets (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        strategy TEXT NOT NULL CHECK (strategy IN ('auto', 'verify', 'dual_review')),
+        default_scope TEXT NOT NULL DEFAULT 'turn' CHECK (default_scope IN ('turn', 'session')),
+        reviewers_json TEXT NOT NULL,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

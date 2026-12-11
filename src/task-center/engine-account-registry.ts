@@ -28,16 +28,29 @@ import {
   type AccountSecretEntry,
 } from './account-secrets.js';
 import type { CockpitAccountsEventAction, CockpitEnginesEventAction, TaskStore } from './store.js';
+import {
+  AgentCatalog,
+  buildCustomAgentSpec,
+  getBuiltinAgentSpec,
+  isValidEngineId,
+  NATIVE_COCKPIT_ENGINE_IDS,
+  resolveEnvTemplate,
+  type AgentLaunchSpec,
+  type EngineId,
+  type EngineModelPreferences,
+  type EngineProtocol,
+  type StoredEngineSpec,
+} from './engines/index.js';
 
-export type EngineKind = 'builtin' | 'custom-acp';
+export type EngineKind = 'native' | 'builtin' | 'builtin-preset' | 'acp-preset' | 'acp-registry' | 'custom-acp' | 'custom' | 'pi-rpc';
 export type RotationStrategy = 'priority' | 'quota';
-export type AccountKind = 'host_default' | 'oauth' | 'relay' | 'api_key';
+export type AccountKind = 'host_default' | 'oauth' | 'relay' | 'api_key' | 'env_profile';
 export type AccountStatus = 'unauthenticated' | 'ready' | 'cooling' | 'auth_expired';
 export type ProjectAccountPolicyMode = 'inherit' | 'pin' | 'allowlist';
 
-export const BUILTIN_COCKPIT_ENGINES: readonly SessionModelEngine[] = ['claude-code', 'codex', 'agy'] as const;
+export const BUILTIN_COCKPIT_ENGINES: readonly SessionModelEngine[] = NATIVE_COCKPIT_ENGINE_IDS;
 
-const BUILTIN_ENGINE_META: Record<SessionModelEngine, { agentId: string; displayName: string; defaultRole: string }> = {
+const BUILTIN_ENGINE_META: Record<string, { agentId: string; displayName: string; defaultRole: string }> = {
   'claude-code': { agentId: 'local-claude', displayName: 'Claude Code', defaultRole: 'Claude' },
   codex: { agentId: 'local-codex', displayName: 'Codex', defaultRole: 'Codex' },
   agy: { agentId: 'local-agy', displayName: 'Antigravity', defaultRole: 'Antigravity' },
@@ -46,6 +59,7 @@ const BUILTIN_ENGINE_META: Record<SessionModelEngine, { agentId: string; display
 const ORDER_STEP = 10;
 const MAX_LABEL_LENGTH = 80;
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const ENV_TEMPLATE_ONLY_PATTERN = /^\$\{(?:env:)?[A-Za-z_][A-Za-z0-9_]{0,127}\}$/;
 const HEADER_NAME_PATTERN = /^[A-Za-z0-9-]{1,128}$/;
 
 export class EngineAccountError extends Error {
@@ -58,10 +72,14 @@ export class EngineAccountError extends Error {
 export interface LocalEngineRecord {
   engine: SessionModelEngine;
   kind: EngineKind;
+  protocol: EngineProtocol;
   displayName: string;
   enabled: boolean;
+  sortOrder: number;
   customCommand?: string[];
   customEnv?: Record<string, string>;
+  spec?: StoredEngineSpec;
+  modelPrefs?: EngineModelPreferences;
   activeAccountId?: string;
   rotationEnabled: boolean;
   rotationStrategy: RotationStrategy;
@@ -74,12 +92,28 @@ export interface LocalEngineRecord {
   updatedAt: string;
 }
 
+export interface CreateCustomEngineInput {
+  /** 可选显式引擎 ID（不传则自动生成 custom:<slug>） */
+  engine?: string;
+  displayName: string;
+  protocol: Extract<EngineProtocol, 'acp' | 'pi-rpc'>;
+  command: readonly string[];
+  env?: Record<string, string>;
+  defaultModel?: string;
+  enabled?: boolean;
+  kind?: Extract<EngineKind, 'custom' | 'custom-acp' | 'acp-registry' | 'pi-rpc'>;
+  spec?: StoredEngineSpec;
+}
+
 export interface LocalAccountConfig {
   models?: string[];
   defaultModel?: string;
   modelProvider?: string;
   headers?: Record<string, string>;
   extraEnv?: Record<string, string>;
+  /** 非原生 env_profile 账号显式指定 API Key / BaseURL 写入的目标环境变量名 */
+  apiKeyEnvVar?: string;
+  baseUrlEnvVar?: string;
 }
 
 export interface LocalAccountRecord {
@@ -208,10 +242,14 @@ export interface EngineAccountRegistryOptions {
 interface RawEngineRow {
   engine: string;
   kind: string;
+  protocol?: string | null;
   display_name: string;
   enabled: number;
+  sort_order?: number | null;
   custom_command_json: string | null;
   custom_env_json: string | null;
+  spec_json?: string | null;
+  model_prefs_json?: string | null;
   active_account_id: string | null;
   rotation_enabled: number;
   rotation_strategy: string;
@@ -291,8 +329,49 @@ export function validateCommandArray(raw: readonly string[]): string[] {
 }
 
 function sensitiveSetting(key: string, value: string): boolean {
+  // 纯 `${env:VAR}` / `${VAR}` 引用模板不含明文密钥，允许存入公开环境变量配置（启动时再从宿主环境展开）
+  if (ENV_TEMPLATE_ONLY_PATTERN.test(value.trim())) return false;
   return /authorization|cookie|api[-_]?key|token|secret|password|credential|private[-_]?key|custom[-_]headers/i.test(key)
     || /:\/\/[^/\s]+@/.test(value) || /^(?:bearer|basic)\s/i.test(value);
+}
+
+export function validateModelPreferences(raw: EngineModelPreferences): EngineModelPreferences {
+  const cleanId = (value: unknown): string | undefined => {
+    if (typeof value !== 'string') return undefined;
+    const trimmed = value.trim();
+    if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed) || trimmed.length > 160) {
+      throw new EngineAccountError(400, `模型 ID 格式无效：${String(value)}`);
+    }
+    return trimmed;
+  };
+  const cleanList = (arr: unknown, label: string): string[] | undefined => {
+    if (arr === undefined) return undefined;
+    if (!Array.isArray(arr) || arr.length > 200) {
+      throw new EngineAccountError(400, `${label} 须为不超过 200 项的数组`);
+    }
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const item of arr) {
+      const id = cleanId(item);
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+    return out;
+  };
+  const defaultModel = raw.defaultModel === undefined || raw.defaultModel === ''
+    ? undefined
+    : cleanId(raw.defaultModel);
+  const customModels = cleanList(raw.customModels, 'customModels');
+  const hiddenModels = cleanList(raw.hiddenModels, 'hiddenModels');
+  const modelOrder = cleanList(raw.modelOrder, 'modelOrder');
+  return {
+    ...(defaultModel ? { defaultModel } : {}),
+    ...(customModels?.length ? { customModels } : {}),
+    ...(hiddenModels?.length ? { hiddenModels } : {}),
+    ...(modelOrder?.length ? { modelOrder } : {}),
+  };
 }
 
 export function validateEnvRecord(raw: Record<string, string>): Record<string, string> {
@@ -333,8 +412,12 @@ function parseJson<T>(raw: string | null): T | undefined {
   try { return JSON.parse(raw) as T; } catch { return undefined; }
 }
 
+function safeAccountIdPrefix(engine: string): string {
+  return engine.replace(/[^a-z0-9_-]+/gi, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'engine';
+}
+
 export function hostDefaultAccountId(engine: SessionModelEngine): string {
-  return `host-${engine}`;
+  return `host-${safeAccountIdPrefix(engine)}`;
 }
 
 export class EngineAccountRegistry {
@@ -347,6 +430,8 @@ export class EngineAccountRegistry {
   private readonly now: () => number;
   private readonly listeners = new Set<(event: EngineChangeEvent) => void>();
 
+  readonly catalog: AgentCatalog;
+
   constructor(options: EngineAccountRegistryOptions) {
     this.db = options.db;
     this.dataDir = options.dataDir;
@@ -355,8 +440,47 @@ export class EngineAccountRegistry {
     this.localCommands = options.localCommands ?? {};
     this.store = options.store;
     this.now = options.now ?? (() => Date.now());
+    this.catalog = new AgentCatalog({
+      listCustomSpecs: () => this.listCustomSpecsFromDb(),
+      getCustomSpec: engine => this.getCustomSpecFromDb(engine),
+    });
     this.ensureBuiltinEngines();
     this.moveLegacyCredentials();
+  }
+
+  private listCustomSpecsFromDb(): AgentLaunchSpec[] {
+    const rows = this.db.prepare('SELECT * FROM local_engines').all() as unknown as RawEngineRow[];
+    const out: AgentLaunchSpec[] = [];
+    for (const row of rows) {
+      if (getBuiltinAgentSpec(row.engine)) continue;
+      const rec = this.toEngine(row);
+      out.push(buildCustomAgentSpec({
+        engine: rec.engine,
+        displayName: rec.displayName,
+        protocol: rec.protocol,
+        kind: rec.kind,
+        customCommand: rec.customCommand,
+        spec: rec.spec,
+        sortOrder: rec.sortOrder,
+      }));
+    }
+    return out;
+  }
+
+  private getCustomSpecFromDb(engine: EngineId): AgentLaunchSpec | undefined {
+    if (getBuiltinAgentSpec(engine)) return undefined;
+    const row = this.db.prepare('SELECT * FROM local_engines WHERE engine = ?').get(engine) as unknown as RawEngineRow | undefined;
+    if (!row) return undefined;
+    const rec = this.toEngine(row);
+    return buildCustomAgentSpec({
+      engine: rec.engine,
+      displayName: rec.displayName,
+      protocol: rec.protocol,
+      kind: rec.kind,
+      customCommand: rec.customCommand,
+      spec: rec.spec,
+      sortOrder: rec.sortOrder,
+    });
   }
 
   /** v58 previews allowed credential headers/env in public JSON. Write the protected copy first so an interrupted upgrade can retry. */
@@ -385,8 +509,11 @@ export class EngineAccountRegistry {
     }
   }
 
-  runtimeEngineEnv(engine: SessionModelEngine): Record<string,string> {
-    return {...this.getEngine(engine).customEnv,...getAccountSecret(this.dataDir,`engine:${engine}`)?.env};
+  runtimeEngineEnv(engine: SessionModelEngine, hostEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
+    const rec = this.getEngine(engine);
+    const expandedCustom = resolveEnvTemplate(rec.customEnv, hostEnv);
+    const expandedSpec = resolveEnvTemplate(rec.spec?.envTemplate, hostEnv);
+    return { ...expandedSpec, ...expandedCustom, ...getAccountSecret(this.dataDir, `engine:${engine}`)?.env };
   }
 
   subscribe(listener: (event: EngineChangeEvent) => void): () => void {
@@ -428,28 +555,52 @@ export class EngineAccountRegistry {
     const at = this.nowIso();
     const stmt = this.db.prepare(`
       INSERT OR IGNORE INTO local_engines
-        (engine, kind, display_name, enabled, rotation_enabled, rotation_strategy, created_at, updated_at)
-      VALUES (?, 'builtin', ?, ?, 0, 'priority', ?, ?)
+        (engine, kind, protocol, display_name, enabled, sort_order, rotation_enabled, rotation_strategy, created_at, updated_at)
+      VALUES (?, 'native', ?, ?, ?, ?, 0, 'priority', ?, ?)
     `);
     for (const engine of BUILTIN_COCKPIT_ENGINES) {
       if (existing.has(engine)) continue;
+      const spec = getBuiltinAgentSpec(engine);
       // 有历史静态配置时优先启用已配置的引擎；零配置冷启动默认先启用全部三家待首次扫描校准
       const enabled = hasStaticAgents ? (configuredEngines.has(engine) ? 1 : 0) : 1;
-      stmt.run(engine, BUILTIN_ENGINE_META[engine].displayName, enabled, at, at);
+      stmt.run(
+        engine,
+        spec?.protocol ?? 'acp',
+        spec?.meta.displayName ?? BUILTIN_ENGINE_META[engine]?.displayName ?? engine,
+        enabled,
+        spec?.defaultSortOrder ?? 100,
+        at,
+        at,
+      );
     }
   }
 
   private toEngine(row: RawEngineRow): LocalEngineRecord {
     const engine = row.engine as SessionModelEngine;
+    const builtinSpec = getBuiltinAgentSpec(engine);
     const customCommand = parseJson<string[]>(row.custom_command_json);
     const customEnv = parseJson<Record<string, string>>(row.custom_env_json);
+    const spec = parseJson<StoredEngineSpec>(row.spec_json ?? null);
+    const modelPrefs = parseJson<EngineModelPreferences>(row.model_prefs_json ?? null);
+    const inferredProtocol: EngineProtocol = (
+      row.protocol === 'claude-stream' || row.protocol === 'codex-rpc' || row.protocol === 'acp' || row.protocol === 'pi-rpc'
+        ? row.protocol
+        : builtinSpec?.protocol ?? (engine === 'claude-code' ? 'claude-stream' : engine === 'codex' ? 'codex-rpc' : 'acp')
+    );
+    const sortOrder = typeof row.sort_order === 'number'
+      ? row.sort_order
+      : builtinSpec?.defaultSortOrder ?? 100;
     return {
       engine,
       kind: row.kind as EngineKind,
+      protocol: inferredProtocol,
       displayName: engine === 'agy' && row.display_name === 'agy' ? BUILTIN_ENGINE_META.agy.displayName : row.display_name,
       enabled: row.enabled === 1,
+      sortOrder,
       ...(customCommand?.length ? { customCommand } : {}),
       ...(customEnv && Object.keys(customEnv).length ? { customEnv } : {}),
+      ...(spec ? { spec } : {}),
+      ...(modelPrefs && Object.keys(modelPrefs).length ? { modelPrefs } : {}),
       ...(row.active_account_id ? { activeAccountId: row.active_account_id } : {}),
       rotationEnabled: row.rotation_enabled === 1,
       rotationStrategy: (row.rotation_strategy === 'quota' ? 'quota' : 'priority') as RotationStrategy,
@@ -511,10 +662,14 @@ export class EngineAccountRegistry {
 
   listEngines(): LocalEngineRecord[] {
     const rows = this.db.prepare('SELECT * FROM local_engines').all() as unknown as RawEngineRow[];
-    const order = new Map<string, number>(BUILTIN_COCKPIT_ENGINES.map((engine, idx) => [engine, idx]));
     return rows
       .map(row => this.toEngine(row))
-      .sort((a, b) => (order.get(a.engine) ?? 99) - (order.get(b.engine) ?? 99) || a.engine.localeCompare(b.engine));
+      .sort((a, b) => a.sortOrder - b.sortOrder || a.engine.localeCompare(b.engine));
+  }
+
+  hasEngine(engine: string): boolean {
+    const row = this.db.prepare('SELECT 1 FROM local_engines WHERE engine = ?').get(engine);
+    return Boolean(row);
   }
 
   getEngine(engine: SessionModelEngine): LocalEngineRecord {
@@ -523,24 +678,172 @@ export class EngineAccountRegistry {
     return this.toEngine(row);
   }
 
+  /** 按需将某个内置 Preset 引擎物化到 local_engines（已存在则直接返回） */
+  ensurePresetEngine(
+    engine: EngineId,
+    options?: { enabled?: boolean; detectedPath?: string; detectedVersion?: string },
+  ): LocalEngineRecord {
+    if (this.hasEngine(engine)) return this.getEngine(engine);
+    const spec = getBuiltinAgentSpec(engine);
+    if (!spec) throw new EngineAccountError(404, `未知内置引擎预设：${engine}`);
+    const at = this.nowIso();
+    const kind: EngineKind = spec.source === 'native'
+      ? 'native'
+      : spec.protocol === 'pi-rpc'
+        ? 'pi-rpc'
+        : 'acp-preset';
+    const maxSort = this.listEngines().reduce((max, item) => Math.max(max, item.sortOrder), 0);
+    const sortOrder = spec.source === 'native' ? spec.defaultSortOrder : Math.max(maxSort + ORDER_STEP, spec.defaultSortOrder);
+    this.db.prepare(`
+      INSERT OR IGNORE INTO local_engines
+        (engine, kind, protocol, display_name, enabled, sort_order, last_detected_path, last_detected_version, rotation_enabled, rotation_strategy, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'priority', ?, ?)
+    `).run(
+      spec.id,
+      kind,
+      spec.protocol,
+      spec.meta.displayName,
+      options?.enabled ? 1 : 0,
+      sortOrder,
+      options?.detectedPath ?? null,
+      options?.detectedVersion ?? null,
+      at,
+      at,
+    );
+    const created = this.getEngine(spec.id);
+    this.emit({ kind: 'engine', action: 'updated', engine: spec.id });
+    return created;
+  }
+
+  /** 注册自定义 ACP / Pi-RPC（或 ACP Registry）引擎 */
+  createCustomEngine(input: CreateCustomEngineInput): LocalEngineRecord {
+    const displayName = input.displayName.trim();
+    if (!displayName || displayName.length > MAX_LABEL_LENGTH) {
+      throw new EngineAccountError(400, '引擎名称长度须为 1 到 80 个字符');
+    }
+    if (input.protocol !== 'acp' && input.protocol !== 'pi-rpc') {
+      throw new EngineAccountError(400, '自定义引擎仅支持 acp 或 pi-rpc 协议');
+    }
+    const cleanCommand = validateCommandArray(input.command);
+    const cleanEnv = input.env ? validateEnvRecord(input.env) : undefined;
+    const cleanModelPrefs = input.defaultModel?.trim()
+      ? validateModelPreferences({ defaultModel: input.defaultModel.trim() })
+      : undefined;
+    let engineId = input.engine?.trim().toLowerCase() ?? '';
+    if (!engineId) {
+      const slug = displayName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 32) || randomUUID().slice(0, 8);
+      engineId = `custom:${slug}`;
+      if (this.hasEngine(engineId)) {
+        engineId = `custom:${slug}-${randomUUID().slice(0, 4)}`;
+      }
+    }
+    if (!isValidEngineId(engineId) || engineId === 'direct' || engineId === 'core') {
+      throw new EngineAccountError(400, `引擎 ID 格式无效：${engineId}`);
+    }
+    if (getBuiltinAgentSpec(engineId)) {
+      throw new EngineAccountError(409, `引擎 ID 与内置预设冲突：${engineId}`);
+    }
+    if (this.hasEngine(engineId)) {
+      throw new EngineAccountError(409, `引擎已存在：${engineId}`);
+    }
+    const kind: EngineKind = input.kind ?? (input.protocol === 'pi-rpc' ? 'pi-rpc' : 'custom-acp');
+    const maxSort = this.listEngines().reduce((max, item) => Math.max(max, item.sortOrder), 100);
+    const at = this.nowIso();
+    this.db.prepare(`
+      INSERT INTO local_engines
+        (engine, kind, protocol, display_name, enabled, sort_order, custom_command_json, custom_env_json, spec_json, model_prefs_json, rotation_enabled, rotation_strategy, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'priority', ?, ?)
+    `).run(
+      engineId,
+      kind,
+      input.protocol,
+      displayName,
+      input.enabled === false ? 0 : 1,
+      maxSort + ORDER_STEP,
+      JSON.stringify(cleanCommand),
+      cleanEnv && Object.keys(cleanEnv).length ? JSON.stringify(cleanEnv) : null,
+      input.spec ? JSON.stringify(input.spec) : null,
+      cleanModelPrefs && Object.keys(cleanModelPrefs).length ? JSON.stringify(cleanModelPrefs) : null,
+      at,
+      at,
+    );
+    this.ensureHostDefaultAccount(engineId, { routeKind: 'unknown', status: 'ready' });
+    const created = this.getEngine(engineId);
+    this.emit({ kind: 'engine', action: 'updated', engine: engineId });
+    return created;
+  }
+
+  /** 删除用户自定义或 Registry 引擎（内置引擎拒绝删除，仅可停用） */
+  deleteCustomEngine(engine: EngineId): { deleted: true; engine: EngineId } {
+    const current = this.getEngine(engine);
+    if (getBuiltinAgentSpec(engine) || current.kind === 'native' || current.kind === 'builtin') {
+      throw new EngineAccountError(400, '内置引擎不能删除，如需隐藏请将其停用');
+    }
+    const accounts = this.listAccounts(engine);
+    for (const acct of accounts) {
+      deleteAccountSecret(this.dataDir, acct.secretRef);
+    }
+    deleteAccountSecret(this.dataDir, `engine:${engine}`);
+    this.db.prepare('DELETE FROM local_engines WHERE engine = ?').run(engine);
+    this.emit({ kind: 'engine', action: 'updated', engine });
+    return { deleted: true, engine };
+  }
+
+  /** 调整已登记引擎的全局展示顺序（同步影响新建、交接与协作列表） */
+  reorderEngines(engineIds: readonly EngineId[]): LocalEngineRecord[] {
+    const existing = this.listEngines();
+    const byId = new Map(existing.map(item => [item.engine, item]));
+    const ordered: LocalEngineRecord[] = [];
+    const seen = new Set<string>();
+    for (const id of engineIds) {
+      const found = byId.get(id);
+      if (found && !seen.has(id)) {
+        seen.add(id);
+        ordered.push(found);
+      }
+    }
+    for (const item of existing) {
+      if (!seen.has(item.engine)) ordered.push(item);
+    }
+    const at = this.nowIso();
+    const stmt = this.db.prepare('UPDATE local_engines SET sort_order = ?, updated_at = ? WHERE engine = ?');
+    for (let i = 0; i < ordered.length; i++) {
+      stmt.run((i + 1) * ORDER_STEP, at, ordered[i].engine);
+    }
+    this.emit({ kind: 'engine', action: 'updated' });
+    return this.listEngines();
+  }
+
+  /** 更新单引擎模型偏好（默认模型 / 隐藏模型 / 排序 / 自定义模型 ID） */
+  updateModelPrefs(engine: EngineId, prefs: EngineModelPreferences | null): LocalEngineRecord {
+    this.getEngine(engine);
+    const validated = prefs === null ? undefined : validateModelPreferences(prefs);
+    const serialized = validated && Object.keys(validated).length ? JSON.stringify(validated) : null;
+    const at = this.nowIso();
+    this.db.prepare('UPDATE local_engines SET model_prefs_json = ?, updated_at = ? WHERE engine = ?')
+      .run(serialized, at, engine);
+    const updated = this.getEngine(engine);
+    this.emit({ kind: 'engine', action: 'updated', engine });
+    return updated;
+  }
+
   enabledEngines(): SessionModelEngine[] {
     return this.listEngines().filter(item => item.enabled).map(item => item.engine);
   }
 
-  /** 返回某引擎的有效启动命令：优先用户覆写，其次静态配置，最后默认命令 */
+  /** 返回某引擎的有效启动命令：优先用户覆写，其次静态配置，最后探测路径 + Spec 默认参数 */
   effectiveCommand(engine: SessionModelEngine): string[] | undefined {
     const record = this.getEngine(engine);
     if (record.customCommand?.length) return [...record.customCommand];
     const fromStatic = this.localCommands[engine];
     if (fromStatic?.length) return [...fromStatic];
     if (record.lastDetectedPath) {
-      if (engine === 'codex') return [record.lastDetectedPath, 'app-server'];
-      if (engine === 'agy') {
-        return /magpie/i.test(record.lastDetectedPath)
-          ? [record.lastDetectedPath, 'agy', 'run', 'acp']
-          : [record.lastDetectedPath, 'acp'];
-      }
-      return [record.lastDetectedPath];
+      const wrapper = engine === 'agy' && /magpie/i.test(record.lastDetectedPath) ? 'magpie' : undefined;
+      return this.catalog.suggestedCommandFor(engine, record.lastDetectedPath, wrapper);
     }
     return undefined;
   }
@@ -548,12 +851,12 @@ export class EngineAccountRegistry {
   /**
    * 合成当前驾驶舱可用的 AgentConfig 列表（动态热生效）：
    * - 保留非驾驶舱静态 Agent（如 direct 引擎）不动；
-   * - 对每个已启用的驾驶舱内置引擎，若静态配置已有对应 develop Agent 则沿用其 id / role / model / permissionMode / maxConcurrency，
-   *   否则按内置元数据合成标准本机 Agent，实现 agents: [] 零配置启动与免重启启停引擎。
+   * - 对每个已启用的驾驶舱引擎（含老三家、内置 Preset 与自定义引擎），沿用静态配置或按目录档案合成标准本机 Agent。
    */
   synthesizedAgents(): AgentConfig[] {
+    const registeredSet = new Set(this.listEngines().map(e => e.engine));
     const nonCockpit = this.staticAgents.filter(
-      agent => !isBuiltinCockpitEngine(agent.engine) || !agent.capabilities.includes('develop'),
+      agent => (!isBuiltinCockpitEngine(agent.engine) && !registeredSet.has(agent.engine)) || !agent.capabilities.includes('develop'),
     );
     const result: AgentConfig[] = [...nonCockpit];
     for (const eng of this.listEngines()) {
@@ -564,15 +867,17 @@ export class EngineAccountRegistry {
       if (staticMatches.length > 0) {
         result.push(...staticMatches);
       } else {
+        const spec = this.catalog.get(eng.engine);
         const meta = BUILTIN_ENGINE_META[eng.engine];
         result.push({
-          id: meta.agentId,
-          role: meta.defaultRole,
+          id: meta?.agentId ?? spec?.defaultAgentId ?? `local-${eng.engine.replace(/[^a-z0-9-]+/gi, '-')}`,
+          role: meta?.defaultRole ?? spec?.meta.shortName ?? eng.displayName,
           capabilities: ['develop'],
           engine: eng.engine,
           permissionMode: 'auto',
-          provider: NATIVE_ENGINE_PROVIDER[eng.engine],
-          model: 'default',
+          provider: NATIVE_ENGINE_PROVIDER[eng.engine] ?? 'openai',
+          model: eng.modelPrefs?.defaultModel ?? 'default',
+          ...(eng.modelPrefs?.customModels?.length ? { models: eng.modelPrefs.customModels } : {}),
           skills: [],
           maxConcurrency: this.defaultConcurrency,
         });
@@ -581,10 +886,11 @@ export class EngineAccountRegistry {
     return result;
   }
 
-  /** 仅返回驾驶舱可展示和新建会话的本机开发 Agent 列表 */
+  /** 仅返回驾驶舱可展示和新建会话的本机开发 Agent 列表（严格限于 local_engines 已启用的引擎，避免静态工厂 Docker Agent 误入） */
   cockpitAgents(): AgentConfig[] {
+    const enabledEngines = new Set(this.listEngines().filter(e => e.enabled).map(e => e.engine));
     return this.synthesizedAgents().filter(
-      agent => isBuiltinCockpitEngine(agent.engine) && agent.capabilities.includes('develop'),
+      agent => enabledEngines.has(agent.engine) && agent.engine !== 'direct' && agent.engine !== 'core' && agent.capabilities.includes('develop'),
     );
   }
 
@@ -788,7 +1094,7 @@ export class EngineAccountRegistry {
     if (!label || label.length > MAX_LABEL_LENGTH) {
       throw new EngineAccountError(400, '账号名称长度须为 1 到 80 个字符');
     }
-    const id = input.id?.trim() || `${input.engine}-${randomUUID().slice(0, 8)}`;
+    const id = input.id?.trim() || `${safeAccountIdPrefix(input.engine)}-${randomUUID().slice(0, 8)}`;
     if (!/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(id)) {
       throw new EngineAccountError(400, '账号 ID 格式无效');
     }
@@ -799,6 +1105,14 @@ export class EngineAccountRegistry {
     if (input.kind === 'relay' && !baseUrl) {
       throw new EngineAccountError(400, '中转通道必须填写有效的上游地址');
     }
+    const validateOptionalEnvKey = (raw?: string, field = '环境变量名'): string | undefined => {
+      if (!raw?.trim()) return undefined;
+      const key = raw.trim();
+      if (!ENV_KEY_PATTERN.test(key)) throw new EngineAccountError(400, `${field}无效：${raw}`);
+      return key;
+    };
+    const cleanApiKeyEnvVar = validateOptionalEnvKey(input.config?.apiKeyEnvVar, 'API Key 环境变量名');
+    const cleanBaseUrlEnvVar = validateOptionalEnvKey(input.config?.baseUrlEnvVar, 'BaseURL 环境变量名');
     const cleanHeaders = validateHeaders(input.config?.headers);
     const cleanConfig: LocalAccountConfig | undefined = input.config
       ? {
@@ -807,6 +1121,8 @@ export class EngineAccountRegistry {
         ...(input.config.modelProvider?.trim() ? { modelProvider: input.config.modelProvider.trim() } : {}),
         ...(cleanHeaders ? { headers: cleanHeaders } : {}),
         ...(input.config.extraEnv ? { extraEnv: validateEnvRecord(input.config.extraEnv) } : {}),
+        ...(cleanApiKeyEnvVar ? { apiKeyEnvVar: cleanApiKeyEnvVar } : {}),
+        ...(cleanBaseUrlEnvVar ? { baseUrlEnvVar: cleanBaseUrlEnvVar } : {}),
       }
       : undefined;
 
@@ -910,6 +1226,20 @@ export class EngineAccountRegistry {
           ...(patch.config.modelProvider?.trim() ? { modelProvider: patch.config.modelProvider.trim() } : {}),
           ...(validateHeaders(patch.config.headers) ? { headers: validateHeaders(patch.config.headers) } : {}),
           ...(patch.config.extraEnv ? { extraEnv: validateEnvRecord(patch.config.extraEnv) } : {}),
+          ...(patch.config.apiKeyEnvVar?.trim()
+            ? (() => {
+              const k = patch.config!.apiKeyEnvVar!.trim();
+              if (!ENV_KEY_PATTERN.test(k)) throw new EngineAccountError(400, `API Key 环境变量名无效：${k}`);
+              return { apiKeyEnvVar: k };
+            })()
+            : {}),
+          ...(patch.config.baseUrlEnvVar?.trim()
+            ? (() => {
+              const k = patch.config!.baseUrlEnvVar!.trim();
+              if (!ENV_KEY_PATTERN.test(k)) throw new EngineAccountError(400, `BaseURL 环境变量名无效：${k}`);
+              return { baseUrlEnvVar: k };
+            })()
+            : {}),
         };
 
     let nextSecretRef = current.secretRef;
@@ -1171,12 +1501,12 @@ export class EngineAccountRegistry {
     };
   }
 
-  listProjectPolicies(projectId: string): Record<SessionModelEngine, ProjectAccountPolicy> {
-    return {
-      'claude-code': this.getProjectPolicy(projectId, 'claude-code'),
-      codex: this.getProjectPolicy(projectId, 'codex'),
-      agy: this.getProjectPolicy(projectId, 'agy'),
-    };
+  listProjectPolicies(projectId: string): Record<string, ProjectAccountPolicy> {
+    const out: Record<string, ProjectAccountPolicy> = {};
+    for (const engine of new Set([...BUILTIN_COCKPIT_ENGINES, ...this.listEngines().map(e => e.engine)])) {
+      out[engine] = this.getProjectPolicy(projectId, engine);
+    }
+    return out;
   }
 
   validateProjectPolicy(engine: SessionModelEngine, input: UpsertProjectPolicyInput) {

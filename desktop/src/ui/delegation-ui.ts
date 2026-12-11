@@ -9,6 +9,7 @@
  * - 零 DOM 依赖、纯字符串输出，便于独立单测与 DOM 快照断言。
  */
 import {
+  collabChannelLabel,
   collaborationStrategyLabel,
   compareDelegationsByLatestActivity,
   delegationModeLabel,
@@ -21,8 +22,10 @@ import {
   normalizeCollaborationStrategyUi,
   resolveEffectiveReviewers,
   reviewerEffortOptions,
+  safetyTierLabel,
   shortModelLabel,
   type CockpitAgent,
+  type CollaborationPresetRecord,
   type DelegationPendingApproval,
   type DelegationRecord,
   type NativeSubagentRecord,
@@ -1598,7 +1601,8 @@ export function collabAllowedAgentListHtml(
   return agents.map(a => {
     const checked = !allowedSet || allowedSet.has(a.id);
     const soleChecked = checked && checkedCount === 1 && agents.length > 1;
-    return `<label class="collab-agent-opt"${soleChecked ? ' title="至少保留一个可委派的 Agent"' : ''}><input type="checkbox" data-collab-agent-opt="${scope}" value="${esc(a.id)}"${checked ? ' checked' : ''}${disabled || soleChecked ? ' disabled' : ''}${soleChecked ? ' data-collab-sole="true"' : ''}><span class="agent-engine-mark ${agentEngineClass(a.engine)}" aria-hidden="true">${agentEngineIcon(a.engine)}</span><span>${esc(a.name)}</span><span class="collab-agent-eng">${esc(engineLabel(a.engine))}</span></label>`;
+    const tierText = safetyTierLabel(a.safetyTier, a.engine);
+    return `<label class="collab-agent-opt"${soleChecked ? ' title="至少保留一个可委派的 Agent"' : ''}><input type="checkbox" data-collab-agent-opt="${scope}" value="${esc(a.id)}"${checked ? ' checked' : ''}${disabled || soleChecked ? ' disabled' : ''}${soleChecked ? ' data-collab-sole="true"' : ''}><span class="agent-engine-mark ${agentEngineClass(a.engine)}" aria-hidden="true">${agentEngineIcon(a.iconKey || a.engine)}</span><span>${esc(a.name)}</span><span class="collab-safety-tag" data-collab-safety-tier="${esc(a.safetyTier ?? '')}">${esc(tierText)}</span><span class="collab-agent-eng">${esc(engineLabel(a.engine, a))}</span></label>`;
   }).join('');
 }
 
@@ -1623,10 +1627,12 @@ function renderReviewerSlotEditor(opts: {
   const agentOptionsHtml = reviewerAgentOptionsHtml(agents, selectedAgent?.id);
   const modelOptionsHtml = reviewerModelOptionsHtml(selectedAgent, currentModel);
   const effortBtnsHtml = reviewerEffortButtonsHtml(scope, slotIndex, effortOpts, currentEffort, disabled);
+  const slotSafety = selectedAgent ? safetyTierLabel(selectedAgent.safetyTier, selectedAgent.engine) : '';
 
   return `<div class="collab-reviewer-slot${focused ? ' is-focused' : ''}" data-collab-reviewer-slot="${slotIndex}" data-slot-agent="${esc(selectedAgent?.id ?? '')}" data-slot-model="${esc(currentModel || 'default')}">
     <div class="collab-reviewer-slot-head">
       <span class="collab-popover-label" data-slot-heading>${esc(slotHeading)}</span>
+      ${slotSafety ? `<span class="collab-safety-tag" data-collab-slot-safety>${esc(slotSafety)}</span>` : ''}
     </div>
     <div class="collab-reviewer-selects">
       <select class="collab-select" aria-label="${esc(slotHeading)} 引擎" data-collab-reviewer-agent="${scope}" data-reviewer-slot="${slotIndex}"${disabled ? ' disabled' : ''}>${agentOptionsHtml}</select>
@@ -1763,6 +1769,7 @@ export function collaborationComposerControlHtml(opts: {
   disabled?: boolean;
   activeCount?: number;
   legacyCollabMode?: boolean;
+  presets?: readonly CollaborationPresetRecord[];
 }): string {
   const {
     scope,
@@ -1776,6 +1783,7 @@ export function collaborationComposerControlHtml(opts: {
     disabled = false,
     activeCount = 0,
     legacyCollabMode = false,
+    presets = [],
   } = opts;
   const enabled = Boolean(policy.enabled);
   const strategy = normalizeCollaborationStrategyUi(policy.strategy);
@@ -1783,6 +1791,8 @@ export function collaborationComposerControlHtml(opts: {
   const allowedSet = policy.allowedAgentIds?.length ? new Set(policy.allowedAgentIds) : undefined;
   const checkedCount = agents.filter(a => !allowedSet || allowedSet.has(a.id)).length;
   const toggleMeta = collaborationToggleMeta({ policy, agents, parentAgentId, activeCount, legacyCollabMode });
+  const parentAgent = parentAgentId ? agents.find(a => a.id === parentAgentId) : undefined;
+  const channelText = parentAgent ? collabChannelLabel(parentAgent) : '';
 
   const readinessText = !enabled
     ? '未开启'
@@ -1813,18 +1823,30 @@ export function collaborationComposerControlHtml(opts: {
     { id: 'dual_review', title: '双引擎复核' },
   ];
 
+  const presetsHtml = presets.length
+    ? `<div class="collab-presets-block" data-collab-presets>
+        <div class="collab-popover-label">常用分工预设</div>
+        <div class="collab-presets-row">
+          ${presets.slice(0, 6).map(preset => `<button type="button" class="collab-preset-chip" data-collab-preset-pick="${esc(preset.id)}" data-collab-scope="${scope}" title="${esc(preset.description || preset.name)}"${disabled ? ' disabled' : ''}>${esc(preset.name)}</button>`).join('')}
+        </div>
+      </div>`
+    : '';
+
   const popoverHtml = popoverOpen
     ? `<div class="collab-popover" data-collab-popover="${scope}" role="dialog" aria-label="自主协作编排">
         <div class="collab-popover-head">
           <div class="collab-popover-head-left">
             <strong>自主协作</strong>
             <span class="collab-ready-tag${enabled ? (pendingRestartNotice || envReady === false ? ' is-pending' : ' is-ready') : ''}" data-collab-ready-tag>${esc(readinessText)}</span>
+            ${channelText ? `<span class="collab-channel-tag" data-collab-channel title="主会话协作委派通道">${esc(channelText)}</span>` : ''}
           </div>
           <label class="collab-switch">
             <input type="checkbox" data-collab-toggle-enabled="${scope}"${enabled ? ' checked' : ''}${disabled ? ' disabled' : ''}>
             <span data-collab-switch-text>${enabled ? '已开启' : '未开启'}</span>
           </label>
         </div>
+
+        ${presetsHtml}
 
         <div class="collab-strategy-grid" role="radiogroup" aria-label="协作策略">
           ${strategyCards.map(card => {

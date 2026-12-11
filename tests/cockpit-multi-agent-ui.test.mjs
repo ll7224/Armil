@@ -1,0 +1,315 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { JSDOM } from 'jsdom';
+
+import { DEFAULT_AGENT_CATALOG } from '../src/task-center/engines/index.ts';
+import { BRAND_ICON_PATHS, renderBrandIcon, resolveBrandIconKey } from '../desktop/src/ui/brand-icons.ts';
+import { agentEngineIcon } from '../desktop/src/ui/icons.ts';
+import {
+  collabChannelLabel,
+  engineLabel,
+  protocolDisplayLabel,
+  safetyTierLabel,
+  supportsGoalMode,
+  supportsNativeResume,
+} from '../desktop/src/cockpit.ts';
+import { renderEnginesAccountsView } from '../desktop/src/ui/engines-accounts.ts';
+import { EnginesAccountsController, splitCommandLine } from '../desktop/src/ui/engines-accounts-controller.ts';
+import { composerAddControlHtml } from '../desktop/src/ui/composer-add-menu.ts';
+import { collaborationComposerControlHtml } from '../desktop/src/ui/delegation-ui.ts';
+
+test('MA-05 catalog completeness: all 33 presets satisfy schema, icon mapping, protocol, safety tier, and install hints', () => {
+  const allSpecs = DEFAULT_AGENT_CATALOG.listAll();
+  assert.ok(allSpecs.length >= 33, `expected >= 33 built-in presets, got ${allSpecs.length}`);
+  const seenIds = new Set();
+  for (const spec of allSpecs) {
+    assert.ok(!seenIds.has(spec.id), `duplicate preset id: ${spec.id}`);
+    seenIds.add(spec.id);
+    assert.ok(spec.meta.displayName.trim().length > 0, `${spec.id} missing displayName`);
+    assert.ok(spec.meta.shortName.trim().length > 0, `${spec.id} missing shortName`);
+    assert.ok(['native', 'cn', 'global', 'oss'].includes(spec.meta.category), `${spec.id} invalid category ${spec.meta.category}`);
+    assert.ok(['claude-stream', 'codex-rpc', 'acp', 'pi-rpc'].includes(spec.protocol), `${spec.id} invalid protocol ${spec.protocol}`);
+    assert.ok(['L1-sandbox', 'L2-host-gate', 'L3-snapshot'].includes(spec.capabilities.collaboration.safetyTier), `${spec.id} invalid safetyTier`);
+    assert.ok(spec.meta.installHint.command.trim().length > 0, `${spec.id} missing installHint.command`);
+    assert.ok(spec.meta.installHint.docsUrl.startsWith('https://'), `${spec.id} docsUrl must be https`);
+    assert.ok(DEFAULT_AGENT_CATALOG.has(spec.id), `${spec.id} missing from DEFAULT_AGENT_CATALOG`);
+
+    // Monochrome currentColor SVG exists for both spec.meta.iconKey and spec.id
+    const resolvedKey = resolveBrandIconKey(spec.meta.iconKey);
+    assert.ok(BRAND_ICON_PATHS[resolvedKey], `${spec.id} iconKey "${spec.meta.iconKey}" missing in BRAND_ICON_PATHS`);
+    const svg = agentEngineIcon(spec.meta.iconKey);
+    assert.match(svg, /^<svg\b[^>]*viewBox="0 0 24 24"/);
+    assert.match(svg, /currentColor/);
+    assert.doesNotMatch(svg, /linearGradient|radialGradient/);
+  }
+
+  // Explicitly verify all requested mainstream domestic + global + Pi/OMP agents exist
+  for (const required of ['claude-code', 'codex', 'agy', 'dsh', 'codebuddy', 'mcode', 'zcode', 'qoder', 'qwen-code', 'kimi', 'mimo', 'iflow', 'trae', 'omp', 'pi', 'gemini-cli', 'opencode', 'cursor', 'copilot', 'grok', 'kiro', 'devin', 'droid', 'auggie', 'junie', 'vibe', 'muse', 'amp', 'cline', 'kilo', 'goose', 'hermes', 'openclaw']) {
+    assert.ok(seenIds.has(required), `required agent "${required}" missing from presets`);
+    assert.ok(engineLabel(required).length > 0);
+  }
+  assert.match(renderBrandIcon('custom:corp-agent'), /<svg\b/);
+  assert.equal(engineLabel('custom:corp-agent'), 'corp-agent');
+  assert.equal(supportsGoalMode({ goalMode: 'none' }), false);
+  assert.equal(supportsGoalMode({ goalMode: 'native' }), true);
+  assert.equal(supportsNativeResume({ nativeResume: 'none' }), false);
+  assert.equal(supportsNativeResume({ nativeResume: 'native' }), true);
+  // Pi / OMP honestly advertise L3-snapshot & ['auto'] permission mode
+  const ompSpec = DEFAULT_AGENT_CATALOG.get('omp');
+  const piSpec = DEFAULT_AGENT_CATALOG.get('pi');
+  assert.equal(ompSpec.capabilities.collaboration.safetyTier, 'L3-snapshot');
+  assert.deepEqual([...ompSpec.capabilities.permissionModes], ['auto']);
+  assert.equal(ompSpec.capabilities.hostApproval, 'none');
+  assert.equal(piSpec.capabilities.collaboration.safetyTier, 'L3-snapshot');
+  // Quote-aware command splitting preserves paths with spaces
+  assert.deepEqual(
+    splitCommandLine('"/Applications/My Agent/bin/agent" --acp --tag \'hello world\''),
+    ['/Applications/My Agent/bin/agent', '--acp', '--tag', 'hello world'],
+  );
+});
+
+test('MA-04 View 1: Master-Detail Agents Center adapts between full-isolated and env-profiles, supports quick-enable and 3-tab discovery modal', async () => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="host"></div></body></html>');
+  globalThis.document = dom.window.document;
+  globalThis.HTMLElement = dom.window.HTMLElement;
+  globalThis.HTMLInputElement = dom.window.HTMLInputElement;
+  globalThis.HTMLSelectElement = dom.window.HTMLSelectElement;
+  globalThis.HTMLTextAreaElement = dom.window.HTMLTextAreaElement;
+
+  const dshCaps = DEFAULT_AGENT_CATALOG.capabilitiesFor('dsh');
+  const ompCaps = DEFAULT_AGENT_CATALOG.capabilitiesFor('omp');
+  const claudeCaps = DEFAULT_AGENT_CATALOG.capabilitiesFor('claude-code');
+
+  const engines = [
+    {
+      engine: 'claude-code', kind: 'native', displayName: 'Claude Code', shortName: 'Claude', iconKey: 'claude',
+      protocol: 'claude-stream', category: 'native', safetyTier: claudeCaps.collaboration.safetyTier, capabilities: claudeCaps,
+      enabled: true, installed: true, selectedPath: '/opt/homebrew/bin/claude', version: '2.1.44',
+      activeAccountId: 'c1', rotationEnabled: false, rotationStrategy: 'priority', candidates: [],
+      installHint: { command: 'npm i -g @anthropic-ai/claude-code', docsUrl: 'https://claude.ai', note: '' },
+      poolSummary: { total: 1, enabled: 1, ready: 1, cooling: 0, authExpired: 0, unauthenticated: 0, rotationEnabled: false, rotationStrategy: 'priority' },
+      accounts: [{
+        id: 'c1', engine: 'claude-code', kind: 'oauth', label: '工作主号', sortOrder: 0, enabled: true, active: true,
+        routeKind: 'official', routeLabel: 'Max', secretConfigured: false, status: 'ready',
+        quota: { windows: [{ label: '5h', usedPercent: 20 }] },
+        createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z',
+      }],
+    },
+    {
+      engine: 'dsh', kind: 'preset-acp', displayName: 'DeepSeek DSH', shortName: 'DSH', iconKey: 'dsh',
+      protocol: 'acp', category: 'cn', safetyTier: dshCaps.collaboration.safetyTier, capabilities: dshCaps,
+      authHint: { command: 'dsh login', note: '登录 DeepSeek' },
+      modelPrefs: { defaultModel: 'deepseek-reasoner', customModels: ['deepseek-reasoner', 'deepseek-chat'], hiddenModels: [] },
+      enabled: true, installed: true, selectedPath: '/usr/local/bin/dsh', version: '0.4.2',
+      rotationEnabled: false, rotationStrategy: 'priority', candidates: [],
+      installHint: { command: 'npm i -g @deepseek-ai/dsh', docsUrl: 'https://deepseek.com', note: '' },
+      poolSummary: { total: 1, enabled: 1, ready: 1, cooling: 0, authExpired: 0, unauthenticated: 0, rotationEnabled: false, rotationStrategy: 'priority' },
+      accounts: [{
+        id: 'host_default:dsh', engine: 'dsh', kind: 'host_default', label: '本机默认环境', sortOrder: 0, enabled: true, active: true,
+        routeKind: 'official', secretConfigured: false, status: 'ready',
+        createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z',
+      }],
+    },
+    {
+      engine: 'omp', kind: 'preset-pi', displayName: 'OMP (oh-my-pi)', shortName: 'OMP', iconKey: 'omp',
+      protocol: 'pi-rpc', category: 'oss', safetyTier: ompCaps.collaboration.safetyTier, capabilities: ompCaps,
+      enabled: false, installed: true, selectedPath: '/opt/homebrew/bin/omp', version: '0.28.1',
+      rotationEnabled: false, rotationStrategy: 'priority', candidates: [],
+      installHint: { command: 'npm i -g @oh-my-pi/omp', docsUrl: 'https://github.com/can1357/oh-my-pi', note: '' },
+      poolSummary: { total: 0, enabled: 0, ready: 0, cooling: 0, authExpired: 0, unauthenticated: 0, rotationEnabled: false, rotationStrategy: 'priority' },
+      accounts: [],
+    },
+  ];
+
+  const calls = [];
+  const fakeClient = {
+    baseUrl: 'http://127.0.0.1:7420',
+    cockpitEngines: async () => ({ engines }),
+    cockpitCatalog: async () => ({
+      items: [
+        {
+          engine: 'dsh', displayName: 'DeepSeek DSH', shortName: 'DSH', iconKey: 'dsh', category: 'cn', protocol: 'acp',
+          safetyTier: dshCaps.collaboration.safetyTier, capabilities: dshCaps,
+          installHint: { command: 'npm i -g @deepseek-ai/dsh', docsUrl: 'https://deepseek.com', note: '' },
+          installed: true, enabled: true,
+        },
+        {
+          engine: 'zcode', displayName: 'ZCode', shortName: 'ZCode', iconKey: 'zcode', category: 'cn', protocol: 'acp',
+          safetyTier: 'L2-host-gate', capabilities: dshCaps,
+          installHint: { command: 'npm i -g @zhipu-ai/zcode', docsUrl: 'https://open.bigmodel.cn', note: '' },
+          installed: false, enabled: false,
+        },
+      ],
+      registry: {
+        source: 'fallback',
+        registryUrl: 'https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json',
+        items: [{ id: 'gemini-cli', name: 'Gemini CLI', description: 'Google ACP Agent', suggestedCommand: ['gemini', '--acp'], protocol: 'acp', source: 'acp-registry' }],
+      },
+    }),
+    updateCockpitEngine: async (eng, patch) => {
+      calls.push({ op: 'updateEngine', eng, patch });
+      const target = engines.find(e => e.engine === eng);
+      if (target && patch.enabled !== undefined) target.enabled = patch.enabled;
+      return { engine: target, engines };
+    },
+    syncAcpRegistry: async () => {
+      calls.push({ op: 'syncRegistry' });
+      // Return AcpRegistryStateView directly (exact Core contract) including lastError fallback message
+      return {
+        syncedAt: '2026-12-11T10:00:00.000Z',
+        source: 'remote',
+        registryUrl: 'https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json',
+        items: [{ id: 'gemini-cli', name: 'Gemini CLI', description: 'Synced from CDN', suggestedCommand: ['gemini', '--acp'], protocol: 'acp', source: 'acp-registry' }],
+        lastError: 'CDN 速率受限，已保留缓存',
+      };
+    },
+    probeCustomEngine: async input => {
+      calls.push({ op: 'probeCustom', input });
+      return {
+        ok: true,
+        binaryPath: input.command[0],
+        message: '握手成功',
+        handshake: {
+          ok: true,
+          protocol: input.protocol,
+          models: [{ value: 'custom-v1', label: 'Custom V1' }, { value: 'custom-v2', label: 'Custom V2' }],
+          latencyMs: 18,
+          message: '握手成功',
+        },
+      };
+    },
+    createCustomEngine: async input => {
+      calls.push({ op: 'createCustom', input });
+      const created = {
+        engine: 'custom:my-pi', kind: 'custom-pi', displayName: input.displayName, protocol: input.protocol,
+        safetyTier: 'L2-host-gate', isCustom: true, enabled: true, installed: true,
+        rotationEnabled: false, rotationStrategy: 'priority', candidates: [],
+        installHint: { command: '', docsUrl: '', note: '' },
+        poolSummary: { total: 0, enabled: 0, ready: 0, cooling: 0, authExpired: 0, unauthenticated: 0, rotationEnabled: false, rotationStrategy: 'priority' },
+        accounts: [],
+      };
+      engines.push(created);
+      return { engine: created, engines };
+    },
+  };
+
+  const host = dom.window.document.getElementById('host');
+  const ctrl = new EnginesAccountsController({
+    host: () => host,
+    client: fakeClient,
+    opener: {},
+    isOnline: () => true,
+    onClose: () => {},
+    onMutated: () => {},
+  });
+
+  await ctrl.open('dsh');
+  assert.ok(host.querySelector('.ea-master-detail'), 'Master-Detail 2-column layout rendered');
+  assert.ok(host.querySelector('[data-ea-engine-hero="dsh"]'), 'DSH hero rendered');
+  assert.ok(host.querySelector('[data-ea-env-profiles]'), 'DSH renders env-profiles section');
+  assert.equal(host.querySelector('.ea-acct-card'), null, 'env-profiles engine must not render empty 5H/7D quota cards');
+  assert.match(host.textContent, /L2 审批拦截/);
+  assert.match(host.textContent, /deepseek-reasoner/);
+  assert.match(host.textContent, /复制 dsh login/);
+
+  assert.ok(host.querySelector('[data-ea-discovered="omp"]'), 'discovered OMP listed in rail');
+  host.querySelector('[data-ea-quick-enable="omp"]').click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.ok(calls.some(c => c.op === 'updateEngine' && c.eng === 'omp' && c.patch.enabled === true));
+
+  host.querySelector('[data-ea-open-discovery="catalog"]').click();
+  assert.ok(host.querySelector('[data-ea-discovery-tab-panel="catalog"]'));
+  assert.match(host.textContent, /ZCode/);
+
+  host.querySelector('[data-ea-discovery-tab="registry"]').click();
+  assert.ok(host.querySelector('[data-ea-discovery-tab-panel="registry"]'));
+  host.querySelector('[data-ea-sync-registry]').click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.ok(calls.some(c => c.op === 'syncRegistry'));
+  assert.ok(host.querySelector('[data-ea-registry-row="gemini-cli"]'), 'syncing registry must preserve/update rows instead of clearing list');
+  assert.match(host.textContent, /Synced from CDN/);
+  assert.match(host.textContent, /CDN 速率受限/);
+
+  host.querySelector('[data-ea-prefill-custom="gemini-cli"]').click();
+  assert.ok(host.querySelector('[data-ea-discovery-tab-panel="custom"]'));
+  assert.equal(host.querySelector('[data-ea-field="customName"]').value, 'Gemini CLI');
+  assert.equal(host.querySelector('[data-ea-field="customCommand"]').value, 'gemini --acp');
+
+  host.querySelector('[data-ea-probe-custom]').click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.ok(host.querySelector('[data-ea-custom-probe-result]'));
+  assert.match(host.querySelector('[data-ea-custom-probe-result]').textContent, /握手成功/);
+  assert.match(host.querySelector('[data-ea-custom-probe-result]').textContent, /探测到 2 个模型/);
+  assert.match(host.querySelector('[data-ea-custom-probe-result]').textContent, /18ms/);
+
+  host.querySelector('[data-ea-create-custom]').click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.ok(calls.some(c => c.op === 'createCustom'));
+});
+
+test('MA-04 Views 2 & 4: capability-driven composer hides unsupported Goal, and collab popover renders presets, channel & L1/L2/L3 safety tags', () => {
+  const withoutGoal = composerAddControlHtml({
+    scope: 'new', open: true, disabled: false, goalArmed: false, goalSupported: false,
+  });
+  assert.doesNotMatch(withoutGoal, /data-composer-add-goal/);
+  const withGoal = composerAddControlHtml({
+    scope: 'new', open: true, disabled: false, goalArmed: false, goalSupported: true,
+  });
+  assert.match(withGoal, /data-composer-add-goal/);
+
+  const dshCaps = DEFAULT_AGENT_CATALOG.capabilitiesFor('dsh');
+  const agents = [
+    { id: 'local-dsh', name: 'DSH', engine: 'dsh', protocol: 'acp', safetyTier: 'L2-host-gate', capabilities: dshCaps },
+    { id: 'local-codex', name: 'Codex', engine: 'codex', protocol: 'codex-rpc', safetyTier: 'L1-sandbox' },
+    { id: 'local-custom', name: '内部ACP', engine: 'custom:corp', protocol: 'acp', safetyTier: 'L3-snapshot' },
+  ];
+  const presets = [
+    {
+      id: 'builtin-dual-sota', name: '严审双核', strategy: 'dual_review', defaultScope: 'turn',
+      slots: [{ role: '逻辑复核', engine: 'codex' }, { role: '边界排查', engine: 'dsh' }],
+      isBuiltin: true, sortOrder: 10, createdAt: '', updatedAt: '',
+    },
+  ];
+  const collabHtml = collaborationComposerControlHtml({
+    scope: 'session',
+    policy: { enabled: true, strategy: 'dual_review', reviewers: [{ agentId: 'local-codex' }, { agentId: 'local-custom' }] },
+    agents,
+    parentAgentId: 'local-dsh',
+    popoverOpen: true,
+    presets,
+  });
+  assert.match(collabHtml, /data-collab-preset-pick="builtin-dual-sota"/);
+  assert.match(collabHtml, /严审双核/);
+  assert.match(collabHtml, /MCP 自动挂载/);
+  assert.match(collabHtml, /L1 沙箱/);
+  assert.match(collabHtml, /L2 审批拦截/);
+  assert.match(collabHtml, /L3 快照/);
+  assert.equal(protocolDisplayLabel('pi-rpc', 'omp'), 'Pi RPC');
+  assert.equal(safetyTierLabel('L2-host-gate', 'dsh'), 'L2 审批拦截');
+  assert.equal(collabChannelLabel({ engine: 'omp', protocol: 'pi-rpc' }), 'Host Tool');
+});
+
+test('MA-04 standalone renderEnginesAccountsView preserves full-isolated rendering for native engines', () => {
+  const html = renderEnginesAccountsView({
+    engines: [{
+      engine: 'codex', kind: 'native', displayName: 'Codex', enabled: true, installed: true,
+      selectedPath: '/opt/homebrew/bin/codex', version: '0.96.0',
+      rotationEnabled: false, rotationStrategy: 'priority', candidates: [],
+      installHint: { command: 'npm i -g @openai/codex', docsUrl: 'https://openai.com', note: '' },
+      poolSummary: { total: 1, enabled: 1, ready: 1, cooling: 0, authExpired: 0, unauthenticated: 0, rotationEnabled: false, rotationStrategy: 'priority' },
+      accounts: [{
+        id: 'x1', engine: 'codex', kind: 'host_default', label: '本机默认', sortOrder: 0, enabled: true, active: true,
+        routeKind: 'official', secretConfigured: false, status: 'ready',
+        createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z',
+      }],
+    }],
+    selectedTab: 'codex',
+    selectedEngine: 'codex',
+    loading: false,
+    scanning: false,
+    refreshingAccounts: false,
+    online: true,
+  });
+  assert.match(html, /ea-acct-card/);
+  assert.match(html, /限额自动轮换/);
+});

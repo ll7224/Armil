@@ -1,12 +1,13 @@
 /**
- * 驾驶舱「引擎与账号管理」全页控制器（AP-05 重设计版）。
+ * 驾驶舱「Agent 接入中心与账号池管理」全页控制器（MA-04 整体重设计）。
  *
- * 负责加载/扫描引擎、切换「全部池总览 / 单引擎」分类、路径与环境变量覆盖、
- * ToS 门控自动轮换开关、账号小方块排序/激活/解除冷却/删除/更多菜单，
- * 以及官方 OAuth 浏览器直连 + PTY 兜底登录状态轮询与中转添加。
+ * 负责加载/扫描引擎、30+ 目录与 ACP Registry 只读同步、自定义 ACP/Pi-RPC 握手与创建/删除、
+ * 左侧拖拽排序、环境变量 Profile 管理、模型偏好设置、以及原生 3 引擎的多账号池 / OAuth / 轮换管理。
  */
 import type { CoreClient } from '../api.js';
 import type {
+  AcpRegistryStateView,
+  CockpitCatalogEntry,
   CockpitEngineFullView,
   CockpitEngineId,
   CockpitLoginSessionView,
@@ -17,7 +18,10 @@ import {
   renderEnginesAccountsModal,
   renderEnginesAccountsPageBody,
   renderEnginesAccountsView,
+  resolveAccountPoolMode,
   type AccountActionFeedback,
+  type CatalogFilterKind,
+  type DiscoveryModalTab,
   type EnginesViewModalState,
   type EnginesViewTab,
 } from './engines-accounts.js';
@@ -45,6 +49,56 @@ function parseEnvText(raw: string): Record<string, string> {
   return out;
 }
 
+/** 支持单引号、双引号与反斜杠转义的命令行拆分，避免含空格的可执行路径被拆坏 */
+export function splitCommandLine(raw: string): string[] {
+  const out: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  let tokenStarted = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < raw.length) {
+        current += raw[++i];
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      tokenStarted = true;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < raw.length) {
+      current += raw[++i];
+      tokenStarted = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (tokenStarted || current.length > 0) {
+        out.push(current);
+        current = '';
+        tokenStarted = false;
+      }
+      continue;
+    }
+    current += ch;
+    tokenStarted = true;
+  }
+  if (tokenStarted || current.length > 0) out.push(current);
+  return out.filter(Boolean);
+}
+
+function formatCommandLine(parts?: readonly string[]): string {
+  if (!parts?.length) return '';
+  return parts
+    .map(part => (/[\s"'\\]/.test(part) ? `"${part.replace(/(["\\])/g, '\\$1')}"` : part))
+    .join(' ');
+}
+
 function defaultAuthMode(engine: CockpitEngineId): 'bearer' | 'x-api-key' | 'x-goog-api-key' {
   return engine === 'claude-code' ? 'x-api-key' : engine === 'agy' ? 'x-goog-api-key' : 'bearer';
 }
@@ -59,12 +113,6 @@ function formatErrorText(error: unknown): string {
   return '未知错误';
 }
 
-/**
- * 判断桌面端是否应在捕获到授权 URL 后自动拉起系统浏览器：
- * - 连接远端核心时：原生 CLI 在远端机器运行，始终由本机桌面端自动拉起一次；
- * - 连接本机核心时：仅当原生 CLI 不会自己拉起浏览器时自动拉起（例如 `agy acp --login` 仅打印授权链接并等待粘贴回调码，
- *   或设备码 / 无浏览器兜底提示），避免与自行拉起浏览器的 `claude auth login` / `codex login` 重复开双标签。
- */
 export function shouldAutoOpenAuthUrl(
   baseUrl: string,
   login: Pick<CockpitLoginSessionView, 'engine' | 'authUrl' | 'outputTail'>,
@@ -100,6 +148,8 @@ function sameLoginView(a?: CockpitLoginSessionView, b?: CockpitLoginSessionView)
 
 export class EnginesAccountsController {
   private engines: CockpitEngineFullView[] = [];
+  private catalogEntries: CockpitCatalogEntry[] = [];
+  private registryState?: AcpRegistryStateView;
   private selectedTab: EnginesViewTab = 'agy';
   private selectedEngine: CockpitEngineId = 'agy';
   private loading = false;
@@ -110,8 +160,11 @@ export class EnginesAccountsController {
   private readonly feedbackTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private commandDraft?: string;
   private envDraft?: string;
+  private customModelDraft = '';
+  private confirmDeleteCustom?: string;
   private testResult?: { ok: boolean; message: string };
   private modal?: EnginesViewModalState;
+  private draggedEngineId?: string;
   private loginPollTimer?: ReturnType<typeof setTimeout>;
   private loginPollToken = 0;
   private loginPollFailures = 0;
@@ -137,6 +190,8 @@ export class EnginesAccountsController {
     this.testResult = undefined;
     this.commandDraft = undefined;
     this.envDraft = undefined;
+    this.customModelDraft = '';
+    this.confirmDeleteCustom = undefined;
     this.bindHost();
     this.render();
     await this.load();
@@ -148,9 +203,18 @@ export class EnginesAccountsController {
     this.loading = true;
     this.render();
     try {
-      const res = await this.options.client.cockpitEngines();
+      const [res, cat] = await Promise.all([
+        this.options.client.cockpitEngines(),
+        typeof this.options.client.cockpitCatalog === 'function'
+          ? this.options.client.cockpitCatalog().catch(() => undefined)
+          : Promise.resolve(undefined),
+      ]);
       if (seq !== this.loadSeq) return;
       this.engines = res.engines;
+      if (cat) {
+        this.catalogEntries = cat.items ?? [];
+        this.registryState = cat.registry;
+      }
       this.syncDraftsFromCurrent();
     } catch (error) {
       if (seq !== this.loadSeq) return;
@@ -225,9 +289,10 @@ export class EnginesAccountsController {
   private syncDraftsFromCurrent(): void {
     const cur = this.currentEngine();
     if (!cur) return;
-    this.commandDraft = cur.customCommand?.join(' ') ?? '';
+    this.commandDraft = formatCommandLine(cur.customCommand);
     this.envDraft = Object.entries(cur.customEnv ?? {}).map(([k, v]) => `${k}=${v}`).join('\n');
     this.testResult = undefined;
+    this.confirmDeleteCustom = undefined;
   }
 
   render(): void {
@@ -236,6 +301,8 @@ export class EnginesAccountsController {
     this.bindHost();
     const viewState = {
       engines: this.engines,
+      catalogEntries: this.catalogEntries,
+      registryState: this.registryState,
       selectedTab: this.selectedTab,
       selectedEngine: this.selectedEngine,
       loading: this.loading,
@@ -245,6 +312,8 @@ export class EnginesAccountsController {
       accountFeedback: this.accountFeedback,
       commandDraft: this.commandDraft,
       envDraft: this.envDraft,
+      customModelDraft: this.customModelDraft,
+      confirmDeleteCustom: this.confirmDeleteCustom,
       testResult: this.testResult,
       modal: this.modal,
       online: this.options.isOnline(),
@@ -273,19 +342,29 @@ export class EnginesAccountsController {
     const nextPageHtml = renderEnginesAccountsPageBody(viewState);
     if (nextPageHtml !== this.lastPageHtml) {
       const cliOpen = Boolean(pageBody.querySelector<HTMLDetailsElement>('.ea-cli-drawer')?.open);
-      const scrollTop = pageBody.querySelector<HTMLElement>('.ea-content')?.scrollTop ?? 0;
+      const detailScrollTop = pageBody.querySelector<HTMLElement>('.ea-detail-pane')?.scrollTop ?? 0;
+      const railScrollTop = pageBody.querySelector<HTMLElement>('.ea-master-rail')?.scrollTop ?? 0;
       pageBody.innerHTML = nextPageHtml;
       this.lastPageHtml = nextPageHtml;
       if (cliOpen) {
         const nextDrawer = pageBody.querySelector<HTMLDetailsElement>('.ea-cli-drawer');
         if (nextDrawer) nextDrawer.open = true;
       }
-      const nextContent = pageBody.querySelector<HTMLElement>('.ea-content');
-      if (nextContent && scrollTop > 0) nextContent.scrollTop = scrollTop;
+      const nextDetail = pageBody.querySelector<HTMLElement>('.ea-detail-pane');
+      if (nextDetail && detailScrollTop > 0) nextDetail.scrollTop = detailScrollTop;
+      const nextRail = pageBody.querySelector<HTMLElement>('.ea-master-rail');
+      if (nextRail && railScrollTop > 0) nextRail.scrollTop = railScrollTop;
     }
 
-    const nextModalHtml = this.modal ? renderEnginesAccountsModal(this.modal, this.engines) : '';
+    const nextModalHtml = this.modal
+      ? renderEnginesAccountsModal(this.modal, this.engines, this.catalogEntries, this.registryState)
+      : '';
     if (nextModalHtml !== this.lastModalHtml) {
+      const activeSearch = modalSlot.querySelector<HTMLInputElement>('[data-ea-catalog-search]');
+      const searchFocused = Boolean(activeSearch && typeof document !== 'undefined' && activeSearch === document.activeElement);
+      const searchSelStart = activeSearch?.selectionStart ?? null;
+      const searchSelEnd = activeSearch?.selectionEnd ?? null;
+
       const oldInput = modalSlot.querySelector<HTMLInputElement>('[data-ea-pty-input]');
       const hadFocus = Boolean(oldInput && typeof document !== 'undefined' && oldInput === document.activeElement);
       const oldValue = oldInput?.value;
@@ -296,6 +375,15 @@ export class EnginesAccountsController {
       this.lastModalHtml = nextModalHtml;
       const nextModal = modalSlot.querySelector<HTMLElement>('.ea-modal');
       if (nextModal && modalScrollTop > 0) nextModal.scrollTop = modalScrollTop;
+      if (searchFocused) {
+        const nextSearch = modalSlot.querySelector<HTMLInputElement>('[data-ea-catalog-search]');
+        if (nextSearch) {
+          nextSearch.focus();
+          if (searchSelStart !== null && searchSelEnd !== null) {
+            try { nextSearch.setSelectionRange(searchSelStart, searchSelEnd); } catch { /* ignore */ }
+          }
+        }
+      }
       const input = modalSlot.querySelector<HTMLInputElement>('[data-ea-pty-input]');
       if (oldInput && input && oldValue !== undefined) {
         input.value = oldValue;
@@ -314,17 +402,59 @@ export class EnginesAccountsController {
     if (!host || this.boundHost === host) return;
     this.boundHost = host;
 
+    host.addEventListener('dragstart', event => {
+      const target = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-ea-drag-engine]');
+      if (!target?.dataset.eaDragEngine) return;
+      this.draggedEngineId = target.dataset.eaDragEngine;
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = 'move';
+        try { event.dataTransfer.setData('text/plain', this.draggedEngineId); } catch { /* ignore */ }
+      }
+    });
+
+    host.addEventListener('dragover', event => {
+      if (!this.draggedEngineId) return;
+      const target = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-ea-drag-engine]');
+      if (!target?.dataset.eaDragEngine || target.dataset.eaDragEngine === this.draggedEngineId) return;
+      event.preventDefault();
+    });
+
+    host.addEventListener('drop', event => {
+      if (!this.draggedEngineId) return;
+      const target = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-ea-drag-engine]');
+      const fromId = this.draggedEngineId;
+      this.draggedEngineId = undefined;
+      if (!target?.dataset.eaDragEngine || target.dataset.eaDragEngine === fromId) return;
+      event.preventDefault();
+      void this.reorderEngines(fromId, target.dataset.eaDragEngine);
+    });
+
     host.addEventListener('click', event => {
       const rawTarget = event.target as Node | null;
       const eventEl = rawTarget && 'closest' in rawTarget
         ? rawTarget as HTMLElement
         : rawTarget?.parentElement ?? null;
-      // Close any open `⋯` overflow menus when clicking outside them
       for (const openMenu of host.querySelectorAll<HTMLDetailsElement>('details.ea-more-menu[open]')) {
         if (!eventEl || !openMenu.contains(eventEl)) openMenu.open = false;
       }
 
-      const target = eventEl?.closest<HTMLElement>('[data-ea-close],[data-ea-scan],[data-ea-select-engine],[data-ea-pick-candidate],[data-ea-test-cmd],[data-ea-save-cmd],[data-ea-refresh-pool],[data-ea-open-add],[data-ea-activate],[data-ea-clear-cooldown],[data-ea-recover],[data-ea-relogin],[data-ea-refresh-one],[data-ea-move-up],[data-ea-move-down],[data-ea-toggle-acct],[data-ea-delete],[data-ea-modal-close],[data-ea-modal-tab],[data-ea-modal-engine],[data-ea-tos-confirm],[data-ea-start-oauth],[data-ea-open-auth-url],[data-ea-copy-auth-url],[data-ea-pty-send],[data-ea-cancel-login],[data-ea-test-relay],[data-ea-save-relay]');
+      const selector = [
+        '[data-ea-close]', '[data-ea-scan]', '[data-ea-select-engine]', '[data-ea-pick-candidate]',
+        '[data-ea-test-cmd]', '[data-ea-save-cmd]', '[data-ea-refresh-pool]', '[data-ea-open-add]',
+        '[data-ea-open-discovery]', '[data-ea-discovery-tab]', '[data-ea-catalog-filter]',
+        '[data-ea-catalog-open]', '[data-ea-quick-enable]', '[data-ea-copy-install]', '[data-ea-copy-cmd]',
+        '[data-ea-sync-registry]', '[data-ea-prefill-custom]', '[data-ea-probe-custom]', '[data-ea-create-custom]',
+        '[data-ea-open-env-profile]', '[data-ea-save-env-profile]',
+        '[data-ea-set-default-model]', '[data-ea-toggle-hide-model]', '[data-ea-add-custom-model]',
+        '[data-ea-ask-delete-custom]', '[data-ea-confirm-delete-custom]', '[data-ea-cancel-delete-custom]',
+        '[data-ea-activate]', '[data-ea-clear-cooldown]', '[data-ea-recover]', '[data-ea-relogin]',
+        '[data-ea-refresh-one]', '[data-ea-move-up]', '[data-ea-move-down]', '[data-ea-toggle-acct]',
+        '[data-ea-delete]', '[data-ea-modal-close]', '[data-ea-modal-tab]', '[data-ea-modal-engine]',
+        '[data-ea-tos-confirm]', '[data-ea-start-oauth]', '[data-ea-open-auth-url]', '[data-ea-copy-auth-url]',
+        '[data-ea-pty-send]', '[data-ea-cancel-login]', '[data-ea-test-relay]', '[data-ea-save-relay]',
+      ].join(',');
+
+      const target = eventEl?.closest<HTMLElement>(selector);
       if (!target) return;
 
       const parentMenu = target.closest<HTMLDetailsElement>('details.ea-more-menu[open]');
@@ -335,10 +465,7 @@ export class EnginesAccountsController {
         this.options.onClose();
         return;
       }
-      if (target.hasAttribute('data-ea-scan')) {
-        void this.scanEngines();
-        return;
-      }
+      if (target.hasAttribute('data-ea-scan')) { void this.scanEngines(); return; }
       if (target.dataset.eaSelectEngine) {
         const next = target.dataset.eaSelectEngine as EnginesViewTab;
         this.selectedTab = next;
@@ -348,6 +475,102 @@ export class EnginesAccountsController {
         }
         this.notice = undefined;
         this.render();
+        return;
+      }
+      if (target.dataset.eaOpenDiscovery) {
+        const dTab = (target.dataset.eaOpenDiscovery as DiscoveryModalTab) || 'catalog';
+        this.modal = {
+          kind: 'discovery',
+          engine: this.selectedEngine,
+          discoveryTab: dTab,
+          catalogFilter: 'all',
+          catalogQuery: '',
+          customProtocol: 'acp',
+        };
+        this.render();
+        if (!this.catalogEntries.length && typeof this.options.client.cockpitCatalog === 'function') {
+          void this.refreshCatalog();
+        }
+        return;
+      }
+      if (target.dataset.eaDiscoveryTab && this.modal?.kind === 'discovery') {
+        this.modal = { ...this.modal, discoveryTab: target.dataset.eaDiscoveryTab as DiscoveryModalTab, error: undefined };
+        this.render();
+        return;
+      }
+      if (target.dataset.eaCatalogFilter && this.modal?.kind === 'discovery') {
+        this.modal = { ...this.modal, catalogFilter: target.dataset.eaCatalogFilter as CatalogFilterKind };
+        this.render();
+        return;
+      }
+      if (target.dataset.eaCatalogOpen) {
+        const eng = target.dataset.eaCatalogOpen;
+        this.modal = undefined;
+        this.selectedTab = eng;
+        this.selectedEngine = eng;
+        this.syncDraftsFromCurrent();
+        this.render();
+        return;
+      }
+      if (target.dataset.eaQuickEnable) {
+        void this.quickEnableEngine(target.dataset.eaQuickEnable);
+        return;
+      }
+      if (target.dataset.eaCopyInstall) {
+        const cmd = target.dataset.eaCopyCmd ?? '';
+        void this.copyText(cmd, target.dataset.eaCopyInstall);
+        return;
+      }
+      if (target.dataset.eaCopyCmd) {
+        void this.copyText(target.dataset.eaCopyCmd);
+        return;
+      }
+      if (target.hasAttribute('data-ea-sync-registry')) { void this.syncRegistry(); return; }
+      if (target.dataset.eaPrefillCustom && this.modal?.kind === 'discovery') {
+        const entry = this.registryState?.items.find(i => i.id === target.dataset.eaPrefillCustom);
+        if (entry) {
+          this.modal = {
+            ...this.modal,
+            discoveryTab: 'custom',
+            customName: entry.name,
+            customProtocol: 'acp',
+            customCommand: formatCommandLine(entry.suggestedCommand),
+            customProbe: undefined,
+            error: undefined,
+          };
+          this.render();
+        }
+        return;
+      }
+      if (target.hasAttribute('data-ea-probe-custom')) { void this.probeCustomEngine(); return; }
+      if (target.hasAttribute('data-ea-create-custom')) { void this.createCustomEngine(); return; }
+      if (target.dataset.eaOpenEnvProfile) {
+        this.modal = {
+          kind: 'add-env-profile',
+          engine: target.dataset.eaOpenEnvProfile,
+          label: '',
+          profileEnv: '',
+          apiKey: '',
+        };
+        this.render();
+        return;
+      }
+      if (target.hasAttribute('data-ea-save-env-profile')) { void this.saveEnvProfile(); return; }
+      if (target.dataset.eaSetDefaultModel) { void this.setDefaultModel(target.dataset.eaSetDefaultModel); return; }
+      if (target.dataset.eaToggleHideModel) { void this.toggleHideModel(target.dataset.eaToggleHideModel); return; }
+      if (target.hasAttribute('data-ea-add-custom-model')) { void this.addCustomModel(); return; }
+      if (target.dataset.eaAskDeleteCustom) {
+        this.confirmDeleteCustom = target.dataset.eaAskDeleteCustom;
+        this.render();
+        return;
+      }
+      if (target.hasAttribute('data-ea-cancel-delete-custom')) {
+        this.confirmDeleteCustom = undefined;
+        this.render();
+        return;
+      }
+      if (target.dataset.eaConfirmDeleteCustom) {
+        void this.deleteCustomEngine(target.dataset.eaConfirmDeleteCustom);
         return;
       }
       if (target.dataset.eaPickCandidate) {
@@ -369,7 +592,9 @@ export class EnginesAccountsController {
       if (target.hasAttribute('data-ea-save-cmd')) { void this.saveCommand(); return; }
       if (target.hasAttribute('data-ea-refresh-pool')) { void this.refreshPool(); return; }
       if (target.dataset.eaOpenAdd) {
-        const engId = this.currentEngine()?.engine ?? this.selectedEngine;
+        const cur = this.currentEngine();
+        const defaultFull = this.engines.find(e => resolveAccountPoolMode(e) === 'full-isolated')?.engine ?? this.selectedEngine;
+        const engId = cur && resolveAccountPoolMode(cur) === 'full-isolated' ? cur.engine : defaultFull;
         this.modal = {
           kind: 'add-account',
           engine: engId,
@@ -465,7 +690,7 @@ export class EnginesAccountsController {
         void this.updateRotationSettings({ rotationPreemptPercent: val });
         return;
       }
-      if (target.dataset.eaField && this.modal?.kind === 'add-account') {
+      if (target.dataset.eaField && this.modal) {
         this.updateModalField(target.dataset.eaField, target);
       }
     });
@@ -475,19 +700,28 @@ export class EnginesAccountsController {
       if (!target) return;
       if (target.hasAttribute('data-ea-cmd-input')) { this.commandDraft = target.value; return; }
       if (target.hasAttribute('data-ea-env-input')) { this.envDraft = target.value; return; }
-      if (target.dataset.eaField && this.modal?.kind === 'add-account') {
+      if (target.hasAttribute('data-ea-custom-model-input')) { this.customModelDraft = target.value; return; }
+      if (target.hasAttribute('data-ea-catalog-search') && this.modal?.kind === 'discovery') {
+        this.modal.catalogQuery = target.value;
+        this.render();
+        return;
+      }
+      if (target.dataset.eaField && this.modal) {
         this.updateModalField(target.dataset.eaField, target);
       }
     });
 
     host.addEventListener('keydown', event => {
       const target = event.target as HTMLInputElement | null;
-      if (!target || !target.hasAttribute('data-ea-pty-input')) return;
-      if (event.key === 'Enter' && !event.isComposing && this.modal?.login) {
+      if (!target) return;
+      if (target.hasAttribute('data-ea-pty-input') && event.key === 'Enter' && !event.isComposing && this.modal?.login) {
         event.preventDefault();
         const text = target.value;
         target.value = '';
         void this.sendPtyInput(this.modal.login.loginId, text);
+      } else if (target.hasAttribute('data-ea-custom-model-input') && event.key === 'Enter' && !event.isComposing) {
+        event.preventDefault();
+        void this.addCustomModel();
       }
     });
 
@@ -500,7 +734,7 @@ export class EnginesAccountsController {
   }
 
   private updateModalField(field: string, el: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement): void {
-    if (!this.modal || this.modal.kind !== 'add-account') return;
+    if (!this.modal) return;
     if (field === 'sso') {
       this.modal.sso = (el as HTMLInputElement).checked;
     } else if (field === 'relayKind') {
@@ -518,6 +752,20 @@ export class EnginesAccountsController {
       this.modal.apiKey = el.value;
     } else if (field === 'defaultModel') {
       this.modal.defaultModel = el.value;
+    } else if (field === 'profileEnv') {
+      this.modal.profileEnv = el.value;
+    } else if (field === 'customName') {
+      this.modal.customName = el.value;
+    } else if (field === 'customProtocol') {
+      this.modal.customProtocol = el.value === 'pi-rpc' ? 'pi-rpc' : 'acp';
+      this.modal.customProbe = undefined;
+      this.render();
+    } else if (field === 'customCommand') {
+      this.modal.customCommand = el.value;
+    } else if (field === 'customEnv') {
+      this.modal.customEnv = el.value;
+    } else if (field === 'customDefaultModel') {
+      this.modal.customDefaultModel = el.value;
     }
   }
 
@@ -525,6 +773,263 @@ export class EnginesAccountsController {
     const idx = this.engines.findIndex(e => e.engine === updated.engine);
     if (idx >= 0) this.engines[idx] = updated;
     else this.engines.push(updated);
+  }
+
+  private async refreshCatalog(): Promise<void> {
+    try {
+      const cat = await this.options.client.cockpitCatalog();
+      this.catalogEntries = cat.items ?? [];
+      this.registryState = cat.registry;
+      this.render();
+    } catch { /* ignore */ }
+  }
+
+  private async syncRegistry(): Promise<void> {
+    if (!this.modal || this.modal.kind !== 'discovery') return;
+    this.modal.syncingRegistry = true;
+    this.render();
+    try {
+      const res = await this.options.client.syncAcpRegistry();
+      const nextState = res && Array.isArray((res as AcpRegistryStateView).items)
+        ? (res as AcpRegistryStateView)
+        : (res as unknown as { registry?: AcpRegistryStateView })?.registry;
+      if (nextState) this.registryState = nextState;
+    } catch (error) {
+      this.notice = { text: `同步 ACP Registry 失败：${formatErrorText(error)}`, tone: 'error' };
+    } finally {
+      if (this.modal?.kind === 'discovery') this.modal.syncingRegistry = false;
+      this.render();
+    }
+  }
+
+  private async quickEnableEngine(engine: string): Promise<void> {
+    try {
+      const res = await this.options.client.updateCockpitEngine(engine, { enabled: true });
+      this.engines = res.engines;
+      this.selectedTab = engine;
+      this.selectedEngine = engine;
+      this.syncDraftsFromCurrent();
+      if (this.modal?.kind === 'discovery') this.modal = undefined;
+      this.notice = { text: `已启用 ${res.engine.displayName}，可立即用于会话、交接与协作` };
+      this.options.onMutated();
+      void this.refreshCatalog();
+    } catch (error) {
+      this.notice = { text: `启用失败：${formatErrorText(error)}`, tone: 'error' };
+    }
+    this.render();
+  }
+
+  private async reorderEngines(fromId: string, toId: string): Promise<void> {
+    const ids = this.engines.map(e => e.engine);
+    const fromIdx = ids.indexOf(fromId);
+    const toIdx = ids.indexOf(toId);
+    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+    const [moved] = ids.splice(fromIdx, 1);
+    ids.splice(toIdx, 0, moved);
+    try {
+      const res = await this.options.client.reorderCockpitEngines(ids);
+      this.engines = res.engines;
+      this.options.onMutated();
+    } catch (error) {
+      this.notice = { text: `保存顺序失败：${formatErrorText(error)}`, tone: 'error' };
+    }
+    this.render();
+  }
+
+  private async probeCustomEngine(): Promise<void> {
+    if (!this.modal || this.modal.kind !== 'discovery') return;
+    const parts = splitCommandLine(this.modal.customCommand ?? '');
+    if (!parts.length) {
+      this.modal.error = '请先填写启动命令';
+      this.render();
+      return;
+    }
+    this.modal.busy = true;
+    this.modal.error = undefined;
+    this.modal.customProbe = undefined;
+    this.render();
+    try {
+      const env = parseEnvText(this.modal.customEnv ?? '');
+      const result = await this.options.client.probeCustomEngine({
+        protocol: this.modal.customProtocol ?? 'acp',
+        command: parts,
+        ...(Object.keys(env).length ? { env } : {}),
+      });
+      if (this.modal?.kind === 'discovery') this.modal.customProbe = result;
+    } catch (error) {
+      if (this.modal?.kind === 'discovery') this.modal.error = formatErrorText(error);
+    } finally {
+      if (this.modal?.kind === 'discovery') this.modal.busy = false;
+      this.render();
+    }
+  }
+
+  private async createCustomEngine(): Promise<void> {
+    if (!this.modal || this.modal.kind !== 'discovery') return;
+    const displayName = (this.modal.customName ?? '').trim();
+    const parts = splitCommandLine(this.modal.customCommand ?? '');
+    if (!displayName) { this.modal.error = '请填写显示名称'; this.render(); return; }
+    if (!parts.length) { this.modal.error = '请填写启动命令'; this.render(); return; }
+    this.modal.busy = true;
+    this.modal.error = undefined;
+    this.render();
+    try {
+      const env = parseEnvText(this.modal.customEnv ?? '');
+      const res = await this.options.client.createCustomEngine({
+        displayName,
+        protocol: this.modal.customProtocol ?? 'acp',
+        command: parts,
+        ...(Object.keys(env).length ? { env } : {}),
+        ...(this.modal.customDefaultModel?.trim() ? { defaultModel: this.modal.customDefaultModel.trim() } : {}),
+        enabled: true,
+      });
+      this.engines = res.engines;
+      this.selectedTab = res.engine.engine;
+      this.selectedEngine = res.engine.engine;
+      this.syncDraftsFromCurrent();
+      this.modal = undefined;
+      this.notice = { text: `已接入自定义引擎「${res.engine.displayName}」` };
+      this.options.onMutated();
+      void this.refreshCatalog();
+    } catch (error) {
+      if (this.modal?.kind === 'discovery') {
+        this.modal.busy = false;
+        this.modal.error = formatErrorText(error);
+      }
+    }
+    this.render();
+  }
+
+  private async deleteCustomEngine(engine: string): Promise<void> {
+    try {
+      const res = await this.options.client.deleteCustomEngine(engine);
+      this.engines = res.engines;
+      this.confirmDeleteCustom = undefined;
+      this.selectedTab = 'all';
+      this.selectedEngine = this.engines[0]?.engine ?? 'agy';
+      this.syncDraftsFromCurrent();
+      this.notice = { text: `已删除自定义引擎 ${engine}` };
+      this.options.onMutated();
+      void this.refreshCatalog();
+    } catch (error) {
+      this.notice = { text: `删除失败：${formatErrorText(error)}`, tone: 'error' };
+    }
+    this.render();
+  }
+
+  private async saveEnvProfile(): Promise<void> {
+    if (!this.modal || this.modal.kind !== 'add-env-profile') return;
+    const label = (this.modal.label ?? '').trim();
+    if (!label) { this.modal.error = '请填写 Profile 名称'; this.render(); return; }
+    const extraEnv = parseEnvText(this.modal.profileEnv ?? '');
+    this.modal.busy = true;
+    this.modal.error = undefined;
+    this.render();
+    try {
+      const res = await this.options.client.addCockpitAccount(this.modal.engine, {
+        kind: 'env_profile',
+        label,
+        ...(this.modal.apiKey?.trim() ? { apiKey: this.modal.apiKey.trim() } : {}),
+        config: { extraEnv },
+      });
+      if (res.engine) this.replaceEngine(res.engine);
+      this.modal = undefined;
+      this.notice = { text: `已保存环境 Profile「${label}」` };
+      this.options.onMutated();
+    } catch (error) {
+      if (this.modal) {
+        this.modal.busy = false;
+        this.modal.error = formatErrorText(error);
+      }
+    }
+    this.render();
+  }
+
+  private async setDefaultModel(modelId: string): Promise<void> {
+    const cur = this.currentEngine();
+    if (!cur) return;
+    try {
+      const nextDefault = cur.modelPrefs?.defaultModel === modelId ? undefined : modelId;
+      const res = await this.options.client.updateEngineModelPrefs(cur.engine, {
+        ...(cur.modelPrefs ?? {}),
+        defaultModel: nextDefault,
+      });
+      this.engines = res.engines;
+      this.options.onMutated();
+    } catch (error) {
+      this.notice = { text: formatErrorText(error), tone: 'error' };
+    }
+    this.render();
+  }
+
+  private async toggleHideModel(modelId: string): Promise<void> {
+    const cur = this.currentEngine();
+    if (!cur) return;
+    const hidden = new Set(cur.modelPrefs?.hiddenModels ?? []);
+    if (hidden.has(modelId)) hidden.delete(modelId);
+    else hidden.add(modelId);
+    try {
+      const res = await this.options.client.updateEngineModelPrefs(cur.engine, {
+        ...(cur.modelPrefs ?? {}),
+        hiddenModels: [...hidden],
+      });
+      this.engines = res.engines;
+      this.options.onMutated();
+    } catch (error) {
+      this.notice = { text: formatErrorText(error), tone: 'error' };
+    }
+    this.render();
+  }
+
+  private async addCustomModel(): Promise<void> {
+    const cur = this.currentEngine();
+    const nextModel = this.customModelDraft.trim();
+    if (!cur || !nextModel) return;
+    const customModels = [...new Set([...(cur.modelPrefs?.customModels ?? []), nextModel])];
+    try {
+      const res = await this.options.client.updateEngineModelPrefs(cur.engine, {
+        ...(cur.modelPrefs ?? {}),
+        customModels,
+      });
+      this.engines = res.engines;
+      this.customModelDraft = '';
+      this.notice = { text: `已添加自定义模型 ${nextModel}` };
+      this.options.onMutated();
+    } catch (error) {
+      this.notice = { text: formatErrorText(error), tone: 'error' };
+    }
+    this.render();
+  }
+
+  private async copyText(text: string, copiedKey?: string): Promise<void> {
+    const val = text.trim();
+    if (!val) return;
+    let copied = false;
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
+        await navigator.clipboard.writeText(val);
+        copied = true;
+      }
+    } catch { /* fallback */ }
+    if (!copied && typeof document !== 'undefined' && typeof document.execCommand === 'function') {
+      try {
+        const area = document.createElement('textarea');
+        area.value = val;
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        copied = document.execCommand('copy');
+        area.remove();
+      } catch { /* ignore */ }
+    }
+    if (copiedKey && this.modal?.kind === 'discovery') {
+      this.modal.copiedKey = copiedKey;
+    } else {
+      this.notice = { text: copied ? `已复制命令：${val}` : `请手动复制命令：${val}` };
+    }
+    this.render();
   }
 
   private async scanEngines(): Promise<void> {
@@ -538,6 +1043,7 @@ export class EnginesAccountsController {
       const installedCount = res.engines.filter(e => e.installed).length;
       this.notice = { text: `扫描完成：已发现 ${installedCount} / ${res.engines.length} 个本机 CLI 引擎` };
       this.options.onMutated();
+      void this.refreshCatalog();
     } catch (error) {
       this.notice = { text: `扫描失败：${(error as Error).message}`, tone: 'error' };
     } finally {
@@ -563,7 +1069,7 @@ export class EnginesAccountsController {
   private async testCommand(): Promise<void> {
     const cur = this.currentEngine();
     if (!cur) return;
-    const parts = (this.commandDraft ?? '').trim().split(/\s+/).filter(Boolean);
+    const parts = splitCommandLine(this.commandDraft ?? '');
     const env = parseEnvText(this.envDraft ?? '');
     try {
       this.testResult = await this.options.client.testCockpitEngine(cur.engine, {
@@ -579,7 +1085,7 @@ export class EnginesAccountsController {
   private async saveCommand(): Promise<void> {
     const cur = this.currentEngine();
     if (!cur) return;
-    const parts = (this.commandDraft ?? '').trim().split(/\s+/).filter(Boolean);
+    const parts = splitCommandLine(this.commandDraft ?? '');
     const env = parseEnvText(this.envDraft ?? '');
     try {
       const res = await this.options.client.updateCockpitEngine(cur.engine, {
@@ -657,7 +1163,7 @@ export class EnginesAccountsController {
           this.replaceEngine(res.engine);
         }
       } else if (this.selectedTab === 'all') {
-        for (const eng of this.engines.filter(e => e.enabled && e.installed)) {
+        for (const eng of this.engines.filter(e => e.enabled && e.installed && resolveAccountPoolMode(e) === 'full-isolated')) {
           const res = await this.options.client.refreshCockpitEngineAccounts(eng.engine, { force: true });
           this.replaceEngine(res.engine);
         }
@@ -876,7 +1382,6 @@ export class EnginesAccountsController {
     try {
       const res = await this.options.client.getCockpitLogin(loginId);
       if (token !== this.loginPollToken || !this.modal || this.modal.kind !== 'add-account' || this.modal.login?.loginId !== loginId) return;
-      // 终态单调：已进入 succeeded/failed/cancelled 后忽略迟到的非终态响应
       if (EnginesAccountsController.isTerminalLoginStatus(this.modal.login.status) && !EnginesAccountsController.isTerminalLoginStatus(res.login.status)) {
         this.stopLoginPoll();
         return;
@@ -938,7 +1443,6 @@ export class EnginesAccountsController {
   private async openBrowserUrl(rawUrl: string, options: { manual?: boolean } = {}): Promise<void> {
     const url = rawUrl.trim();
     if (!url) return;
-    // 在进入任何 await 前同步触发 opener.url / window.open，保留浏览器用户点击手势以免被拦截弹窗。
     let openPromise: Promise<void>;
     try {
       if (typeof this.options.opener?.url === 'function') {
@@ -983,7 +1487,7 @@ export class EnginesAccountsController {
         await navigator.clipboard.writeText(url);
         copied = true;
       }
-    } catch { /* fallback below */ }
+    } catch { /* fallback */ }
     if (!copied && typeof document !== 'undefined' && typeof document.execCommand === 'function') {
       try {
         const area = document.createElement('textarea');
@@ -1030,9 +1534,7 @@ export class EnginesAccountsController {
         modal.testMessage = (error as Error).message;
       }
     } finally {
-      if (this.modal === modal) {
-        modal.busy = false;
-      }
+      if (this.modal === modal) modal.busy = false;
       this.render();
     }
   }

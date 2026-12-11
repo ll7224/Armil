@@ -143,6 +143,8 @@ test('M-CORE-02: pairing challenge, redeem, single-use replay, expiry, rate limi
     pushRelay: true,
     collaborationV2: true,
     coreRestart: true,
+    dynamicEngines: true,
+    mcpCollaboration: true,
   });
 
   // 2. Mint first challenge, then mint second -> first becomes expired immediately

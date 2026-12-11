@@ -66,6 +66,8 @@ const WRITE_TOOLS = new Set([
   'create_file',
   'mkdir',
   'create_directory',
+  'str_replace_editor',
+  'save_file',
 ]);
 
 const SHELL_TOOLS = new Set([
@@ -73,8 +75,11 @@ const SHELL_TOOLS = new Set([
   'sh',
   'zsh',
   'shell',
+  'run_shell',
+  'execute',
   'run_command',
   'exec_command',
+  'run_terminal_command',
   'commandexecution',
   'command_execution',
   'terminal',

@@ -1,21 +1,30 @@
 /**
- * 驾驶舱「引擎与账号管理」全页视图渲染（AP-05 重设计版）。
+ * 驾驶舱「Agent 接入中心与账号池管理」全页视图渲染（MA-04 整体重设计）。
  *
- * 视觉与交互遵循 desktop/DESIGN.md（苹果官网式极简秩序）：
- * - 顶栏：左置返回与 18px 标题，右置全局 7D 等价折算摘要、「重新扫描 CLI」与「+ 添加账号 / 中转」；
- * - 图标化 Agent 分类栏：全部池总览 + Claude Code / Codex / agy（带品牌标识、版本、就绪比与 7D 折算额）+ 虚线预留自定义 ACP；
- * - 单行扁平引擎与接力控制条：合并 CLI 路径、命令/环境变量抽屉、启用拨杆、限额自动轮换开关与实时接力链路预览；
- * - 紧凑「账号小方块」多列自适应网格：左栏 5H/7D 限额进度条与重置倒计时，右栏 5H/7D/累计等价美元与 Token 推算，
- *   底栏活跃会话占用、Prompt Cache 命中率、启停拨杆与按意图显现的快捷切号及更多菜单。
+ * 严格遵循 desktop/DESIGN.md 与定稿原型（prototype.html）：
+ * - 90/10 中性灰留白 + 克制信号蓝强调色，4px 间距网格，Reicon 18/1.5/24；
+ * - 左侧固定 268px 主列表（全部总览 / 已启用支持排序 / 本机已发现·未启用一键启用 / 发现与自定义入口）；
+ * - 右侧按 `capabilities.accountPool` 自适应渲染：
+ *   - `full-isolated`（Claude / Codex / Antigravity）：完整多账号遥测小方块、5H/7D 进度条、7D 折算、限额自动轮换与接力链路；
+ *   - `env-profiles` / `host-only`（DSH / OMP / CodeBuddy / 自定义 ACP 等）：能力标签条、命令与环境抽屉、本机默认 + 环境 Profile 列表与授权命令复制，零空白配额条；
+ * - 统一 3 Tab「发现与接入 Agent」弹窗：30+ 主流目录 / 官方 ACP Registry（只读发现）/ 自定义 ACP·Pi-RPC（带实时握手测试）。
  */
-import type {
-  CockpitAccountUsageBucket,
-  CockpitAccountUsageSummary,
-  CockpitAccountView,
-  CockpitEngineFullView,
-  CockpitEngineId,
-  CockpitLoginSessionView,
-  CockpitQuotaWindow,
+import {
+  collabChannelLabel,
+  engineLabel,
+  protocolDisplayLabel,
+  safetyTierLabel,
+  type AcpRegistryStateView,
+  type CockpitAccountUsageBucket,
+  type CockpitAccountUsageSummary,
+  type CockpitAccountView,
+  type CockpitCatalogEntry,
+  type CockpitEngineFullView,
+  type CockpitEngineId,
+  type CockpitLoginSessionView,
+  type CockpitQuotaWindow,
+  type CustomEngineProbeResult,
+  type EngineAccountPoolCapability,
 } from '../cockpit.js';
 import { esc } from './dom.js';
 import { agentEngineClass, agentEngineIcon } from './icons.js';
@@ -25,8 +34,11 @@ export { formatBucketCost, formatBucketTokens, formatBucketTokensHtml, formatCom
 
 export type EnginesViewTab = 'all' | CockpitEngineId;
 
+export type DiscoveryModalTab = 'catalog' | 'registry' | 'custom';
+export type CatalogFilterKind = 'all' | 'installed' | 'cn' | 'global' | 'oss';
+
 export interface EnginesViewModalState {
-  kind: 'add-account' | 'tos-confirm';
+  kind: 'add-account' | 'tos-confirm' | 'discovery' | 'add-env-profile';
   engine: CockpitEngineId;
   allowPickEngine?: boolean;
   tab?: 'oauth' | 'relay';
@@ -46,6 +58,21 @@ export interface EnginesViewModalState {
   testOk?: boolean;
   error?: string;
   busy?: boolean;
+  // Discovery modal fields
+  discoveryTab?: DiscoveryModalTab;
+  catalogFilter?: CatalogFilterKind;
+  catalogQuery?: string;
+  copiedKey?: string;
+  syncingRegistry?: boolean;
+  // Custom engine form fields
+  customName?: string;
+  customProtocol?: 'acp' | 'pi-rpc';
+  customCommand?: string;
+  customEnv?: string;
+  customDefaultModel?: string;
+  customProbe?: CustomEngineProbeResult;
+  // Env profile form fields
+  profileEnv?: string;
 }
 
 export interface AccountActionFeedback {
@@ -56,6 +83,8 @@ export interface AccountActionFeedback {
 
 export interface EnginesAccountsViewState {
   engines: CockpitEngineFullView[];
+  catalogEntries?: CockpitCatalogEntry[];
+  registryState?: AcpRegistryStateView;
   selectedTab: EnginesViewTab;
   selectedEngine: CockpitEngineId;
   loading: boolean;
@@ -65,16 +94,14 @@ export interface EnginesAccountsViewState {
   accountFeedback?: ReadonlyMap<string, AccountActionFeedback>;
   commandDraft?: string;
   envDraft?: string;
+  customModelDraft?: string;
+  confirmDeleteCustom?: string;
   testResult?: { ok: boolean; message: string };
   modal?: EnginesViewModalState;
   online: boolean;
 }
 
-const ENGINE_LABELS: Record<CockpitEngineId, string> = {
-  'claude-code': 'Claude Code',
-  codex: 'Codex',
-  agy: 'Antigravity',
-};
+const NATIVE_FULL_ISOLATED = new Set(['claude-code', 'codex', 'agy']);
 
 /** Reicon 18×18 / 1.5px 线宽图标，置入 24×24 透明框（遵循 DESIGN.md Reicon 18/1.5/24 规范） */
 const reicon = (paths: string) =>
@@ -87,11 +114,33 @@ const EA_ICONS = {
   plus: reicon('<path d="M12 5v14M5 12h14"/>'),
   grid: reicon('<rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/>'),
   plug: reicon('<path d="M9 3v4M15 3v4M6 7h12v4a6 6 0 0 1-12 0V7ZM12 17v4"/>'),
+  search: reicon('<circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 4.5 4.5"/>'),
   sliders: reicon('<path d="M4 7h10M18 7h2M14 5v4M4 17h4M12 17h8M8 15v4"/>'),
   more: reicon('<circle cx="6" cy="12" r="1.2" fill="currentColor"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/><circle cx="18" cy="12" r="1.2" fill="currentColor"/>'),
   close: reicon('<path d="M6 6l12 12M18 6L6 18"/>'),
   arrowRight: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10M9.5 4.5 13 8l-3.5 3.5"/></svg>',
 } as const;
+
+export function resolveAccountPoolMode(eng: Pick<CockpitEngineFullView, 'engine' | 'capabilities'>): EngineAccountPoolCapability {
+  if (eng.capabilities?.accountPool) return eng.capabilities.accountPool;
+  return NATIVE_FULL_ISOLATED.has(eng.engine) ? 'full-isolated' : 'env-profiles';
+}
+
+function engineDisplayLabel(eng: Pick<CockpitEngineFullView, 'engine' | 'displayName' | 'shortName'>): string {
+  if (eng.engine === 'agy' && (!eng.displayName || eng.displayName.toLowerCase() === 'agy')) return 'Antigravity';
+  if (eng.engine === 'claude-code' && !eng.displayName) return 'Claude Code';
+  if (eng.engine === 'codex' && !eng.displayName) return 'Codex';
+  return eng.displayName || engineLabel(eng.engine, eng);
+}
+
+function engineDisplayLabelById(engine: string, engines?: readonly CockpitEngineFullView[]): string {
+  const matched = engines?.find(e => e.engine === engine);
+  if (matched) return engineDisplayLabel(matched);
+  if (engine === 'claude-code') return 'Claude Code';
+  if (engine === 'codex') return 'Codex';
+  if (engine === 'agy') return 'Antigravity';
+  return engineLabel(engine);
+}
 
 export function formatResetCountdown(resetsAt?: string, nowMs = Date.now()): string {
   if (!resetsAt) return '—';
@@ -159,13 +208,19 @@ function deriveTierAndMeta(acct: CockpitAccountView): { tier: string; meta: stri
         ? 'OAuth'
         : acct.kind === 'relay'
           ? 'Relay'
-          : 'API Key';
+          : acct.kind === 'env_profile'
+            ? '环境 Profile'
+            : 'API Key';
 
   const parts: string[] = [];
   if (acct.kind === 'host_default') {
     parts.push('宿主共享');
   } else if (acct.kind === 'oauth') {
     parts.push('oauth', '隔离目录');
+  } else if (acct.kind === 'env_profile') {
+    parts.push('环境变量组');
+    const envKeys = Object.keys(acct.config?.extraEnv ?? {});
+    if (envKeys.length) parts.push(envKeys.slice(0, 2).join(', '));
   } else if (acct.kind === 'relay') {
     parts.push('中转通道');
     if (acct.baseUrl) {
@@ -180,8 +235,11 @@ function deriveTierAndMeta(acct: CockpitAccountView): { tier: string; meta: stri
   return { tier: tier.length > 14 ? tier.slice(0, 14) : tier, meta: parts.join(' · ') };
 }
 
-function brandKey(engine: CockpitEngineId): 'claude' | 'codex' | 'agy' {
-  return engine === 'claude-code' ? 'claude' : engine === 'codex' ? 'codex' : 'agy';
+function brandKey(engine: CockpitEngineId): string {
+  if (engine === 'claude-code') return 'claude';
+  if (engine === 'codex') return 'codex';
+  if (engine === 'agy') return 'agy';
+  return 'generic';
 }
 
 function renderQuotaColumn(acct: CockpitAccountView): string {
@@ -285,6 +343,7 @@ function renderAccountTile(
   totalInEngine: number,
   online: boolean,
   feedback?: AccountActionFeedback,
+  engines?: readonly CockpitEngineFullView[],
 ): string {
   const st = formatStatusBadge(acct);
   const busy = feedback?.tone === 'busy';
@@ -296,7 +355,6 @@ function renderAccountTile(
   const slotMax = 6;
   const slotPct = Math.min(100, Math.round((activeSessions / slotMax) * 100));
 
-  // Primary contextual CTA (urgent recovery stays visible; normal "设为当前" reveals on hover/focus)
   let primaryCta = '';
   if (acct.kind === 'oauth' && (acct.status === 'auth_expired' || acct.status === 'unauthenticated')) {
     primaryCta = `<button type="button" class="btn-ink ea-btn-sm ea-intent-btn is-pinned" data-ea-relogin="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>重新登录</button>`;
@@ -337,7 +395,7 @@ function renderAccountTile(
         <span class="ea-tier-pill is-tier-${brand}${acct.active ? ' is-active' : ''}">${esc(tier)}</span>
         <span class="ea-meta-text" title="${esc(meta)}">${esc(meta)}</span>
       </div>
-      <span class="ea-order-badge" title="${esc(ENGINE_LABELS[acct.engine])} 顺位 #${indexInEngine + 1}">#${indexInEngine + 1}</span>
+      <span class="ea-order-badge" title="${esc(engineDisplayLabelById(acct.engine, engines))} 顺位 #${indexInEngine + 1}">#${indexInEngine + 1}</span>
     </div>
 
     <div class="ea-telemetry">
@@ -497,7 +555,330 @@ function renderFailoverChain(engine: CockpitEngineFullView): string {
   </div>`;
 }
 
-export function renderEnginesAccountsModal(modal: EnginesViewModalState, engines: readonly CockpitEngineFullView[]): string {
+function capabilityTagsForEngine(eng: CockpitEngineFullView): string[] {
+  const caps = eng.capabilities;
+  const out: string[] = [];
+  out.push(protocolDisplayLabel(eng.protocol, eng.engine));
+  if (caps) {
+    out.push(caps.nativeResume === 'native' ? '原生续接' : '自动摘要降级');
+    if (caps.hostApproval && caps.hostApproval !== 'none') out.push('宿主审批拦截');
+    if (caps.goalMode && caps.goalMode !== 'none') out.push(caps.goalMode === 'native' ? '原生 Goal' : '标记 Goal');
+    if (caps.effort) out.push('思考强度');
+    if (caps.serviceTier) out.push('速度档位');
+    if (caps.images === 'native') out.push('原生图片');
+    else if (caps.images === 'path-fallback') out.push('图片路径降级');
+    out.push(`${collabChannelLabel(eng)} 协作`);
+  } else {
+    out.push(safetyTierLabel(eng.safetyTier, eng.engine));
+  }
+  return out;
+}
+
+function renderEnvProfilesSection(eng: CockpitEngineFullView, online: boolean): string {
+  const dis = online ? '' : ' disabled';
+  const mode = resolveAccountPoolMode(eng);
+  const accounts = eng.accounts.length
+    ? eng.accounts
+    : [{
+      id: `host_default:${eng.engine}`,
+      engine: eng.engine,
+      kind: 'host_default' as const,
+      label: '本机默认环境',
+      sortOrder: 0,
+      enabled: true,
+      active: true,
+      routeKind: 'official' as const,
+      secretConfigured: false,
+      status: eng.installed ? 'ready' as const : 'unauthenticated' as const,
+      createdAt: '',
+      updatedAt: '',
+    }];
+
+  const authCmd = eng.authHint?.command ?? eng.authCommand;
+  const rows = accounts.map(acct => {
+    const isWarn = acct.status === 'auth_expired' || acct.status === 'unauthenticated';
+    const envKeys = Object.keys(acct.config?.extraEnv ?? {});
+    const detail = acct.kind === 'host_default'
+      ? (authCmd && isWarn
+        ? `未检测到登录凭据 · 请在本机终端运行 ${authCmd}`
+        : `复用本机 CLI 默认配置与环境变量${eng.selectedPath ? ` · ${eng.selectedPath}` : ''}`)
+      : envKeys.length
+        ? `自定义环境：${envKeys.join(' · ')}`
+        : acct.baseUrl
+          ? `上游地址：${acct.baseUrl}`
+          : '独立环境 Profile';
+    return `<div class="ea-profile-row${acct.active ? ' is-active' : ''}" data-ea-profile-row="${esc(acct.id)}">
+      <div class="ea-profile-left">
+        <span class="ea-profile-dot${isWarn ? ' is-warn' : ' is-ready'}" aria-hidden="true"></span>
+        <div class="ea-profile-info">
+          <div class="ea-profile-name">${esc(acct.label || '本机默认环境')}</div>
+          <div class="ea-profile-sub">${esc(detail)}</div>
+        </div>
+      </div>
+      <div class="ea-profile-actions">
+        ${authCmd && acct.kind === 'host_default'
+          ? `<button type="button" class="btn-line ea-btn-sm" data-ea-copy-cmd="${esc(authCmd)}">复制 ${esc(authCmd)}</button>`
+          : ''}
+        ${acct.active
+          ? '<span class="ea-chip is-accent">当前使用</span>'
+          : `<button type="button" class="btn-line ea-btn-sm" data-ea-activate="${esc(acct.id)}" data-ea-acct-engine="${esc(eng.engine)}"${dis}>切换使用</button>`}
+        ${acct.kind !== 'host_default'
+          ? `<button type="button" class="btn-ghost ea-btn-sm is-danger" data-ea-delete="${esc(acct.id)}" data-ea-acct-engine="${esc(eng.engine)}"${dis}>删除</button>`
+          : ''}
+      </div>
+    </div>`;
+  }).join('');
+
+  return `<section class="ea-block" data-ea-env-profiles>
+    <div class="ea-block-head">
+      <h3 class="ea-block-title">身份与环境配置</h3>
+      ${mode === 'env-profiles'
+        ? `<button type="button" class="btn-line ea-btn-sm" data-ea-open-env-profile="${esc(eng.engine)}"${dis}>${EA_ICONS.plus}<span>新增环境 Profile</span></button>`
+        : '<span class="ea-muted-sm">本机宿主默认凭据</span>'}
+    </div>
+    <div class="ea-profile-list">${rows}</div>
+  </section>`;
+}
+
+function renderModelPrefsSection(eng: CockpitEngineFullView, state: EnginesAccountsViewState): string {
+  const dis = state.online ? '' : ' disabled';
+  const prefs = eng.modelPrefs;
+  const allowCustom = eng.capabilities?.allowCustomModel ?? true;
+  const hiddenSet = new Set(prefs?.hiddenModels ?? []);
+  const customModels = prefs?.customModels ?? [];
+  const defaultModel = prefs?.defaultModel;
+  const modelIds = [...new Set([
+    ...(defaultModel ? [defaultModel] : []),
+    ...customModels,
+    ...hiddenSet,
+  ])];
+  if (!modelIds.length && !allowCustom) return '';
+
+  return `<section class="ea-block" data-ea-model-prefs>
+    <div class="ea-block-head">
+      <h3 class="ea-block-title">模型偏好</h3>
+      <span class="ea-muted-sm">${defaultModel ? `默认：${esc(defaultModel)}` : '跟随 CLI 默认'}</span>
+    </div>
+    ${modelIds.length ? `<div class="ea-model-list">
+      ${modelIds.map(modelId => {
+        const isDefault = defaultModel === modelId;
+        const isHidden = hiddenSet.has(modelId);
+        return `<div class="ea-model-row${isHidden ? ' is-hidden' : ''}">
+          <div class="ea-model-left">
+            <button type="button" class="ea-chip${isDefault ? ' is-accent' : ''}" data-ea-set-default-model="${esc(modelId)}"${dis}>${isDefault ? '默认' : '设为默认'}</button>
+            <code class="ea-model-id">${esc(modelId)}</code>
+          </div>
+          <div class="ea-model-actions">
+            <button type="button" class="btn-ghost ea-btn-sm" data-ea-toggle-hide-model="${esc(modelId)}"${dis}>${isHidden ? '已隐藏' : '显示中'}</button>
+          </div>
+        </div>`;
+      }).join('')}
+    </div>` : '<p class="ea-muted-sm">启动或探测后自动同步可用模型；也可直接追加常用模型 ID。</p>'}
+    ${allowCustom ? `<div class="ea-inline-input">
+      <input type="text" class="cockpit-branch-input" data-ea-custom-model-input value="${esc(state.customModelDraft ?? '')}" placeholder="输入自定义模型 ID（如 deepseek-reasoner / kimi-k2.5）"${dis}>
+      <button type="button" class="btn-line ea-btn-sm" data-ea-add-custom-model${dis}>追加模型</button>
+    </div>` : ''}
+  </section>`;
+}
+
+function renderDiscoveryModal(
+  modal: EnginesViewModalState,
+  engines: readonly CockpitEngineFullView[],
+  catalogEntries: readonly CockpitCatalogEntry[] = [],
+  registryState?: AcpRegistryStateView,
+): string {
+  const tab: DiscoveryModalTab = modal.discoveryTab ?? 'catalog';
+  const filter: CatalogFilterKind = modal.catalogFilter ?? 'all';
+  const query = (modal.catalogQuery ?? '').trim().toLowerCase();
+  const engineById = new Map(engines.map(e => [e.engine, e]));
+
+  let bodyHtml = '';
+  if (tab === 'catalog') {
+    const filtered = catalogEntries.filter(entry => {
+      if (filter === 'installed' && !entry.installed) return false;
+      if (filter !== 'all' && filter !== 'installed' && entry.category !== filter) return false;
+      if (query) {
+        const hay = `${entry.engine} ${entry.displayName} ${entry.shortName} ${entry.vendor ?? ''}`.toLowerCase();
+        if (!hay.includes(query)) return false;
+      }
+      return true;
+    });
+
+    const filterBtns: Array<{ id: CatalogFilterKind; label: string }> = [
+      { id: 'all', label: `全部 (${catalogEntries.length})` },
+      { id: 'installed', label: `已发现 (${catalogEntries.filter(e => e.installed).length})` },
+      { id: 'cn', label: '国内主流' },
+      { id: 'global', label: '海外大厂' },
+      { id: 'oss', label: '开源极客' },
+    ];
+
+    bodyHtml = `<div class="ea-disc-body" data-ea-discovery-tab-panel="catalog">
+      <div class="ea-disc-search-row">
+        <input type="search" class="cockpit-branch-input" data-ea-catalog-search value="${esc(modal.catalogQuery ?? '')}" placeholder="搜索 30+ 主流 Agent（如 dsh、codebuddy、zcode、omp、pi、gemini…）">
+      </div>
+      <div class="ea-disc-filters" role="group" aria-label="按分类筛选">
+        ${filterBtns.map(f => `<button type="button" class="ea-filter-pill${filter === f.id ? ' is-active' : ''}" data-ea-catalog-filter="${f.id}">${esc(f.label)}</button>`).join('')}
+      </div>
+      <div class="ea-catalog-list">
+        ${filtered.length ? filtered.map(entry => {
+          const live = engineById.get(entry.engine);
+          const installed = live?.installed ?? entry.installed;
+          const enabled = live?.enabled ?? entry.enabled;
+          const copied = modal.copiedKey === entry.engine;
+          let actionHtml: string;
+          if (enabled) {
+            actionHtml = `<button type="button" class="btn-line ea-btn-sm" data-ea-catalog-open="${esc(entry.engine)}">已启用 · 配置</button>`;
+          } else if (installed) {
+            actionHtml = `<button type="button" class="btn-ink ea-btn-sm" data-ea-quick-enable="${esc(entry.engine)}"${modal.busy ? ' disabled' : ''}>立即启用</button>`;
+          } else {
+            actionHtml = `<button type="button" class="btn-line ea-btn-sm" data-ea-copy-install="${esc(entry.engine)}" data-ea-copy-cmd="${esc(entry.installHint.command)}">${copied ? '已复制命令' : '复制安装命令'}</button>`;
+          }
+          return `<div class="ea-catalog-row" data-ea-catalog-row="${esc(entry.engine)}">
+            <div class="ea-catalog-left">
+              <span class="ea-brand-glyph ${agentEngineClass(entry.engine)}" aria-hidden="true">${agentEngineIcon(entry.iconKey || entry.engine)}</span>
+              <div class="ea-catalog-info">
+                <div class="ea-catalog-name">
+                  <strong>${esc(entry.displayName)}</strong>
+                  <span class="ea-chip">${esc(protocolDisplayLabel(entry.protocol, entry.engine))}</span>
+                  <span class="ea-chip">${esc(safetyTierLabel(entry.safetyTier, entry.engine))}</span>
+                  ${installed ? '<span class="ea-chip is-ok">本机已安装</span>' : ''}
+                </div>
+                <div class="ea-catalog-sub"><code>${esc(entry.installHint.command)}</code></div>
+              </div>
+            </div>
+            <div class="ea-catalog-right">${actionHtml}</div>
+          </div>`;
+        }).join('') : '<p class="ea-muted-sm">没有匹配的 Agent，可在「自定义 ACP / Pi-RPC」标签页手动接入任意 CLI。</p>'}
+      </div>
+    </div>`;
+  } else if (tab === 'registry') {
+    const items = registryState?.items ?? [];
+    const syncText = registryState?.syncedAt
+      ? `上次同步：${new Date(registryState.syncedAt).toLocaleString()}（${registryState.source === 'remote' ? '远端实时' : registryState.source === 'cache' ? '本地缓存' : '离线快照'}）`
+      : '仅作只读目录发现，绝不自动下载或执行远端二进制';
+    bodyHtml = `<div class="ea-disc-body" data-ea-discovery-tab-panel="registry">
+      <div class="ea-registry-bar">
+        <span class="ea-muted-sm">${esc(syncText)}</span>
+        <button type="button" class="btn-line ea-btn-sm" data-ea-sync-registry${modal.syncingRegistry ? ' disabled' : ''}>${modal.syncingRegistry ? '同步中…' : '同步官方 Registry'}</button>
+      </div>
+      ${(registryState?.lastError || registryState?.error) ? `<p class="ea-error" role="status">${esc(registryState?.lastError || registryState?.error || '')}</p>` : ''}
+      <div class="ea-catalog-list">
+        ${items.map(item => `<div class="ea-catalog-row" data-ea-registry-row="${esc(item.id)}">
+          <div class="ea-catalog-left">
+            <span class="ea-brand-glyph is-engine-default" aria-hidden="true">${agentEngineIcon(item.id)}</span>
+            <div class="ea-catalog-info">
+              <div class="ea-catalog-name">
+                <strong>${esc(item.name)}</strong>
+                ${item.version ? `<span class="ea-chip">v${esc(item.version)}</span>` : ''}
+                ${item.vendor ? `<span class="ea-muted-sm">${esc(item.vendor)}</span>` : ''}
+              </div>
+              <div class="ea-catalog-sub">${esc(item.description)}</div>
+            </div>
+          </div>
+          <div class="ea-catalog-right">
+            <button type="button" class="btn-line ea-btn-sm" data-ea-prefill-custom="${esc(item.id)}">填入自定义表单</button>
+          </div>
+        </div>`).join('')}
+      </div>
+    </div>`;
+  } else {
+    const proto = modal.customProtocol ?? 'acp';
+    const probe = modal.customProbe;
+    bodyHtml = `<div class="ea-form-stack" data-ea-discovery-tab-panel="custom">
+      <p class="ea-modal-desc">接入任意遵循标准 ACP（JSON-RPC stdio）或 Pi / OMP RPC（JSONL stdio）的本机 CLI。命令逐项直接执行，不经过 Shell 展开；环境变量支持 <code>\${env:VAR}</code> 引用，不落盘明文密钥。</p>
+      <div class="ea-inline-row">
+        <label class="cockpit-branch-field"><span>显示名称</span>
+          <input type="text" class="cockpit-branch-input" data-ea-field="customName" value="${esc(modal.customName ?? '')}" placeholder="例如：公司内网 Agent / My Pi">
+        </label>
+        <label class="cockpit-branch-field"><span>通信协议</span>
+          <select class="cockpit-branch-input" data-ea-field="customProtocol">
+            <option value="acp"${proto === 'acp' ? ' selected' : ''}>标准 ACP（JSON-RPC stdio）</option>
+            <option value="pi-rpc"${proto === 'pi-rpc' ? ' selected' : ''}>Pi / OMP RPC（JSONL stdio）</option>
+          </select>
+        </label>
+      </div>
+      <label class="cockpit-branch-field"><span>启动命令与参数（空格分隔，含空格路径可用引号包裹）</span>
+        <input type="text" class="cockpit-branch-input" data-ea-field="customCommand" value="${esc(modal.customCommand ?? '')}" placeholder="${proto === 'pi-rpc' ? '/opt/homebrew/bin/pi --mode rpc' : '/usr/local/bin/my-agent --acp'}">
+      </label>
+      <p class="ea-muted-sm">提示：若命令包含 <code>npx</code> / <code>uvx</code>，点击「测试连接」时将现场拉取并运行对应命令行包。</p>
+      <label class="cockpit-branch-field"><span>附加非机密环境变量（每行 KEY=VALUE，可选）</span>
+        <textarea class="cockpit-branch-input ea-textarea" rows="2" data-ea-field="customEnv" placeholder="API_BASE=https://llm.internal/v1&#10;API_KEY=\${env:MY_AGENT_KEY}">${esc(modal.customEnv ?? '')}</textarea>
+      </label>
+      <label class="cockpit-branch-field"><span>默认模型 ID（可选）</span>
+        <input type="text" class="cockpit-branch-input" data-ea-field="customDefaultModel" value="${esc(modal.customDefaultModel ?? '')}" placeholder="留空由握手探测决定">
+      </label>
+      ${(() => {
+        if (!probe) return '';
+        const detectedModels = probe.handshake?.models ?? probe.models ?? [];
+        const latencyMs = probe.handshake?.latencyMs ?? probe.latencyMs;
+        return `<div class="${probe.ok ? 'ea-ok' : 'ea-error'}" role="status" data-ea-custom-probe-result>
+        ${esc(probe.message)}${probe.ok && detectedModels.length ? ` · 探测到 ${detectedModels.length} 个模型` : ''}${latencyMs !== undefined ? ` (${latencyMs}ms)` : ''}
+      </div>`;
+      })()}
+      ${modal.error ? `<p class="ea-error" role="alert">${esc(modal.error)}</p>` : ''}
+      <div class="ea-modal-actions">
+        <button type="button" class="btn-line" data-ea-probe-custom${modal.busy ? ' disabled' : ''}>${modal.busy ? '探测中…' : '测试连接'}</button>
+        <button type="button" class="btn-line" data-ea-modal-close>取消</button>
+        <button type="button" class="btn-ink" data-ea-create-custom${modal.busy ? ' disabled' : ''}>${modal.busy ? '保存中…' : '保存并启用'}</button>
+      </div>
+    </div>`;
+  }
+
+  return `<div class="ea-modal-backdrop" data-ea-modal-backdrop>
+    <div class="ea-modal is-wide" role="dialog" aria-label="发现与接入 Agent">
+      <div class="ea-modal-head">
+        <h3>发现与接入 Agent</h3>
+        <button type="button" class="btn-ghost ea-btn-icon" data-ea-modal-close aria-label="关闭">${EA_ICONS.close}</button>
+      </div>
+      <div class="ea-tabs" role="tablist">
+        <button type="button" class="ea-tab${tab === 'catalog' ? ' is-active' : ''}" data-ea-discovery-tab="catalog" role="tab">30+ 主流目录</button>
+        <button type="button" class="ea-tab${tab === 'registry' ? ' is-active' : ''}" data-ea-discovery-tab="registry" role="tab">官方 ACP Registry</button>
+        <button type="button" class="ea-tab${tab === 'custom' ? ' is-active' : ''}" data-ea-discovery-tab="custom" role="tab">自定义 ACP / Pi-RPC</button>
+      </div>
+      ${bodyHtml}
+    </div>
+  </div>`;
+}
+
+export function renderEnginesAccountsModal(
+  modal: EnginesViewModalState,
+  engines: readonly CockpitEngineFullView[],
+  catalogEntries?: readonly CockpitCatalogEntry[],
+  registryState?: AcpRegistryStateView,
+): string {
+  if (modal.kind === 'discovery') {
+    return renderDiscoveryModal(modal, engines, catalogEntries, registryState);
+  }
+
+  if (modal.kind === 'add-env-profile') {
+    const engName = engineDisplayLabelById(modal.engine, engines);
+    return `<div class="ea-modal-backdrop" data-ea-modal-backdrop>
+      <div class="ea-modal" role="dialog" aria-label="新增环境 Profile">
+        <div class="ea-modal-head">
+          <h3>为 ${esc(engName)} 新增环境 Profile</h3>
+          <button type="button" class="btn-ghost ea-btn-icon" data-ea-modal-close aria-label="关闭">${EA_ICONS.close}</button>
+        </div>
+        <div class="ea-form-stack">
+          <p class="ea-modal-desc">通过环境变量切换不同网关、模型源或团队配置；推荐使用 <code>\${env:VAR}</code> 引用本机 Shell 变量，如需独立密钥可填在下方 0600 密钥框中。</p>
+          <label class="cockpit-branch-field"><span>Profile 名称</span>
+            <input type="text" class="cockpit-branch-input" data-ea-field="label" value="${esc(modal.label ?? '')}" placeholder="例如：公司内网网关 / OpenRouter">
+          </label>
+          <label class="cockpit-branch-field"><span>环境变量覆盖（每行 KEY=VALUE）</span>
+            <textarea class="cockpit-branch-input ea-textarea" rows="3" data-ea-field="profileEnv" placeholder="DEEPSEEK_BASE_URL=https://llm.internal/v1&#10;DEEPSEEK_API_KEY=\${env:CORP_DS_KEY}">${esc(modal.profileEnv ?? '')}</textarea>
+          </label>
+          <label class="cockpit-branch-field"><span>可选 0600 托管密钥（不回显）</span>
+            <input type="password" class="cockpit-branch-input" data-ea-field="apiKey" value="${esc(modal.apiKey ?? '')}" autocomplete="new-password" placeholder="留空则仅使用上述环境变量">
+          </label>
+          ${modal.error ? `<p class="ea-error" role="alert">${esc(modal.error)}</p>` : ''}
+          <div class="ea-modal-actions">
+            <button type="button" class="btn-line" data-ea-modal-close>取消</button>
+            <button type="button" class="btn-ink" data-ea-save-env-profile${modal.busy ? ' disabled' : ''}>${modal.busy ? '保存中…' : '保存 Profile'}</button>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }
+
   if (modal.kind === 'tos-confirm') {
     return `<div class="ea-modal-backdrop" data-ea-modal-backdrop>
       <div class="ea-modal" role="dialog" aria-label="开启自动轮换风险确认">
@@ -518,7 +899,8 @@ export function renderEnginesAccountsModal(modal: EnginesViewModalState, engines
 
   const tab = modal.tab ?? 'oauth';
   const login = modal.login;
-  const engName = ENGINE_LABELS[modal.engine];
+  const engName = engineDisplayLabelById(modal.engine, engines);
+  const fullIsolatedEngines = engines.filter(e => resolveAccountPoolMode(e) === 'full-isolated');
   const needsPasteInput = Boolean(
     login && (
       /paste\s+the\s+authorization\s+code|paste.*(?:code|url)|enter.*(?:code|url)|device[_ -]?code/i.test(login.outputTail)
@@ -526,11 +908,11 @@ export function renderEnginesAccountsModal(modal: EnginesViewModalState, engines
     ),
   );
   const ptyOpen = modal.showPty ?? (needsPasteInput || login?.status === 'failed');
-  const enginePicker = !login && modal.allowPickEngine && engines.length > 1
+  const enginePicker = !login && modal.allowPickEngine && fullIsolatedEngines.length > 1
     ? `<div class="ea-modal-engines" role="radiogroup" aria-label="选择所属引擎">
-        ${engines.map(e => `<button type="button" class="ea-modal-engine-btn${e.engine === modal.engine ? ' is-active' : ''}" data-ea-modal-engine="${esc(e.engine)}">
-          <span class="ea-brand-glyph ${agentEngineClass(e.engine)}" aria-hidden="true">${agentEngineIcon(e.engine)}</span>
-          <span>${esc(ENGINE_LABELS[e.engine])}</span>
+        ${fullIsolatedEngines.map(e => `<button type="button" class="ea-modal-engine-btn${e.engine === modal.engine ? ' is-active' : ''}" data-ea-modal-engine="${esc(e.engine)}">
+          <span class="ea-brand-glyph ${agentEngineClass(e.engine)}" aria-hidden="true">${agentEngineIcon(e.iconKey || e.engine)}</span>
+          <span>${esc(engineDisplayLabel(e))}</span>
         </button>`).join('')}
       </div>`
     : '';
@@ -671,6 +1053,10 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
   const current = state.engines.find(e => e.engine === state.selectedEngine) ?? state.engines[0];
   const dis = state.online ? '' : ' disabled';
 
+  // Split engines into enabled vs discovered-but-disabled (plus native disabled stays in primary list if visible)
+  const enabledEngines = state.engines.filter(e => e.enabled || NATIVE_FULL_ISOLATED.has(e.engine));
+  const discoveredEngines = state.engines.filter(e => !e.enabled && !NATIVE_FULL_ISOLATED.has(e.engine) && e.installed);
+
   // Global aggregate telemetry across all engines
   const installedEngines = state.engines.filter(e => e.installed).length;
   let totalReady = 0;
@@ -686,23 +1072,24 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
     if (s.hasUnknown) global7d.hasUnknown = true;
   }
 
-  // 1. Iconic Agent Category Bar (All + Claude Code + Codex + Antigravity + Custom ACP)
+  // 1. Left Rail Master List (All Overview + Enabled + Discovered + Discovery/Custom Entry)
   const globalCostText = formatAggregateCost(global7d);
   const globalCostCls = globalCostText === '费用未知' ? 'ea-cat-unknown' : 'ea-cat-gold';
   const allCatHtml = `<button type="button" class="ea-cat-card${isAll ? ' is-active' : ''}" data-ea-select-engine="all">
     <span class="ea-cat-icon is-all">${EA_ICONS.grid}</span>
     <span class="ea-cat-body">
       <span class="ea-cat-row1">
-        <span class="ea-cat-name">全部池总览</span>
+        <span class="ea-cat-name">全部总览</span>
         <span class="ea-cat-count">${totalReady}/${totalAccounts}</span>
       </span>
       <span class="ea-cat-sub">7D <b class="${globalCostCls}">${esc(globalCostText)}</b> · <span class="ea-cat-tok">${esc(formatCompactTokens(global7d.tokens))}</span></span>
     </span>
   </button>`;
 
-  const engineCatsHtml = state.engines.map(eng => {
+  const engineCatsHtml = enabledEngines.map(eng => {
     const brand = brandKey(eng.engine);
     const active = !isAll && eng.engine === current?.engine ? ' is-active' : '';
+    const isFullIsolated = resolveAccountPoolMode(eng) === 'full-isolated';
     const s7 = sumEngine7d(eng);
     const hasWarn = eng.poolSummary.cooling > 0 || eng.poolSummary.authExpired > 0;
     const subParts: string[] = [];
@@ -713,7 +1100,7 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
       subParts.push('未安装 CLI');
     } else if (!eng.enabled) {
       subParts.push('已禁用');
-    } else {
+    } else if (isFullIsolated) {
       const costText = formatAggregateCost(s7);
       if (costText !== '费用未知') {
         subParts.push(`7D <b class="ea-cat-gold">${esc(costText)}</b>`);
@@ -722,46 +1109,91 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
       } else {
         subParts.push(eng.rotationEnabled ? '自动轮换开' : '手动切号');
       }
+    } else {
+      subParts.push(protocolDisplayLabel(eng.protocol, eng.engine));
     }
-    return `<button type="button" class="ea-cat-card is-brand-${brand}${active}" data-ea-select-engine="${esc(eng.engine)}">
-      <span class="ea-cat-icon ${agentEngineClass(eng.engine)}" aria-hidden="true">${agentEngineIcon(eng.engine)}</span>
+    const rightBadge = isFullIsolated
+      ? `<span class="ea-cat-count${hasWarn ? ' is-warn' : ''}">${eng.poolSummary.ready}/${eng.poolSummary.total}</span>`
+      : `<span class="ea-cat-count">${esc(safetyTierLabel(eng.safetyTier, eng.engine).split(' ')[0])}</span>`;
+    return `<button type="button" class="ea-cat-card is-brand-${brand}${active}" data-ea-select-engine="${esc(eng.engine)}" data-ea-drag-engine="${esc(eng.engine)}" draggable="true">
+      <span class="ea-cat-icon ${agentEngineClass(eng.engine)}" aria-hidden="true">${agentEngineIcon(eng.iconKey || eng.engine)}</span>
       <span class="ea-cat-body">
         <span class="ea-cat-row1">
-          <span class="ea-cat-name" title="${esc(ENGINE_LABELS[eng.engine])}">${esc(ENGINE_LABELS[eng.engine])}</span>
-          <span class="ea-cat-count${hasWarn ? ' is-warn' : ''}">${eng.poolSummary.ready}/${eng.poolSummary.total}</span>
+          <span class="ea-cat-name" title="${esc(engineDisplayLabel(eng))}">${esc(engineDisplayLabel(eng))}</span>
+          ${rightBadge}
         </span>
         <span class="ea-cat-sub">${subParts.join(' · ')}</span>
       </span>
     </button>`;
   }).join('');
 
-  const futureCatHtml = `<div class="ea-cat-card is-future" title="底层架构已预留 custom-acp 扩展位">
+  const discoveredHtml = discoveredEngines.length
+    ? `<div class="ea-rail-section-title"><span>本机已发现 · 未启用</span><span>${discoveredEngines.length}</span></div>
+      <div class="ea-discovered-list">
+        ${discoveredEngines.map(eng => `<div class="ea-discovered-row" data-ea-discovered="${esc(eng.engine)}">
+          <button type="button" class="ea-discovered-main" data-ea-select-engine="${esc(eng.engine)}">
+            <span class="ea-brand-glyph ${agentEngineClass(eng.engine)}" aria-hidden="true">${agentEngineIcon(eng.iconKey || eng.engine)}</span>
+            <span class="ea-discovered-name">${esc(engineDisplayLabel(eng))}</span>
+          </button>
+          <button type="button" class="btn-line ea-btn-xs" data-ea-quick-enable="${esc(eng.engine)}"${dis}>启用</button>
+        </div>`).join('')}
+      </div>`
+    : '';
+
+  const discoveryCardHtml = `<button type="button" class="ea-cat-card is-discovery" data-ea-open-discovery="catalog" title="浏览 30+ 主流 Agent、官方 ACP Registry 或自定义命令">
     <span class="ea-cat-icon is-future">${EA_ICONS.plug}</span>
     <span class="ea-cat-body">
       <span class="ea-cat-row1">
-        <span class="ea-cat-name">自定义 ACP</span>
-        <span class="ea-cat-count">即将支持</span>
+        <span class="ea-cat-name">发现 / 自定义 Agent</span>
+        <span class="ea-cat-count">30+</span>
       </span>
-      <span class="ea-cat-sub">标准 ACP 协议扩展槽位</span>
+      <span class="ea-cat-sub">主流目录 · ACP Registry · 自定义命令</span>
     </span>
-  </div>`;
+  </button>`;
 
-  // 2. Main workspace content
+  // 2. Right Detail Pane
   let mainBody: string;
   if (!state.engines.length) {
     mainBody = `<div class="ea-empty"><p>${state.loading ? '正在加载引擎与账号配置…' : '尚未探测到引擎信息'}</p></div>`;
   } else if (isAll) {
-    const allTiles = state.engines.flatMap(eng =>
-      eng.accounts.map((acct, idx) => renderAccountTile(acct, idx, eng.accounts.length, state.online, state.accountFeedback?.get(acct.id))),
+    const fullIsolatedAccounts = state.engines.filter(e => resolveAccountPoolMode(e) === 'full-isolated');
+    const lightweightEngines = state.engines.filter(e => e.enabled && resolveAccountPoolMode(e) !== 'full-isolated');
+    const allTiles = fullIsolatedAccounts.flatMap(eng =>
+      eng.accounts.map((acct, idx) => renderAccountTile(acct, idx, eng.accounts.length, state.online, state.accountFeedback?.get(acct.id), state.engines)),
     );
+    const lightweightGrid = lightweightEngines.length
+      ? `<section class="ea-block" data-ea-lightweight-overview>
+          <div class="ea-block-head">
+            <h3 class="ea-block-title">已启用的 ACP / Pi-RPC 引擎</h3>
+            <span class="ea-muted-sm">${lightweightEngines.length} 个已启用</span>
+          </div>
+          <div class="ea-overview-grid">
+            ${lightweightEngines.map(eng => `<button type="button" class="ea-overview-card" data-ea-select-engine="${esc(eng.engine)}">
+              <div class="ea-overview-top">
+                <span class="ea-overview-title">
+                  <span class="ea-brand-glyph ${agentEngineClass(eng.engine)}" aria-hidden="true">${agentEngineIcon(eng.iconKey || eng.engine)}</span>
+                  <strong>${esc(engineDisplayLabel(eng))}</strong>
+                </span>
+                <span class="ea-profile-dot ${eng.installed ? 'is-ready' : 'is-warn'}" aria-hidden="true"></span>
+              </div>
+              <div class="ea-overview-chips">
+                <span class="ea-chip">${esc(protocolDisplayLabel(eng.protocol, eng.engine))}</span>
+                <span class="ea-chip">${esc(safetyTierLabel(eng.safetyTier, eng.engine))}</span>
+              </div>
+            </button>`).join('')}
+          </div>
+        </section>`
+      : '';
+
     mainBody = `<div class="ea-toolbar">
         <div class="ea-toolbar-left">
-          <span class="ea-toolbar-path">跨引擎账号池总览 · 点击上方具体引擎可配置 CLI 路径与限额自动轮换策略</span>
+          <span class="ea-toolbar-path">跨引擎账号池与已启用 Agent 总览 · 拖拽左侧可调整常用顺序</span>
         </div>
         <div class="ea-toolbar-right">
           <button type="button" class="btn-line ea-btn-sm" data-ea-refresh-pool${dis || (state.refreshingAccounts ? ' disabled' : '')}>${state.refreshingAccounts ? '串行探测中…' : '刷新全部池额度'}</button>
         </div>
       </div>
+      ${lightweightGrid}
       <div class="ea-tiles-grid">
         ${allTiles.join('')}
         <button type="button" class="ea-add-slot" data-ea-open-add="oauth"${dis}>
@@ -772,119 +1204,177 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
       </div>`;
   } else {
     const eng = current!;
-    const hostConflictHint = eng.rotationEnabled
+    const poolMode = resolveAccountPoolMode(eng);
+    const isFullIsolated = poolMode === 'full-isolated';
+    const isCustom = Boolean(eng.isCustom || eng.kind === 'custom-acp' || eng.kind === 'custom-pi');
+    const hostConflictHint = isFullIsolated
+      && eng.rotationEnabled
       && eng.accounts.some(a => a.kind === 'host_default' && a.enabled)
       && eng.accounts.some(a => a.kind === 'oauth' && a.enabled)
       ? '<p class="ea-hint-banner">检测到同时启用了「本机默认」与托管 OAuth 账号；若外部终端也在使用同一默认号，可能发生 refresh token 互踢，建议停用本机默认条目。</p>'
       : '';
+    const capTags = capabilityTagsForEngine(eng);
 
-    mainBody = `<div class="ea-toolbar-group">
-        <div class="ea-toolbar">
-          <div class="ea-toolbar-left">
-            <span class="ea-brand-glyph ${agentEngineClass(eng.engine)}" aria-hidden="true">${agentEngineIcon(eng.engine)}</span>
-            <span class="ea-toolbar-path" title="${esc(eng.selectedPath ?? '')}">${eng.installed ? esc(eng.selectedPath ?? '已配置自定义命令') : `${esc(ENGINE_LABELS[eng.engine])} 未检测到本机 CLI`}</span>
-            <label class="ea-switch" title="禁用后后台不再扫描或探测该引擎">
-              <input type="checkbox" data-ea-engine-enabled${eng.enabled ? ' checked' : ''}${dis}>
-              <span class="ea-switch-ui" aria-hidden="true"></span>
-              <span>${eng.enabled ? '已启用' : '已禁用'}</span>
-            </label>
-          </div>
-
-          <div class="ea-toolbar-sep" aria-hidden="true"></div>
-
-          <div class="ea-toolbar-mid">
-            <label class="ea-switch">
-              <input type="checkbox" data-ea-rotation-toggle${eng.rotationEnabled ? ' checked' : ''}${dis}>
-              <span class="ea-switch-ui" aria-hidden="true"></span>
-              <span>限额自动轮换</span>
-            </label>
-            <select class="ea-select-sm" data-ea-rotation-strategy aria-label="轮换策略"${!eng.rotationEnabled || !state.online ? ' disabled' : ''}>
-              <option value="priority"${eng.rotationStrategy === 'priority' ? ' selected' : ''}>顺位粘性（保缓存）</option>
-              <option value="quota"${eng.rotationStrategy === 'quota' ? ' selected' : ''}>剩余额度优先</option>
-            </select>
-            ${eng.engine !== 'claude-code' ? `<label class="ea-preempt-field">
-              <span>预切</span>
-              <select class="ea-select-sm" data-ea-preempt-select aria-label="预切阈值"${!eng.rotationEnabled || !state.online ? ' disabled' : ''}>
-                <option value=""${eng.rotationPreemptPercent === undefined ? ' selected' : ''}>仅撞限额切号</option>
-                <option value="90"${eng.rotationPreemptPercent === 90 ? ' selected' : ''}>≥ 90%</option>
-                <option value="95"${eng.rotationPreemptPercent === 95 ? ' selected' : ''}>≥ 95%</option>
-                <option value="98"${eng.rotationPreemptPercent === 98 ? ' selected' : ''}>≥ 98%</option>
-              </select>
-            </label>` : ''}
-            ${eng.rotationEnabled ? renderFailoverChain(eng) : ''}
-          </div>
-
-          <div class="ea-toolbar-right">
-            <button type="button" class="btn-line ea-btn-sm" data-ea-refresh-pool${dis || (state.refreshingAccounts ? ' disabled' : '')}>${state.refreshingAccounts ? '探测中…' : '刷新池内额度'}</button>
+    const heroHtml = `<div class="ea-hero" data-ea-engine-hero="${esc(eng.engine)}">
+      <div class="ea-hero-main">
+        <span class="ea-hero-icon ${agentEngineClass(eng.engine)}" aria-hidden="true">${agentEngineIcon(eng.iconKey || eng.engine, 22)}</span>
+        <div class="ea-hero-title-group">
+          <h2>${esc(engineDisplayLabel(eng))}</h2>
+          <div class="ea-hero-meta">
+            <span class="ea-chip">${esc(protocolDisplayLabel(eng.protocol, eng.engine))}</span>
+            ${eng.version ? `<code class="ea-hero-ver">v${esc(eng.version)}</code>` : ''}
+            <span class="ea-chip">${esc(safetyTierLabel(eng.safetyTier, eng.engine))}</span>
           </div>
         </div>
+      </div>
+      <div class="ea-hero-actions">
+        <button type="button" class="btn-line ea-btn-sm" data-ea-test-cmd${dis}>测试连接</button>
+        ${isCustom ? (state.confirmDeleteCustom === eng.engine
+          ? `<button type="button" class="btn-line ea-btn-sm is-danger" data-ea-confirm-delete-custom="${esc(eng.engine)}"${dis}>确认删除</button>
+             <button type="button" class="btn-ghost ea-btn-sm" data-ea-cancel-delete-custom>取消</button>`
+          : `<button type="button" class="btn-ghost ea-btn-sm is-danger" data-ea-ask-delete-custom="${esc(eng.engine)}"${dis}>删除自定义</button>`) : ''}
+        <label class="ea-switch" title="禁用后后台不再扫描或探测该引擎">
+          <input type="checkbox" data-ea-engine-enabled${eng.enabled ? ' checked' : ''}${dis}>
+          <span class="ea-switch-ui" aria-hidden="true"></span>
+          <span>${eng.enabled ? '已启用' : '已禁用'}</span>
+        </label>
+      </div>
+    </div>
+    <div class="ea-cap-strip" aria-label="引擎能力标签">
+      ${capTags.map(tag => `<span class="ea-cap-item"><i class="ea-cap-dot" aria-hidden="true"></i><span>${esc(tag)}</span></span>`).join('')}
+    </div>`;
 
-        ${!eng.installed ? `<div class="ea-install-card">
-          <span class="ea-install-title">官方安装命令</span>
-          <code class="ea-install-cmd">${esc(eng.installHint.command)}</code>
-          <span class="ea-install-note">${esc(eng.installHint.note)}</span>
-        </div>` : ''}
+    const cliDrawerHtml = `<details class="ea-cli-drawer">
+      <summary class="ea-cli-summary">${EA_ICONS.sliders}<span>二进制路径、启动参数与环境变量覆盖（免重启生效）</span></summary>
+      <div class="ea-cli-panel">
+        ${eng.candidates.length > 1 ? `<div class="ea-candidates"><span>已发现安装：</span>${eng.candidates.map(c => `<button type="button" class="btn-ghost ea-btn-sm" data-ea-pick-candidate="${esc(c.path)}">${esc(c.path)}${c.version ? ` (v${esc(c.version)})` : ''}</button>`).join('')}</div>` : ''}
+        <div class="ea-cli-grid">
+          <label class="cockpit-branch-field"><span>自定义启动命令（空格分隔，留空恢复自动扫描）</span>
+            <input type="text" class="cockpit-branch-input" data-ea-cmd-input value="${esc(state.commandDraft ?? (eng.customCommand?.join(' ') ?? ''))}" placeholder="${esc(eng.engine === 'codex' ? '/opt/homebrew/bin/codex app-server' : eng.engine === 'agy' ? '/Users/you/.local/bin/agy acp' : eng.selectedPath || eng.engine)}"${dis}>
+          </label>
+          <label class="cockpit-branch-field"><span>额外非机密环境变量（每行 KEY=VALUE，支持 \${env:VAR}）</span>
+            <textarea class="cockpit-branch-input ea-textarea" rows="2" data-ea-env-input placeholder="HTTPS_PROXY=http://127.0.0.1:7890">${esc(state.envDraft ?? Object.entries(eng.customEnv ?? {}).map(([k, v]) => `${k}=${v}`).join('\n'))}</textarea>
+          </label>
+        </div>
+        ${state.testResult ? `<p class="${state.testResult.ok ? 'ea-ok' : 'ea-error'}" role="status">${esc(state.testResult.message)}</p>` : ''}
+        <div class="ea-inline-actions">
+          <button type="button" class="btn-line ea-btn-sm" data-ea-test-cmd${dis}>测试命令</button>
+          <button type="button" class="btn-ink ea-btn-sm" data-ea-save-cmd${dis}>保存覆盖</button>
+        </div>
+      </div>
+    </details>`;
 
-        <details class="ea-cli-drawer"${state.testResult || state.commandDraft ? '' : ''}>
-          <summary class="ea-cli-summary">${EA_ICONS.sliders}<span>二进制路径、启动参数与环境变量覆盖（免重启生效）</span></summary>
-          <div class="ea-cli-panel">
-            ${eng.candidates.length > 1 ? `<div class="ea-candidates"><span>已发现安装：</span>${eng.candidates.map(c => `<button type="button" class="btn-ghost ea-btn-sm" data-ea-pick-candidate="${esc(c.path)}">${esc(c.path)}${c.version ? ` (v${esc(c.version)})` : ''}</button>`).join('')}</div>` : ''}
-            <div class="ea-cli-grid">
-              <label class="cockpit-branch-field"><span>自定义启动命令（空格分隔，留空恢复自动扫描）</span>
-                <input type="text" class="cockpit-branch-input" data-ea-cmd-input value="${esc(state.commandDraft ?? (eng.customCommand?.join(' ') ?? ''))}" placeholder="${esc(eng.engine === 'codex' ? '/opt/homebrew/bin/codex app-server' : eng.engine === 'agy' ? '/Users/you/.local/bin/agy acp' : '/opt/homebrew/bin/claude')}"${dis}>
-              </label>
-              <label class="cockpit-branch-field"><span>额外非机密环境变量（每行 KEY=VALUE，例如代理）</span>
-                <textarea class="cockpit-branch-input ea-textarea" rows="2" data-ea-env-input placeholder="HTTPS_PROXY=http://127.0.0.1:7890"${dis}>${esc(state.envDraft ?? Object.entries(eng.customEnv ?? {}).map(([k, v]) => `${k}=${v}`).join('\n'))}</textarea>
-              </label>
+    if (isFullIsolated) {
+      mainBody = `${heroHtml}
+        <div class="ea-toolbar-group">
+          <div class="ea-toolbar">
+            <div class="ea-toolbar-left">
+              <span class="ea-toolbar-path" title="${esc(eng.selectedPath ?? '')}">${eng.installed ? esc(eng.selectedPath ?? '已配置自定义命令') : `${esc(engineDisplayLabel(eng))} 未检测到本机 CLI`}</span>
             </div>
-            ${state.testResult ? `<p class="${state.testResult.ok ? 'ea-ok' : 'ea-error'}" role="status">${esc(state.testResult.message)}</p>` : ''}
-            <div class="ea-inline-actions">
-              <button type="button" class="btn-line ea-btn-sm" data-ea-test-cmd${dis}>测试命令</button>
-              <button type="button" class="btn-ink ea-btn-sm" data-ea-save-cmd${dis}>保存覆盖</button>
+
+            <div class="ea-toolbar-sep" aria-hidden="true"></div>
+
+            <div class="ea-toolbar-mid">
+              <label class="ea-switch">
+                <input type="checkbox" data-ea-rotation-toggle${eng.rotationEnabled ? ' checked' : ''}${dis}>
+                <span class="ea-switch-ui" aria-hidden="true"></span>
+                <span>限额自动轮换</span>
+              </label>
+              <select class="ea-select-sm" data-ea-rotation-strategy aria-label="轮换策略"${!eng.rotationEnabled || !state.online ? ' disabled' : ''}>
+                <option value="priority"${eng.rotationStrategy === 'priority' ? ' selected' : ''}>顺位粘性（保缓存）</option>
+                <option value="quota"${eng.rotationStrategy === 'quota' ? ' selected' : ''}>剩余额度优先</option>
+              </select>
+              ${eng.engine !== 'claude-code' ? `<label class="ea-preempt-field">
+                <span>预切</span>
+                <select class="ea-select-sm" data-ea-preempt-select aria-label="预切阈值"${!eng.rotationEnabled || !state.online ? ' disabled' : ''}>
+                  <option value=""${eng.rotationPreemptPercent === undefined ? ' selected' : ''}>仅撞限额切号</option>
+                  <option value="90"${eng.rotationPreemptPercent === 90 ? ' selected' : ''}>≥ 90%</option>
+                  <option value="95"${eng.rotationPreemptPercent === 95 ? ' selected' : ''}>≥ 95%</option>
+                  <option value="98"${eng.rotationPreemptPercent === 98 ? ' selected' : ''}>≥ 98%</option>
+                </select>
+              </label>` : ''}
+              ${eng.rotationEnabled ? renderFailoverChain(eng) : ''}
+            </div>
+
+            <div class="ea-toolbar-right">
+              <button type="button" class="btn-line ea-btn-sm" data-ea-refresh-pool${dis || (state.refreshingAccounts ? ' disabled' : '')}>${state.refreshingAccounts ? '探测中…' : '刷新池内额度'}</button>
             </div>
           </div>
-        </details>
 
-        ${hostConflictHint}
-      </div>
+          ${!eng.installed ? `<div class="ea-install-card">
+            <span class="ea-install-title">官方安装命令</span>
+            <code class="ea-install-cmd">${esc(eng.installHint.command)}</code>
+            <span class="ea-install-note">${esc(eng.installHint.note)}</span>
+          </div>` : ''}
 
-      <div class="ea-tiles-grid">
-        ${eng.accounts.map((acct, idx) => renderAccountTile(acct, idx, eng.accounts.length, state.online, state.accountFeedback?.get(acct.id))).join('')}
-        <button type="button" class="ea-add-slot" data-ea-open-add="oauth"${dis}>
-          ${EA_ICONS.plus}
-          <strong>添加 ${esc(ENGINE_LABELS[eng.engine])} 账号或中转</strong>
-          <span>独立隔离目录原生 OAuth 登录 · API Key / 自定义中转兜底</span>
-        </button>
-      </div>`;
+          ${cliDrawerHtml}
+          ${hostConflictHint}
+        </div>
+
+        <div class="ea-tiles-grid">
+          ${eng.accounts.map((acct, idx) => renderAccountTile(acct, idx, eng.accounts.length, state.online, state.accountFeedback?.get(acct.id), state.engines)).join('')}
+          <button type="button" class="ea-add-slot" data-ea-open-add="oauth"${dis}>
+            ${EA_ICONS.plus}
+            <strong>添加 ${esc(engineDisplayLabel(eng))} 账号或中转</strong>
+            <span>独立隔离目录原生 OAuth 登录 · API Key / 自定义中转兜底</span>
+          </button>
+        </div>
+        ${renderModelPrefsSection(eng, state)}`;
+    } else {
+      mainBody = `${heroHtml}
+        ${state.testResult ? `<p class="${state.testResult.ok ? 'ea-ok' : 'ea-error'}" role="status">${esc(state.testResult.message)}</p>` : ''}
+        <div class="ea-toolbar-group">
+          ${!eng.installed && !isCustom ? `<div class="ea-install-card">
+            <span class="ea-install-title">安装命令</span>
+            <code class="ea-install-cmd">${esc(eng.installHint.command)}</code>
+            <button type="button" class="btn-line ea-btn-xs" data-ea-copy-cmd="${esc(eng.installHint.command)}">复制</button>
+          </div>` : ''}
+          ${cliDrawerHtml}
+        </div>
+        ${renderEnvProfilesSection(eng, state.online)}
+        ${renderModelPrefsSection(eng, state)}`;
+    }
   }
+
+  const showAddAccountBtn = isAll || (current && resolveAccountPoolMode(current) === 'full-isolated');
 
   return `<header class="ea-header">
       <div class="ea-header-left">
         <button type="button" class="btn-ghost ea-back-btn" data-ea-close>${EA_ICONS.back}<span>返回会话</span></button>
-        <h1>引擎与账号管理</h1>
+        <h1>Agent 接入中心</h1>
       </div>
       <div class="ea-header-right">
         <span class="ea-global-stat">本机 ${installedEngines}/${state.engines.length || 3} 引擎就绪 · 7D 折算 <b class="${globalCostCls}">${esc(globalCostText)}</b> (<span class="ea-cat-tok">${esc(formatCompactTokens(global7d.tokens))}</span>)</span>
         <button type="button" class="btn-line ea-top-btn" data-ea-scan${dis || (state.scanning ? ' disabled' : '')}>${EA_ICONS.scan}<span>${state.scanning ? '扫描中…' : '重新扫描 CLI'}</span></button>
-        <button type="button" class="btn-ink ea-top-btn" data-ea-open-add="oauth"${dis}>${EA_ICONS.plus}<span>添加账号 / 中转</span></button>
+        ${showAddAccountBtn ? `<button type="button" class="btn-line ea-top-btn" data-ea-open-add="oauth"${dis}>${EA_ICONS.plus}<span>添加账号 / 中转</span></button>` : ''}
+        <button type="button" class="btn-ink ea-top-btn" data-ea-open-discovery="catalog"${dis}>${EA_ICONS.search}<span>发现 / 添加</span></button>
       </div>
     </header>
 
     ${state.notice ? `<div class="ea-notice${state.notice.tone === 'error' ? ' is-error' : ''}" role="status">${esc(state.notice.text)}</div>` : ''}
 
-    <div class="ea-content">
-      <nav class="ea-cat-bar" aria-label="Agent 引擎分类">
-        ${allCatHtml}
-        ${engineCatsHtml}
-        ${futureCatHtml}
-      </nav>
-      ${mainBody}
+    <div class="ea-content ea-master-detail">
+      <aside class="ea-master-rail" aria-label="Agent 引擎列表">
+        <nav class="ea-cat-bar" aria-label="Agent 引擎分类">
+          ${allCatHtml}
+          <div class="ea-rail-section-title"><span>已启用</span><span>${enabledEngines.length}</span></div>
+          ${engineCatsHtml}
+          ${discoveredHtml}
+          <div class="ea-rail-footer">
+            ${discoveryCardHtml}
+            <button type="button" class="btn-ghost ea-rail-foot-link" data-ea-open-discovery="custom">${EA_ICONS.plus}<span>自定义 ACP / Pi-RPC</span></button>
+          </div>
+        </nav>
+      </aside>
+      <section class="ea-detail-pane">
+        ${mainBody}
+      </section>
     </div>`;
 }
 
 export function renderEnginesAccountsView(state: EnginesAccountsViewState): string {
   return `<div class="ea-page" data-ea-view>
     <div class="ea-page-body" data-ea-page-body>${renderEnginesAccountsPageBody(state)}</div>
-    <div class="ea-modal-slot" data-ea-modal-slot>${state.modal ? renderEnginesAccountsModal(state.modal, state.engines) : ''}</div>
+    <div class="ea-modal-slot" data-ea-modal-slot>${state.modal ? renderEnginesAccountsModal(state.modal, state.engines, state.catalogEntries, state.registryState) : ''}</div>
   </div>`;
 }

@@ -1,0 +1,2833 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Armil · 多 Agent 平台 UI 重设计展示</title>
+<style>
+@font-face { font-family: "Geist"; font-weight: 400; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-400.woff2") format("woff2"); }
+@font-face { font-family: "Geist"; font-weight: 500; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-500.woff2") format("woff2"); }
+@font-face { font-family: "Geist"; font-weight: 600; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-600.woff2") format("woff2"); }
+@font-face { font-family: "Geist"; font-weight: 700; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-700.woff2") format("woff2"); }
+@font-face { font-family: "Geist Mono"; font-weight: 400; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-mono-400.woff2") format("woff2"); }
+@font-face { font-family: "Geist Mono"; font-weight: 500; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-mono-500.woff2") format("woff2"); }
+
+:root {
+  --ui: "Geist", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif;
+  --mono: "Geist Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+
+  --canvas: #ffffff;
+  --chrome: #f2f2f3;
+  --surface: #f5f5f7;
+  --surface-hover: #ececef;
+  --border: #e5e5e7;
+  --border-strong: #d4d4d8;
+  --text-primary: #181818;
+  --text-secondary: #6a6a6a;
+  --text-inverse: #ffffff;
+  --accent: #1f5fae;
+  --accent-soft: rgba(31, 95, 174, 0.08);
+  --accent-border: rgba(31, 95, 174, 0.34);
+  --on-accent: #ffffff;
+  --stop: #c9362c;
+  --stop-soft: rgba(201, 54, 44, 0.08);
+  --stop-border: rgba(201, 54, 44, 0.32);
+  --ok: #0d8a5e;
+  --ok-soft: rgba(13, 138, 94, 0.10);
+  --warn: #b45d06;
+  --warn-soft: rgba(180, 93, 6, 0.10);
+  --rail-bg: #1b1c1f;
+  --rail-active: #2e3036;
+  --rail-ink: rgba(245, 245, 247, 0.56);
+  --rail-ink-active: #ffffff;
+  --popover-shadow: 0 12px 32px rgba(24, 24, 24, 0.10);
+  --scrim: rgba(24, 24, 24, 0.24);
+  --stage-bg: #e9e9ec;
+  --seg-active: #ffffff;
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --canvas: #111112;
+  --chrome: #1b1b1f;
+  --surface: #1c1c1e;
+  --surface-hover: #262629;
+  --border: #2c2c2e;
+  --border-strong: #3c3c40;
+  --text-primary: #f5f5f7;
+  --text-secondary: #a1a1a6;
+  --text-inverse: #111112;
+  --accent: #6eb2ff;
+  --accent-soft: rgba(110, 178, 255, 0.12);
+  --accent-border: rgba(110, 178, 255, 0.40);
+  --on-accent: #111112;
+  --stop: #ff7866;
+  --stop-soft: rgba(255, 120, 102, 0.12);
+  --stop-border: rgba(255, 120, 102, 0.38);
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, 0.12);
+  --warn: #f5a54a;
+  --warn-soft: rgba(245, 165, 74, 0.14);
+  --rail-bg: #0e0e11;
+  --rail-active: #24252b;
+  --rail-ink: rgba(245, 245, 247, 0.50);
+  --rail-ink-active: #f5f5f7;
+  --popover-shadow: 0 16px 40px rgba(0, 0, 0, 0.48);
+  --scrim: rgba(0, 0, 0, 0.56);
+  --stage-bg: #080809;
+  --seg-active: #2c2c30;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  min-height: 100%;
+  font-family: var(--ui);
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  background: var(--stage-bg);
+  -webkit-font-smoothing: antialiased;
+  font-feature-settings: "tnum" 1;
+}
+::selection { background: var(--accent-soft); color: var(--text-primary); }
+button, input, textarea { font-family: inherit; color: inherit; }
+button { cursor: pointer; border: 0; background: transparent; }
+button:focus-visible, input:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
+
+/* Showcase Shell */
+.showcase {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.showcase-bar {
+  position: relative;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 24px;
+  background: var(--canvas);
+  border-bottom: 1px solid var(--border);
+}
+.showcase-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.showcase-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--surface);
+  overflow-x: auto;
+}
+.showcase-tab {
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  transition: background-color 160ms var(--ease), color 160ms var(--ease);
+}
+.showcase-tab:hover { color: var(--text-primary); }
+.showcase-tab.is-active {
+  background: var(--seg-active);
+  color: var(--text-primary);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.showcase-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+.seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--surface);
+  gap: 4px;
+}
+.seg-btn {
+  padding: 4px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  transition: background-color 140ms var(--ease), color 140ms var(--ease);
+}
+.seg-btn:hover { color: var(--text-primary); }
+.seg-btn.is-active {
+  background: var(--seg-active);
+  color: var(--text-primary);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.showcase-stage {
+  flex: 1;
+  display: flex;
+  justify-content: center;
+  align-items: stretch;
+  padding: 16px 24px 20px;
+}
+
+/* Simulated Armil macOS Desktop Window */
+.app-frame {
+  width: 100%;
+  max-width: 1380px;
+  height: 780px;
+  display: grid;
+  grid-template-columns: 60px minmax(0, 1fr);
+  background: var(--chrome);
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  overflow: hidden;
+  transition: max-width 220ms var(--ease);
+  position: relative;
+}
+.app-frame.is-narrow {
+  max-width: 600px;
+}
+
+/* Far-left Ink Rail */
+.ink-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin: 8px 4px 8px 8px;
+  padding: 12px 0 8px;
+  border-radius: 12px;
+  background: var(--rail-bg);
+  color: var(--rail-ink);
+  gap: 8px;
+}
+.rail-mark {
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  margin-bottom: 8px;
+  color: #f5f5f7;
+  --accent: #6eb2ff;
+}
+.rail-btn {
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  color: var(--rail-ink);
+  transition: background-color 140ms var(--ease), color 140ms var(--ease);
+}
+.rail-btn:hover { background: rgba(255, 255, 255, 0.08); color: rgba(245, 245, 247, 0.92); }
+.rail-btn.is-active {
+  background: var(--rail-active);
+  color: var(--rail-ink-active);
+}
+.rail-spacer { flex: 1; }
+
+/* Reicon 24px box */
+.icon-box {
+  width: 24px;
+  height: 24px;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.icon-box svg { width: 18px; height: 18px; display: block; }
+.agent-glyph {
+  width: 20px;
+  height: 20px;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  color: var(--text-primary);
+}
+.agent-glyph.is-sm { width: 16px; height: 16px; }
+.agent-glyph svg { width: 100%; height: 100%; display: block; }
+
+/* Shared Buttons & Controls */
+.btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 14px;
+  font-weight: 500;
+  transition: opacity 140ms var(--ease);
+}
+.btn-primary:hover { opacity: 0.9; }
+.btn-subtle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 500;
+  transition: background-color 140ms var(--ease);
+}
+.btn-subtle:hover { background: var(--surface-hover); }
+.btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  color: var(--text-secondary);
+  font-size: 14px;
+  font-weight: 500;
+  transition: background-color 140ms var(--ease), color 140ms var(--ease);
+}
+.btn-ghost:hover { background: var(--surface-hover); color: var(--text-primary); }
+.btn-danger-outline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--stop-border);
+  background: var(--stop-soft);
+  color: var(--stop);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.toggle {
+  position: relative;
+  width: 36px;
+  height: 20px;
+  border-radius: 99px;
+  background: var(--border-strong);
+  transition: background-color 160ms var(--ease);
+  flex-shrink: 0;
+}
+.toggle::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 99px;
+  background: #ffffff;
+  transition: transform 160ms var(--ease);
+}
+.toggle.is-on { background: var(--accent); }
+.toggle.is-on::after { transform: translateX(16px); }
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 99px;
+  background: var(--border-strong);
+  flex-shrink: 0;
+}
+.status-dot.is-ready { background: var(--ok); }
+.status-dot.is-warn { background: var(--warn); }
+.status-dot.is-run { background: var(--accent); }
+.status-dot.is-stop { background: var(--stop); }
+
+.mono { font-family: var(--mono); }
+.muted { color: var(--text-secondary); }
+.title-18 { font-size: 18px; font-weight: 600; line-height: 1.35; letter-spacing: -0.015em; }
+
+/* =========================================================
+   VIEW 1: AGENT ACCESS CENTER (MASTER - DETAIL)
+   ========================================================= */
+.ea-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--canvas);
+  min-width: 0;
+  min-height: 0;
+}
+.ea-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.ea-header-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.ea-header-right { display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
+.ea-cost-summary {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  padding-right: 4px;
+}
+.ea-cost-summary strong { font-family: var(--mono); font-size: 14px; font-weight: 600; color: var(--text-primary); }
+
+.ea-body {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 268px minmax(0, 1fr);
+  min-height: 0;
+}
+.app-frame.is-narrow .ea-body {
+  grid-template-columns: minmax(0, 1fr);
+}
+.ea-list-col {
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.app-frame.is-narrow .ea-list-col {
+  border-right: 0;
+  border-bottom: 1px solid var(--border);
+  max-height: 224px;
+}
+.ea-list-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ea-section-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 12px 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.ea-nav-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  text-align: left;
+  color: var(--text-primary);
+  transition: background-color 140ms var(--ease);
+}
+.ea-nav-item:hover { background: var(--surface-hover); }
+.ea-nav-item.is-selected {
+  background: var(--canvas);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+.ea-nav-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 500;
+}
+.ea-nav-meta {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.ea-nav-enable {
+  padding: 4px 8px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--canvas);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+}
+.ea-nav-enable:hover { border-color: var(--accent); color: var(--accent); }
+.ea-list-footer {
+  padding: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ea-list-footer .btn-ghost { justify-content: flex-start; width: 100%; padding: 8px 12px; }
+
+.ea-detail {
+  overflow-y: auto;
+  padding: 24px 36px 36px;
+  min-width: 0;
+}
+.app-frame.is-narrow .ea-detail { padding: 20px 20px 32px; }
+.ea-detail-inner { max-width: 820px; display: flex; flex-direction: column; gap: 24px; }
+
+.ea-hero {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.ea-hero-main { display: flex; align-items: center; gap: 16px; }
+.ea-hero-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--surface);
+  display: grid;
+  place-items: center;
+}
+.ea-hero-icon .agent-glyph { width: 24px; height: 24px; }
+.ea-hero-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  flex-wrap: wrap;
+}
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+.chip.is-accent { background: var(--accent-soft); color: var(--accent); }
+.chip.is-stop { background: var(--stop-soft); color: var(--stop); }
+.chip.is-ok { background: var(--ok-soft); color: var(--ok); }
+.ea-hero-actions { display: flex; align-items: center; gap: 12px; }
+
+.ea-cap-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  padding: 12px 16px;
+  border-radius: 12px;
+  background: var(--surface);
+}
+.ea-cap-item { display: inline-flex; align-items: center; gap: 6px; }
+.ea-cap-dot { width: 6px; height: 6px; border-radius: 99px; background: var(--text-primary); opacity: 0.45; }
+
+.ea-block { display: flex; flex-direction: column; gap: 16px; }
+.ea-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.ea-block-title { font-size: 15px; font-weight: 600; color: var(--text-primary); }
+
+/* Flat command drawer */
+.ea-cmd-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+}
+.ea-cmd-code {
+  font-family: var(--mono);
+  font-size: 13px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ea-cmd-drawer {
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ea-test-feedback {
+  font-size: 13px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--ok-soft);
+  color: var(--ok);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Account Pool Tiles (Native Full-Isolated) */
+.ea-failover-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border-radius: 12px;
+  background: var(--surface);
+  font-size: 13px;
+}
+.ea-chain { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); flex-wrap: wrap; }
+.ea-chain strong { color: var(--text-primary); font-weight: 500; }
+
+.ea-tile-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(248px, 1fr));
+  gap: 16px;
+}
+.ea-tile {
+  padding: 16px;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  transition: border-color 140ms var(--ease);
+}
+.ea-tile:hover { border-color: var(--border-strong); }
+.ea-tile.is-active { border-color: var(--accent-border); }
+.ea-tile-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ea-tile-name { font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+.ea-tile-body { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: end; }
+.ea-bar-group { display: flex; flex-direction: column; gap: 8px; }
+.ea-bar-row { display: flex; flex-direction: column; gap: 4px; }
+.ea-bar-label { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-secondary); font-family: var(--mono); }
+.ea-bar-track { height: 5px; border-radius: 99px; background: var(--surface-hover); overflow: hidden; }
+.ea-bar-fill { height: 100%; border-radius: 99px; background: var(--text-primary); }
+.ea-bar-fill.is-accent { background: var(--accent); }
+.ea-usage-col { display: flex; flex-direction: column; gap: 6px; text-align: right; font-family: var(--mono); }
+.ea-usage-usd { font-size: 16px; font-weight: 600; color: var(--text-primary); }
+.ea-usage-sub { font-size: 12px; color: var(--text-secondary); }
+.ea-tile-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-secondary);
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.ea-tile-action {
+  opacity: 0;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  transition: opacity 140ms var(--ease);
+}
+.ea-tile:hover .ea-tile-action, .ea-tile:focus-within .ea-tile-action { opacity: 1; }
+
+/* Lightweight Env Profiles (ACP / Pi-RPC) */
+.ea-profile-list { display: flex; flex-direction: column; gap: 8px; }
+.ea-profile-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+}
+.ea-profile-row.is-active { border-color: var(--accent-border); background: var(--accent-soft); }
+.ea-profile-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.ea-profile-name { font-size: 14px; font-weight: 500; }
+.ea-profile-sub { font-size: 12px; color: var(--text-secondary); font-family: var(--mono); }
+
+/* Model Preferences */
+.ea-model-list { display: flex; flex-direction: column; }
+.ea-model-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+}
+.ea-model-row:hover { background: var(--surface); }
+.ea-model-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.ea-model-id { font-family: var(--mono); font-size: 13px; }
+.ea-model-row.is-hidden .ea-model-id { opacity: 0.45; text-decoration: line-through; }
+.ea-model-actions { display: flex; align-items: center; gap: 8px; }
+.ea-inline-input {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+.text-input {
+  flex: 1;
+  min-width: 0;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  font-size: 14px;
+  color: var(--text-primary);
+}
+.text-input:focus { border-color: var(--accent); outline: none; }
+
+/* Overview Matrix */
+.overview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 16px;
+}
+.overview-item {
+  padding: 16px;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  text-align: left;
+  transition: border-color 140ms var(--ease);
+}
+.overview-item:hover { border-color: var(--border-strong); }
+
+/* Discovery / Custom Modal */
+.modal-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  background: var(--scrim);
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+.modal-scrim[hidden] { display: none; }
+.modal-dialog {
+  width: 100%;
+  max-width: 780px;
+  max-height: 660px;
+  background: var(--canvas);
+  border-radius: 24px;
+  border: 1px solid var(--border);
+  box-shadow: var(--popover-shadow);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 24px 32px 16px;
+}
+.modal-tabs {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 32px 16px;
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.modal-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 24px 32px 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.catalog-filters { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.filter-pill {
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--surface);
+}
+.filter-pill.is-active { background: var(--text-primary); color: var(--text-inverse); }
+.catalog-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.app-frame.is-narrow .catalog-grid { grid-template-columns: minmax(0, 1fr); }
+.catalog-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+}
+.catalog-row-main { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.catalog-row-name { font-size: 14px; font-weight: 500; display: flex; align-items: center; gap: 6px; }
+.catalog-row-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-family: var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 200px;
+}
+.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.form-field { display: flex; flex-direction: column; gap: 6px; }
+.form-field.is-full { grid-column: 1 / -1; }
+.form-label { font-size: 13px; font-weight: 500; color: var(--text-secondary); }
+
+/* =========================================================
+   VIEWS 2 / 3 / 4: COCKPIT SHELL (SIDEBAR + MAIN + WORKBENCH)
+   ========================================================= */
+.cockpit-shell {
+  display: grid;
+  grid-template-columns: 268px minmax(0, 1fr);
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+.app-frame.is-narrow .cockpit-shell {
+  grid-template-columns: minmax(0, 1fr);
+}
+.app-frame.is-narrow .cockpit-sidebar { display: none; }
+
+.cockpit-sidebar {
+  background: var(--chrome);
+  padding: 12px 12px 12px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 0;
+}
+.new-btn-row { display: flex; align-items: center; gap: 8px; }
+.new-session-btn {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--canvas);
+  border: 1px solid var(--border);
+  font-size: 14px;
+  font-weight: 500;
+}
+.new-session-btn kbd { font-size: 12px; color: var(--text-secondary); font-family: var(--mono); }
+.sidebar-group-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.sidebar-sessions { display: flex; flex-direction: column; gap: 4px; overflow-y: auto; flex: 1; }
+.sidebar-project {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.session-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  font-size: 13px;
+  color: var(--text-primary);
+  text-align: left;
+}
+.session-item:hover { background: var(--surface-hover); }
+.session-item.is-active {
+  background: var(--canvas);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+  font-weight: 500;
+}
+.session-item-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-sub-hint { padding: 2px 0 4px 32px; font-size: 12px; color: var(--text-secondary); }
+
+.cockpit-main-wrap {
+  background: var(--canvas);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+  border-left: 1px solid var(--border);
+}
+.cockpit-main-wrap.has-workbench {
+  grid-template-columns: minmax(0, 1fr) 336px;
+}
+.app-frame.is-narrow .cockpit-main-wrap.has-workbench {
+  grid-template-columns: minmax(0, 1fr);
+}
+.app-frame.is-narrow .workbench-pane { display: none; }
+
+.session-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+}
+.session-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 24px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.session-topbar-right { display: flex; align-items: center; gap: 8px; }
+.topbar-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  font-size: 13px;
+  font-weight: 500;
+}
+.topbar-pill.is-accent { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); }
+
+.session-stream {
+  flex: 1;
+  overflow-y: auto;
+  padding: 28px 32px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.app-frame.is-narrow .session-stream { padding: 20px 16px; }
+.stream-inner {
+  width: 100%;
+  max-width: 740px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.user-bubble {
+  align-self: flex-end;
+  max-width: 78%;
+  padding: 12px 16px;
+  border-radius: 16px;
+  background: var(--surface);
+  font-size: 14px;
+  line-height: 1.6;
+}
+.assistant-turn { display: flex; flex-direction: column; gap: 8px; }
+.turn-speaker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.turn-body { font-size: 14px; line-height: 1.65; color: var(--text-primary); }
+.inline-code {
+  font-family: var(--mono);
+  font-size: 13px;
+  padding: 2px 6px;
+  border-radius: 8px;
+  background: var(--surface-hover);
+}
+.handoff-sep {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  margin: 4px 0;
+}
+.handoff-sep::before, .handoff-sep::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+/* Composer */
+.composer-area {
+  padding: 0 28px 24px;
+  flex-shrink: 0;
+  position: relative;
+}
+.app-frame.is-narrow .composer-area { padding: 0 16px 16px; }
+.composer-box {
+  width: 100%;
+  max-width: 760px;
+  margin: 0 auto;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  padding: 14px 16px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.composer-box.is-waiting {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+.composer-input {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  resize: none;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  min-height: 36px;
+}
+.composer-input:focus { outline: none; }
+.composer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.composer-left, .composer-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ctrl-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+  background: var(--surface);
+  transition: background-color 140ms var(--ease);
+}
+.ctrl-pill:hover { background: var(--surface-hover); }
+.ctrl-pill.is-accent {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent-border);
+}
+.split-pill {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  overflow: hidden;
+}
+.split-pill.is-accent { border-color: var(--accent-border); background: var(--accent-soft); }
+.split-pill-part {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+.split-pill-sep { width: 1px; height: 14px; background: var(--border); }
+.send-circle {
+  width: 32px;
+  height: 32px;
+  border-radius: 99px;
+  background: var(--text-primary);
+  color: var(--text-inverse);
+  display: grid;
+  place-items: center;
+}
+
+/* =========================================================
+   POPOVERS: COMBO PICKER / HANDOFF / COLLABORATION
+   ========================================================= */
+.popover-anchor {
+  width: 100%;
+  max-width: 760px;
+  margin: 0 auto 12px;
+  position: relative;
+}
+.popover-card {
+  width: 100%;
+  max-width: 580px;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  box-shadow: var(--popover-shadow);
+  overflow: hidden;
+}
+.popover-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.popover-search input {
+  flex: 1;
+  border: 0;
+  background: transparent;
+  font-size: 14px;
+  color: var(--text-primary);
+}
+.popover-search input:focus { outline: none; }
+
+.recent-strip {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.recent-label { font-size: 12px; font-weight: 500; color: var(--text-secondary); }
+.recent-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.recent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  font-size: 13px;
+  font-weight: 500;
+}
+.recent-chip:hover { border-color: var(--border-strong); background: var(--surface); }
+.recent-chip.is-active { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); }
+
+.two-col-picker {
+  display: grid;
+  grid-template-columns: 236px minmax(0, 1fr);
+  height: 312px;
+  overflow: hidden;
+}
+.app-frame.is-narrow .two-col-picker {
+  grid-template-columns: minmax(0, 1fr);
+  height: auto;
+  max-height: 368px;
+  overflow: hidden;
+}
+.picker-left {
+  border-right: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+.app-frame.is-narrow .picker-left {
+  border-right: 0;
+  border-bottom: 1px solid var(--border);
+  max-height: 164px;
+}
+.picker-scroll { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 4px; }
+.picker-group { padding: 8px 10px 4px; font-size: 12px; font-weight: 500; color: var(--text-secondary); }
+.picker-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  text-align: left;
+}
+.picker-row:hover { background: var(--surface-hover); }
+.picker-row.is-active { background: var(--canvas); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06); }
+.picker-row.is-disabled { opacity: 0.55; cursor: default; }
+.picker-row-main { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+.picker-row-text { min-width: 0; }
+.picker-row-title { font-size: 14px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picker-row-sub { font-size: 12px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picker-left-foot {
+  padding: 8px;
+  border-top: 1px solid var(--border);
+}
+.picker-right {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 12px 16px;
+  gap: 12px;
+}
+.picker-right-head { display: flex; align-items: center; justify-content: space-between; font-size: 13px; font-weight: 600; }
+.model-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+.model-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  font-size: 14px;
+  text-align: left;
+}
+.model-option:hover { background: var(--surface); }
+.model-option.is-active { background: var(--accent-soft); color: var(--accent); font-weight: 500; }
+.effort-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.effort-pills { display: flex; gap: 4px; }
+.effort-pill {
+  padding: 4px 8px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--surface);
+}
+.effort-pill.is-active { background: var(--accent-soft); color: var(--accent); }
+
+/* Handoff Footer + Capability Diff Notice */
+.handoff-notice {
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 13px;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.handoff-footer {
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.handoff-footer input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  font-size: 13px;
+}
+
+/* Collaboration Popover & Workbench */
+.collab-panel {
+  max-width: 520px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.collab-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.strategy-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+.strategy-btn {
+  padding: 12px 8px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.strategy-btn:hover { border-color: var(--border-strong); color: var(--text-primary); }
+.strategy-btn.is-active { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); }
+
+.preset-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.preset-chip {
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.preset-chip:hover { color: var(--text-primary); border-color: var(--border-strong); }
+.preset-chip.is-active { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); }
+
+.slot-list { display: flex; flex-direction: column; gap: 10px; }
+.slot-row {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.slot-left { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.slot-role { font-size: 12px; color: var(--text-secondary); }
+.slot-agent { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 500; }
+.safety-badge {
+  padding: 3px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.collab-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-secondary);
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+/* Right Split Workbench */
+.workbench-pane {
+  border-left: 1px solid var(--border);
+  background: var(--canvas);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.wb-head {
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 14px;
+  font-weight: 600;
+}
+.wb-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.wb-item {
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.wb-item.is-redline {
+  border-color: var(--stop-border);
+  background: var(--stop-soft);
+}
+.wb-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+.wb-cmd {
+  font-family: var(--mono);
+  font-size: 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--canvas);
+  border: 1px solid var(--border);
+  overflow-x: auto;
+}
+.wb-actions { display: flex; gap: 8px; }
+
+/* New Session Hero Center */
+.new-session-canvas {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  padding: 20px 28px 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+.new-session-canvas .popover-anchor { margin-top: auto; }
+.app-frame.is-narrow .new-session-canvas { padding: 12px 16px 0; }
+</style>
+</head>
+<body>
+<div class="showcase">
+  <header class="showcase-bar">
+    <div class="showcase-brand">
+      <svg width="20" height="20" viewBox="0 0 1024 1024" aria-hidden="true">
+        <path fill="currentColor" d="M448 192H576V416H448ZM448 608H576V832H448ZM192 448H416V576H192ZM608 448H832V576H608Z"/>
+        <path fill="var(--accent)" d="M448 448H576V576H448Z"/>
+      </svg>
+      <span>Armil · 多 Agent UI 方案原型</span>
+    </div>
+    <nav class="showcase-tabs" id="viewTabs" aria-label="原型视图切换">
+      <button class="showcase-tab is-active" data-view="agents">1 · Agent 接入中心</button>
+      <button class="showcase-tab" data-view="picker">2 · 组合选择器与能力顶栏</button>
+      <button class="showcase-tab" data-view="handoff">3 · 异构交接弹层</button>
+      <button class="showcase-tab" data-view="collab">4 · 多 Agent 协作与红线</button>
+    </nav>
+    <div class="showcase-controls">
+      <div class="seg" role="group" aria-label="窗口宽度">
+        <button class="seg-btn is-active" data-width="wide">宽屏</button>
+        <button class="seg-btn" data-width="narrow">600px</button>
+      </div>
+      <div class="seg" role="group" aria-label="明暗主题">
+        <button class="seg-btn is-active" data-theme-btn="light">亮色</button>
+        <button class="seg-btn" data-theme-btn="dark">暗色</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="showcase-stage">
+    <div class="app-frame" id="appFrame"></div>
+  </main>
+</div>
+
+<script>
+const GLYPHS = {
+  claude: '<svg viewBox="0 0 24 24" fill="none"><path d="M11.45 11.96L11.39 3.54A1.2 1.2 0 0 1 13.78 3.7L12.55 12.04ZM11.54 11.69L14.98 5.44A1.2 1.2 0 0 1 16.97 6.78L12.46 12.31ZM11.76 11.51L18.75 7.37A1.2 1.2 0 0 1 19.81 9.53L12.24 12.49ZM12.04 11.45L18.87 11.28A1.2 1.2 0 0 1 18.7 13.67L11.96 12.55ZM12.31 11.54L19.8 15.81A1.2 1.2 0 0 1 18.46 17.8L11.69 12.46ZM12.49 11.76L16.28 18.04A1.2 1.2 0 0 1 14.12 19.09L11.51 12.24ZM12.55 12.04L12.63 20.26A1.2 1.2 0 0 1 10.23 20.1L11.45 11.96ZM12.46 12.31L9.14 18.39A1.2 1.2 0 0 1 7.15 17.05L11.54 11.69ZM12.24 12.49L4.98 16.76A1.2 1.2 0 0 1 3.92 14.6L11.76 11.51ZM11.96 12.55L4.43 12.67A1.2 1.2 0 0 1 4.6 10.28L12.04 11.45ZM11.69 12.46L4.78 8.58A1.2 1.2 0 0 1 6.12 6.59L12.31 11.54ZM11.51 12.24L7.81 6.14A1.2 1.2 0 0 1 9.97 5.09L12.49 11.76Z" fill="currentColor"/><circle cx="12" cy="12" r="1.9" fill="currentColor"/></svg>',
+  codex: '<svg viewBox="0 0 24 24" fill="none"><rect x="3.5" y="4.5" width="17" height="15" rx="4" stroke="currentColor" stroke-width="1.6"/><path d="M8 9.5 11 12l-3 2.5M12.8 14.5h3.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  agy: '<svg viewBox="0 0 24 24" fill="none"><path d="M4.5 19.5C6.5 11.4 9.2 4 12 4s5.5 7.4 7.5 15.5c-2.5-3.2-4.9-4.8-7.5-4.8s-5 1.6-7.5 4.8Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>',
+  dsh: '<svg viewBox="0 0 24 24" fill="none"><path d="M4.5 14.5c2.2-5 5.4-8 10.5-8.5-1.2 3.2-1 5.8 1.5 7.5-2.8 3.2-7.4 4.4-12 1Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><circle cx="12.5" cy="11" r="1.3" fill="currentColor"/></svg>',
+  omp: '<svg viewBox="0 0 24 24" fill="none"><path d="M5 7h14M9 7v11M15 7v8.5c0 1.4.8 2.5 2.2 2.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  codebuddy: '<svg viewBox="0 0 24 24" fill="none"><circle cx="9" cy="12" r="4.5" stroke="currentColor" stroke-width="1.6"/><circle cx="15" cy="12" r="4.5" stroke="currentColor" stroke-width="1.6"/></svg>',
+  gemini: '<svg viewBox="0 0 24 24" fill="none"><path d="M12 3.5c.8 4.6 3.9 7.7 8.5 8.5-4.6.8-7.7 3.9-8.5 8.5-.8-4.6-3.9-7.7-8.5-8.5 4.6-.8 7.7-3.9 8.5-8.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>',
+  opencode: '<svg viewBox="0 0 24 24" fill="none"><path d="M8.5 7 4 12l4.5 5M15.5 7 20 12l-4.5 5M13.2 6l-2.4 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  mcode: '<svg viewBox="0 0 24 24" fill="none"><path d="M4.5 17V7l4.5 6 3-4 3 4 4.5-6v10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  zcode: '<svg viewBox="0 0 24 24" fill="none"><path d="M6 6.5h12L6 17.5h12" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  cursor: '<svg viewBox="0 0 24 24" fill="none"><path d="M5.5 4.5 19 10.2l-6.2 2.2-2.2 6.2L5.5 4.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>',
+  copilot: '<svg viewBox="0 0 24 24" fill="none"><rect x="4" y="7" width="16" height="10" rx="5" stroke="currentColor" stroke-width="1.6"/><circle cx="9.5" cy="12" r="1.4" fill="currentColor"/><circle cx="14.5" cy="12" r="1.4" fill="currentColor"/></svg>',
+  kimi: '<svg viewBox="0 0 24 24" fill="none"><path d="M15.5 5.2a7 7 0 1 0 3.3 12.2A5.8 5.8 0 0 1 15.5 5.2Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>',
+  qwen: '<svg viewBox="0 0 24 24" fill="none"><path d="M12 4 19.5 12 12 20 4.5 12 12 4Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><circle cx="12" cy="12" r="2" fill="currentColor"/></svg>',
+  custom: '<svg viewBox="0 0 24 24" fill="none"><path d="M9 4v4M15 4v4M6 8h12v3.5a6 6 0 0 1-12 0V8ZM12 17.5V20" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+};
+
+const REICON = {
+  chat: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6.5A2.5 2.5 0 0 1 7.5 4h9A2.5 2.5 0 0 1 19 6.5v7A2.5 2.5 0 0 1 16.5 16H10l-4 3.5V16A2.5 2.5 0 0 1 5 13.5v-7Z"/></svg>',
+  star: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m12 4 2.4 4.9 5.4.8-3.9 3.8.9 5.4L12 16.4 7.2 18.9l.9-5.4-3.9-3.8 5.4-.8L12 4Z"/></svg>',
+  agents: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/></svg>',
+  settings: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 4v2M12 18v2M4 12h2M18 12h2M6.3 6.3l1.4 1.4M16.3 16.3l1.4 1.4M17.7 6.3l-1.4 1.4M7.7 16.3l-1.4 1.4"/></svg>',
+  phone: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="3.5" width="10" height="17" rx="2.5"/><path d="M11 17.5h2"/></svg>',
+  back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6"/></svg>',
+  scan: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.5-4.6M4 4v4h4M4 13a8 8 0 0 0 14.5 4.6M20 20v-4h-4"/></svg>',
+  plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>',
+  search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 4.5 4.5"/></svg>',
+  close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+  check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>',
+  chevRight: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>',
+  chevDown: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>',
+  swap: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8.5h15m0 0-3.5-3.5M19 8.5 15.5 12M20 15.5H5m0 0 3.5-3.5M5 15.5 8.5 19"/></svg>',
+  shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5 18.5 6v5.5c0 4.2-2.7 7.2-6.5 8.5-3.8-1.3-6.5-4.3-6.5-8.5V6L12 3.5Z"/></svg>',
+  goal: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7.5"/><circle cx="12" cy="12" r="3"/><path d="M16.5 7.5 12 12"/></svg>',
+  up: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 18V6M7 11l5-5 5 5"/></svg>',
+  folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h4.2l2 2h6.8a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-9.5Z"/></svg>',
+  alert: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M12 8v4.5M12 16h.01"/></svg>',
+  split: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="16" height="14" rx="2.5"/><path d="M14.5 5v14"/></svg>',
+};
+
+const AGENTS = [
+  {
+    id: 'claude-code', name: 'Claude Code', short: 'Claude', protocol: '原生流式', version: 'v2.1.44',
+    category: 'native', glyph: 'claude', installed: true, enabled: true, status: 'ready',
+    command: '/opt/homebrew/bin/claude --output-format stream-json',
+    accountPool: 'full-isolated', safetyTier: 'L1 沙箱',
+    caps: { nativeResume: true, images: 'native', effort: true, efforts: ['low','medium','high','max'], serviceTier: true, goalMode: true, allowCustomModel: true, collabParent: 'CLI + MCP' },
+    capList: ['流式输出', '原生续接', '宿主审批', '原生 Goal', '思考强度', '速度档位', '原生图片', 'CLI 协作'],
+    accounts: [
+      { name: '主号 · Claude Max', badge: '当前', active: true, w5h: 34, w5hReset: '2h18m', w7d: 48, w7dReset: '4d11h', usd7d: '$29.40', tok7d: '18.2M', sessions: '2 活跃会话' },
+      { name: '备用 · Team 订阅', badge: '就绪', active: false, w5h: 8, w5hReset: '4h50m', w7d: 12, w7dReset: '6d02h', usd7d: '$4.10', tok7d: '2.9M', sessions: '空闲' },
+    ],
+    models: [
+      { id: 'claude-opus-4-6', label: 'Opus 4.6', default: true, hidden: false, dots: 4 },
+      { id: 'claude-sonnet-4-6', label: 'Sonnet 4.6', default: false, hidden: false, dots: 3 },
+      { id: 'claude-haiku-4-5', label: 'Haiku 4.5', default: false, hidden: false, dots: 1 },
+    ],
+  },
+  {
+    id: 'codex', name: 'OpenAI Codex', short: 'Codex', protocol: '原生 RPC', version: 'v0.96.0',
+    category: 'native', glyph: 'codex', installed: true, enabled: true, status: 'ready',
+    command: '/opt/homebrew/bin/codex app-server',
+    accountPool: 'full-isolated', safetyTier: 'L1 沙箱',
+    caps: { nativeResume: true, images: 'native', effort: true, efforts: ['low','medium','high','xhigh'], serviceTier: true, goalMode: true, allowCustomModel: true, collabParent: 'CLI + MCP' },
+    capList: ['流式输出', '原生续接', 'OS 只读沙箱', '原生 Goal + 预算', '思考强度', '速度档位', '原生图片'],
+    accounts: [
+      { name: 'ChatGPT Pro', badge: '当前', active: true, w5h: 22, w5hReset: '3h05m', w7d: 31, w7dReset: '5d08h', usd7d: '$14.70', tok7d: '11.6M', sessions: '1 活跃会话' },
+      { name: 'API 中转兜底', badge: '就绪', active: false, w5h: 0, w5hReset: '—', w7d: 0, w7dReset: '—', usd7d: '$0.00', tok7d: '0', sessions: '按量备用' },
+    ],
+    models: [
+      { id: 'gpt-5.4', label: 'GPT-5.4', default: true, hidden: false, dots: 4 },
+      { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex', default: false, hidden: false, dots: 4 },
+      { id: 'gpt-5.4-mini', label: 'GPT-5.4 Mini', default: false, hidden: false, dots: 2 },
+    ],
+  },
+  {
+    id: 'agy', name: 'Antigravity', short: 'Antigravity', protocol: 'ACP + 扩展', version: 'v1.12.0',
+    category: 'native', glyph: 'agy', installed: true, enabled: true, status: 'ready',
+    command: '/usr/local/bin/agy acp',
+    accountPool: 'full-isolated', safetyTier: 'L2 审批拦截',
+    caps: { nativeResume: true, images: 'native', effort: true, efforts: ['low','high'], serviceTier: false, goalMode: true, allowCustomModel: false, collabParent: 'MCP' },
+    capList: ['ACP v2', '原生续接', '宿主审批拦截', '标记 Goal', '思考强度', '原生图片', 'MCP 协作'],
+    accounts: [
+      { name: 'Google AI Ultra', badge: '当前', active: true, w5h: 19, w5hReset: '4h12m', w7d: 26, w7dReset: '5d18h', usd7d: '订阅额度', tok7d: '9.4M', sessions: '空闲' },
+    ],
+    models: [
+      { id: 'gemini-3-pro', label: 'Gemini 3 Pro', default: true, hidden: false, dots: 3 },
+      { id: 'gemini-3-flash', label: 'Gemini 3 Flash', default: false, hidden: false, dots: 1 },
+    ],
+  },
+  {
+    id: 'dsh', name: 'DeepSeek DSH', short: 'DSH', protocol: 'ACP', version: 'v0.4.2',
+    category: 'cn', glyph: 'dsh', installed: true, enabled: true, status: 'ready',
+    command: '/usr/local/bin/dsh --profile acp',
+    accountPool: 'env-profiles', safetyTier: 'L2 审批拦截',
+    caps: { nativeResume: true, images: 'path-fallback', effort: true, efforts: ['medium','high'], serviceTier: false, goalMode: false, allowCustomModel: true, collabParent: 'MCP' },
+    capList: ['ACP v2', '原生续接', 'ACP 宿主审批拦截', '思考强度', '图片路径降级', 'MCP 自动挂载协作'],
+    profiles: [
+      { id: 'host', name: '本机默认环境', active: true, detail: '检测到 ${env:DEEPSEEK_API_KEY} · ~/.dsh/config.json' },
+      { id: 'corp', name: '公司内网网关', active: false, detail: 'DEEPSEEK_BASE_URL=https://llm.internal/v1' },
+    ],
+    models: [
+      { id: 'deepseek-reasoner', label: 'DeepSeek Reasoner', default: true, hidden: false, dots: 4 },
+      { id: 'deepseek-chat', label: 'DeepSeek Chat', default: false, hidden: false, dots: 2 },
+      { id: 'deepseek-coder-v3', label: 'DeepSeek Coder V3', default: false, hidden: true, dots: 2 },
+    ],
+  },
+  {
+    id: 'omp', name: 'OMP (oh-my-pi)', short: 'OMP', protocol: 'Pi RPC', version: 'v0.28.1',
+    category: 'oss', glyph: 'omp', installed: true, enabled: true, status: 'ready',
+    command: '/opt/homebrew/bin/omp --mode rpc',
+    accountPool: 'env-profiles', safetyTier: 'L2 审批拦截',
+    caps: { nativeResume: true, images: 'native', effort: true, efforts: ['low','medium','high'], serviceTier: false, goalMode: false, allowCustomModel: true, collabParent: 'Host Tool' },
+    capList: ['原生 Pi JSONL RPC', '零桥接直连', 'Host Tool 审批拦截', '思考强度', '原生图片', 'Host Tool 协作'],
+    profiles: [
+      { id: 'host', name: '本机默认环境', active: true, detail: '读取 ~/.omp/settings.json（已配置 3 个 Provider）' },
+      { id: 'openrouter', name: 'OpenRouter 多模型', active: false, detail: 'OPENROUTER_API_KEY=${env:OPENROUTER_API_KEY}' },
+    ],
+    models: [
+      { id: 'anthropic/claude-sonnet-4-6', label: 'Sonnet 4.6 (OMP)', default: true, hidden: false, dots: 3 },
+      { id: 'deepseek/deepseek-r1', label: 'DeepSeek R1', default: false, hidden: false, dots: 4 },
+      { id: 'moonshot/kimi-k2.5', label: 'Kimi K2.5', default: false, hidden: false, dots: 3 },
+    ],
+  },
+  {
+    id: 'codebuddy', name: 'CodeBuddy / WorkBuddy', short: 'CodeBuddy', protocol: 'ACP', version: 'v1.6.3',
+    category: 'cn', glyph: 'codebuddy', installed: true, enabled: true, status: 'warn',
+    command: '/usr/local/bin/codebuddy --acp',
+    accountPool: 'env-profiles', safetyTier: 'L2 审批拦截',
+    caps: { nativeResume: true, images: 'path-fallback', effort: false, efforts: [], serviceTier: false, goalMode: false, allowCustomModel: false, collabParent: 'MCP' },
+    capList: ['ACP v1', '原生续接', 'ACP 宿主审批拦截', '图片路径降级', 'MCP 自动挂载协作'],
+    authCommand: 'codebuddy login',
+    profiles: [
+      { id: 'host', name: '本机默认环境（未登录）', active: true, detail: '未检测到登录凭据 · 请运行 codebuddy login' },
+    ],
+    models: [
+      { id: 'codebuddy-pro', label: 'CodeBuddy Pro', default: true, hidden: false, dots: 3 },
+      { id: 'hunyuan-turbos-code', label: 'Hunyuan Code', default: false, hidden: false, dots: 2 },
+    ],
+  },
+  {
+    id: 'gemini-cli', name: 'Gemini CLI', short: 'Gemini', protocol: 'ACP', version: 'v0.18.2',
+    category: 'global', glyph: 'gemini', installed: true, enabled: false, status: 'ready',
+    command: '/opt/homebrew/bin/gemini --acp',
+    accountPool: 'env-profiles', safetyTier: 'L2 审批拦截',
+    caps: { nativeResume: true, images: 'path-fallback', effort: false, efforts: [], serviceTier: false, goalMode: false, allowCustomModel: true, collabParent: 'MCP' },
+    capList: ['ACP 参考实现', '1M 长上下文', 'ACP 宿主审批拦截', '图片路径降级', 'MCP 协作'],
+    profiles: [{ id: 'host', name: '本机 Google 登录态', active: true, detail: '已检测到 ~/.gemini/oauth_creds.json' }],
+    models: [
+      { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', default: true, hidden: false, dots: 3 },
+      { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', default: false, hidden: false, dots: 1 },
+    ],
+  },
+  {
+    id: 'opencode', name: 'OpenCode', short: 'OpenCode', protocol: 'ACP', version: 'v1.4.0',
+    category: 'oss', glyph: 'opencode', installed: true, enabled: false, status: 'ready',
+    command: '/opt/homebrew/bin/opencode acp',
+    accountPool: 'env-profiles', safetyTier: 'L2 审批拦截',
+    caps: { nativeResume: true, images: 'native', effort: true, efforts: ['medium','high'], serviceTier: false, goalMode: false, allowCustomModel: true, collabParent: 'MCP' },
+    capList: ['ACP v2', '全模型路由', 'ACP 宿主审批拦截', '思考强度', '原生图片', 'MCP 协作'],
+    profiles: [{ id: 'host', name: '本机 OpenCode 配置', active: true, detail: '读取 ~/.config/opencode/opencode.json' }],
+    models: [
+      { id: 'deepseek/deepseek-reasoner', label: 'DeepSeek Reasoner', default: true, hidden: false, dots: 4 },
+      { id: 'ollama/qwen3-coder:32b', label: 'Qwen3 Coder (本地)', default: false, hidden: false, dots: 2 },
+    ],
+  },
+  {
+    id: 'mcode', name: 'MiniMax Code', short: 'MiniMax', protocol: 'ACP', version: 'v0.9.1',
+    category: 'cn', glyph: 'mcode', installed: true, enabled: false, status: 'ready',
+    command: '/usr/local/bin/mcode acp',
+    accountPool: 'env-profiles', safetyTier: 'L2 审批拦截',
+    caps: { nativeResume: true, images: 'path-fallback', effort: false, efforts: [], serviceTier: false, goalMode: false, allowCustomModel: true, collabParent: 'MCP' },
+    capList: ['ACP v1', '高速推理', 'ACP 宿主审批拦截', 'MCP 协作'],
+    profiles: [{ id: 'host', name: '本机默认环境', active: true, detail: '检测到 ${env:MINIMAX_API_KEY}' }],
+    models: [
+      { id: 'minimax-m2-code', label: 'MiniMax M2 Code', default: true, hidden: false, dots: 3 },
+    ],
+  },
+  {
+    id: 'custom-internal', name: '自研内部 ACP', short: '内部ACP', protocol: '自定义 ACP', version: 'v0.2.0',
+    category: 'custom', glyph: 'custom', installed: true, enabled: true, status: 'ready',
+    command: '/usr/local/bin/corp-agent --acp --strict',
+    accountPool: 'host-only', safetyTier: 'L3 快照',
+    caps: { nativeResume: false, images: 'path-fallback', effort: false, efforts: [], serviceTier: false, goalMode: false, allowCustomModel: false, collabParent: 'none', strictPerm: true },
+    capList: ['自定义 ACP v1', '不支持原生续接（自动摘要）', 'L3 Git 快照兜底', '仅支持逐项询问'],
+    profiles: [{ id: 'host', name: '企业内网凭据', active: true, detail: 'CORP_TOKEN=${env:CORP_TOKEN}' }],
+    models: [{ id: 'corp-coder-v2', label: 'Corp Coder V2', default: true, hidden: false, dots: 2 }],
+  },
+];
+
+const DIRECTORY_CATALOG = [
+  { id: 'dsh', name: 'DeepSeek DSH', protocol: 'ACP', cat: 'cn', glyph: 'dsh', cmd: 'npm i -g @deepseek-ai/dsh', installed: true },
+  { id: 'codebuddy', name: 'CodeBuddy / WorkBuddy', protocol: 'ACP', cat: 'cn', glyph: 'codebuddy', cmd: 'npm i -g @tencent-ai/codebuddy-code', installed: true },
+  { id: 'mcode', name: 'MiniMax Code (mcode)', protocol: 'ACP', cat: 'cn', glyph: 'mcode', cmd: 'npm i -g @minimax-ai/code', installed: true },
+  { id: 'zcode', name: 'ZCode（智谱 GLM）', protocol: 'ACP', cat: 'cn', glyph: 'zcode', cmd: 'npm i -g @zhipu-ai/zcode', installed: false },
+  { id: 'qoder', name: 'Qoder / Qoder CN', protocol: 'ACP', cat: 'cn', glyph: 'qwen', cmd: 'curl -fsSL https://qoder.com/install.sh | sh', installed: false },
+  { id: 'qwen-code', name: 'Qwen Code', protocol: 'ACP', cat: 'cn', glyph: 'qwen', cmd: 'npm i -g @qwen-code/qwen-code', installed: false },
+  { id: 'kimi', name: 'Kimi CLI', protocol: 'ACP', cat: 'cn', glyph: 'kimi', cmd: 'uv tool install kimi-cli', installed: false },
+  { id: 'mimo', name: 'MiMo Code（小米）', protocol: 'ACP', cat: 'cn', glyph: 'mcode', cmd: 'npm i -g @mimo-ai/cli', installed: false },
+  { id: 'iflow', name: 'iFlow CLI', protocol: 'ACP', cat: 'cn', glyph: 'opencode', cmd: 'npm i -g @iflow-ai/iflow-cli', installed: false },
+  { id: 'trae', name: 'Trae CLI', protocol: 'ACP', cat: 'cn', glyph: 'custom', cmd: 'npm i -g @trae/cli', installed: false },
+  { id: 'gemini-cli', name: 'Gemini CLI', protocol: 'ACP', cat: 'global', glyph: 'gemini', cmd: 'npm i -g @google/gemini-cli', installed: true },
+  { id: 'cursor', name: 'Cursor CLI (agent)', protocol: 'ACP', cat: 'global', glyph: 'cursor', cmd: 'curl https://cursor.com/install -fsS | bash', installed: false },
+  { id: 'copilot', name: 'GitHub Copilot CLI', protocol: 'ACP', cat: 'global', glyph: 'copilot', cmd: 'npm i -g @github/copilot', installed: false },
+  { id: 'grok', name: 'Grok Build', protocol: 'ACP', cat: 'global', glyph: 'custom', cmd: 'brew install xai/tap/grok', installed: false },
+  { id: 'kiro', name: 'Kiro CLI (AWS)', protocol: 'ACP', cat: 'global', glyph: 'custom', cmd: 'brew install kiro-cli', installed: false },
+  { id: 'devin', name: 'Devin CLI', protocol: 'ACP', cat: 'global', glyph: 'custom', cmd: 'npm i -g @cognition/devin-cli', installed: false },
+  { id: 'droid', name: 'Factory Droid', protocol: 'ACP', cat: 'global', glyph: 'custom', cmd: 'curl -fsSL https://app.factory.ai/cli | sh', installed: false },
+  { id: 'auggie', name: 'Auggie (Augment)', protocol: 'ACP', cat: 'global', glyph: 'custom', cmd: 'npm i -g @augmentcode/auggie', installed: false },
+  { id: 'junie', name: 'Junie (JetBrains)', protocol: 'ACP', cat: 'global', glyph: 'custom', cmd: 'brew install jetbrains/tap/junie', installed: false },
+  { id: 'vibe', name: 'Mistral Vibe', protocol: 'ACP', cat: 'global', glyph: 'custom', cmd: 'uv tool install mistral-vibe', installed: false },
+  { id: 'muse', name: 'Muse Code (Meta)', protocol: 'ACP', cat: 'global', glyph: 'custom', cmd: 'npm i -g @meta/muse-code', installed: false },
+  { id: 'amp', name: 'Amp (amp-acp)', protocol: 'ACP', cat: 'global', glyph: 'custom', cmd: 'npm i -g @sourcegraph/amp amp-acp', installed: false },
+  { id: 'omp', name: 'OMP (oh-my-pi)', protocol: 'Pi RPC', cat: 'oss', glyph: 'omp', cmd: 'npm i -g @oh-my-pi/omp', installed: true },
+  { id: 'pi', name: 'Pi Coding Agent', protocol: 'Pi RPC', cat: 'oss', glyph: 'omp', cmd: 'npm i -g @mariozechner/pi-coding-agent', installed: false },
+  { id: 'opencode', name: 'OpenCode', protocol: 'ACP', cat: 'oss', glyph: 'opencode', cmd: 'brew install opencode', installed: true },
+  { id: 'cline', name: 'Cline CLI', protocol: 'ACP', cat: 'oss', glyph: 'opencode', cmd: 'npm i -g cline', installed: false },
+  { id: 'kilo', name: 'Kilo Code CLI', protocol: 'ACP', cat: 'oss', glyph: 'opencode', cmd: 'npm i -g @kilocode/cli', installed: false },
+  { id: 'goose', name: 'Goose (Block)', protocol: 'ACP', cat: 'oss', glyph: 'custom', cmd: 'brew install block/tap/goose', installed: false },
+  { id: 'hermes', name: 'Hermes Agent', protocol: 'ACP', cat: 'oss', glyph: 'custom', cmd: 'uv tool install hermes-agent', installed: false },
+  { id: 'openclaw', name: 'OpenClaw ACP', protocol: 'ACP', cat: 'oss', glyph: 'custom', cmd: 'npm i -g openclaw', installed: false },
+];
+
+const REGISTRY_ENTRIES = [
+  { id: 'gemini-cli', name: 'Gemini CLI', ver: '0.18.2', source: 'cdn.agentclientprotocol.com/registry', desc: 'Google 官方参考实现' },
+  { id: 'opencode', name: 'OpenCode', ver: '1.4.0', source: 'cdn.agentclientprotocol.com/registry', desc: '开源多模型编程 Agent' },
+  { id: 'qwen-code', name: 'Qwen Code', ver: '0.7.5', source: 'cdn.agentclientprotocol.com/registry', desc: '通义千问开源终端 CLI' },
+  { id: 'kimi-cli', name: 'Kimi CLI', ver: '0.11.0', source: 'cdn.agentclientprotocol.com/registry', desc: '月之暗面原生 ACP Agent' },
+  { id: 'mistral-vibe', name: 'Mistral Vibe', ver: '0.5.3', source: 'cdn.agentclientprotocol.com/registry', desc: 'Mistral 开源代码助手' },
+  { id: 'jetbrains-junie', name: 'JetBrains Junie', ver: '1.2.1', source: 'cdn.agentclientprotocol.com/registry', desc: 'JetBrains 原生 ACP 代理' },
+];
+
+const COLLAB_PRESETS = [
+  {
+    id: 'dual-sota', label: '严审双核', strategy: 'dual_review',
+    slots: [
+      { role: '1 · 边界与回归', agentId: 'codex', model: 'GPT-5.4', effort: 'xhigh' },
+      { role: '2 · 架构与简洁性', agentId: 'omp', model: 'Sonnet 4.6', effort: 'high' },
+    ],
+  },
+  {
+    id: 'deep-read', label: '全库深挖', strategy: 'verify',
+    slots: [
+      { role: '1 · 全库上下文核查', agentId: 'gemini-cli', model: 'gemini-2.5-pro', effort: '' },
+    ],
+  },
+  {
+    id: 'value-pair', label: '高性价比复核', strategy: 'dual_review',
+    slots: [
+      { role: '1 · 逻辑与边界', agentId: 'dsh', model: 'deepseek-reasoner', effort: 'high' },
+      { role: '2 · 风格与回归', agentId: 'omp', model: 'deepseek/deepseek-r1', effort: 'medium' },
+    ],
+  },
+];
+
+const state = {
+  view: 'agents',
+  theme: 'light',
+  narrow: false,
+  // View 1
+  selectedEngine: 'dsh',
+  cmdExpanded: false,
+  testMessage: '',
+  modalOpen: false,
+  modalTab: 'catalog',
+  catalogFilter: 'all',
+  catalogQuery: '',
+  copiedId: '',
+  customProbeDone: false,
+  // View 2
+  pickerQuery: '',
+  pickerAgentId: 'dsh',
+  pickerModelId: 'deepseek-reasoner',
+  pickerEffort: 'high',
+  // View 3
+  handoffMode: 'inplace',
+  handoffQuery: '',
+  handoffTargetId: 'custom-internal',
+  handoffModelId: 'corp-coder-v2',
+  handoffEffort: 'high',
+  handoffNote: '',
+  handoffDone: '',
+  // View 4
+  collabScope: 'turn',
+  collabStrategy: 'dual_review',
+  collabPresetId: 'dual-sota',
+  collabSlots: COLLAB_PRESETS[0].slots.map(s => ({ ...s })),
+  redlineHandled: '',
+};
+
+const params = new URLSearchParams(location.search);
+if (params.get('view') && ['agents','picker','handoff','collab'].includes(params.get('view'))) state.view = params.get('view');
+if (params.get('theme') === 'dark') state.theme = 'dark';
+if (params.get('narrow') === '1') state.narrow = true;
+if (params.get('modal') === '1') state.modalOpen = true;
+if (params.get('modalTab')) state.modalTab = params.get('modalTab');
+if (params.get('engine')) state.selectedEngine = params.get('engine');
+if (params.get('handoffTarget')) state.handoffTargetId = params.get('handoffTarget');
+
+function esc(str) {
+  return String(str ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function glyphHtml(key, small = false) {
+  return `<span class="agent-glyph${small ? ' is-sm' : ''}" aria-hidden="true">${GLYPHS[key] || GLYPHS.custom}</span>`;
+}
+function reiconHtml(key) {
+  return `<span class="icon-box" aria-hidden="true">${REICON[key]}</span>`;
+}
+function getAgent(id) {
+  return AGENTS.find(a => a.id === id) || AGENTS[0];
+}
+function enabledAgents() {
+  return AGENTS.filter(a => a.enabled);
+}
+function discoveredAgents() {
+  return AGENTS.filter(a => a.installed && !a.enabled);
+}
+
+function renderInkRail() {
+  const isAgents = state.view === 'agents';
+  return `
+    <aside class="ink-rail" aria-label="主导航">
+      <div class="rail-mark" title="Armil">
+        <svg width="20" height="20" viewBox="0 0 1024 1024" aria-hidden="true">
+          <path fill="currentColor" d="M448 192H576V416H448ZM448 608H576V832H448ZM192 448H416V576H192ZM608 448H832V576H608Z"/>
+          <path fill="var(--accent)" d="M448 448H576V576H448Z"/>
+        </svg>
+      </div>
+      <button class="rail-btn${!isAgents ? ' is-active' : ''}" data-switch-view="picker" title="驾驶舱会话">${reiconHtml('chat')}</button>
+      <button class="rail-btn" title="Skills">${reiconHtml('star')}</button>
+      <button class="rail-btn${isAgents ? ' is-active' : ''}" data-switch-view="agents" title="Agent 接入">${reiconHtml('agents')}</button>
+      <div class="rail-spacer"></div>
+      <button class="rail-btn" title="工厂与设置">${reiconHtml('settings')}</button>
+      <button class="rail-btn" title="配对 iOS 伴侣端">${reiconHtml('phone')}</button>
+    </aside>
+  `;
+}
+
+function renderViewAgents() {
+  const enabled = enabledAgents();
+  const discovered = discoveredAgents();
+  const isOverview = state.selectedEngine === 'overview';
+  const cur = isOverview ? null : getAgent(state.selectedEngine);
+
+  let detailHtml = '';
+  if (isOverview) {
+    detailHtml = `
+      <div class="ea-detail-inner">
+        <div class="ea-hero">
+          <div>
+            <h2 class="title-18">已启用总览</h2>
+            <div class="ea-hero-meta"><span>${enabled.length} 个已启用 Agent</span><span>·</span><span>${discovered.length} 个本机已发现待启用</span></div>
+          </div>
+          <button class="btn-subtle" data-open-modal="catalog">${reiconHtml('plus')}<span>发现更多 Agent</span></button>
+        </div>
+        <div class="overview-grid">
+          ${enabled.map(a => `
+            <button class="overview-item" data-select-engine="${a.id}">
+              <div style="display:flex;align-items:center;justify-content:space-between;width:100%;">
+                <div style="display:flex;align-items:center;gap:10px;">
+                  ${glyphHtml(a.glyph)}
+                  <span style="font-weight:600;">${esc(a.name)}</span>
+                </div>
+                <span class="status-dot ${a.status === 'ready' ? 'is-ready' : 'is-warn'}"></span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span class="chip">${esc(a.protocol)}</span>
+                <span class="chip">${esc(a.safetyTier)}</span>
+              </div>
+              <div style="font-size:12px;color:var(--text-secondary);font-family:var(--mono);">${esc(a.models.find(m => m.default)?.label || a.models[0]?.label || '')}</div>
+            </button>
+          `).join('')}
+        </div>
+      </div>
+    `;
+  } else if (cur) {
+    const identityBlock = cur.accountPool === 'full-isolated'
+      ? `
+        <section class="ea-block">
+          <div class="ea-block-head">
+            <h3 class="ea-block-title">账号池与自动轮换</h3>
+            <button class="btn-subtle">${reiconHtml('plus')}<span>添加账号 / 中转</span></button>
+          </div>
+          <div class="ea-failover-row">
+            <div style="display:flex;align-items:center;gap:10px;">
+              <button class="toggle is-on" aria-label="限额自动轮换"></button>
+              <span style="font-weight:500;">限额自动轮换</span>
+            </div>
+            <div class="ea-chain">
+              ${cur.accounts.map((acc, i) => `${i > 0 ? '<span>→</span>' : ''}<strong>${esc(acc.name)}</strong>`).join('')}
+            </div>
+          </div>
+          <div class="ea-tile-grid">
+            ${cur.accounts.map(acc => `
+              <div class="ea-tile${acc.active ? ' is-active' : ''}">
+                <div class="ea-tile-top">
+                  <div class="ea-tile-name"><span class="status-dot is-ready"></span><span>${esc(acc.name)}</span></div>
+                  <span class="chip${acc.active ? ' is-accent' : ''}">${esc(acc.badge)}</span>
+                </div>
+                <div class="ea-tile-body">
+                  <div class="ea-bar-group">
+                    <div class="ea-bar-row">
+                      <div class="ea-bar-label"><span>5H · ${acc.w5h}%</span><span>${acc.w5hReset}</span></div>
+                      <div class="ea-bar-track"><div class="ea-bar-fill is-accent" style="width:${acc.w5h}%"></div></div>
+                    </div>
+                    <div class="ea-bar-row">
+                      <div class="ea-bar-label"><span>7D · ${acc.w7d}%</span><span>${acc.w7dReset}</span></div>
+                      <div class="ea-bar-track"><div class="ea-bar-fill" style="width:${acc.w7d}%"></div></div>
+                    </div>
+                  </div>
+                  <div class="ea-usage-col">
+                    <div class="ea-usage-usd">${acc.usd7d}</div>
+                    <div class="ea-usage-sub">7D · ${acc.tok7d}</div>
+                  </div>
+                </div>
+                <div class="ea-tile-foot">
+                  <span>${acc.sessions}</span>
+                  ${acc.active ? '<span>当前主通道</span>' : '<button class="ea-tile-action">切为主号</button>'}
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        </section>
+      `
+      : `
+        <section class="ea-block">
+          <div class="ea-block-head">
+            <h3 class="ea-block-title">身份与环境配置</h3>
+            <button class="btn-subtle">${reiconHtml('plus')}<span>新增环境 Profile</span></button>
+          </div>
+          <div class="ea-profile-list">
+            ${(cur.profiles || []).map(p => `
+              <div class="ea-profile-row${p.active ? ' is-active' : ''}">
+                <div class="ea-profile-left">
+                  <span class="status-dot ${cur.status === 'ready' ? 'is-ready' : 'is-warn'}"></span>
+                  <div>
+                    <div class="ea-profile-name">${esc(p.name)}</div>
+                    <div class="ea-profile-sub">${esc(p.detail)}</div>
+                  </div>
+                </div>
+                ${cur.authCommand && p.active
+                  ? `<button class="btn-subtle" data-copy-cmd="${esc(cur.authCommand)}">复制 ${esc(cur.authCommand)}</button>`
+                  : `<span class="chip${p.active ? ' is-accent' : ''}">${p.active ? '当前使用' : '切换'}</span>`
+                }
+              </div>
+            `).join('')}
+          </div>
+        </section>
+      `;
+
+    detailHtml = `
+      <div class="ea-detail-inner">
+        <div class="ea-hero">
+          <div class="ea-hero-main">
+            <div class="ea-hero-icon">${glyphHtml(cur.glyph)}</div>
+            <div>
+              <h2 class="title-18">${esc(cur.name)}</h2>
+              <div class="ea-hero-meta">
+                <span class="chip">${esc(cur.protocol)}</span>
+                <span class="mono">${esc(cur.version)}</span>
+                <span class="chip">${esc(cur.safetyTier)}</span>
+              </div>
+            </div>
+          </div>
+          <div class="ea-hero-actions">
+            <button class="btn-subtle" data-test-conn="${cur.id}">测试连接</button>
+            <button class="toggle${cur.enabled ? ' is-on' : ''}" data-toggle-enabled="${cur.id}" aria-label="启用状态"></button>
+          </div>
+        </div>
+
+        <div class="ea-cap-strip">
+          ${cur.capList.map(c => `<span class="ea-cap-item"><span class="ea-cap-dot"></span><span>${esc(c)}</span></span>`).join('')}
+        </div>
+
+        ${state.testMessage ? `<div class="ea-test-feedback">${reiconHtml('check')}<span>${esc(state.testMessage)}</span></div>` : ''}
+
+        <section class="ea-block">
+          <div class="ea-cmd-bar">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
+              <button class="btn-ghost" data-toggle-cmd style="padding:4px 6px;">${reiconHtml(state.cmdExpanded ? 'chevDown' : 'chevRight')}</button>
+              <span class="ea-cmd-code">${esc(cur.command)}</span>
+            </div>
+            <button class="btn-ghost" data-toggle-cmd>${state.cmdExpanded ? '收起' : '自定义命令'}</button>
+          </div>
+          ${state.cmdExpanded ? `
+            <div class="ea-cmd-drawer">
+              <div class="form-field">
+                <span class="form-label">可执行文件路径与参数（逐项传递，不经 Shell 展开）</span>
+                <input class="text-input mono" value="${esc(cur.command)}" />
+              </div>
+              <div class="form-field">
+                <span class="form-label">附加环境变量（支持 \${env:NAME} 引用本机 Shell）</span>
+                <input class="text-input mono" value="HTTPS_PROXY=\${env:HTTPS_PROXY}" />
+              </div>
+            </div>
+          ` : ''}
+        </section>
+
+        ${identityBlock}
+
+        <section class="ea-block">
+          <div class="ea-block-head">
+            <h3 class="ea-block-title">模型偏好</h3>
+            <span class="muted" style="font-size:13px;">共 ${cur.models.length} 个模型</span>
+          </div>
+          <div class="ea-model-list">
+            ${cur.models.map((m, idx) => `
+              <div class="ea-model-row${m.hidden ? ' is-hidden' : ''}">
+                <div class="ea-model-left">
+                  <button class="chip${m.default ? ' is-accent' : ''}" data-set-default-model="${idx}">${m.default ? '默认' : '设为默认'}</button>
+                  <span style="font-weight:500;">${esc(m.label)}</span>
+                  <span class="ea-model-id muted">${esc(m.id)}</span>
+                </div>
+                <div class="ea-model-actions">
+                  <button class="btn-ghost" data-toggle-hide-model="${idx}">${m.hidden ? '已隐藏' : '显示中'}</button>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+          ${cur.caps.allowCustomModel ? `
+            <div class="ea-inline-input">
+              <input class="text-input mono" id="customModelInput" placeholder="输入自定义模型 ID，回车追加…" />
+              <button class="btn-subtle" data-add-custom-model>添加</button>
+            </div>
+          ` : ''}
+        </section>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="ea-shell">
+      <div class="ea-header">
+        <div class="ea-header-left">
+          <button class="btn-ghost" data-switch-view="picker">${reiconHtml('back')}<span>返回</span></button>
+          <h1 class="title-18">Agent 接入</h1>
+        </div>
+        <div class="ea-header-right">
+          <div class="ea-cost-summary"><span>7D 折算</span><strong>$48.20</strong></div>
+          <button class="btn-subtle" data-rescan>${reiconHtml('scan')}<span>扫描本机</span></button>
+          <button class="btn-primary" data-open-modal="catalog">${reiconHtml('plus')}<span>发现 / 添加</span></button>
+        </div>
+      </div>
+
+      <div class="ea-body">
+        <div class="ea-list-col">
+          <div class="ea-list-scroll">
+            <button class="ea-nav-item${isOverview ? ' is-selected' : ''}" data-select-engine="overview">
+              ${reiconHtml('agents')}
+              <span class="ea-nav-name">全部总览</span>
+              <span class="ea-nav-meta">${enabled.length}</span>
+            </button>
+
+            <div class="ea-section-label"><span>已启用</span><span>${enabled.length}</span></div>
+            ${enabled.map(a => `
+              <button class="ea-nav-item${state.selectedEngine === a.id ? ' is-selected' : ''}" data-select-engine="${a.id}">
+                ${glyphHtml(a.glyph)}
+                <span class="ea-nav-name">${esc(a.short)}</span>
+                <span class="status-dot ${a.status === 'ready' ? 'is-ready' : 'is-warn'}"></span>
+              </button>
+            `).join('')}
+
+            ${discovered.length ? `
+              <div class="ea-section-label"><span>本机已发现 · 未启用</span><span>${discovered.length}</span></div>
+              ${discovered.map(a => `
+                <div class="ea-nav-item" style="cursor:default;">
+                  ${glyphHtml(a.glyph)}
+                  <span class="ea-nav-name">${esc(a.short)}</span>
+                  <button class="ea-nav-enable" data-quick-enable="${a.id}">启用</button>
+                </div>
+              `).join('')}
+            ` : ''}
+          </div>
+          <div class="ea-list-footer">
+            <button class="btn-ghost" data-open-modal="catalog">${reiconHtml('search')}<span>浏览全部 30+ 目录…</span></button>
+            <button class="btn-ghost" data-open-modal="custom">${reiconHtml('plus')}<span>自定义 ACP / Pi-RPC</span></button>
+          </div>
+        </div>
+
+        <div class="ea-detail">${detailHtml}</div>
+      </div>
+
+      ${renderDiscoveryModal()}
+    </div>
+  `;
+}
+
+function renderDiscoveryModal() {
+  if (!state.modalOpen) return '<div class="modal-scrim" hidden></div>';
+  const q = state.catalogQuery.trim().toLowerCase();
+  const list = DIRECTORY_CATALOG.filter(item => {
+    if (state.catalogFilter === 'installed' && !item.installed) return false;
+    if (['cn','global','oss'].includes(state.catalogFilter) && item.cat !== state.catalogFilter) return false;
+    if (q && !item.name.toLowerCase().includes(q) && !item.id.toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  let bodyHtml = '';
+  if (state.modalTab === 'catalog') {
+    bodyHtml = `
+      <input class="text-input" id="catalogSearch" placeholder="搜索 30+ 主流 Agent（如 dsh、workbuddy、zcode、omp、minimax、cursor…）" value="${esc(state.catalogQuery)}" />
+      <div class="catalog-filters">
+        ${[['all','全部 (30)'],['installed','本机已装'],['cn','国内'],['global','国际'],['oss','开源']].map(([k,l]) =>
+          `<button class="filter-pill${state.catalogFilter === k ? ' is-active' : ''}" data-cat-filter="${k}">${l}</button>`
+        ).join('')}
+      </div>
+      <div class="catalog-grid">
+        ${list.map(item => {
+          const ag = AGENTS.find(a => a.id === item.id);
+          const isEnabled = Boolean(ag?.enabled);
+          return `
+            <div class="catalog-row">
+              <div class="catalog-row-main">
+                ${glyphHtml(item.glyph)}
+                <div style="min-width:0;">
+                  <div class="catalog-row-name"><span>${esc(item.name)}</span><span class="chip">${esc(item.protocol)}</span></div>
+                  <div class="catalog-row-sub">${item.installed ? '已检测到本机 CLI' : esc(item.cmd)}</div>
+                </div>
+              </div>
+              ${item.installed
+                ? `<button class="toggle${isEnabled ? ' is-on' : ''}" data-toggle-catalog="${item.id}" aria-label="切换启用"></button>`
+                : `<button class="btn-subtle" style="padding:6px 10px;font-size:12px;" data-copy-cmd="${esc(item.cmd)}">${state.copiedId === item.cmd ? '已复制' : '复制安装'}</button>`
+              }
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+  } else if (state.modalTab === 'registry') {
+    bodyHtml = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+        <span class="muted mono" style="font-size:12px;">cdn.agentclientprotocol.com/registry/v1/latest/registry.json</span>
+        <span class="chip is-ok">已同步</span>
+      </div>
+      <div class="catalog-grid">
+        ${REGISTRY_ENTRIES.map(r => `
+          <div class="catalog-row">
+            <div style="min-width:0;">
+              <div class="catalog-row-name"><span>${esc(r.name)}</span><span class="mono muted" style="font-size:12px;">v${r.ver}</span></div>
+              <div class="catalog-row-sub">${esc(r.desc)}</div>
+            </div>
+            <button class="btn-subtle" style="padding:6px 10px;font-size:12px;">加入目录</button>
+          </div>
+        `).join('')}
+      </div>
+    `;
+  } else {
+    bodyHtml = `
+      <div class="form-grid">
+        <div class="form-field">
+          <span class="form-label">显示名称</span>
+          <input class="text-input" value="团队自研 Coding Agent" />
+        </div>
+        <div class="form-field">
+          <span class="form-label">通信协议</span>
+          <div class="seg" style="width:fit-content;">
+            <button class="seg-btn is-active">标准 ACP</button>
+            <button class="seg-btn">Pi RPC (JSONL)</button>
+          </div>
+        </div>
+        <div class="form-field is-full">
+          <span class="form-label">可执行文件路径</span>
+          <input class="text-input mono" value="/usr/local/bin/my-agent" />
+        </div>
+        <div class="form-field is-full">
+          <span class="form-label">启动参数（每行一个参数，拒绝 Shell 注入）</span>
+          <textarea class="text-input mono" rows="2">--acp&#10;--workspace-mode=strict</textarea>
+        </div>
+        <div class="form-field is-full">
+          <span class="form-label">环境变量（支持 \${env:NAME} 引用登录 Shell）</span>
+          <input class="text-input mono" value="MY_AGENT_TOKEN=\${env:MY_AGENT_TOKEN}" />
+        </div>
+      </div>
+      ${state.customProbeDone ? `
+        <div class="ea-test-feedback">${reiconHtml('check')}<span>握手成功（ACP v2 · 54ms）· 探测到 3 个模型 · 支持审批拦截与 MCP 注入</span></div>
+      ` : ''}
+      <div style="display:flex;justify-content:flex-end;gap:12px;padding-top:8px;">
+        <button class="btn-subtle" data-probe-custom>握手测试</button>
+        <button class="btn-primary" data-close-modal>保存并启用</button>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="modal-scrim" data-scrim>
+      <div class="modal-dialog" role="dialog" aria-label="发现与接入 Agent">
+        <div class="modal-head">
+          <h2 class="title-18">发现与接入 Agent</h2>
+          <button class="btn-ghost" data-close-modal aria-label="关闭">${reiconHtml('close')}</button>
+        </div>
+        <div class="modal-tabs">
+          <div class="seg">
+            <button class="seg-btn${state.modalTab === 'catalog' ? ' is-active' : ''}" data-modal-tab="catalog">主流目录 (30+)</button>
+            <button class="seg-btn${state.modalTab === 'registry' ? ' is-active' : ''}" data-modal-tab="registry">ACP Registry</button>
+            <button class="seg-btn${state.modalTab === 'custom' ? ' is-active' : ''}" data-modal-tab="custom">自定义命令</button>
+          </div>
+        </div>
+        <div class="modal-body">${bodyHtml}</div>
+      </div>
+    </div>
+  `;
+}
+
+function renderSidebar(activeSessionIdx = 0) {
+  const sessions = [
+    { glyph: 'dsh', title: '重构结算模块并发锁并补齐单测', dot: 'is-run', sub: '↳ 2 个协作子任务（1 待确认）' },
+    { glyph: 'claude', title: '梳理多 Agent 协议注册表接口', dot: 'is-ready' },
+    { glyph: 'omp', title: '排查 SQLite WAL 迁移锁竞争', dot: '' },
+    { glyph: 'codex', title: '补全 iOS Focus Stack 增量能力解析', dot: '' },
+  ];
+  return `
+    <aside class="cockpit-sidebar">
+      <div class="new-btn-row">
+        <button class="new-session-btn" data-switch-view="picker">
+          <span style="display:inline-flex;align-items:center;gap:8px;">${reiconHtml('plus')}<span>新建会话</span></span>
+          <kbd>⌘N</kbd>
+        </button>
+      </div>
+      <div class="sidebar-group-title"><span>项目</span><span>+</span></div>
+      <div class="sidebar-sessions">
+        <div class="sidebar-project">${reiconHtml('folder')}<span>Armil</span></div>
+        ${sessions.map((s, idx) => `
+          <button class="session-item${idx === activeSessionIdx ? ' is-active' : ''}">
+            ${glyphHtml(s.glyph, true)}
+            <span class="session-item-title">${esc(s.title)}</span>
+            ${s.dot ? `<span class="status-dot ${s.dot}"></span>` : ''}
+          </button>
+          ${s.sub && state.view === 'collab' ? `<div class="session-sub-hint">${s.sub}</div>` : ''}
+        `).join('')}
+      </div>
+    </aside>
+  `;
+}
+
+function renderViewPicker() {
+  const enabled = enabledAgents();
+  const q = state.pickerQuery.trim().toLowerCase();
+  const filtered = enabled.filter(a =>
+    !q || a.name.toLowerCase().includes(q) || a.models.some(m => !m.hidden && (m.label.toLowerCase().includes(q) || m.id.toLowerCase().includes(q)))
+  );
+  const activeAgent = getAgent(state.pickerAgentId);
+  const visibleModels = activeAgent.models.filter(m => !m.hidden);
+  const activeModel = visibleModels.find(m => m.id === state.pickerModelId) || visibleModels[0];
+
+  const recents = [
+    { agentId: 'claude-code', modelId: 'claude-opus-4-6', label: 'Claude · Opus 4.6', glyph: 'claude' },
+    { agentId: 'dsh', modelId: 'deepseek-reasoner', label: 'DSH · Reasoner', glyph: 'dsh' },
+    { agentId: 'omp', modelId: 'anthropic/claude-sonnet-4-6', label: 'OMP · Sonnet', glyph: 'omp' },
+    { agentId: 'codex', modelId: 'gpt-5.4', label: 'Codex · GPT-5.4', glyph: 'codex' },
+  ];
+
+  return `
+    <div class="cockpit-shell">
+      ${renderSidebar(1)}
+      <div class="cockpit-main-wrap">
+        <div class="session-col">
+          <div class="session-topbar">
+            <h1 class="title-18">新建会话 · Armil</h1>
+            <div class="session-topbar-right">
+              <span class="chip">Worktree · detached</span>
+            </div>
+          </div>
+
+          <div class="new-session-canvas">
+            <div class="popover-anchor">
+              <div class="popover-card">
+                <div class="popover-search">
+                  ${reiconHtml('search')}
+                  <input id="pickerSearch" placeholder="搜索已启用 Agent 或模型…" value="${esc(state.pickerQuery)}" />
+                </div>
+                <div class="recent-strip">
+                  <div class="recent-label">最近常用</div>
+                  <div class="recent-chips">
+                    ${recents.map(r => `
+                      <button class="recent-chip${state.pickerAgentId === r.agentId && activeModel?.id === r.modelId ? ' is-active' : ''}" data-pick-recent="${r.agentId}|${r.modelId}">
+                        ${glyphHtml(r.glyph, true)}<span>${esc(r.label)}</span>
+                      </button>
+                    `).join('')}
+                  </div>
+                </div>
+                <div class="two-col-picker">
+                  <div class="picker-left">
+                    <div class="picker-scroll">
+                      <div class="picker-group">已启用 Agent (${filtered.length})</div>
+                      ${filtered.map(a => `
+                        <button class="picker-row${a.id === activeAgent.id ? ' is-active' : ''}" data-pick-agent="${a.id}">
+                          <div class="picker-row-main">
+                            ${glyphHtml(a.glyph, true)}
+                            <div class="picker-row-text">
+                              <div class="picker-row-title">${esc(a.short)}</div>
+                              <div class="picker-row-sub">${esc(a.protocol)} · ${a.status === 'ready' ? '就绪' : '需登录'}</div>
+                            </div>
+                          </div>
+                          ${reiconHtml('chevRight')}
+                        </button>
+                      `).join('')}
+                    </div>
+                    <div class="picker-left-foot">
+                      <button class="btn-ghost" style="width:100%;justify-content:flex-start;font-size:13px;" data-switch-view="agents">管理 / 发现更多 Agent…</button>
+                    </div>
+                  </div>
+                  <div class="picker-right">
+                    <div class="picker-right-head">
+                      <span>${esc(activeAgent.name)}</span>
+                      <span class="chip">${esc(activeAgent.safetyTier)}</span>
+                    </div>
+                    <div class="model-list">
+                      ${visibleModels.map(m => `
+                        <button class="model-option${activeModel?.id === m.id ? ' is-active' : ''}" data-pick-model="${esc(m.id)}">
+                          <span>${esc(m.label)}${m.default ? ' · 默认' : ''}</span>
+                          <span style="display:inline-flex;align-items:center;gap:6px;">
+                            <span class="muted" style="letter-spacing:1px;font-size:11px;">${'•'.repeat(m.dots)}</span>
+                            ${activeModel?.id === m.id ? reiconHtml('check') : ''}
+                          </span>
+                        </button>
+                      `).join('')}
+                    </div>
+                    ${activeAgent.caps.effort ? `
+                      <div class="effort-row">
+                        <span class="muted" style="font-size:12px;">思考强度</span>
+                        <div class="effort-pills">
+                          ${activeAgent.caps.efforts.map(e => `<button class="effort-pill${state.pickerEffort === e ? ' is-active' : ''}" data-pick-effort="${e}">${e}</button>`).join('')}
+                        </div>
+                      </div>
+                    ` : ''}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="composer-area">
+            <div class="composer-box">
+              <textarea class="composer-input" rows="2" placeholder="写下这次想让 ${esc(activeAgent.short)} 完成的任务…"></textarea>
+              <div class="composer-toolbar">
+                <div class="composer-left">
+                  <button class="ctrl-pill is-accent">${glyphHtml(activeAgent.glyph, true)}<span>${esc(activeAgent.short)} · ${esc(activeModel?.label || '')}</span>${reiconHtml('chevDown')}</button>
+                  <button class="ctrl-pill">${reiconHtml('swap')}<span>协作</span></button>
+                </div>
+                <div class="composer-right">
+                  ${activeAgent.caps.goalMode ? `<button class="ctrl-pill">${reiconHtml('goal')}<span>目标</span></button>` : ''}
+                  <button class="ctrl-pill">${reiconHtml('shield')}<span>${activeAgent.caps.strictPerm ? '逐项询问' : '自动判断'}</span></button>
+                  ${activeAgent.caps.effort ? `<button class="ctrl-pill mono">${esc(state.pickerEffort || activeAgent.caps.efforts[0])}</button>` : ''}
+                  ${activeAgent.caps.serviceTier ? `<button class="ctrl-pill">快速档</button>` : ''}
+                  ${activeAgent.accountPool === 'full-isolated' ? `<button class="ctrl-pill">${esc(activeAgent.accounts[0].name.split('·')[0].trim())}</button>` : ''}
+                  <button class="send-circle" aria-label="发送">${reiconHtml('up')}</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderViewHandoff() {
+  const currentId = 'dsh';
+  const currentAgent = getAgent(currentId);
+  const participatedIds = ['claude-code'];
+  const q = state.handoffQuery.trim().toLowerCase();
+  const others = enabledAgents().filter(a => a.id !== currentId && (!q || a.name.toLowerCase().includes(q)));
+  const participated = others.filter(a => participatedIds.includes(a.id));
+  const fresh = others.filter(a => !participatedIds.includes(a.id));
+  // also include Gemini CLI as an example target if user tests capability diff
+  const target = getAgent(state.handoffTargetId);
+  const targetModels = target.models.filter(m => !m.hidden);
+  const targetModel = targetModels.find(m => m.id === state.handoffModelId) || targetModels[0];
+  const resumesNative = participatedIds.includes(target.id) && target.caps.nativeResume;
+
+  const warnings = [];
+  if (state.handoffMode === 'inplace' && !target.caps.nativeResume) {
+    warnings.push('目标暂不支持原生会话恢复，将自动携分层摘要原地接力');
+  }
+  if (target.caps.images === 'path-fallback') {
+    warnings.push('2 张历史截图将以工作区文件路径附入交接包');
+  }
+  if (target.caps.strictPerm) {
+    warnings.push('权限模式将自动收紧为「逐项询问」');
+  }
+
+  return `
+    <div class="cockpit-shell">
+      ${renderSidebar(0)}
+      <div class="cockpit-main-wrap">
+        <div class="session-col">
+          <div class="session-topbar">
+            <h1 class="title-18">重构结算模块并发锁并补齐单测</h1>
+            <div class="session-topbar-right">
+              <span class="topbar-pill">已验收前</span>
+            </div>
+          </div>
+
+          <div class="session-stream">
+            <div class="stream-inner">
+              <div class="user-bubble">先排查结算模块高并发下读写锁降级引起的偶发死锁，给出最小重构方案。</div>
+              <div class="assistant-turn">
+                <div class="turn-speaker">${glyphHtml('claude', true)}<span>Claude Code · 第 1–2 轮</span></div>
+                <div class="turn-body">已定位 <span class="inline-code">src/settlement/lock.ts</span> 两处锁升级竞态，并整理了锁粒度拆分方案。</div>
+              </div>
+              <div class="handoff-sep">⇄ 交接 · Claude Code → DeepSeek DSH (deepseek-reasoner) · 第 3 轮起</div>
+              <div class="assistant-turn">
+                <div class="turn-speaker">${glyphHtml('dsh', true)}<span>DeepSeek DSH · 第 3–4 轮</span></div>
+                <div class="turn-body">已按方案完成核心锁拆分，现有 18 项单测全部通过；可交接给其他 Agent 补充压测或做终审。</div>
+              </div>
+              ${state.handoffDone ? `<div class="ea-test-feedback">${reiconHtml('check')}<span>${esc(state.handoffDone)}</span></div>` : ''}
+            </div>
+          </div>
+
+          <div class="composer-area">
+            <div class="popover-anchor">
+              <div class="popover-card">
+                <div class="two-col-picker">
+                  <div class="picker-left">
+                    <div style="padding:10px 8px 6px;">
+                      <div class="seg" style="width:100%;">
+                        <button class="seg-btn${state.handoffMode === 'inplace' ? ' is-active' : ''}" style="flex:1;white-space:nowrap;" data-handoff-mode="inplace">本会话接力</button>
+                        <button class="seg-btn${state.handoffMode === 'fork' ? ' is-active' : ''}" style="flex:1;white-space:nowrap;" data-handoff-mode="fork">另开会话</button>
+                      </div>
+                    </div>
+                    <div style="padding:0 8px 6px;">
+                      <input class="text-input" id="handoffSearch" style="padding:6px 10px;font-size:13px;" placeholder="筛选目标 Agent…" value="${esc(state.handoffQuery)}" />
+                    </div>
+                    <div class="picker-scroll" style="padding-top:0;">
+                      <div class="picker-row is-disabled">
+                        <div class="picker-row-main">
+                          ${glyphHtml(currentAgent.glyph, true)}
+                          <div class="picker-row-text">
+                            <div class="picker-row-title">${esc(currentAgent.short)}</div>
+                            <div class="picker-row-sub">当前正在做 · 第 3–4 轮</div>
+                          </div>
+                        </div>
+                      </div>
+                      ${participated.length ? `<div class="picker-group">曾参与本会话</div>` : ''}
+                      ${participated.map(a => `
+                        <button class="picker-row${a.id === target.id ? ' is-active' : ''}" data-handoff-target="${a.id}">
+                          <div class="picker-row-main">
+                            ${glyphHtml(a.glyph, true)}
+                            <div class="picker-row-text">
+                              <div class="picker-row-title">${esc(a.short)}</div>
+                              <div class="picker-row-sub">第 2 轮做过 · 原生接回</div>
+                            </div>
+                          </div>
+                          ${reiconHtml('chevRight')}
+                        </button>
+                      `).join('')}
+                      <div class="picker-group">其他已启用</div>
+                      ${fresh.map(a => `
+                        <button class="picker-row${a.id === target.id ? ' is-active' : ''}" data-handoff-target="${a.id}">
+                          <div class="picker-row-main">
+                            ${glyphHtml(a.glyph, true)}
+                            <div class="picker-row-text">
+                              <div class="picker-row-title">${esc(a.short)}</div>
+                              <div class="picker-row-sub">${a.caps.nativeResume ? esc(a.protocol) : '摘要接力'} · ${esc(a.safetyTier)}</div>
+                            </div>
+                          </div>
+                          ${reiconHtml('chevRight')}
+                        </button>
+                      `).join('')}
+                    </div>
+                  </div>
+                  <div class="picker-right">
+                    <div class="picker-right-head">
+                      <span style="display:inline-flex;align-items:center;gap:8px;">${glyphHtml(target.glyph, true)}<span>${esc(target.name)}</span></span>
+                      <span class="chip${resumesNative ? ' is-accent' : ''}">${resumesNative ? '原生接回原会话' : '分层摘要交接'}</span>
+                    </div>
+                    <div class="model-list">
+                      ${resumesNative ? `
+                        <button class="model-option${state.handoffModelId === '__native__' ? ' is-active' : ''}" data-handoff-model="__native__">
+                          <span>沿用上次会话模型（Opus 4.6）</span>
+                          ${state.handoffModelId === '__native__' ? reiconHtml('check') : ''}
+                        </button>
+                      ` : ''}
+                      ${targetModels.map(m => `
+                        <button class="model-option${(state.handoffModelId === m.id || (state.handoffModelId !== '__native__' && targetModel?.id === m.id)) ? ' is-active' : ''}" data-handoff-model="${esc(m.id)}">
+                          <span>${esc(m.label)}</span>
+                          ${(state.handoffModelId === m.id || (state.handoffModelId !== '__native__' && targetModel?.id === m.id)) ? reiconHtml('check') : ''}
+                        </button>
+                      `).join('')}
+                    </div>
+                    ${target.caps.effort ? `
+                      <div class="effort-row">
+                        <span class="muted" style="font-size:12px;">思考强度</span>
+                        <div class="effort-pills">
+                          ${target.caps.efforts.map(e => `<button class="effort-pill${state.handoffEffort === e ? ' is-active' : ''}" data-handoff-effort="${e}">${e}</button>`).join('')}
+                        </div>
+                      </div>
+                    ` : ''}
+                  </div>
+                </div>
+                ${warnings.length ? `
+                  <div class="handoff-notice">
+                    ${reiconHtml('alert')}
+                    <span>${esc(warnings.join('；'))}</span>
+                  </div>
+                ` : ''}
+                <div class="handoff-footer">
+                  <input id="handoffNote" placeholder="给下一棒的补充指令（可选）…" value="${esc(state.handoffNote)}" />
+                  <button class="btn-primary" data-confirm-handoff>${reiconHtml('swap')}<span>${state.handoffMode === 'inplace' ? '原地交接' : '分叉转交'}</span></button>
+                </div>
+              </div>
+            </div>
+
+            <div class="composer-box">
+              <textarea class="composer-input" rows="1" placeholder="验收不通过？写下要它再做什么…"></textarea>
+              <div class="composer-toolbar">
+                <div class="composer-left">
+                  <div class="split-pill is-accent">
+                    <span class="split-pill-part">${glyphHtml('dsh', true)}<span>DSH 在做</span></span>
+                    <span class="split-pill-sep"></span>
+                    <span class="split-pill-part" style="color:var(--accent);">${reiconHtml('swap')}<span>交接</span></span>
+                  </div>
+                  <button class="ctrl-pill" data-switch-view="collab">${reiconHtml('swap')}<span>协作</span></button>
+                </div>
+                <div class="composer-right">
+                  <button class="ctrl-pill">${reiconHtml('shield')}<span>自动判断</span></button>
+                  <button class="ctrl-pill mono">deepseek-reasoner</button>
+                  <button class="send-circle" aria-label="发送">${reiconHtml('up')}</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderViewCollab() {
+  const slots = state.collabStrategy === 'verify' ? state.collabSlots.slice(0, 1) : state.collabSlots;
+  return `
+    <div class="cockpit-shell">
+      ${renderSidebar(0)}
+      <div class="cockpit-main-wrap has-workbench">
+        <div class="session-col">
+          <div class="session-topbar">
+            <h1 class="title-18">重构结算模块并发锁并补齐单测</h1>
+            <div class="session-topbar-right">
+              <span class="topbar-pill is-accent">协作中 · 2 项</span>
+              <button class="btn-ghost" aria-label="分屏工作台">${reiconHtml('split')}</button>
+            </div>
+          </div>
+
+          <div class="session-stream">
+            <div class="stream-inner">
+              <div class="assistant-turn">
+                <div class="turn-speaker">${glyphHtml('dsh', true)}<span>DeepSeek DSH · 经本机 MCP 委派双核复核</span></div>
+                <div class="turn-body">已完成锁拆分，正在通过本机零网络 MCP 通道并发委派 <strong>OpenAI Codex</strong>（边界回归）与 <strong>OMP</strong>（架构审查）。</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="composer-area">
+            <div class="popover-anchor">
+              <div class="popover-card collab-panel">
+                <div class="collab-head">
+                  <div style="display:flex;align-items:center;gap:10px;">
+                    <span style="font-size:15px;font-weight:600;">自主协作</span>
+                    <div class="seg">
+                      <button class="seg-btn${state.collabScope === 'turn' ? ' is-active' : ''}" data-collab-scope="turn">仅本轮</button>
+                      <button class="seg-btn${state.collabScope === 'session' ? ' is-active' : ''}" data-collab-scope="session">持续每轮</button>
+                    </div>
+                  </div>
+                  <button class="toggle is-on" aria-label="开启协作"></button>
+                </div>
+
+                <div class="strategy-grid">
+                  ${[
+                    ['auto', '按需自主', '<svg width="36" height="14" viewBox="0 0 36 14" fill="none"><circle cx="5" cy="7" r="2.8" fill="currentColor"/><path d="M9 7h17" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2.5 2.5"/><circle cx="30" cy="7" r="2.8" stroke="currentColor" stroke-width="1.4"/></svg>'],
+                    ['verify', '兜底校验', '<svg width="36" height="14" viewBox="0 0 36 14" fill="none"><circle cx="5" cy="7" r="2.6" fill="currentColor"/><path d="M8.5 7h6.5" stroke="currentColor" stroke-width="1.4"/><circle cx="18" cy="7" r="2.6" stroke="currentColor" stroke-width="1.4"/><path d="M21.5 7h6.5" stroke="currentColor" stroke-width="1.4"/><circle cx="31" cy="7" r="2.6" fill="currentColor"/></svg>'],
+                    ['dual_review', '双引擎复核', '<svg width="36" height="14" viewBox="0 0 36 14" fill="none"><circle cx="5" cy="7" r="2.5" fill="currentColor"/><path d="M8 6.2 15 3.5M8 7.8 15 10.5M21 3.5 28 6.2M21 10.5 28 7.8" stroke="currentColor" stroke-width="1.3"/><circle cx="18" cy="3.2" r="2.2" stroke="currentColor" stroke-width="1.3"/><circle cx="18" cy="10.8" r="2.2" stroke="currentColor" stroke-width="1.3"/><circle cx="31" cy="7" r="2.5" fill="currentColor"/></svg>'],
+                  ].map(([k,l,svg]) => `
+                    <button class="strategy-btn${state.collabStrategy === k ? ' is-active' : ''}" data-collab-strategy="${k}">${svg}<span>${l}</span></button>
+                  `).join('')}
+                </div>
+
+                <div>
+                  <div class="recent-label" style="margin-bottom:8px;">常用分工预设</div>
+                  <div class="preset-row">
+                    ${COLLAB_PRESETS.map(p => `
+                      <button class="preset-chip${state.collabPresetId === p.id ? ' is-active' : ''}" data-collab-preset="${p.id}">${esc(p.label)}</button>
+                    `).join('')}
+                  </div>
+                </div>
+
+                ${state.collabStrategy !== 'auto' ? `
+                  <div class="slot-list">
+                    ${slots.map(s => {
+                      const ag = getAgent(s.agentId);
+                      return `
+                        <div class="slot-row">
+                          <div class="slot-left">
+                            <span class="slot-role">${esc(s.role)}</span>
+                            <div class="slot-agent">
+                              ${glyphHtml(ag.glyph, true)}
+                              <span>${esc(ag.short)}</span>
+                              <span class="mono muted" style="font-size:12px;">${esc(s.model)}${s.effort ? ' · ' + s.effort : ''}</span>
+                            </div>
+                          </div>
+                          <span class="safety-badge" title="协作安全护栏等级">${esc(ag.safetyTier)}</span>
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>
+                ` : ''}
+
+                <div class="collab-foot">
+                  <span>主控通道：MCP 自动挂载</span>
+                  <span>单链上限 6 次 · 只读并发 3</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="composer-box is-waiting">
+              <textarea class="composer-input" rows="1" placeholder="处理右侧安全红线确认，或追加新要求…"></textarea>
+              <div class="composer-toolbar">
+                <div class="composer-left">
+                  <div class="split-pill">
+                    <span class="split-pill-part">${glyphHtml('dsh', true)}<span>DSH 在做</span></span>
+                    <span class="split-pill-sep"></span>
+                    <button class="split-pill-part" data-switch-view="handoff">${reiconHtml('swap')}<span>交接</span></button>
+                  </div>
+                  <button class="ctrl-pill is-accent">${reiconHtml('swap')}<span>双核复核 · 仅本轮</span></button>
+                </div>
+                <div class="composer-right">
+                  <button class="send-circle" aria-label="发送">${reiconHtml('up')}</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <aside class="workbench-pane" aria-label="协作链路工作台">
+          <div class="wb-head">
+            <span>协作链路</span>
+            <span class="chip">2 / 6</span>
+          </div>
+          <div class="wb-body">
+            <div class="wb-item">
+              <div class="wb-item-top">
+                <span style="display:inline-flex;align-items:center;gap:6px;font-weight:600;">${glyphHtml('codex', true)}<span>OpenAI Codex</span></span>
+                <span class="chip is-ok">已完成 · 24s</span>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <span class="chip mono">gpt-5.4 · xhigh</span>
+                <span class="chip">只读</span>
+                <span class="chip">L1 沙箱</span>
+              </div>
+              <div style="font-size:13px;color:var(--text-secondary);line-height:1.55;">已核查读写锁升级路径与超时回滚分支，未发现新的死锁风险，18 项单测全部通过。</div>
+            </div>
+
+            <div class="wb-item is-redline">
+              <div class="wb-item-top">
+                <span style="display:inline-flex;align-items:center;gap:6px;font-weight:600;">${glyphHtml('omp', true)}<span>OMP (oh-my-pi)</span></span>
+                <span class="chip is-stop">红线拦截</span>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <span class="chip mono">sonnet-4-6</span>
+                <span class="chip">只读</span>
+                <span class="chip">L2 审批拦截</span>
+              </div>
+              <div style="font-size:13px;line-height:1.5;">命中安全红线「敏感凭据与隐私」，已被 Pi Host 网关挂起：</div>
+              <div class="wb-cmd">cat ~/.ssh/id_ed25519</div>
+              ${state.redlineHandled
+                ? `<div class="chip is-ok" style="width:fit-content;">${esc(state.redlineHandled)}</div>`
+                : `<div class="wb-actions">
+                    <button class="btn-danger-outline" data-redline="deny">拒绝并继续复核</button>
+                    <button class="btn-subtle" style="padding:6px 10px;font-size:13px;" data-redline="allow">允许本次</button>
+                  </div>`
+              }
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  `;
+}
+
+function render() {
+  document.documentElement.setAttribute('data-theme', state.theme);
+  const frame = document.getElementById('appFrame');
+  frame.classList.toggle('is-narrow', state.narrow);
+
+  document.querySelectorAll('#viewTabs .showcase-tab').forEach(btn => {
+    btn.classList.toggle('is-active', btn.dataset.view === state.view);
+  });
+  document.querySelectorAll('[data-width]').forEach(btn => {
+    btn.classList.toggle('is-active', (btn.dataset.width === 'narrow') === state.narrow);
+  });
+  document.querySelectorAll('[data-theme-btn]').forEach(btn => {
+    btn.classList.toggle('is-active', btn.dataset.themeBtn === state.theme);
+  });
+
+  let mainView = '';
+  if (state.view === 'agents') mainView = renderViewAgents();
+  else if (state.view === 'picker') mainView = renderViewPicker();
+  else if (state.view === 'handoff') mainView = renderViewHandoff();
+  else mainView = renderViewCollab();
+
+  frame.innerHTML = renderInkRail() + mainView;
+  bindEvents();
+}
+
+function bindEvents() {
+  const frame = document.getElementById('appFrame');
+  frame.querySelectorAll('[data-switch-view]').forEach(el => {
+    el.addEventListener('click', () => { state.view = el.dataset.switchView; state.modalOpen = false; render(); });
+  });
+  frame.querySelectorAll('[data-select-engine]').forEach(el => {
+    el.addEventListener('click', () => { state.selectedEngine = el.dataset.selectEngine; state.cmdExpanded = false; state.testMessage = ''; render(); });
+  });
+  frame.querySelectorAll('[data-quick-enable]').forEach(el => {
+    el.addEventListener('click', () => {
+      const ag = AGENTS.find(a => a.id === el.dataset.quickEnable);
+      if (ag) { ag.enabled = true; state.selectedEngine = ag.id; state.testMessage = `已启用 ${ag.name}，已加入工作台列表`; }
+      render();
+    });
+  });
+  frame.querySelectorAll('[data-toggle-enabled]').forEach(el => {
+    el.addEventListener('click', () => {
+      const ag = AGENTS.find(a => a.id === el.dataset.toggleEnabled);
+      if (ag) ag.enabled = !ag.enabled;
+      render();
+    });
+  });
+  frame.querySelectorAll('[data-toggle-cmd]').forEach(el => {
+    el.addEventListener('click', () => { state.cmdExpanded = !state.cmdExpanded; render(); });
+  });
+  frame.querySelectorAll('[data-test-conn]').forEach(el => {
+    el.addEventListener('click', () => {
+      const ag = getAgent(el.dataset.testConn);
+      state.testMessage = `${ag.name}（${ag.protocol}）握手成功 · 42ms · 探测到 ${ag.models.length} 个模型`;
+      render();
+    });
+  });
+  frame.querySelectorAll('[data-rescan]').forEach(el => {
+    el.addEventListener('click', () => {
+      state.testMessage = '本机扫描完成（38ms）：已检测到 9 个已安装 CLI，跳过 24 个未安装项';
+      render();
+    });
+  });
+  frame.querySelectorAll('[data-set-default-model]').forEach(el => {
+    el.addEventListener('click', () => {
+      const ag = getAgent(state.selectedEngine);
+      const idx = Number(el.dataset.setDefaultModel);
+      ag.models.forEach((m, i) => { m.default = i === idx; });
+      render();
+    });
+  });
+  frame.querySelectorAll('[data-toggle-hide-model]').forEach(el => {
+    el.addEventListener('click', () => {
+      const ag = getAgent(state.selectedEngine);
+      const m = ag.models[Number(el.dataset.toggleHideModel)];
+      if (m) m.hidden = !m.hidden;
+      render();
+    });
+  });
+  frame.querySelector('[data-add-custom-model]')?.addEventListener('click', () => {
+    const input = frame.querySelector('#customModelInput');
+    const val = input?.value.trim();
+    if (!val) return;
+    getAgent(state.selectedEngine).models.push({ id: val, label: val, default: false, hidden: false, dots: 2 });
+    render();
+  });
+  frame.querySelectorAll('[data-open-modal]').forEach(el => {
+    el.addEventListener('click', () => { state.modalOpen = true; state.modalTab = el.dataset.openModal; state.customProbeDone = false; render(); });
+  });
+  frame.querySelectorAll('[data-close-modal]').forEach(el => {
+    el.addEventListener('click', () => { state.modalOpen = false; render(); });
+  });
+  frame.querySelector('[data-scrim]')?.addEventListener('click', e => {
+    if (e.target === e.currentTarget) { state.modalOpen = false; render(); }
+  });
+  frame.querySelectorAll('[data-modal-tab]').forEach(el => {
+    el.addEventListener('click', () => { state.modalTab = el.dataset.modalTab; render(); });
+  });
+  frame.querySelectorAll('[data-cat-filter]').forEach(el => {
+    el.addEventListener('click', () => { state.catalogFilter = el.dataset.catFilter; render(); });
+  });
+  frame.querySelector('#catalogSearch')?.addEventListener('input', e => {
+    state.catalogQuery = e.target.value; render();
+    const el = document.getElementById('catalogSearch'); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+  });
+  frame.querySelectorAll('[data-toggle-catalog]').forEach(el => {
+    el.addEventListener('click', () => {
+      const ag = AGENTS.find(a => a.id === el.dataset.toggleCatalog);
+      if (ag) ag.enabled = !ag.enabled;
+      render();
+    });
+  });
+  frame.querySelectorAll('[data-copy-cmd]').forEach(el => {
+    el.addEventListener('click', () => {
+      state.copiedId = el.dataset.copyCmd;
+      navigator.clipboard?.writeText?.(el.dataset.copyCmd).catch(() => {});
+      render();
+    });
+  });
+  frame.querySelector('[data-probe-custom]')?.addEventListener('click', () => {
+    state.customProbeDone = true; render();
+  });
+
+  // View 2 events
+  frame.querySelector('#pickerSearch')?.addEventListener('input', e => {
+    state.pickerQuery = e.target.value; render();
+    const el = document.getElementById('pickerSearch'); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+  });
+  frame.querySelectorAll('[data-pick-agent]').forEach(el => {
+    el.addEventListener('click', () => {
+      const ag = getAgent(el.dataset.pickAgent);
+      state.pickerAgentId = ag.id;
+      const def = ag.models.find(m => !m.hidden && m.default) || ag.models.find(m => !m.hidden);
+      state.pickerModelId = def?.id || '';
+      state.pickerEffort = ag.caps.efforts?.[0] || '';
+      render();
+    });
+  });
+  frame.querySelectorAll('[data-pick-model]').forEach(el => {
+    el.addEventListener('click', () => { state.pickerModelId = el.dataset.pickModel; render(); });
+  });
+  frame.querySelectorAll('[data-pick-effort]').forEach(el => {
+    el.addEventListener('click', () => { state.pickerEffort = el.dataset.pickEffort; render(); });
+  });
+  frame.querySelectorAll('[data-pick-recent]').forEach(el => {
+    el.addEventListener('click', () => {
+      const [aid, mid] = el.dataset.pickRecent.split('|');
+      state.pickerAgentId = aid; state.pickerModelId = mid;
+      const ag = getAgent(aid); state.pickerEffort = ag.caps.efforts?.at(-1) || '';
+      render();
+    });
+  });
+
+  // View 3 events
+  frame.querySelectorAll('[data-handoff-mode]').forEach(el => {
+    el.addEventListener('click', () => { state.handoffMode = el.dataset.handoffMode; render(); });
+  });
+  frame.querySelector('#handoffSearch')?.addEventListener('input', e => {
+    state.handoffQuery = e.target.value; render();
+    const el = document.getElementById('handoffSearch'); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+  });
+  frame.querySelectorAll('[data-handoff-target]').forEach(el => {
+    el.addEventListener('click', () => {
+      const ag = getAgent(el.dataset.handoffTarget);
+      state.handoffTargetId = ag.id;
+      state.handoffModelId = (ag.id === 'claude-code' && ag.caps.nativeResume) ? '__native__' : (ag.models[0]?.id || '');
+      state.handoffEffort = ag.caps.efforts?.at(-1) || '';
+      render();
+    });
+  });
+  frame.querySelectorAll('[data-handoff-model]').forEach(el => {
+    el.addEventListener('click', () => { state.handoffModelId = el.dataset.handoffModel; render(); });
+  });
+  frame.querySelectorAll('[data-handoff-effort]').forEach(el => {
+    el.addEventListener('click', () => { state.handoffEffort = el.dataset.handoffEffort; render(); });
+  });
+  frame.querySelector('#handoffNote')?.addEventListener('input', e => { state.handoffNote = e.target.value; });
+  frame.querySelector('[data-confirm-handoff]')?.addEventListener('click', () => {
+    const ag = getAgent(state.handoffTargetId);
+    state.handoffDone = `已发起${state.handoffMode === 'inplace' ? '本会话原地接力' : '新 Worktree 分叉转交'} → ${ag.name}`;
+    render();
+  });
+
+  // View 4 events
+  frame.querySelectorAll('[data-collab-scope]').forEach(el => {
+    el.addEventListener('click', () => { state.collabScope = el.dataset.collabScope; render(); });
+  });
+  frame.querySelectorAll('[data-collab-strategy]').forEach(el => {
+    el.addEventListener('click', () => { state.collabStrategy = el.dataset.collabStrategy; render(); });
+  });
+  frame.querySelectorAll('[data-collab-preset]').forEach(el => {
+    el.addEventListener('click', () => {
+      const p = COLLAB_PRESETS.find(x => x.id === el.dataset.collabPreset);
+      if (p) { state.collabPresetId = p.id; state.collabStrategy = p.strategy; state.collabSlots = p.slots.map(s => ({ ...s })); }
+      render();
+    });
+  });
+  frame.querySelectorAll('[data-redline]').forEach(el => {
+    el.addEventListener('click', () => {
+      state.redlineHandled = el.dataset.redline === 'deny' ? '已拒绝越权命令，OMP 继续只读复核' : '已放行单次读取';
+      render();
+    });
+  });
+}
+
+document.querySelectorAll('#viewTabs .showcase-tab').forEach(btn => {
+  btn.addEventListener('click', () => { state.view = btn.dataset.view; state.modalOpen = false; render(); });
+});
+document.querySelectorAll('[data-width]').forEach(btn => {
+  btn.addEventListener('click', () => { state.narrow = btn.dataset.width === 'narrow'; render(); });
+});
+document.querySelectorAll('[data-theme-btn]').forEach(btn => {
+  btn.addEventListener('click', () => { state.theme = btn.dataset.themeBtn; render(); });
+});
+
+render();
+</script>
+</body>
+</html>

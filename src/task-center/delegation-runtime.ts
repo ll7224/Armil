@@ -14,6 +14,7 @@ import { stageLogPath } from './docker-executor.js';
 import { buildHandoffBriefing } from './handoff-briefing.js';
 import type { LocalDelegationHooks, LocalStageExecutor } from './local-executor.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine } from './permission.js';
+import { isSessionModelEngine } from './session-model.js';
 import type { TaskStore, WorkItem } from './store.js';
 
 export interface DelegationRuntimeDeps {
@@ -44,7 +45,7 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
 
   const listAgents = (projectId: string): DelegationTargetAgent[] =>
     getAgents()
-      .filter(a => ['claude-code', 'codex', 'agy'].includes(a.engine))
+      .filter(a => isSessionModelEngine(a.engine))
       .map(a => ({
         id: a.id,
         name: a.engine === 'agy' && a.role.trim().toLowerCase() === 'agy' ? 'Antigravity' : (a.role || a.id),
