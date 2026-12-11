@@ -148,6 +148,11 @@ export interface SessionSwitch {
    * 用来在上下文接近上限时换一个干净的上下文接着做；不接回旧原生会话、不计入人工介入
    */
   fresh?: boolean;
+  /**
+   * 跨引擎异构交接且目标引擎不支持原生会话续接（nativeResume === 'none'）时为 true：
+   * 只跳过 nativeSessionOf 强制送出完整结构化交接摘要，不复用来源引擎的模型/推理强度，也不触发同 Agent fresh 校验。
+   */
+  skipNativeResume?: boolean;
 }
 
 /** 阶段执行结果 */

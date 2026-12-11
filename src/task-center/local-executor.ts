@@ -13,7 +13,23 @@ import { listDescendantPids, processAlive, processStartedAt, type ProcessDescend
 import { stageLogPath } from './docker-executor.js';
 import { isShutdown, stagePrompt, type InterruptedAttempt, type SessionSwitch, type StageExecution, type StageExecutor, type StageResult } from './executor.js';
 import { approvalDetail, AttemptInbox, claudeApprovalLine, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, CLAUDE_SERVICE_TIER_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeFastModeStatus, claudeInitializeCommands, claudeInitializeModels, claudeInitModel, claudeInitSkillsAndCommands, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeServiceTierLine, claudeServiceTierResponse, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, checkAnswers, questionsOf, type ApprovalAnswers, type ApprovalView, type InboxEntry } from './live-input.js';
-import { agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, AGY_GOAL_CANCEL_PROMPT, agyTranscriptLastStep, agyTranscriptPath, createAgyReplayParser, parseAgyGoalPrompt, parseAgyTranscriptContextUsage, parseAgyTranscriptRounds, parseAgyTranscriptTurnMetrics, settleAgyIdleWakeupRound, type AgyTranscriptTurnMetrics } from './agy-live.js';
+import { acpSetModelLine, acpStateFileForEngine, agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, AGY_GOAL_CANCEL_PROMPT, agyTranscriptLastStep, agyTranscriptPath, createAcpReplayParser, createAgyReplayParser, parseAgyGoalPrompt, parseAgyTranscriptContextUsage, parseAgyTranscriptRounds, parseAgyTranscriptTurnMetrics, readAcpState, settleAgyIdleWakeupRound, UniversalAcpDriver, type AcpState, type AgyTranscriptTurnMetrics } from './agy-live.js';
+import {
+  DEFAULT_AGENT_CATALOG,
+  PI_RPC_STATE_FILE,
+  PiRpcDriver,
+  createPiRpcReplayParser,
+  mapPermissionToAcpMode,
+  piAbortLine,
+  piApprovalLine,
+  piPermissionRequest,
+  piPromptLine,
+  piSetModelLine,
+  piSetThinkingLevelLine,
+  readPiRpcState,
+  type EngineProtocol,
+  type PiRpcState,
+} from './engines/index.js';
 import { codexBusy, codexClearGoal, codexCompact, CodexDriver, codexApprovalLine, codexEndedRequests, codexNeedsServiceTierSync, codexPauseGoal, codexResumeGoal, codexSetGoal, isCodexRolloutFile, readCodexPrompt, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexStartReview, codexTurnSettings, readCodexState, saveCodexPrompt, type CodexSkillInput, type CodexWakeupGoalAction } from './codex-live.js';
 import { readCodexBinaryVersion, resolveCodexBinary, resolveCodexCommand } from './codex-bin.js';
 import {
@@ -33,6 +49,7 @@ import {
   type SessionCollaborationState,
 } from './delegation.js';
 import { evaluateChildSafetyRedlines } from './delegation-safety.js';
+import { buildAcpCollabMcpServerSpec, ensureCollabMcpScript } from './collab-mcp-server.js';
 import { createCodexReplayParser, parseCodexRolloutContextUsage, parseCodexRolloutRounds, type CodexReplayParser } from './codex-session.js';
 import { AgyNativeSubagentTracker, ClaudeNativeSubagentTracker, extractAgyNativeSubagents, extractCodexNativeSubagents, type AgyNativeSubagentsResult } from './native-subagents.js';
 import { withSystemProxyEnv } from './system-proxy.js';
@@ -140,7 +157,11 @@ interface RetireRequestPayload {
 
 interface LocalRecord {
   engine: AgentEngine;
+  /** 本次尝试对应的底层协议内核（MA-02 持久化，保障重启重放与 relay 与自定义引擎解耦） */
+  protocol?: EngineProtocol;
   sessionId?: string;
+  /** Pi / OMP 原生会话文件路径（用于 switch_session 休眠续接） */
+  piSessionFile?: string;
   workspaceMode?: SessionWorkspaceMode;
   isGitRepo?: boolean;
   projectWorkspaceDir?: string;
@@ -178,7 +199,7 @@ interface LocalRecord {
   permissionMode?: CockpitPermissionMode;
   requestedModel?: string;
   runtimeModel?: string;
-  runtimeModelSource?: 'claude' | 'codex' | 'acp';
+  runtimeModelSource?: 'claude' | 'codex' | 'acp' | 'pi-rpc';
   runtimeModelOptions?: SessionModelOption[];
   modelError?: string;
   modelSettledSeq?: number;
@@ -323,6 +344,8 @@ export interface LocalExecutorOptions {
   command?: string[];
   codexCommand?: string[];
   agyCommand?: string[];
+  /** 按 EngineId 覆盖默认 CLI 启动命令（供多 Agent 测试或显式配置使用） */
+  engineCommands?: Record<string, string[]>;
   modelCatalog?: LocalModelCatalog;
   skillCatalog?: LocalSkillCatalog;
   /** agy ACP 空闲休眠超时覆盖（毫秒）；未指定时沿用统一 idleTimeoutMs */
@@ -616,7 +639,7 @@ interface LocalCockpitSession {
   model?: {
     requested?: string;
     value?: string;
-    source?: 'claude' | 'codex' | 'acp';
+    source?: 'claude' | 'codex' | 'acp' | 'pi-rpc';
     options?: SessionModelOption[];
     switchable: boolean;
     pending?: boolean;
@@ -1382,6 +1405,10 @@ export class LocalStageExecutor implements StageExecutor {
     return [...this.activeRuns.values()].some(r => readJson<LocalRecord>(join(r.dir, 'local.json'))?.accountId === id);
   }
 
+  usesEngine(engine: SessionModelEngine): boolean {
+    return [...this.activeRuns.values()].some(r => r.engine === engine || readJson<LocalRecord>(join(r.dir, 'local.json'))?.engine === engine);
+  }
+
   /** 统计各账号当前常驻或运行中的会话数量（供账号管理页小方块展示活跃占用） */
   countActiveSessionsByAccount(): Map<string, number> {
     const counts = new Map<string, number>();
@@ -1598,10 +1625,17 @@ export class LocalStageExecutor implements StageExecutor {
     if (view.state === 'running' || lastRound?.steps.some(step => step.status === 'running' && step.input?.IsDaemon !== true)) {
       return '当前轮次运行中';
     }
-    if (record.engine === 'agy') {
-      const agyState = this.agyState(dir);
-      if (!agyState?.ready || !(record.sessionId ?? agyState.sessionId)) return 'agy 会话尚未完成初始化';
-    } else if (record.engine === 'codex') {
+    const parkProto = this.protocolFor(record.engine, record.protocol);
+    if (parkProto === 'acp') {
+      const acpState = this.acpState(dir, record.engine);
+      if (!acpState?.ready || !(record.sessionId ?? acpState.sessionId)) return `${record.engine} 会话尚未完成初始化`;
+      if (record.engine !== 'agy' && this.engineCatalog().capabilitiesFor(record.engine).nativeResume !== 'native') {
+        return `${record.engine} 暂不支持原生休眠续接`;
+      }
+    } else if (parkProto === 'pi-rpc') {
+      const piState = this.piState(dir);
+      if (!piState?.ready || !(record.piSessionFile ?? piState.sessionFile)) return `${record.engine} 尚未落盘可续接会话文件`;
+    } else if (parkProto === 'codex-rpc') {
       const codexState = readCodexState(dir);
       if (!codexState.threadId) return 'Codex 线程尚未建立';
       if (codexBusy(new AttemptInbox(dir, { readOnly: true }), codexState)) return '当前轮次运行中';
@@ -1754,9 +1788,9 @@ export class LocalStageExecutor implements StageExecutor {
       if (isRunning) runningCount++;
       else idleCount++;
       if (outdated) outdatedCount++;
-      if (entry.engine === 'codex' || entry.engine === 'claude-code' || entry.engine === 'agy') {
-        byEngine[entry.engine]++;
-      }
+      if (entry.engine === 'codex') byEngine.codex++;
+      else if (entry.engine === 'claude-code') byEngine['claude-code']++;
+      else if (entry.engine === 'agy') byEngine.agy++;
       items.push({
         workItemId: workItem.id,
         stageId: entry.stageId,
@@ -2132,8 +2166,13 @@ export class LocalStageExecutor implements StageExecutor {
           codexParser, seenEntries: entries.map(entry => ({ ...entry })),
         };
       }
-      const parser = engine === 'agy' ? createAgyReplayParser() : createClaudeReplayParser();
-      const claudeSubagents = engine === 'claude-code' ? new ClaudeNativeSubagentTracker() : undefined;
+      const proto = this.protocolFor(engine, item.record.protocol);
+      const parser = proto === 'acp'
+        ? (engine === 'agy' ? createAgyReplayParser() : createAcpReplayParser(engine))
+        : proto === 'pi-rpc'
+          ? createPiRpcReplayParser()
+          : createClaudeReplayParser();
+      const claudeSubagents = proto === 'claude-stream' ? new ClaudeNativeSubagentTracker() : undefined;
       let parsedOffset = 0;
       let trailing = '';
       if (stat) {
@@ -2495,7 +2534,9 @@ export class LocalStageExecutor implements StageExecutor {
 
   async run(execution: StageExecution): Promise<StageResult> {
     const { workItem, stage, project, agent } = execution;
-    if (workItem.template !== 'session' || !['claude-code', 'agy', 'codex'].includes(agent.engine)) throw new Error('本机执行器只支持 Claude Code、Codex 与 agy 会话模板');
+    if (workItem.template !== 'session' || !isSessionModelEngine(agent.engine)) {
+      throw new Error(`本机执行器仅支持驾驶舱会话模板与已注册 CLI 引擎（收到 template=${workItem.template}, engine=${agent.engine}）`);
+    }
     const resuming = stage.resumedFrom !== undefined;
     // 被续接的那次可能在写下 local.json 之前就失败了（如交接时 worktree 检查不过），它没有启动过任何进程，
     // 就沿尝试链退回最近一次有记录的尝试接着做，与 sessionChain / resumeState 看到的一致
@@ -2524,13 +2565,21 @@ export class LocalStageExecutor implements StageExecutor {
     const switching = retryingSwitch || (resuming && switchRequest?.agentId === agent.id);
     /** 带摘要新开会话：同一个 Agent 开新的原生会话，模型与推理强度沿用上一次 */
     const freshContext = switching && Boolean(switchRequest?.fresh);
-    const native = switching && !retryingSwitch && !freshContext ? this.nativeSessionOf(stage, agent, effectiveResumedFrom!) : undefined;
+    const skipNativeResume = freshContext || Boolean(switchRequest?.skipNativeResume);
+    const native = switching && !retryingSwitch && !skipNativeResume ? this.nativeSessionOf(stage, agent, effectiveResumedFrom!) : undefined;
     /** 要接回原生会话的那次尝试：普通续接是上一次，交接时是目标 Agent 自己的那次（可能没有）；重启从新会话开始 */
     const origin = restarting ? undefined : switching ? native?.record : resumePrevious;
-    const previousAgyState = origin?.engine === 'agy' ? this.agyState(origin.controlDir) : undefined;
-    const previousSessionId = origin?.sessionId ?? previousAgyState?.sessionId ?? (origin?.engine === 'codex' ? readCodexState(origin.controlDir).threadId : undefined);
+    const originProtocol = origin ? this.protocolFor(origin.engine, origin.protocol) : undefined;
+    const previousAgyState = origin && originProtocol === 'acp' ? this.acpState(origin.controlDir, origin.engine) : undefined;
+    const previousPiState = origin && originProtocol === 'pi-rpc' ? this.piState(origin.controlDir) : undefined;
+    const previousPiSessionFile = origin && originProtocol === 'pi-rpc' ? (origin.piSessionFile ?? previousPiState?.sessionFile) : undefined;
+    const previousSessionId = origin?.sessionId
+      ?? previousAgyState?.sessionId
+      ?? previousPiState?.sessionId
+      ?? (origin?.engine === 'codex' ? readCodexState(origin.controlDir).threadId : undefined);
     if (resuming && (!resumePrevious || (origin?.engine === 'claude-code' && (!previousSessionId || !this.sessionFileExists(previousSessionId)))
-      || (origin?.engine === 'agy' && !previousSessionId))) throw new Error(`原 ${origin?.engine === 'agy' ? 'agy ACP' : 'Claude'} 会话记录已不存在，不能安全续接`);
+      || (originProtocol === 'acp' && !previousSessionId)
+      || (originProtocol === 'pi-rpc' && !previousPiSessionFile))) throw new Error(`原 ${origin?.engine === 'agy' ? 'agy ACP' : origin?.engine ?? 'Claude'} 会话记录已不存在，不能安全续接`);
     if (origin?.engine === 'codex' && (!previousSessionId || !codexSessionFiles(this.codexHome(), previousSessionId).length)) throw new Error('原 Codex 会话记录已不存在，不能安全续接');
     if (origin?.engine === 'claude-code') this.assertNoExternalSessionProcess({ ...origin, sessionId: previousSessionId! });
     if (origin?.engine === 'agy') this.assertNoExternalAgySessionProcess({ ...origin, sessionId: previousSessionId! });
@@ -2615,15 +2664,17 @@ export class LocalStageExecutor implements StageExecutor {
           ? switchRequest?.effort ?? (switchModelChanged ? 'default' : (freshContext ? previous?.requestedEffort : native?.record.requestedEffort))
           : (sameEngineSettings ? settingsSource?.requestedEffort : undefined) ?? workItem.effort,
     );
-    const requestedServiceTier = agent.engine === 'agy'
-      ? 'default'
-      : normalizeRequestedServiceTier(
+    const engineProtocol = this.protocolFor(agent.engine);
+    const engineSpec = this.engineCatalog().get(agent.engine);
+    const requestedServiceTier = (agent.engine === 'claude-code' || agent.engine === 'codex')
+      ? normalizeRequestedServiceTier(
         retryingSwitch
           ? (sameEngineSettings ? priorRestart?.requestedServiceTier : undefined)
           : switching
             ? (freshContext ? previous?.requestedServiceTier : native?.record.requestedServiceTier)
             : (sameEngineSettings ? settingsSource?.requestedServiceTier : undefined) ?? workItem.serviceTier,
-      );
+      )
+      : 'default';
     const resolveEnv = this.options.env ? { ...process.env, ...this.options.env } : process.env;
     const explicitResetModel = Boolean(switching && previousSessionId && switchRequest?.model === 'default');
     const explicitResetEffort = Boolean(
@@ -2633,13 +2684,19 @@ export class LocalStageExecutor implements StageExecutor {
     );
     const originCodexState = origin?.engine === 'codex' ? readCodexState(origin.controlDir) : undefined;
     const agentCatalog = this.options.modelCatalog?.catalogForAgent({ engine: agent.engine, model: agent.model, models: agent.models });
-    const defaultModelHint = agent.engine === 'agy'
+    const defaultModelHint = engineProtocol === 'acp'
       ? (origin?.defaultModelHint
         ?? previousAgyState?.defaultModelHint
         ?? (!previousAgyState?.resumeSessionId ? previousAgyState?.initialModel : undefined)
         ?? (agent.model && agent.model !== 'default' ? agent.model : undefined)
         ?? agentCatalog?.resolvedDefaultModel
         ?? agentCatalog?.options.find(opt => opt.value !== 'default')?.value)
+      : engineProtocol === 'pi-rpc'
+        ? (origin?.defaultModelHint
+          ?? previousPiState?.defaultModelHint
+          ?? (!previousPiState?.resumeSessionFile ? previousPiState?.initialModel : undefined)
+          ?? (agent.model && agent.model !== 'default' ? agent.model : undefined)
+          ?? agentCatalog?.resolvedDefaultModel)
       : agent.engine === 'codex'
         ? (origin?.defaultModelHint
           ?? (origin && normalizeRequestedModel(origin.requestedModel) === 'default' ? originCodexState?.initialModel : undefined)
@@ -2676,17 +2733,13 @@ export class LocalStageExecutor implements StageExecutor {
     const restartWakeupPrompt = Boolean(!resuming && !switching && pendingWakeup?.restartPrompt && pendingWakeup.kind === 'prompt');
     const engineKey = isSessionModelEngine(agent.engine) ? agent.engine : undefined;
     const registryCommand = engineKey ? this.options.engineAccounts?.effectiveCommand(engineKey) : undefined;
-    const command = agent.engine === 'agy'
-      ? registryCommand ?? this.options.agyCommand ?? ['agy', 'acp']
-      : agent.engine === 'codex'
-        ? resolveCodexCommand(registryCommand ?? this.options.codexCommand, resolveEnv)
-        : registryCommand ?? this.options.command ?? ['claude'];
+    const command = this.resolveLaunchCommand(agent.engine, registryCommand, resolveEnv);
 
     // AP-04：从多账号池选号并准备隔离环境（若配置了 engineAccounts + accountPool）
     let pickedAccount: import('./engine-account-registry.js').LocalAccountRecord | undefined;
     let accountMergedEnv: NodeJS.ProcessEnv = resolveEnv;
     let accountIsolated = false;
-    if (engineKey && this.options.engineAccounts) {
+    if (engineKey && this.options.engineAccounts?.hasEngine(engineKey)) {
       if (pendingWakeup?.automatic && !this.options.engineAccounts.getEngine(engineKey).rotationEnabled) throw new Error('自动轮换已关闭，请手动选择账号后继续');
       const exactTarget = pendingWakeup?.rotationAccountId ?? switchRequest?.accountContinuation
         ?? (workItem.accountId && workItem.accountId !== previous?.accountId ? workItem.accountId : undefined);
@@ -2795,7 +2848,7 @@ export class LocalStageExecutor implements StageExecutor {
     const needsResumeCollabHint = Boolean(
       parentCollabAttachment
       && !previous?.collabHintInjected
-      && ((agent.engine === 'codex' && Boolean(previousSessionId)) || (agent.engine === 'agy' && resuming && !switching)),
+      && ((agent.engine === 'codex' && Boolean(previousSessionId)) || ((engineProtocol === 'acp' || engineProtocol === 'pi-rpc') && resuming && !switching)),
     );
     // agy 目标模式唤醒必须保证 `/goal` 位于行首（parseAgyGoalPrompt 严格校验行首），绝不拼接协作提示前缀，也不提前标记 collabHintInjected
     const wakeupInjectsCollabHint = needsResumeCollabHint
@@ -2862,7 +2915,9 @@ export class LocalStageExecutor implements StageExecutor {
           : undefined;
     record = {
       engine: agent.engine,
+      protocol: engineProtocol,
       ...(sessionId ? { sessionId } : {}),
+      ...(previousPiSessionFile ? { piSessionFile: previousPiSessionFile } : {}),
       workspaceMode,
       isGitRepo,
       projectWorkspaceDir,
@@ -2943,7 +2998,7 @@ export class LocalStageExecutor implements StageExecutor {
           : {};
       const shown = { ...(delivered.length ? { attachments: delivered.map(publicAttachment) } : {}), ...shownSkills };
       const switchStage = switching ? { ...stage, resumedFrom: effectiveResumedFrom } : stage;
-      const agyCollabPrefix = agent.engine === 'agy' && parentCollabAttachment && !resuming && !switching
+      const agyCollabPrefix = (engineProtocol === 'acp' || engineProtocol === 'pi-rpc') && parentCollabAttachment && !resuming && !switching
         ? `${parentCollabAttachment.hintText}\n\n`
         : '';
       const basePrompt = restartWakeupPrompt
@@ -3037,7 +3092,17 @@ export class LocalStageExecutor implements StageExecutor {
           ...(requestedServiceTier !== 'default' || previousSessionId ? { serviceTier: requestedServiceTier } : {}),
           ...(previousSessionId ? { resume: previousSessionId } : codexDevInstructions ? { developerInstructions: codexDevInstructions } : {}) });
       }
-      const agyDriver = agent.engine === 'agy' ? new AgyDriver(inbox, dir, { cwd: execCwd, permissionMode: permissionMode as AgyPermissionMode,
+      const acpMcpServers = engineProtocol === 'acp' && parentCollabAttachment && !isDelegationChild
+        ? [buildAcpCollabMcpServerSpec(this.options.dataDir, parentCollabAttachment)]
+        : undefined;
+      const agyDriver = engineProtocol === 'acp' ? new UniversalAcpDriver(inbox, dir, {
+        engine: agent.engine,
+        protocolVersion: agent.engine === 'agy' ? 'v1' : (engineSpec?.quirks?.acpProtocolVersion ?? 'auto'),
+        ...(engineSpec?.quirks?.permissionModeMap ? { permissionModeMap: engineSpec.quirks.permissionModeMap } : {}),
+        ...(acpMcpServers?.length ? { mcpServers: acpMcpServers } : {}),
+        ...(isDelegationChild ? { isDelegationChild: true } : {}),
+        cwd: execCwd,
+        permissionMode: permissionMode as AgyPermissionMode,
         ...(requestedModel !== 'default' ? { requestedModel } : {}),
         ...(requestedEffort !== 'default' ? { requestedEffort } : {}),
         ...(defaultModelHint ? { defaultModelHint } : {}),
@@ -3045,7 +3110,7 @@ export class LocalStageExecutor implements StageExecutor {
         ...(defaultEffortModel ? { defaultEffortModel } : {}),
         ...(explicitResetModel ? { resetModelToDefault: true } : {}),
         ...(explicitResetEffort ? { resetEffortToDefault: true } : {}),
-        authMethod,
+        ...(agent.engine === 'agy' ? { authMethod } : {}),
         ...(previousSessionId ? { resumeSessionId: previousSessionId } : {}),
         ...(sendsPrompt && !previousSessionId ? {
           promptText: prompt, promptLabel,
@@ -3054,7 +3119,7 @@ export class LocalStageExecutor implements StageExecutor {
           ...(delivered.length ? { promptAttachments: delivered } : {}),
           ...(shownSkills.skills ? { promptSkills: shownSkills.skills } : {}),
         } : {}),
-        // 交接接回 agy 原会话时，交接说明按「唤醒后的第一条输入」在 session/load 之后发出
+        // 交接接回原 ACP 会话时，交接说明按「唤醒后的第一条输入」在 session/load 之后发出
         ...(switching && previousSessionId ? {
           wakeupPromptText: prompt, wakeupPromptLabel: promptLabel,
           ...(delivered.length ? { wakeupPromptAttachments: delivered } : {}),
@@ -3071,8 +3136,46 @@ export class LocalStageExecutor implements StageExecutor {
           ...(pendingWakeup.commandName ? { wakeupPromptCommandName: pendingWakeup.commandName } : {}),
           ...(pendingWakeup.attachments?.length ? { wakeupPromptAttachments: pendingWakeup.attachments } : {}),
           ...(pendingWakeup.skills?.length ? { wakeupPromptSkills: pendingWakeup.skills } : {}),
-        } : {}) }) : undefined;
+        } : {}),
+      }) : undefined;
       agyDriver?.start();
+      const piDriver = engineProtocol === 'pi-rpc' ? new PiRpcDriver(inbox, dir, {
+        engine: agent.engine,
+        cwd: execCwd,
+        permissionMode: permissionMode as UnifiedCockpitPermissionMode,
+        ...(requestedModel !== 'default' ? { requestedModel } : {}),
+        ...(requestedEffort !== 'default' ? { requestedEffort } : {}),
+        ...(defaultModelHint ? { defaultModelHint } : {}),
+        ...(defaultEffortHint ? { defaultEffortHint } : {}),
+        ...(explicitResetModel ? { resetModelToDefault: true } : {}),
+        ...(explicitResetEffort ? { resetEffortToDefault: true } : {}),
+        ...(previousPiSessionFile ? { resumeSessionFile: previousPiSessionFile } : {}),
+        ...(sendsPrompt && !previousPiSessionFile ? {
+          promptText: prompt, promptLabel,
+          ...(restartWakeupPrompt && pendingWakeup?.id ? { promptInputId: pendingWakeup.id } : {}),
+          ...(restartWakeupPrompt && pendingWakeup?.clientMessageId ? { promptClientMessageId: pendingWakeup.clientMessageId } : {}),
+          ...(delivered.length ? { promptAttachments: delivered } : {}),
+          ...(shownSkills.skills ? { promptSkills: shownSkills.skills } : {}),
+        } : {}),
+        ...(switching && previousPiSessionFile ? {
+          wakeupPromptText: prompt, wakeupPromptLabel: promptLabel,
+          ...(delivered.length ? { wakeupPromptAttachments: delivered } : {}),
+        } : {}),
+        ...(resuming && pendingWakeup ? {
+          wakeupPromptText: effectiveWakeupCollabPrefix
+            ? `${effectiveWakeupCollabPrefix}${pendingWakeup.promptText}`
+            : pendingWakeup.promptText,
+          wakeupPromptLabel: pendingWakeup.label,
+          ...(pendingWakeup.id ? { wakeupPromptInputId: pendingWakeup.id } : {}),
+          ...(pendingWakeup.clientMessageId ? { wakeupPromptClientMessageId: pendingWakeup.clientMessageId } : {}),
+          wakeupPromptActor: pendingWakeup.actor,
+          wakeupPromptKind: pendingWakeup.kind === 'command' ? 'command' : 'prompt',
+          ...(pendingWakeup.commandName ? { wakeupPromptCommandName: pendingWakeup.commandName } : {}),
+          ...(pendingWakeup.attachments?.length ? { wakeupPromptAttachments: pendingWakeup.attachments } : {}),
+          ...(pendingWakeup.skills?.length ? { wakeupPromptSkills: pendingWakeup.skills } : {}),
+        } : {}),
+      }) : undefined;
+      piDriver?.start();
       if (pendingWakeupPath && pendingWakeup) {
         try { unlinkSync(pendingWakeupPath); } catch { /* already consumed */ }
       }
@@ -3086,21 +3189,24 @@ export class LocalStageExecutor implements StageExecutor {
       stderr = openSync(join(dirname(logPath), `attempt-${stage.attempts}.stderr.log`), 'a', 0o600);
       const env: NodeJS.ProcessEnv = withSystemProxyEnv({ ...accountMergedEnv, ...(isolatedAgyEnv ?? {}) });
       delete env.CLAUDECODE; delete env.CLAUDE_CODE_ENTRYPOINT;
-      // 机械级深度=1 守卫：子会话清除所有 YANSHI_COLLAB_* 环境变量并剥离 local-bin；仅开启协作的父会话注入轻 CLI 与 File-Box 凭据
+      // 机械级深度=1 守卫：子会话清除所有 YANSHI_COLLAB_* 环境变量并剥离 local-bin；仅开启协作的父会话注入轻 CLI、MCP 脚本路径与 File-Box 凭据
       delete env.YANSHI_COLLAB_DIR;
       delete env.YANSHI_COLLAB_NONCE;
       delete env.YANSHI_COLLAB_STAGE_ID;
       delete env.YANSHI_COLLAB_TIMEOUT_MS;
+      delete env.YANSHI_COLLAB_MCP_SCRIPT;
       const localCollabBin = join(this.options.dataDir, 'local-bin');
       const basePathEntries = (env.PATH ?? process.env.PATH ?? '')
         .split(':')
         .filter(entry => entry && entry !== localCollabBin);
       if (parentCollabAttachment) {
         const collabBinDir = this.ensureCollabBinDir();
+        const collabMcpScript = ensureCollabMcpScript(this.options.dataDir);
         env.PATH = [collabBinDir, ...basePathEntries].join(':');
         env.YANSHI_COLLAB_DIR = parentCollabAttachment.collabDir;
         env.YANSHI_COLLAB_NONCE = parentCollabAttachment.nonce;
         env.YANSHI_COLLAB_STAGE_ID = parentCollabAttachment.stageId;
+        env.YANSHI_COLLAB_MCP_SCRIPT = collabMcpScript;
       } else {
         env.PATH = basePathEntries.join(':');
       }
@@ -3201,7 +3307,14 @@ export class LocalStageExecutor implements StageExecutor {
     reason: LocalParkReason,
     message: string,
   ): Promise<StageResult> {
-    const nativeSessionId = record.engine === 'agy' ? this.agyState(dir)?.sessionId : record.engine === 'codex' ? readCodexState(dir).threadId : undefined;
+    const parkProto = this.protocolFor(record.engine, record.protocol);
+    const nativeSessionId = parkProto === 'acp'
+      ? this.acpState(dir, record.engine)?.sessionId
+      : parkProto === 'pi-rpc'
+        ? this.piState(dir)?.sessionId
+        : parkProto === 'codex-rpc'
+          ? readCodexState(dir).threadId
+          : undefined;
     const escapedDescendants = this.captureEscapedDescendants(record, dir);
     if (!inbox.closed()) inbox.close();
     const deadline = Date.now() + GRACEFUL_PARK_WAIT_MS;
@@ -3435,11 +3548,29 @@ export class LocalStageExecutor implements StageExecutor {
       if (record.cliVersion) this.reconcileCodexVersionDrift();
       this.reconcileCodexConfigDrift();
     }
-    const agyDriver = record.engine === 'agy' ? new AgyDriver(inbox, this.dir(stage), {
+    const followProto = this.protocolFor(record.engine, record.protocol);
+    const followSpec = this.engineCatalog().get(record.engine);
+    const followMcpServers = followProto === 'acp' && record.collaborationEnabled && !record.isDelegationChild && record.collabDir && record.collabNonce
+      ? [buildAcpCollabMcpServerSpec(this.options.dataDir, { collabDir: record.collabDir, nonce: record.collabNonce, stageId: stage.id })]
+      : undefined;
+    const agyDriver = followProto === 'acp' ? new UniversalAcpDriver(inbox, this.dir(stage), {
+      engine: record.engine,
+      protocolVersion: record.engine === 'agy' ? 'v1' : (followSpec?.quirks?.acpProtocolVersion ?? 'auto'),
+      ...(followSpec?.quirks?.permissionModeMap ? { permissionModeMap: followSpec.quirks.permissionModeMap } : {}),
+      ...(followMcpServers?.length ? { mcpServers: followMcpServers } : {}),
+      ...(record.isDelegationChild ? { isDelegationChild: true } : {}),
       cwd: record.sessionCwd ?? record.worktree, permissionMode: coerceStoredPermissionMode(record.permissionMode) as AgyPermissionMode,
       ...(record.requestedModel && record.requestedModel !== 'default' ? { requestedModel: record.requestedModel } : {}),
       ...(record.requestedEffort && record.requestedEffort !== 'default' ? { requestedEffort: record.requestedEffort } : {}),
       ...(record.sessionId ? { resumeSessionId: record.sessionId } : {}),
+    }) : undefined;
+    const piDriver = followProto === 'pi-rpc' ? new PiRpcDriver(inbox, this.dir(stage), {
+      engine: record.engine,
+      cwd: record.sessionCwd ?? record.worktree,
+      permissionMode: coerceStoredPermissionMode(record.permissionMode),
+      ...(record.requestedModel && record.requestedModel !== 'default' ? { requestedModel: record.requestedModel } : {}),
+      ...(record.requestedEffort && record.requestedEffort !== 'default' ? { requestedEffort: record.requestedEffort } : {}),
+      ...(record.piSessionFile ? { resumeSessionFile: record.piSessionFile } : {}),
     }) : undefined;
     const codexDriver = record.engine === 'codex' ? new CodexDriver(inbox, this.dir(stage), {
       approvalPolicy: () => {
@@ -3563,7 +3694,13 @@ export class LocalStageExecutor implements StageExecutor {
             const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
             processedOffset += Buffer.byteLength(`${line}\n`);
             linesProcessed++;
-            const request = record.engine === 'agy' ? agyPermissionRequest(line) : record.engine === 'codex' ? codexServerRequest(line, codexDriver?.fileChanges) : claudeApprovalRequest(line);
+            const request = followProto === 'acp'
+              ? agyPermissionRequest(line)
+              : followProto === 'pi-rpc'
+                ? piPermissionRequest(line)
+                : followProto === 'codex-rpc'
+                  ? codexServerRequest(line, codexDriver?.fileChanges)
+                  : claudeApprovalRequest(line);
         if (request) {
           const unsupportedCodex = record.engine === 'codex' && 'unsupported' in request && request.unsupported;
           // 向人提问不是权限问题：全量放开也要等人作答
@@ -3588,7 +3725,13 @@ export class LocalStageExecutor implements StageExecutor {
             : [];
           const blockedBySafetyRedline = childSafetyHits.length > 0;
           if (!alreadyHandled && !unsupportedCodex && !asksUser && !blockedBySafetyRedline && (activeMode === 'bypassPermissions' || isAgyAutoCollab) && !inbox.closed()) {
-            const responder = record.engine === 'agy' ? agyApprovalLine : record.engine === 'codex' ? codexApprovalLine : claudeApprovalLine;
+            const responder = followProto === 'acp'
+              ? agyApprovalLine
+              : followProto === 'pi-rpc'
+                ? piApprovalLine
+                : followProto === 'codex-rpc'
+                  ? codexApprovalLine
+                  : claudeApprovalLine;
             inbox.send(responder(request, true, ''), {
               actor: 'core', kind: 'approval_auto', requestId: request.id, allow: true, text: isAgyAutoCollab ? '协作命令自动允许' : '全量放开自动允许',
             });
@@ -3607,6 +3750,7 @@ export class LocalStageExecutor implements StageExecutor {
           }
         }
         agyDriver?.line(line);
+        piDriver?.line(line);
         codexDriver?.line(line);
         if (record.engine === 'claude-code') {
           const initCmds = claudeInitializeCommands(line);
@@ -3796,45 +3940,76 @@ export class LocalStageExecutor implements StageExecutor {
             this.options.modelCatalog?.recordRuntimeAlert('codex', errText);
             if (inbox.entries().some(e => e.seq === Number(event.id) && e.method === 'turn/start')) handleAccountFailure('codex', errText, processedOffset > (this.record(stage)?.lastResultOffset ?? 0));
           }
-        } else if (record.engine === 'agy') {
+        } else if (followProto === 'acp') {
           if (event.id !== undefined && !event.method && event.result && Object.hasOwn(event.result, 'stopReason')) {
             const isFreshLine = processedOffset > (this.record(stage)?.lastResultOffset ?? 0);
-            this.options.modelCatalog?.recordRuntimeHealthy('agy');
+            this.options.modelCatalog?.recordRuntimeHealthy(record.engine);
             if (isFreshLine && record.accountId) this.options.engineAccounts?.markAccountReady(record.accountId);
-            if (isFreshLine && this.shouldAutoRefreshAgyQuota()) {
+            if (record.engine === 'agy' && isFreshLine && this.shouldAutoRefreshAgyQuota()) {
               void this.options.modelCatalog?.scheduleAgyQuotaRefresh({ accountId: record.accountId });
             }
           } else if (event.error?.message) {
             const isFreshLine = processedOffset > (this.record(stage)?.lastResultOffset ?? 0);
             const errText = String(event.error.message);
-            this.options.modelCatalog?.recordRuntimeAlert('agy', errText);
-            if (inbox.entries().some(e => e.seq === Number(event.id) && e.method === 'session/prompt')) handleAccountFailure('agy', errText, isFreshLine);
+            this.options.modelCatalog?.recordRuntimeAlert(record.engine, errText);
+            if (inbox.entries().some(e => e.seq === Number(event.id) && e.method === 'session/prompt')) handleAccountFailure(record.engine, errText, isFreshLine);
             const classified = classifyRuntimeAlert(errText);
-            if (isFreshLine && (classified?.code === 'quota_exceeded' || classified?.code === 'rate_limited')) {
+            if (record.engine === 'agy' && isFreshLine && (classified?.code === 'quota_exceeded' || classified?.code === 'rate_limited')) {
               void this.options.modelCatalog?.scheduleAgyQuotaRefresh({ force: true, accountId: record.accountId });
             }
           }
+        } else if (followProto === 'pi-rpc') {
+          if (event.type === 'agent_end') {
+            const isFreshLine = processedOffset > (this.record(stage)?.lastResultOffset ?? 0);
+            const msgs = Array.isArray(event.messages) ? event.messages : [];
+            const lastAssistant = [...msgs].reverse().find(
+              (m: unknown) => m && typeof m === 'object' && (m as Record<string, unknown>).role === 'assistant',
+            ) as Record<string, unknown> | undefined;
+            const errMsg = typeof lastAssistant?.errorMessage === 'string' && lastAssistant.errorMessage.trim()
+              ? lastAssistant.errorMessage.trim()
+              : undefined;
+            if (errMsg || lastAssistant?.stopReason === 'error') {
+              const errText = errMsg ?? `${record.engine} 本轮执行报错`;
+              this.options.modelCatalog?.recordRuntimeAlert(record.engine, errText);
+              handleAccountFailure(record.engine, errText, isFreshLine);
+            } else {
+              this.options.modelCatalog?.recordRuntimeHealthy(record.engine);
+              if (isFreshLine && record.accountId) this.options.engineAccounts?.markAccountReady(record.accountId);
+            }
+          } else if (event.type === 'response' && event.command === 'prompt' && event.success === false) {
+            const isFreshLine = processedOffset > (this.record(stage)?.lastResultOffset ?? 0);
+            const errText = String(event.error ?? `${record.engine} 提示词执行失败`);
+            this.options.modelCatalog?.recordRuntimeAlert(record.engine, errText);
+            handleAccountFailure(record.engine, errText, isFreshLine);
+          }
         }
-        const turnEnded = record.engine === 'agy'
+        const turnEnded = followProto === 'acp'
           ? Boolean(event.id !== undefined && !event.method && (
             (event.result && Object.hasOwn(event.result, 'stopReason'))
             || (event.error && inbox.entries().some(e => e.seq === Number(event.id) && e.method === 'session/prompt'))
           ))
+          : followProto === 'pi-rpc'
+            ? Boolean(event.type === 'agent_end' || (event.type === 'response' && event.command === 'prompt' && event.success === false))
           : record.engine === 'codex' ? event.method === 'turn/completed' : event.type === 'result';
         // 仅在真正正常落定轮次时写 lastTurnEndedAt；首轮报错早退（is_error / RPC error）只推进 lastResultOffset，
         // 避免无原生会话的零副作用失败轮被误判为“已有历史对话”而锁死透明重启
-        const turnSettledCleanly = record.engine === 'agy'
+        const turnSettledCleanly = followProto === 'acp'
           ? Boolean(event.id !== undefined && !event.method && event.result && Object.hasOwn(event.result, 'stopReason'))
+          : followProto === 'pi-rpc'
+            ? Boolean(event.type === 'agent_end')
           : record.engine === 'codex'
             ? Boolean(event.method === 'turn/completed' && !(event.params?.turn as { error?: unknown } | undefined)?.error)
             : Boolean(event.type === 'result' && !event.is_error);
         if (turnEnded) {
           const latest = this.record(stage)!;
           if (processedOffset > (latest.lastResultOffset ?? 0)) {
-            const agySessionId = this.agyState(this.dir(stage))?.sessionId;
+            const acpSessionId = followProto === 'acp' ? this.acpState(this.dir(stage), record.engine)?.sessionId : undefined;
+            const piSnap = followProto === 'pi-rpc' ? this.piState(this.dir(stage)) : undefined;
             writeJson(join(this.dir(stage), 'local.json'), {
               ...latest,
-              ...(agySessionId ? { sessionId: agySessionId } : {}),
+              ...(acpSessionId ? { sessionId: acpSessionId } : {}),
+              ...(piSnap?.sessionId ? { sessionId: piSnap.sessionId } : {}),
+              ...(piSnap?.sessionFile ? { piSessionFile: piSnap.sessionFile } : {}),
               lastResultOffset: processedOffset,
               ...(turnSettledCleanly ? { lastTurnEndedAt: new Date().toISOString() } : {}),
             });
@@ -3903,26 +4078,28 @@ export class LocalStageExecutor implements StageExecutor {
             const agyKey = JSON.stringify([agyState.initialModel, agyState.modelOptions]);
             if (agyKey !== syncedAgyCatalogKey) {
               syncedAgyCatalogKey = agyKey;
-              this.options.modelCatalog?.recordRuntimeOptions('agy', agyState.modelOptions.map(opt => ({ value: opt.value, label: opt.name ?? opt.value })), agyState.initialModel);
+              this.options.modelCatalog?.recordRuntimeOptions(record.engine, agyState.modelOptions.map(opt => ({ value: opt.value, label: opt.name ?? opt.value })), agyState.initialModel);
             }
           }
           if (agyState.model && agyState.effortOptionsModel === agyState.model) {
             const effortKey = JSON.stringify([agyState.model, agyState.effortOptions ?? [], agyState.effort ?? null]);
             if (effortKey !== syncedAgyEffortKey) {
               syncedAgyEffortKey = effortKey;
-              this.options.modelCatalog?.recordModelEfforts('agy', agyState.model, agyState.effortOptions ?? [], agyState.effort);
+              this.options.modelCatalog?.recordModelEfforts(record.engine, agyState.model, agyState.effortOptions ?? [], agyState.effort);
             }
           }
           if (agyState.availableCommands?.length) {
             const cmdKey = JSON.stringify(agyState.availableCommands);
             if (cmdKey !== syncedAgyCommandsKey) {
               syncedAgyCommandsKey = cmdKey;
-              this.options.skillCatalog?.recordRuntimeCommands('agy', agyState.availableCommands);
+              if (record.engine === 'agy') {
+                this.options.skillCatalog?.recordRuntimeCommands('agy', agyState.availableCommands);
+              }
             }
           }
           if (latest) {
             const nextOptions = agyState.modelOptions?.length
-              ? this.enrichRuntimeModelOptions('agy', agyState.modelOptions.map(opt => ({ value: opt.value, label: opt.name?.trim() || opt.value, source: 'cli' as const })))
+              ? this.enrichRuntimeModelOptions(record.engine, agyState.modelOptions.map(opt => ({ value: opt.value, label: opt.name?.trim() || opt.value, source: 'cli' as const })))
               : undefined;
             const hasNewError = agyState.modelErrorSeq !== undefined && agyState.modelErrorSeq > (latest.modelSettledSeq ?? -1);
             const hasNewSettle = agyState.modelSettledSeq !== undefined && agyState.modelSettledSeq > (latest.modelSettledSeq ?? -1);
@@ -4001,6 +4178,69 @@ export class LocalStageExecutor implements StageExecutor {
                   dirty = true;
                 }
               }
+            }
+            if (dirty) writeJson(join(this.dir(stage), 'local.json'), next);
+          }
+        }
+        if (piDriver) {
+          const piState = piDriver.snapshot();
+          const latest = this.record(stage);
+          if (piState.modelOptions?.length) {
+            const piKey = JSON.stringify([piState.initialModel, piState.modelOptions]);
+            if (piKey !== syncedAgyCatalogKey) {
+              syncedAgyCatalogKey = piKey;
+              this.options.modelCatalog?.recordRuntimeOptions(
+                record.engine,
+                piState.modelOptions.map(opt => ({ value: opt.value, label: opt.name ?? opt.value })),
+                piState.initialModel,
+              );
+            }
+          }
+          if (latest) {
+            const nextOptions = piState.modelOptions?.length
+              ? this.enrichRuntimeModelOptions(record.engine, piState.modelOptions.map(opt => ({
+                value: opt.value,
+                label: opt.name?.trim() || opt.value,
+                source: 'cli' as const,
+                ...(opt.reasoning !== false && piState.effortOptions?.length ? { supportedEfforts: [...piState.effortOptions] } : {}),
+              })))
+              : undefined;
+            const hasNewError = piState.modelErrorSeq !== undefined && piState.modelErrorSeq > (latest.modelSettledSeq ?? -1);
+            const hasNewSettle = piState.modelSettledSeq !== undefined && piState.modelSettledSeq > (latest.modelSettledSeq ?? -1);
+            const hasNewEffortError = piState.effortErrorSeq !== undefined && piState.effortErrorSeq > (latest.effortSettledSeq ?? -1);
+            const hasNewEffortSettle = piState.effortSettledSeq !== undefined && piState.effortSettledSeq > (latest.effortSettledSeq ?? -1);
+            const next: LocalRecord = { ...latest };
+            let dirty = false;
+            if (piState.sessionId && next.sessionId !== piState.sessionId) { next.sessionId = piState.sessionId; dirty = true; }
+            if (piState.sessionFile && next.piSessionFile !== piState.sessionFile) { next.piSessionFile = piState.sessionFile; dirty = true; }
+            if (piState.model && (next.runtimeModel !== piState.model || next.runtimeModelSource !== 'pi-rpc')) {
+              next.runtimeModel = piState.model; next.runtimeModelSource = 'pi-rpc'; dirty = true;
+            }
+            if (piState.effort && next.runtimeEffort !== piState.effort) {
+              next.runtimeEffort = piState.effort; dirty = true;
+            }
+            if (nextOptions && JSON.stringify(next.runtimeModelOptions ?? []) !== JSON.stringify(nextOptions)) {
+              next.runtimeModelOptions = nextOptions; dirty = true;
+            }
+            if (hasNewError && piState.modelError) {
+              next.modelError = piState.modelError;
+              next.requestedModel = piState.requestedModel ?? piState.model ?? next.requestedModel;
+              next.modelSettledSeq = piState.modelErrorSeq;
+              dirty = true;
+            } else if (hasNewSettle) {
+              delete next.modelError;
+              next.modelSettledSeq = piState.modelSettledSeq;
+              dirty = true;
+            }
+            if (hasNewEffortError && piState.effortError) {
+              next.effortError = piState.effortError;
+              next.requestedEffort = piState.requestedEffort ?? piState.effort ?? next.requestedEffort;
+              next.effortSettledSeq = piState.effortErrorSeq;
+              dirty = true;
+            } else if (hasNewEffortSettle) {
+              delete next.effortError;
+              next.effortSettledSeq = piState.effortSettledSeq;
+              dirty = true;
             }
             if (dirty) writeJson(join(this.dir(stage), 'local.json'), next);
           }
@@ -4243,7 +4483,7 @@ export class LocalStageExecutor implements StageExecutor {
             return { output };
           }
           if (this.record(stage)?.handedOffAt) return { output: view.rounds.at(-1)?.conclusion ?? '', needsAttention: '已交出会话，可在原 worktree 接着继续' };
-          const exitReason = state.error ?? codexDriver?.fatal() ?? agyDriver?.fatal() ?? `本机会话已中断（退出码 ${state.exitCode ?? '未知'}）`;
+          const exitReason = state.error ?? codexDriver?.fatal() ?? agyDriver?.fatal() ?? piDriver?.fatal() ?? `本机会话已中断（退出码 ${state.exitCode ?? '未知'}）`;
           const latest = this.record(stage) ?? record;
           if (latest.crossAccountResume && !latest.switchedAt && this.nativeLoadRefused(latest, inbox, codexDriver, agyDriver, logPath, stage)) {
             await this.stopRecord(latest, this.dir(stage));
@@ -4259,7 +4499,7 @@ export class LocalStageExecutor implements StageExecutor {
             await this.stopRecord(latest, this.dir(stage));
             return this.afterRotationStop(stage, execution, latest, { output: '', needsAttention: safeExitError });
           }
-          if (record.engine === 'claude-code' || record.engine === 'codex' || record.engine === 'agy') {
+          if (isSessionModelEngine(record.engine)) {
             this.options.modelCatalog?.recordRuntimeAlert(record.engine, exitReason);
             if (latest.accountId) {
               this.options.accountPool?.recordRuntimeFailure(record.engine, latest.accountId, exitReason);
@@ -4706,7 +4946,8 @@ export class LocalStageExecutor implements StageExecutor {
       : fromCatalog?.supportedEfforts?.length
         ? fromCatalog.supportedEfforts
         : undefined;
-    const agyMatchesTarget = engine === 'agy'
+    const effortProto = this.protocolFor(engine);
+    const agyMatchesTarget = (effortProto === 'acp' || effortProto === 'pi-rpc')
       && !opts?.modelPending
       && (!opts?.agyEffortsModel || target === 'default' || opts.agyEffortsModel === target);
     if (agyMatchesTarget) {
@@ -5262,7 +5503,9 @@ export class LocalStageExecutor implements StageExecutor {
     const chain = providedChain;
     const latestChainItem = chain.at(-1);
     const record = latestChainItem?.record;
-    const agyState = record?.engine === 'agy' ? this.agyState(record.controlDir) : undefined;
+    const latestProto = record ? this.protocolFor(record.engine, record.protocol) : undefined;
+    const agyState = record && latestProto === 'acp' ? this.acpState(record.controlDir, record.engine) : undefined;
+    const piState = record && latestProto === 'pi-rpc' ? this.piState(record.controlDir) : undefined;
     const codexState = record?.engine === 'codex' ? readCodexState(record.controlDir) : undefined;
     const inbox = new AttemptInbox(latestChainItem?.dir ?? this.dir(stage), { readOnly: true });
     const orderedRounds: SessionRound[] = [];
@@ -5812,16 +6055,18 @@ export class LocalStageExecutor implements StageExecutor {
         }
       }
     }
-    if (record?.engine === 'agy') {
+    if (latestProto === 'acp') {
       if (!contextUsage && agyState?.contextUsage) {
         contextUsage = mergeSessionContextUsage(contextUsage, agyState.contextUsage);
       }
-      if (!contextUsage) {
+      if (record?.engine === 'agy' && !contextUsage) {
         const transcriptUsage = this.readAgyTranscriptContextUsage(record.sessionId ?? agyState?.sessionId);
         if (transcriptUsage) {
           contextUsage = mergeSessionContextUsage(contextUsage, transcriptUsage);
         }
       }
+    } else if (latestProto === 'pi-rpc' && !contextUsage && piState?.contextUsage) {
+      contextUsage = mergeSessionContextUsage(contextUsage, piState.contextUsage);
     }
     const rounds = orderedRounds.map((round, index) => ({ ...round, number: index + 1 }));
     const currentEntries = latestAttemptEntries ?? inbox.entries();
@@ -5829,14 +6074,15 @@ export class LocalStageExecutor implements StageExecutor {
       ?? ((wakingNow || !record) ? readJson<PendingWakeupPayload>(this.restartInputFilePath(stage.id)) : undefined)
       ?? (!record && stage.attempts > 1 ? readJson<PendingWakeupPayload>(join(this.options.dataDir, 'control', `${stage.id}-a${stage.attempts - 1}`, 'pending-wakeup.json')) : undefined);
     const keepActivePending = stage.status === 'claimed' || wakingNow || Boolean(record?.parkedAt && pendingWakeup);
-    const hasAgyInboxPrompt = record?.engine === 'agy' && currentEntries.some(entry => entry.method === 'session/prompt');
-    if (stage.status !== 'completed' && record?.engine === 'agy' && agyState?.wakeupPromptText && !hasAgyInboxPrompt) {
+    const hasAgyInboxPrompt = latestProto === 'acp' && currentEntries.some(entry => entry.method === 'session/prompt');
+    const hasPiInboxPrompt = latestProto === 'pi-rpc' && currentEntries.some(entry => entry.method === 'prompt');
+    if (stage.status !== 'completed' && latestProto === 'acp' && agyState?.wakeupPromptText && !hasAgyInboxPrompt) {
       if (agyState.wakeupPromptKind === 'command') {
         const running = stage.status === 'claimed' || stage.status === 'ready';
         orderedSystemEvents.push({
           id: `a${stage.attempts}-wakeup-cmd`,
           seq: 0,
-          at: record.startedAt,
+          at: record!.startedAt,
           afterRound: rounds.length,
           command: agyState.wakeupPromptCommandName ?? 'command',
           status: running ? 'running' : 'failed',
@@ -5846,22 +6092,42 @@ export class LocalStageExecutor implements StageExecutor {
         pendingInputs = [{
           seq: 0,
           text: agyState.wakeupPromptLabel ?? agyState.wakeupPromptText,
-          at: record.startedAt,
+          at: record!.startedAt,
           delivered: false,
           ...(agyState.wakeupPromptAttachments?.length ? { attachments: agyState.wakeupPromptAttachments.map(publicAttachment) } : {}),
           ...(agyState.wakeupPromptSkills?.length ? { skills: agyState.wakeupPromptSkills } : {}),
           ...(agyState.wakeupPromptClientMessageId ? { clientMessageId: agyState.wakeupPromptClientMessageId } : {}),
         }];
       }
-    } else if (stage.status !== 'completed' && record?.engine === 'agy' && agyState?.promptText && !hasAgyInboxPrompt && keepActivePending && !pendingInputs.length && (agyState.promptClientMessageId || agyState.promptInputId)) {
+    } else if (stage.status !== 'completed' && latestProto === 'acp' && agyState?.promptText && !hasAgyInboxPrompt && keepActivePending && !pendingInputs.length && (agyState.promptClientMessageId || agyState.promptInputId)) {
       pendingInputs = [{
         seq: 0,
         text: agyState.promptLabel ?? agyState.promptText,
-        at: record.startedAt,
+        at: record!.startedAt,
         delivered: false,
         ...(agyState.promptAttachments?.length ? { attachments: agyState.promptAttachments.map(publicAttachment) } : {}),
         ...(agyState.promptSkills?.length ? { skills: agyState.promptSkills } : {}),
         ...(agyState.promptClientMessageId ? { clientMessageId: agyState.promptClientMessageId } : {}),
+      }];
+    } else if (stage.status !== 'completed' && latestProto === 'pi-rpc' && piState?.wakeupPromptText && !hasPiInboxPrompt && keepActivePending && !pendingInputs.length) {
+      pendingInputs = [{
+        seq: 0,
+        text: piState.wakeupPromptLabel ?? piState.wakeupPromptText,
+        at: record!.startedAt,
+        delivered: false,
+        ...(piState.wakeupPromptAttachments?.length ? { attachments: piState.wakeupPromptAttachments.map(publicAttachment) } : {}),
+        ...(piState.wakeupPromptSkills?.length ? { skills: piState.wakeupPromptSkills } : {}),
+        ...(piState.wakeupPromptClientMessageId ? { clientMessageId: piState.wakeupPromptClientMessageId } : {}),
+      }];
+    } else if (stage.status !== 'completed' && latestProto === 'pi-rpc' && piState?.promptText && !hasPiInboxPrompt && keepActivePending && !pendingInputs.length && (piState.promptClientMessageId || piState.promptInputId)) {
+      pendingInputs = [{
+        seq: 0,
+        text: piState.promptLabel ?? piState.promptText,
+        at: record!.startedAt,
+        delivered: false,
+        ...(piState.promptAttachments?.length ? { attachments: piState.promptAttachments.map(publicAttachment) } : {}),
+        ...(piState.promptSkills?.length ? { skills: piState.promptSkills } : {}),
+        ...(piState.promptClientMessageId ? { clientMessageId: piState.promptClientMessageId } : {}),
       }];
     } else if (pendingWakeup) {
       if (pendingWakeup.kind === 'command' && pendingWakeup.isMaintenanceCommand) {
@@ -6153,7 +6419,7 @@ export class LocalStageExecutor implements StageExecutor {
         ...(nativeSubagents.length ? { nativeSubagents } : {}),
         handoffReady: handoffReason ? { available: false, reason: handoffReason } : { available: true, round: last!.number },
         ...(totalFiles ? { changes: { files: totalFiles.length, additions: totalFiles.reduce((sum, file) => sum + file.additions, 0), deletions: totalFiles.reduce((sum, file) => sum + file.deletions, 0) } } : {}),
-        ...(record ? { ...((record.sessionId ?? agyState?.sessionId) ? { sessionId: record.sessionId ?? agyState?.sessionId } : {}), worktree: record.worktree, ...(record.branch ? { branch: record.branch } : {}) } : {}),
+        ...(record ? { ...((record.sessionId ?? agyState?.sessionId ?? piState?.sessionId) ? { sessionId: record.sessionId ?? agyState?.sessionId ?? piState?.sessionId } : {}), worktree: record.worktree, ...(record.branch ? { branch: record.branch } : {}) } : {}),
         workspace,
         ...(stage.resumedFrom ? { resumedFrom: stage.resumedFrom } : {}),
         ...(handedOff && record ? { handoff: { at: record.handedOffAt!, mode: record.handoffMode!, command: record.handoffCommand ?? this.handoffCommand(record) } } : {}),
@@ -6207,21 +6473,25 @@ export class LocalStageExecutor implements StageExecutor {
             // 与 nativeSessionOf 保持完全一致：仅认每个 Agent 最新一次尝试，若最新尝试无原生会话记录则不回退旧尝试
             seenAgents.add(aid);
             const recEngine = rec.engine ?? 'claude-code';
-            const recAgy = recEngine === 'agy' ? this.agyState(rec.controlDir) : undefined;
+            const recProto = this.protocolFor(recEngine, rec.protocol);
+            const recAgy = recProto === 'acp' ? this.acpState(rec.controlDir, recEngine) : undefined;
+            const recPi = recProto === 'pi-rpc' ? this.piState(rec.controlDir) : undefined;
             const recCodex = recEngine === 'codex' ? readCodexState(rec.controlDir) : undefined;
-            const sid = rec.sessionId ?? recAgy?.sessionId ?? recCodex?.threadId;
+            const sid = rec.sessionId ?? recAgy?.sessionId ?? recPi?.sessionId ?? recCodex?.threadId;
             if (!sid) continue;
             const exists = recEngine === 'claude-code'
               ? this.sessionFileExists(sid)
               : recEngine === 'codex'
                 ? codexSessionFiles(this.codexHome(), sid).length > 0
-                : true;
+                : recProto === 'pi-rpc'
+                  ? Boolean(rec.piSessionFile ?? recPi?.sessionFile)
+                  : true;
             if (!exists) continue;
             const reqModel = rec.requestedModel ? normalizeRequestedModel(rec.requestedModel) : 'default';
-            const runtimeModel = rec.runtimeModel ?? recAgy?.model ?? recCodex?.model;
+            const runtimeModel = rec.runtimeModel ?? recAgy?.model ?? recPi?.model ?? recCodex?.model;
             const effectiveModel = reqModel !== 'default' ? reqModel : (runtimeModel ? normalizeRequestedModel(runtimeModel) : 'default');
             const reqEffort = rec.requestedEffort ? normalizeRequestedEffort(rec.requestedEffort) : 'default';
-            const runtimeEffort = rec.runtimeEffort ?? recAgy?.effort ?? recCodex?.effort;
+            const runtimeEffort = rec.runtimeEffort ?? recAgy?.effort ?? recPi?.effort ?? recCodex?.effort;
             const effectiveEffort = reqEffort !== 'default' ? reqEffort : (runtimeEffort ? normalizeRequestedEffort(runtimeEffort) : 'default');
             const lastRound = lastRoundByAgent.get(aid);
             nativeAgents[aid] = {
@@ -6237,77 +6507,106 @@ export class LocalStageExecutor implements StageExecutor {
         permissionMode: coerceStoredPermissionMode(record ? record.permissionMode ?? agyState?.permissionMode ?? initialPermissionMode : initialPermissionMode),
         ...(() => {
         const engine = record?.engine ?? 'claude-code';
+        const viewProto = this.protocolFor(engine, record?.protocol);
         const latestModelEntry = currentEntries.filter(entry => entry.kind === 'model').at(-1);
-        const settledSeq = engine === 'agy'
+        const settledSeq = viewProto === 'acp'
           ? Math.max(record?.modelSettledSeq ?? -1, agyState?.modelSettledSeq ?? -1)
-          : (record?.modelSettledSeq ?? -1);
-        const inFlightPending = engine !== 'codex' && Boolean(latestModelEntry && latestModelEntry.seq > settledSeq);
-        const agyErrorCurrent = engine === 'agy' && !inFlightPending && Boolean(
+          : viewProto === 'pi-rpc'
+            ? Math.max(record?.modelSettledSeq ?? -1, piState?.modelSettledSeq ?? -1)
+            : (record?.modelSettledSeq ?? -1);
+        const inFlightPending = viewProto !== 'codex-rpc' && Boolean(latestModelEntry && latestModelEntry.seq > settledSeq);
+        const agyErrorCurrent = viewProto === 'acp' && !inFlightPending && Boolean(
           agyState?.modelError && (agyState.modelErrorSeq === 0 || (latestModelEntry && agyState.modelErrorSeq === latestModelEntry.seq)),
+        );
+        const piErrorCurrent = viewProto === 'pi-rpc' && !inFlightPending && Boolean(
+          piState?.modelError && (piState.modelErrorSeq === 0 || (latestModelEntry && piState.modelErrorSeq === latestModelEntry.seq)),
         );
         const requested = normalizeRequestedModel(
           (agyErrorCurrent && agyState?.requestedModel ? agyState.requestedModel : undefined)
+          ?? (piErrorCurrent && piState?.requestedModel ? piState.requestedModel : undefined)
           ?? record?.requestedModel
           ?? normalizedInitialModel,
         );
-        const value = record?.runtimeModel ?? (engine === 'agy' ? agyState?.model : engine === 'codex' ? codexState?.model : undefined);
-        const source = value ? (record?.runtimeModelSource ?? (engine === 'agy' ? 'acp' as const : engine === 'codex' ? 'codex' as const : 'claude' as const)) : undefined;
-        const rawOptions = record?.runtimeModelOptions ?? agyState?.modelOptions?.map(opt => ({ value: opt.value, label: opt.name?.trim() || opt.value, source: 'cli' as const }));
+        const value = record?.runtimeModel ?? (viewProto === 'acp' ? agyState?.model : viewProto === 'pi-rpc' ? piState?.model : viewProto === 'codex-rpc' ? codexState?.model : undefined);
+        const source = value ? (record?.runtimeModelSource ?? (viewProto === 'acp' ? 'acp' as const : viewProto === 'pi-rpc' ? 'pi-rpc' as const : viewProto === 'codex-rpc' ? 'codex' as const : 'claude' as const)) : undefined;
+        const rawOptions = record?.runtimeModelOptions
+          ?? (viewProto === 'acp'
+            ? agyState?.modelOptions?.map(opt => ({ value: opt.value, label: opt.name?.trim() || opt.value, source: 'cli' as const }))
+            : viewProto === 'pi-rpc'
+              ? piState?.modelOptions?.map(opt => ({
+                value: opt.value,
+                label: opt.name?.trim() || opt.value,
+                source: 'cli' as const,
+                ...(opt.reasoning !== false && piState.effortOptions?.length ? { supportedEfforts: [...piState.effortOptions] } : {}),
+              }))
+              : undefined);
         const options = this.enrichRuntimeModelOptions(engine, rawOptions);
         const interruptedEditable = this.isInterruptedEditable(stage, record, { resume, restart });
-        const agySwitchable = Boolean(
-          (agyState?.modelConfigId && (agyState?.modelOptions?.length || record?.runtimeModelOptions?.length))
+        const acpSwitchable = Boolean(
+          ((agyState?.modelConfigId || agyState?.modelSwitchMethod === 'set_model') && (agyState?.modelOptions?.length || record?.runtimeModelOptions?.length))
           || interruptedEditable,
         );
-        const switchable = (stage.status === 'claimed' || interruptedEditable) && !record?.handedOffAt && !record?.acceptedAt && (engine !== 'agy' || agySwitchable);
-        const modelError = record?.modelError ?? (agyErrorCurrent ? agyState?.modelError : undefined);
-        const pending = engine === 'codex'
+        const piSwitchable = Boolean(
+          piState?.ready || interruptedEditable,
+        );
+        const switchable = (stage.status === 'claimed' || interruptedEditable) && !record?.handedOffAt && !record?.acceptedAt
+          && (viewProto === 'acp' ? acpSwitchable : viewProto === 'pi-rpc' ? piSwitchable : true);
+        const modelError = record?.modelError ?? (agyErrorCurrent ? agyState?.modelError : piErrorCurrent ? piState?.modelError : undefined);
+        const pending = viewProto === 'codex-rpc'
           ? Boolean(value && (requested === 'default' ? (codexState?.initialModel && value !== codexState.initialModel) : value !== requested))
           : inFlightPending;
 
         // 思考强度（按当前有效模型动态计算支持档位与默认档；切模型在途时不混入旧模型 runtimeEffort / effortOptions）
         const latestEffortEntry = currentEntries.filter(entry => entry.kind === 'effort').at(-1);
-        const effortSettledSeq = engine === 'agy'
+        const effortSettledSeq = viewProto === 'acp'
           ? Math.max(record?.effortSettledSeq ?? -1, agyState?.effortSettledSeq ?? -1)
-          : (record?.effortSettledSeq ?? -1);
-        const pendingEffortSync = engine === 'agy' && record?.pendingEffortAfterModelSeq !== undefined && settledSeq < record.pendingEffortAfterModelSeq;
-        const effortInFlightPending = engine !== 'codex' && (Boolean(latestEffortEntry && latestEffortEntry.seq > effortSettledSeq) || pendingEffortSync);
-        const agyEffortErrorCurrent = engine === 'agy' && !effortInFlightPending && Boolean(
+          : viewProto === 'pi-rpc'
+            ? Math.max(record?.effortSettledSeq ?? -1, piState?.effortSettledSeq ?? -1)
+            : (record?.effortSettledSeq ?? -1);
+        const pendingEffortSync = viewProto === 'acp' && record?.pendingEffortAfterModelSeq !== undefined && settledSeq < record.pendingEffortAfterModelSeq;
+        const effortInFlightPending = viewProto !== 'codex-rpc' && (Boolean(latestEffortEntry && latestEffortEntry.seq > effortSettledSeq) || pendingEffortSync);
+        const agyEffortErrorCurrent = viewProto === 'acp' && !effortInFlightPending && Boolean(
           agyState?.effortError && (agyState.effortErrorSeq === 0 || (latestEffortEntry && agyState.effortErrorSeq === latestEffortEntry.seq)),
+        );
+        const piEffortErrorCurrent = viewProto === 'pi-rpc' && !effortInFlightPending && Boolean(
+          piState?.effortError && (piState.effortErrorSeq === 0 || (latestEffortEntry && piState.effortErrorSeq === latestEffortEntry.seq)),
         );
         const effortRequested = normalizeRequestedEffort(
           (agyEffortErrorCurrent && agyState?.requestedEffort ? agyState.requestedEffort : undefined)
+          ?? (piEffortErrorCurrent && piState?.requestedEffort ? piState.requestedEffort : undefined)
           ?? record?.requestedEffort
           ?? normalizedInitialEffort,
         );
         const effectiveModelForEffort = requested !== 'default' ? requested : (typeof value === 'string' && value.trim() ? value.trim() : 'default');
-        const effortMeta = this.resolveEffortMeta(engine, effectiveModelForEffort, options, agyState?.effortOptions, {
-          agyEffortsModel: agyState?.effortOptionsModel,
+        const effortMeta = this.resolveEffortMeta(engine, effectiveModelForEffort, options, viewProto === 'acp' ? agyState?.effortOptions : viewProto === 'pi-rpc' ? piState?.effortOptions : undefined, {
+          agyEffortsModel: viewProto === 'acp' ? agyState?.effortOptionsModel : undefined,
           modelPending: inFlightPending,
         });
         const rawEffortValue = inFlightPending
           ? undefined
-          : (record?.runtimeEffort ?? (engine === 'agy' ? (agyState?.effortOptionsModel === effectiveModelForEffort || requested === 'default' ? agyState?.effort : undefined) : engine === 'codex' ? codexState?.effort : undefined));
+          : (record?.runtimeEffort ?? (viewProto === 'acp' ? (agyState?.effortOptionsModel === effectiveModelForEffort || requested === 'default' ? agyState?.effort : undefined) : viewProto === 'pi-rpc' ? piState?.effort : viewProto === 'codex-rpc' ? codexState?.effort : undefined));
         const effortValue = typeof rawEffortValue === 'string' && rawEffortValue.trim()
           && (!effortMeta.supported?.length || effortMeta.supported.includes(rawEffortValue.trim().toLowerCase()))
           ? rawEffortValue.trim().toLowerCase()
           : undefined;
-        const agyEffortSwitchable = Boolean((agyState?.effortConfigId || interruptedEditable || inFlightPending) && (effortMeta.supported?.length ?? 0) > 1);
+        const acpEffortSwitchable = Boolean((agyState?.effortConfigId || interruptedEditable || inFlightPending) && (effortMeta.supported?.length ?? 0) > 1);
+        const piEffortSwitchable = Boolean((piState?.ready || interruptedEditable) && (effortMeta.supported?.length ?? 0) > 1);
         const effortSwitchable = (stage.status === 'claimed' || interruptedEditable) && !record?.handedOffAt && !record?.acceptedAt
-          && (engine !== 'agy' || agyEffortSwitchable)
-          && (effortMeta.supported ? effortMeta.supported.length > 1 : engine !== 'agy');
-        const effortError = record?.effortError ?? (agyEffortErrorCurrent ? agyState?.effortError : undefined);
-        const effortPending = engine === 'codex'
+          && (viewProto === 'acp' ? acpEffortSwitchable : viewProto === 'pi-rpc' ? piEffortSwitchable : true)
+          && (effortMeta.supported ? effortMeta.supported.length > 1 : (viewProto !== 'acp' && viewProto !== 'pi-rpc'));
+        const effortError = record?.effortError ?? (agyEffortErrorCurrent ? agyState?.effortError : piEffortErrorCurrent ? piState?.effortError : undefined);
+        const effortPending = viewProto === 'codex-rpc'
           ? (effortRequested === 'default'
             ? Boolean(effortValue && (!effortMeta.defaultEffort || effortValue !== effortMeta.defaultEffort))
             : effortValue !== effortRequested)
           : effortInFlightPending;
 
-        // 速度档位（Fast / Ultrafast；按当前有效模型动态计算支持档位，agy 不支持）
+        // 速度档位（Fast / Ultrafast；仅 Claude Code / Codex 支持）
+        const supportsTierEngine = engine === 'claude-code' || engine === 'codex';
         const latestServiceTierEntry = currentEntries.filter(entry => entry.kind === 'service_tier').at(-1);
         const serviceTierSettledSeq = record?.serviceTierSettledSeq ?? -1;
         const serviceTierInFlightPending = engine === 'claude-code' && Boolean(latestServiceTierEntry && latestServiceTierEntry.seq > serviceTierSettledSeq);
-        const serviceTierRequested = engine === 'agy'
+        const serviceTierRequested = !supportsTierEngine
           ? 'default'
           : normalizeRequestedServiceTier(record?.requestedServiceTier ?? normalizedInitialServiceTier);
         const serviceTierMeta = this.resolveServiceTierMeta(engine, effectiveModelForEffort, options);
@@ -6322,7 +6621,7 @@ export class LocalStageExecutor implements StageExecutor {
         const serviceTierSwitchable = (stage.status === 'claimed' || interruptedEditable)
           && !record?.handedOffAt
           && !record?.acceptedAt
-          && engine !== 'agy'
+          && supportsTierEngine
           && !codexGoalActive
           && Boolean(serviceTierMeta.supported?.length);
         const serviceTierDisabledReason = codexGoalActive
@@ -6399,32 +6698,45 @@ export class LocalStageExecutor implements StageExecutor {
     return claudeSessionExists(this.claudeHome(), sessionId);
   }
 
-  private agyState(controlDir: string): {
-    sessionId?: string; resumeSessionId?: string; permissionMode?: CockpitPermissionMode; requestedModel?: string; initialModel?: string;
-    defaultModelHint?: string; model?: string; modelConfigId?: string; modelOptions?: Array<{ value: string; name?: string }>;
-    modelError?: string; modelErrorSeq?: number; modelSettledSeq?: number;
-    requestedEffort?: string; initialEffort?: string; defaultEffortHint?: string; defaultEffortModel?: string; effort?: string; effortConfigId?: string; effortOptions?: string[]; effortOptionsModel?: string;
-    effortError?: string; effortErrorSeq?: number; effortSettledSeq?: number;
-    availableCommands?: RuntimeCommandInfo[];
-    contextUsage?: SessionContextUsage;
-    promptText?: string;
-    promptLabel?: string;
-    promptInputId?: string;
-    promptClientMessageId?: string;
-    promptAttachments?: DeliveredAttachment[];
-    promptSkills?: Array<{ name: string; displayName?: string; scope?: string }>;
-    wakeupPromptText?: string;
-    wakeupPromptLabel?: string;
-    wakeupPromptInputId?: string;
-    wakeupPromptClientMessageId?: string;
-    wakeupPromptAttachments?: DeliveredAttachment[];
-    wakeupPromptSkills?: Array<{ name: string; displayName?: string; scope?: string }>;
-    wakeupPromptActor?: string;
-    wakeupPromptKind?: 'prompt' | 'command';
-    wakeupPromptCommandName?: string;
-    ready?: boolean;
-  } | undefined {
-    return readJson(join(controlDir, 'agy.json'));
+  private engineCatalog() {
+    return this.options.engineAccounts?.catalog ?? DEFAULT_AGENT_CATALOG;
+  }
+
+  private protocolFor(engine: string, recordProtocol?: EngineProtocol): EngineProtocol {
+    if (recordProtocol) return recordProtocol;
+    if (engine === 'claude-code') return 'claude-stream';
+    if (engine === 'codex') return 'codex-rpc';
+    return this.engineCatalog().get(engine)?.protocol ?? 'acp';
+  }
+
+  private resolveLaunchCommand(engine: string, registryCommand: string[] | undefined, resolveEnv: NodeJS.ProcessEnv): string[] {
+    if (registryCommand?.length) {
+      return engine === 'codex' ? resolveCodexCommand(registryCommand, resolveEnv) : registryCommand;
+    }
+    const override = this.options.engineCommands?.[engine];
+    if (override?.length) {
+      return engine === 'codex' ? resolveCodexCommand(override, resolveEnv) : override;
+    }
+    if (engine === 'agy') return this.options.agyCommand ?? ['agy', 'acp'];
+    if (engine === 'codex') return resolveCodexCommand(this.options.codexCommand, resolveEnv);
+    if (engine === 'claude-code') return this.options.command ?? ['claude'];
+    const spec = this.engineCatalog().get(engine);
+    if (spec?.detect.binaries[0]) {
+      return [spec.detect.binaries[0], ...spec.launch.defaultArgs];
+    }
+    return [engine];
+  }
+
+  private acpState(controlDir: string, engine?: string): AcpState | undefined {
+    return readAcpState(controlDir, engine);
+  }
+
+  private piState(controlDir: string): PiRpcState | undefined {
+    return readPiRpcState(controlDir);
+  }
+
+  private agyState(controlDir: string): AcpState | undefined {
+    return readAcpState(controlDir, 'agy');
   }
 
   /** 返回活跃或历史会话的 worktree 路径（供 / 菜单合并当前 worktree 项目级 Skill） */
@@ -6465,7 +6777,9 @@ export class LocalStageExecutor implements StageExecutor {
         join(dir, 'switch-request.json'),
       ];
       if (!logVer) paths.push(`${log}.gz`);
-      if (record.engine === 'agy') paths.push(join(dir, 'agy.json'));
+      const sigProto = this.protocolFor(record.engine, record.protocol);
+      if (sigProto === 'acp') paths.push(join(dir, acpStateFileForEngine(record.engine)));
+      else if (sigProto === 'pi-rpc') paths.push(join(dir, PI_RPC_STATE_FILE));
       else if (record.engine === 'codex') paths.push(join(dir, 'codex.json'));
       const rollout = record.engine === 'codex' ? this.codexRolloutPath(record) : undefined;
       if (rollout) paths.push(rollout);
@@ -7180,7 +7494,7 @@ export class LocalStageExecutor implements StageExecutor {
     };
   }
 
-  /** 幂等请求一致性比较（覆盖目标 Agent、模型、思考强度、说明、fresh 标记与附件序列） */
+  /** 幂等请求一致性比较（覆盖目标 Agent、模型、思考强度、说明、fresh/skipNativeResume 标记与附件序列） */
   private sameSwitchRequest(a: SessionSwitch, b: SessionSwitch): boolean {
     const aAtts = (a.attachments ?? []).map(item => item.id);
     const bAtts = (b.attachments ?? []).map(item => item.id);
@@ -7189,6 +7503,7 @@ export class LocalStageExecutor implements StageExecutor {
       && a.effort === b.effort
       && a.note === b.note
       && Boolean(a.fresh) === Boolean(b.fresh)
+      && Boolean(a.skipNativeResume) === Boolean(b.skipNativeResume)
       && aAtts.length === bAtts.length
       && aAtts.every((id, idx) => id === bAtts[idx]);
   }
@@ -7203,11 +7518,15 @@ export class LocalStageExecutor implements StageExecutor {
     for (const item of this.sessionChain({ ...stage, attempts: fromAttempt }).reverse()) {
       const record = { ...item.record, engine: item.record.engine ?? 'claude-code' };
       if (record.agentId !== agent.id || record.engine !== agent.engine) continue;
-      const sessionId = record.sessionId ?? (record.engine === 'agy' ? this.agyState(record.controlDir)?.sessionId
+      const recProto = this.protocolFor(record.engine, record.protocol);
+      const sessionId = record.sessionId ?? (recProto === 'acp' ? this.acpState(record.controlDir, record.engine)?.sessionId
+        : recProto === 'pi-rpc' ? this.piState(record.controlDir)?.sessionId
         : record.engine === 'codex' ? readCodexState(record.controlDir).threadId : undefined);
       if (!sessionId) return undefined;
       const exists = record.engine === 'claude-code' ? this.sessionFileExists(sessionId)
-        : record.engine === 'codex' ? codexSessionFiles(this.codexHome(), sessionId).length > 0 : true;
+        : record.engine === 'codex' ? codexSessionFiles(this.codexHome(), sessionId).length > 0
+        : recProto === 'pi-rpc' ? Boolean(record.piSessionFile ?? this.piState(record.controlDir)?.sessionFile)
+        : true;
       return exists ? { attempt: item.attempt, record: { ...record, sessionId } } : undefined;
     }
     return undefined;
@@ -7471,7 +7790,9 @@ export class LocalStageExecutor implements StageExecutor {
       const sessionId = record.sessionId ?? readCodexState(record.controlDir).threadId;
       return Boolean(sessionId && this.codexRolloutPath({ ...record, sessionId }));
     }
-    return Boolean(record.sessionId || this.agyState(record.controlDir)?.sessionId);
+    const proto = this.protocolFor(record.engine, record.protocol);
+    if (proto === 'pi-rpc') return Boolean(record.piSessionFile ?? this.piState(record.controlDir)?.sessionFile);
+    return Boolean(record.sessionId || this.acpState(record.controlDir, record.engine)?.sessionId);
   }
 
   private attemptRoundsFor(stage: StageTask, attempt: number, record: LocalRecord): SessionRound[] {
@@ -8196,13 +8517,17 @@ export class LocalStageExecutor implements StageExecutor {
   async liveState(stage: StageTask) {
     const inbox = this.inbox(stage);
     const record = this.record(stage);
-    const agyState = record?.engine === 'agy' ? this.agyState(record.controlDir) : undefined;
-    const handshakeReady = record?.engine !== 'agy' || Boolean(agyState?.ready && (record.sessionId ?? agyState?.sessionId));
+    const proto = record ? this.protocolFor(record.engine, record.protocol) : undefined;
+    const acpState = record && proto === 'acp' ? this.acpState(record.controlDir, record.engine) : undefined;
+    const piState = record && proto === 'pi-rpc' ? this.piState(record.controlDir) : undefined;
+    const acpReady = proto !== 'acp' || Boolean(acpState?.ready && (record?.sessionId ?? acpState?.sessionId));
+    const piReady = proto !== 'pi-rpc' || Boolean(piState?.ready && (record?.sessionId ?? piState?.sessionId));
     const codexReady = record?.engine !== 'codex' || Boolean(readCodexState(this.dir(stage)).threadId);
-    const available = stage.status === 'claimed' && !!record && !record.acceptedAt && !record.handedOffAt && handshakeReady && codexReady && !inbox.closed() && !inbox.exited();
+    const available = stage.status === 'claimed' && !!record && !record.acceptedAt && !record.handedOffAt && acpReady && piReady && codexReady && !inbox.closed() && !inbox.exited();
     const reason = record?.acceptedAt ? '会话已验收，不能再操作'
       : record?.handedOffAt ? '会话在别处继续，请先接回来'
-      : record?.engine === 'agy' && !handshakeReady ? 'agy ACP 正在建立会话，请稍后再操作'
+      : proto === 'acp' && !acpReady ? `${record!.engine === 'agy' ? 'agy ACP' : `${record!.engine} ACP`} 正在建立会话，请稍后再操作`
+      : proto === 'pi-rpc' && !piReady ? `${record!.engine} RPC 正在建立会话，请稍后再操作`
       : '本机会话尚未开始或已经结束输入';
     return { available, ...(!available ? { reason: !codexReady ? 'Codex 正在建立会话，请稍后再操作' : reason } : {}), inputs: inbox.inputs(), approvals: this.approvals(inbox) };
   }
@@ -8298,6 +8623,7 @@ export class LocalStageExecutor implements StageExecutor {
     };
     let seq: number;
     let goalPendingSeq: number | undefined;
+    const sendProto = record ? this.protocolFor(record.engine, record.protocol) : 'claude-stream';
     if (record?.engine === 'codex') {
       const codexTurn = codexTurnSettings(coerceStoredPermissionMode(record.permissionMode), {
         readonly: record.delegationMode === 'readonly',
@@ -8331,10 +8657,15 @@ export class LocalStageExecutor implements StageExecutor {
       } else {
         seq = codexSendText(this.inbox(stage), this.dir(stage), record.statusInThread ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered, record.requestedEffort, skills, clientMessageId, deliveryKey, record.requestedServiceTier, false, this.codexTurnDefaults(record));
       }
-    } else if (record?.engine === 'agy') {
-      if (!record.sessionId) throw new Error('agy ACP 会话尚未建立');
-      const agyBody = hasGoalSet || parseAgyGoalPrompt(text) ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`;
-      seq = this.inbox(stage).send(nextSeq => agyPromptLine(nextSeq, record.sessionId!, agyBody, inlineImages(delivered)), { text, actor, method: 'session/prompt', ...shown });
+    } else if (sendProto === 'acp') {
+      const sid = record?.sessionId ?? (record ? this.acpState(record.controlDir, record.engine)?.sessionId : undefined);
+      if (!sid) throw new Error(`${record?.engine === 'agy' ? 'agy ACP' : `${record?.engine ?? 'ACP'} ACP`} 会话尚未建立`);
+      const agyBody = record?.engine === 'agy' && (hasGoalSet || parseAgyGoalPrompt(text)) ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`;
+      const images = record && this.engineCatalog().capabilitiesFor(record.engine).images === 'native' ? inlineImages(delivered) : [];
+      seq = this.inbox(stage).send(nextSeq => agyPromptLine(nextSeq, sid, agyBody, images), { text, actor, method: 'session/prompt', ...shown });
+    } else if (sendProto === 'pi-rpc') {
+      const piBody = `${body}\n\n${SESSION_STATUS_PROMPT}`;
+      seq = this.inbox(stage).send(nextSeq => piPromptLine(nextSeq, piBody, inlineImages(delivered)), { text, actor, method: 'prompt', ...shown });
     } else {
       seq = this.inbox(stage).send(claudeUserLine(body, inlineImages(delivered)), { text, actor, ...shown });
     }
@@ -8867,12 +9198,24 @@ export class LocalStageExecutor implements StageExecutor {
       return { from };
     }
     if (!record.sessionId) throw new Error(`${record.engine} 会话尚未建立，不能切换权限模式`);
+    const permProto = this.protocolFor(record.engine, record.protocol);
     let seq: number | undefined;
-    if (record.engine === 'codex') {
-      // Codex accepts policy + sandboxPolicy on the next turn/start, not as a current-turn control RPC.
-    } else if (record.engine === 'agy') {
-      if (agyAcpModeForPermission(from) !== agyAcpModeForPermission(normalized)) {
-        seq = this.inbox(stage).send(nextSeq => agyModeLine(nextSeq, record.sessionId!, normalized), { kind: 'permission_mode', actor, text: normalized });
+    if (permProto === 'codex-rpc' || permProto === 'pi-rpc') {
+      // Codex applies policy + sandboxPolicy on next turn/start; Pi-RPC enforces permissions at the host approval gateway.
+    } else if (permProto === 'acp') {
+      const quirks = this.engineCatalog().get(record.engine)?.quirks;
+      // 协作子会话不得向非 agy 通用 ACP 引擎下发原生 bypassPermissions，降为 default 由宿主门禁检查 L2 红线后自动放行
+      const wireFrom = record.isDelegationChild && record.engine !== 'agy' && from === 'bypassPermissions' ? 'default' : from;
+      const wireNext = record.isDelegationChild && record.engine !== 'agy' && normalized === 'bypassPermissions' ? 'default' : normalized;
+      const fromModeId = record.engine === 'agy' ? agyAcpModeForPermission(wireFrom) : mapPermissionToAcpMode(wireFrom, quirks);
+      const nextModeId = record.engine === 'agy' ? agyAcpModeForPermission(wireNext) : mapPermissionToAcpMode(wireNext, quirks);
+      if (fromModeId !== nextModeId) {
+        seq = this.inbox(stage).send(
+          nextSeq => record.engine === 'agy'
+            ? agyModeLine(nextSeq, record.sessionId!, wireNext)
+            : JSON.stringify({ jsonrpc: '2.0', id: nextSeq, method: 'session/set_mode', params: { sessionId: record.sessionId!, modeId: nextModeId } }),
+          { kind: 'permission_mode', actor, text: normalized },
+        );
       }
     } else {
       const claudeTargetMode = record.isDelegationChild && normalized === 'bypassPermissions' ? 'default' : normalized;
@@ -8880,7 +9223,7 @@ export class LocalStageExecutor implements StageExecutor {
     }
     writeJson(join(this.dir(stage), 'local.json'), { ...record, permissionMode: normalized });
     if (normalized === 'bypassPermissions') {
-      const responder = record.engine === 'agy' ? agyApprovalLine : record.engine === 'codex' ? codexApprovalLine : undefined;
+      const responder = permProto === 'acp' ? agyApprovalLine : permProto === 'pi-rpc' ? piApprovalLine : permProto === 'codex-rpc' ? codexApprovalLine : undefined;
       const inbox = this.inbox(stage);
       let clearedAny = false;
       for (const pending of inbox.approvals().filter(item => item.status === 'pending' && questionsOf(item).length === 0 && !(item.safetyHits?.length))) {
@@ -8911,7 +9254,8 @@ export class LocalStageExecutor implements StageExecutor {
       this.sessionCache.delete(stage.id);
     }
     if (live.available && normalized === 'bypassPermissions') {
-      const responder = record.engine === 'agy' ? agyApprovalLine : record.engine === 'codex' ? codexApprovalLine : undefined;
+      const childProto = this.protocolFor(record.engine, record.protocol);
+      const responder = childProto === 'acp' ? agyApprovalLine : childProto === 'pi-rpc' ? piApprovalLine : childProto === 'codex-rpc' ? codexApprovalLine : undefined;
       const inbox = this.inbox(stage);
       let clearedAny = false;
       for (const pending of inbox.approvals().filter(item => item.status === 'pending' && questionsOf(item).length === 0 && !(item.safetyHits?.length))) {
@@ -8930,10 +9274,12 @@ export class LocalStageExecutor implements StageExecutor {
     const interrupted = this.isInterruptedEditable(stage, record);
     if (!interrupted && !(await this.liveState(stage)).available) throw new Error('本机会话当前不能切换模型');
     if (!record || !effective) throw new Error('本机会话记录不存在');
-    const agyState = record.engine === 'agy' ? this.agyState(effective.dir) : undefined;
+    const modelProto = this.protocolFor(record.engine, record.protocol);
+    const agyState = modelProto === 'acp' ? this.acpState(effective.dir, record.engine) : undefined;
+    const piState = modelProto === 'pi-rpc' ? this.piState(effective.dir) : undefined;
     const knownAgy = record.runtimeModelOptions?.map(opt => opt.value)
       ?? agyState?.modelOptions?.map(opt => opt.value)
-      ?? this.options.modelCatalog?.knownAgyModelValues();
+      ?? (record.engine === 'agy' ? this.options.modelCatalog?.knownAgyModelValues() : undefined);
     const target = validateSessionModel(record.engine, model, knownAgy);
     const from = normalizeRequestedModel(record.requestedModel);
     const effortFrom = normalizeRequestedEffort(record.requestedEffort);
@@ -8944,8 +9290,8 @@ export class LocalStageExecutor implements StageExecutor {
       record.engine,
       target,
       enrichedOptions,
-      agyState?.effortOptions,
-      { agyEffortsModel: agyState?.effortOptionsModel, modelPending: !sameModel },
+      modelProto === 'acp' ? agyState?.effortOptions : modelProto === 'pi-rpc' ? piState?.effortOptions : undefined,
+      { agyEffortsModel: modelProto === 'acp' ? agyState?.effortOptionsModel : undefined, modelPending: !sameModel },
     );
     const nextServiceTierMeta = this.resolveServiceTierMeta(record.engine, target, enrichedOptions);
     const explicitEffort = effortOverride !== undefined
@@ -8971,7 +9317,7 @@ export class LocalStageExecutor implements StageExecutor {
     };
     const effortPlan = computeNextEffort(effortFrom);
     const computeNextServiceTier = (curTier: string): { nextServiceTier: string; changed: boolean } => {
-      if (record.engine === 'agy') return { nextServiceTier: 'default', changed: curTier !== 'default' };
+      if (record.engine !== 'claude-code' && record.engine !== 'codex') return { nextServiceTier: 'default', changed: curTier !== 'default' };
       if (explicitServiceTier !== undefined) return { nextServiceTier: explicitServiceTier, changed: explicitServiceTier !== curTier };
       if (curTier === 'default') return { nextServiceTier: 'default', changed: false };
       if (!nextServiceTierMeta.knownModel && !nextServiceTierMeta.supported?.length) {
@@ -9042,16 +9388,31 @@ export class LocalStageExecutor implements StageExecutor {
 
     let seq: number | undefined;
     if (!sameModel || record.modelError) {
-      if (record.engine === 'agy') {
-        if (!agyState?.modelConfigId) throw new Error('agy ACP 当前会话未公布模型配置项，暂时不能切换模型');
-        const resolved = target === 'default' ? (record.defaultModelHint ?? agyState.defaultModelHint ?? agyState.initialModel ?? agyState.model) : target;
-        if (!resolved) throw new Error('agy ACP 当前会话尚无默认模型，暂时不能切回默认');
-        const liveOptions = agyState.modelOptions?.map(opt => opt.value) ?? [];
-        if (liveOptions.length && !liveOptions.includes(resolved)) {
-          throw new Error(`agy ACP 当前不支持模型 ${resolved}（可选：${liveOptions.join('、')}）`);
+      if (modelProto === 'acp') {
+        const label = record.engine === 'agy' ? 'agy ACP' : `${record.engine} ACP`;
+        if (!agyState?.modelConfigId && agyState?.modelSwitchMethod !== 'set_model') {
+          throw new Error(`${label} 当前会话未公布模型配置项，暂时不能切换模型`);
         }
-        seq = this.inbox(stage).send(nextSeq => agyConfigOptionLine(nextSeq, record.sessionId!, agyState.modelConfigId!, resolved), {
-          kind: 'model', actor, method: 'session/set_config_option', text: resolved,
+        const resolved = target === 'default' ? (record.defaultModelHint ?? agyState.defaultModelHint ?? agyState.initialModel ?? agyState.model) : target;
+        if (!resolved) throw new Error(`${label} 当前会话尚无默认模型，暂时不能切回默认`);
+        const liveOptions = agyState.modelOptions?.map(opt => opt.value) ?? [];
+        if (liveOptions.length && !liveOptions.includes(resolved) && !this.engineCatalog().capabilitiesFor(record.engine).allowCustomModel) {
+          throw new Error(`${label} 当前不支持模型 ${resolved}（可选：${liveOptions.join('、')}）`);
+        }
+        if (agyState.modelConfigId) {
+          seq = this.inbox(stage).send(nextSeq => agyConfigOptionLine(nextSeq, record.sessionId!, agyState.modelConfigId!, resolved), {
+            kind: 'model', actor, method: 'session/set_config_option', text: resolved,
+          });
+        } else {
+          seq = this.inbox(stage).send(nextSeq => acpSetModelLine(nextSeq, record.sessionId!, resolved), {
+            kind: 'model', actor, method: 'session/set_model', text: resolved,
+          });
+        }
+      } else if (modelProto === 'pi-rpc') {
+        const resolved = target === 'default' ? (record.defaultModelHint ?? piState?.defaultModelHint ?? piState?.initialModel ?? piState?.model) : target;
+        if (!resolved) throw new Error(`${record.engine} 当前会话尚无默认模型，暂时不能切回默认`);
+        seq = this.inbox(stage).send(nextSeq => piSetModelLine(nextSeq, resolved, piState?.modelOptions), {
+          kind: 'model', actor, method: 'set_model', text: resolved,
         });
       } else {
         seq = this.inbox(stage).send(nextSeq => claudeModelLine(nextSeq, target), { kind: 'model', actor, text: target });
@@ -9075,9 +9436,9 @@ export class LocalStageExecutor implements StageExecutor {
     if (serviceTierPlan.changed || explicitServiceTier !== undefined) {
       delete next.serviceTierError;
     }
-    if (record.engine === 'agy') {
+    if (modelProto === 'acp') {
       if (seq !== undefined) {
-        // 等新模型 configOptions 回执落定后，由 agy 回执循环按真实档位自动对齐 thought_level
+        // 等新模型 configOptions 回执落定后，由 ACP 回执循环按真实档位自动对齐 thought_level
         next.pendingEffortAfterModelSeq = seq;
       } else if (explicitEffort !== undefined && effortPlan.changed) {
         if (agyState?.effortConfigId) {
@@ -9088,6 +9449,13 @@ export class LocalStageExecutor implements StageExecutor {
             });
           }
         }
+      }
+    } else if (modelProto === 'pi-rpc') {
+      if (effortPlan.changed) {
+        const resolvedEff = effortPlan.nextEffort === 'default' ? (piState?.initialEffort ?? 'medium') : effortPlan.nextEffort;
+        this.inbox(stage).send(nextSeq => piSetThinkingLevelLine(nextSeq, resolvedEff), {
+          kind: 'effort', actor, method: 'set_thinking_level', text: resolvedEff,
+        });
       }
     } else {
       if (effortPlan.changed) {
@@ -9115,20 +9483,24 @@ export class LocalStageExecutor implements StageExecutor {
     const interrupted = this.isInterruptedEditable(stage, record);
     if (!interrupted && !(await this.liveState(stage)).available) throw new Error('本机会话当前不能切换思考强度');
     if (!record || !effective) throw new Error('本机会话记录不存在');
-    const agyState = record.engine === 'agy' ? this.agyState(effective.dir) : undefined;
+    const effProto = this.protocolFor(record.engine, record.protocol);
+    const agyState = effProto === 'acp' ? this.acpState(effective.dir, record.engine) : undefined;
+    const piState = effProto === 'pi-rpc' ? this.piState(effective.dir) : undefined;
     const inbox = !interrupted ? this.inbox(stage) : undefined;
     const latestModelEntry = inbox ? inbox.entries().filter(entry => entry.kind === 'model').at(-1) : undefined;
-    const settledModelSeq = record.engine === 'agy'
+    const settledModelSeq = effProto === 'acp'
       ? Math.max(record.modelSettledSeq ?? -1, agyState?.modelSettledSeq ?? -1)
-      : (record.modelSettledSeq ?? -1);
-    const modelInFlight = record.engine === 'agy' && Boolean(latestModelEntry && latestModelEntry.seq > settledModelSeq);
+      : effProto === 'pi-rpc'
+        ? Math.max(record.modelSettledSeq ?? -1, piState?.modelSettledSeq ?? -1)
+        : (record.modelSettledSeq ?? -1);
+    const modelInFlight = effProto === 'acp' && Boolean(latestModelEntry && latestModelEntry.seq > settledModelSeq);
     const effectiveModel = record.requestedModel && record.requestedModel !== 'default' ? record.requestedModel : record.runtimeModel ?? 'default';
     const meta = this.resolveEffortMeta(
       record.engine,
       effectiveModel,
       this.enrichRuntimeModelOptions(record.engine, record.runtimeModelOptions),
-      agyState?.effortOptions,
-      { agyEffortsModel: agyState?.effortOptionsModel, modelPending: modelInFlight },
+      effProto === 'acp' ? agyState?.effortOptions : effProto === 'pi-rpc' ? piState?.effortOptions : undefined,
+      { agyEffortsModel: effProto === 'acp' ? agyState?.effortOptionsModel : undefined, modelPending: modelInFlight },
     );
     const target = validateSessionEffort(effort, meta.supported);
     const from = normalizeRequestedEffort(record.requestedEffort);
@@ -9158,8 +9530,8 @@ export class LocalStageExecutor implements StageExecutor {
       return { from, to: target, appliesNextTurn: true };
     }
 
-    if (record.engine === 'agy' && modelInFlight && latestModelEntry) {
-      // agy 切模型尚未回执：先登记目标强度与屏障序号，等新模型 configOptions 回来后自动串行补发，杜绝 409 与竞态
+    if (effProto === 'acp' && modelInFlight && latestModelEntry) {
+      // ACP 切模型尚未回执：先登记目标强度与屏障序号，等新模型 configOptions 回来后自动串行补发，杜绝 409 与竞态
       const next: LocalRecord = { ...record, requestedEffort: target, pendingEffortAfterModelSeq: latestModelEntry.seq };
       delete next.effortError;
       delete next.runtimeEffort;
@@ -9169,16 +9541,22 @@ export class LocalStageExecutor implements StageExecutor {
     }
 
     let seq: number;
-    if (record.engine === 'agy') {
-      if (!agyState?.effortConfigId) throw new Error('agy ACP 当前会话未公布思考强度配置项，暂时不能切换');
+    if (effProto === 'acp') {
+      const label = record.engine === 'agy' ? 'agy ACP' : `${record.engine} ACP`;
+      if (!agyState?.effortConfigId) throw new Error(`${label} 当前会话未公布思考强度配置项，暂时不能切换`);
       const resolved = target === 'default' ? (meta.defaultEffort ?? agyState.initialEffort ?? agyState.effort) : target;
-      if (!resolved) throw new Error('agy ACP 当前会话尚无默认思考强度，暂时不能切回默认');
+      if (!resolved) throw new Error(`${label} 当前会话尚无默认思考强度，暂时不能切回默认`);
       const liveOptions = agyState.effortOptions ?? [];
       if (liveOptions.length && !liveOptions.includes(resolved)) {
         throw new Error(`当前模型不支持思考强度 ${resolved}（可选：${liveOptions.join(' / ')}）`);
       }
       seq = inbox!.send(nextSeq => agyConfigOptionLine(nextSeq, record.sessionId!, agyState.effortConfigId!, resolved), {
         kind: 'effort', actor, method: 'session/set_config_option', text: resolved,
+      });
+    } else if (effProto === 'pi-rpc') {
+      const resolved = target === 'default' ? (piState?.initialEffort ?? 'medium') : target;
+      seq = inbox!.send(nextSeq => piSetThinkingLevelLine(nextSeq, resolved), {
+        kind: 'effort', actor, method: 'set_thinking_level', text: resolved,
       });
     } else {
       seq = inbox!.send(nextSeq => claudeEffortLine(nextSeq, target === 'default' ? null : target), {
@@ -9198,7 +9576,9 @@ export class LocalStageExecutor implements StageExecutor {
     const interrupted = this.isInterruptedEditable(stage, record);
     if (!interrupted && !(await this.liveState(stage)).available) throw new Error('本机会话当前不能切换速度档位');
     if (!record || !effective) throw new Error('本机会话记录不存在');
-    if (record.engine === 'agy') throw new Error('Antigravity 暂不支持速度档位');
+    if (record.engine !== 'claude-code' && record.engine !== 'codex') {
+      throw new Error(`${record.engine === 'agy' ? 'Antigravity' : record.engine} 暂不支持速度档位`);
+    }
     const effectiveModel = record.requestedModel && record.requestedModel !== 'default' ? record.requestedModel : record.runtimeModel ?? 'default';
     const meta = this.resolveServiceTierMeta(
       record.engine,
@@ -9243,16 +9623,20 @@ export class LocalStageExecutor implements StageExecutor {
   async interrupt(stage: StageTask, actor: string): Promise<number> {
     if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能打断');
     const record = this.record(stage);
-    const seq = record?.engine === 'codex'
+    const proto = record ? this.protocolFor(record.engine, record.protocol) : 'claude-stream';
+    const seq = proto === 'codex-rpc'
       ? codexInterrupt(this.inbox(stage), this.dir(stage), actor)
-      : record?.engine === 'agy'
+      : proto === 'acp'
         ? (() => {
-            if (!record.sessionId) throw new Error('agy ACP 会话尚未建立');
-            // agy 没有在跑的 prompt 时（只剩轮次结束后的唤醒）对 session/cancel 不作任何回应；
+            const sid = record?.sessionId ?? (record ? this.acpState(record.controlDir, record.engine)?.sessionId : undefined);
+            if (!sid) throw new Error(`${record?.engine === 'agy' ? 'agy ACP' : `${record?.engine ?? 'ACP'} ACP`} 会话尚未建立`);
+            // ACP 没有在跑的 prompt 时（只剩轮次结束后的唤醒）对 session/cancel 不作任何回应；
             // 记下发出时日志写到了哪里，回放据此把在这之前就已开始的唤醒轮收为已打断
             const logOffset = (() => { try { return statSync(stageLogPath(this.options.dataDir, stage.id, stage.attempts)).size; } catch { return undefined; } })();
-            return this.inbox(stage).send(agyCancelLine(record.sessionId), { kind: 'interrupt', actor, method: 'session/cancel', ...(logOffset !== undefined ? { logOffset } : {}) });
+            return this.inbox(stage).send(agyCancelLine(sid), { kind: 'interrupt', actor, method: 'session/cancel', ...(logOffset !== undefined ? { logOffset } : {}) });
           })()
+      : proto === 'pi-rpc'
+        ? this.inbox(stage).send(nextSeq => piAbortLine(nextSeq), { kind: 'interrupt', actor, method: 'abort' })
         : this.inbox(stage).send(claudeInterruptLine, { kind: 'interrupt', actor });
     this.notifySessionChange(stage.id);
     return seq;
@@ -9269,8 +9653,9 @@ export class LocalStageExecutor implements StageExecutor {
     const questions = questionsOf(request);
     if (answers && !questions.length) throw new Error('这个请求不是提问，不能带回答');
     const checked = allow && questions.length ? checkAnswers(questions, answers ?? {}) : undefined;
-    const engine = this.record(stage)?.engine;
-    const responder = engine === 'agy' ? agyApprovalLine : engine === 'codex' ? codexApprovalLine : undefined;
+    const rec = this.record(stage);
+    const proto = rec ? this.protocolFor(rec.engine, rec.protocol) : 'claude-stream';
+    const responder = proto === 'acp' ? agyApprovalLine : proto === 'pi-rpc' ? piApprovalLine : proto === 'codex-rpc' ? codexApprovalLine : undefined;
     const seq = inbox.answer(requestId, allow, actor, message?.trim() || (questions.length ? '管理员跳过了这次提问' : '管理员拒绝了这次工具调用'), responder,
       checked);
     if (this.record(stage)?.isDelegationChild) {

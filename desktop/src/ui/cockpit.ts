@@ -18,7 +18,7 @@ import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCock
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
 import { adaptEffortForModel, adaptServiceTierForModel, agentDisplayName, agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitEngineId, type CockpitProjectAccountPolicy, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatQuotaReset, formatServiceTierCopy, formatServiceTierDisabledReason, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveModelServiceTierMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ProcessInventoryResponse, type ResolvedEffortMeta, type ResolvedServiceTierMeta, type SessionAttachment, type SessionDeletePreview, type SessionEffortState, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionModelState, type SessionNativeAgentInfo, type SessionRound, type SessionServiceTierState, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, type WorktreeTreeResponse, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
 import type { EnginesAccountsController } from './engines-accounts-controller.js';
-import { formatGoalElapsed, formatGoalTokenProgress, goalStatusLabel, mergeSessionRoundsByNumber, parseTokenBudgetInput, delegationStatusLabel, formatDelegationElapsed, isActiveDelegationStatus, isCollabCallbackText, normalizeCollaborationStrategyScopeUi, normalizeCollaborationStrategyUi, parseCollabCallbackSummary, partitionSessionDelegations, partitionSystemEvents, resolveEffectiveReviewers, reviewerEffortOptions, type DelegationRecord, type SessionCollaborationState, type StageCollaborationPatch } from '../cockpit.js';
+import { formatGoalElapsed, formatGoalTokenProgress, goalStatusLabel, mergeSessionRoundsByNumber, parseTokenBudgetInput, protocolDisplayLabel, safetyTierLabel, supportsGoalMode, supportsNativeResume, delegationStatusLabel, formatDelegationElapsed, isActiveDelegationStatus, isCollabCallbackText, normalizeCollaborationStrategyScopeUi, normalizeCollaborationStrategyUi, parseCollabCallbackSummary, partitionSessionDelegations, partitionSystemEvents, resolveEffectiveReviewers, reviewerEffortOptions, type CollaborationPresetRecord, type DelegationRecord, type SessionCollaborationState, type StageCollaborationPatch } from '../cockpit.js';
 import { formatBudgetForInput, goalDockBarHtml, type GoalEditDraft } from './goal-bar.js';
 import { composerAddControlHtml, composerGoalActiveChipHtml, type ComposerAddControlState, type ComposerAddScope } from './composer-add-menu.js';
 import {
@@ -1752,6 +1752,10 @@ export class CockpitApp {
   private permissionPopover: 'new' | 'session' | null = null;
   private serviceTierPopover: 'new' | 'session' | null = null;
   private agentPopoverOpen = false;
+  private agentSearchQuery = '';
+  private handoffSearchQuery = '';
+  private collaborationPresets: CollaborationPresetRecord[] = [];
+  private collabPresetsLoaded = false;
   /**
    * 新建会话所选的项目；空或已不在列表里时用默认项目。
    * 启动时取上次新建会话的项目；从某个会话回到新建页时跟随那个会话的项目。
@@ -3656,7 +3660,7 @@ export class CockpitApp {
 
   private renderEngineCardHtml(status: CockpitEngineStatus): string {
     const hasAlert = Boolean(status.lastRuntimeAlert);
-    const brand = status.engine === 'claude-code' ? 'claude' : status.engine === 'codex' ? 'codex' : 'agy';
+    const brand = status.engine === 'claude-code' ? 'claude' : status.engine === 'codex' ? 'codex' : status.engine === 'agy' ? 'agy' : 'generic';
     const peakUsed = (status.quota?.windows ?? []).reduce(
       (max, w) => Math.max(max, Number.isFinite(w.usedPercent) ? w.usedPercent : 0),
       0,
@@ -4275,7 +4279,7 @@ export class CockpitApp {
   }
 
   private async refreshEngines(
-    engine?: 'claude-code' | 'codex' | 'agy',
+    engine?: string,
     options?: { silent?: boolean; maxAgeMs?: number },
   ): Promise<void> {
     if (this.enginesRefreshing || !this.online) return;
@@ -4485,13 +4489,22 @@ export class CockpitApp {
     const selectedId = selectedAgent?.id ?? this.newAgent;
     const selectedEngine = selectedAgent?.engine ?? 'claude-code';
     const selectedLabel = agentDisplayName(selectedAgent, selectedEngine);
-    const popoverBody = open
-      ? `<div class="cockpit-picker-head cockpit-agent-head"><span class="cockpit-picker-title">选择 Agent</span></div><div class="cockpit-picker-list cockpit-agent-list" role="listbox" aria-label="执行 Agent">${agents.map(agent => {
-          const active = agent.id === selectedId;
-          return `<button type="button" class="cockpit-picker-option cockpit-agent-option${active ? ' is-selected' : ''}" role="option" aria-selected="${active}" tabindex="${active ? '0' : '-1'}" data-agent-pick="${esc(agent.id)}" data-agent-engine="${esc(agent.engine)}"><span class="cockpit-agent-option-icon ${agentEngineClass(agent.engine)}" aria-hidden="true">${agentEngineIcon(agent.engine)}</span><span class="cockpit-picker-option-main"><span class="cockpit-picker-option-label">${esc(agentDisplayName(agent))}</span></span><span class="cockpit-picker-check">${active ? RAIL_ICONS.check : ''}</span></button>`;
-        }).join('')}</div>`
+    const q = this.agentSearchQuery.trim().toLowerCase();
+    const filtered = q
+      ? agents.filter(a => `${a.name} ${a.displayName ?? ''} ${a.shortName ?? ''} ${a.engine} ${a.id}`.toLowerCase().includes(q))
+      : agents;
+    const searchHtml = agents.length > 4
+      ? `<div class="cockpit-picker-search"><input type="search" data-agent-search value="${esc(this.agentSearchQuery)}" placeholder="搜索已启用 Agent…" aria-label="搜索 Agent"></div>`
       : '';
-    return `<span class="cockpit-picker-anchor cockpit-agent-anchor"><input type="hidden" name="agent" value="${esc(selectedId)}"><button type="button" class="cockpit-ghost-btn cockpit-icon-btn cockpit-agent-trigger${open ? ' is-open' : ''}${disabled ? ' is-disabled' : ''}" data-agent-toggle data-agent-value="${esc(selectedId)}" data-agent-engine="${esc(selectedEngine)}" aria-label="执行 Agent：${esc(selectedLabel)}" aria-haspopup="dialog" aria-expanded="${open}" aria-controls="cockpit-agent-new" title="执行 Agent：${esc(selectedLabel)}"${disabled ? ' disabled' : ''}><span class="cockpit-agent-trigger-icon ${agentEngineClass(selectedEngine)}" aria-hidden="true">${agentEngineIcon(selectedEngine)}</span></button><div id="cockpit-agent-new" class="cockpit-picker-popover cockpit-agent-popover" data-agent-popover role="dialog" aria-label="选择 Agent"${open ? '' : ' hidden'}>${popoverBody}</div></span>`;
+    const popoverBody = open
+      ? `<div class="cockpit-picker-head cockpit-agent-head"><span class="cockpit-picker-title">选择 Agent</span><span class="cockpit-picker-count">${agents.length}</span></div>${searchHtml}<div class="cockpit-picker-list cockpit-agent-list" role="listbox" aria-label="执行 Agent">${filtered.length ? filtered.map(agent => {
+          const active = agent.id === selectedId;
+          const isNative = agent.engine === 'claude-code' || agent.engine === 'codex' || agent.engine === 'agy';
+          const protoTag = !isNative ? `<span class="cockpit-agent-proto-tag">${esc(protocolDisplayLabel(agent.protocol, agent.engine))}</span>` : '';
+          return `<button type="button" class="cockpit-picker-option cockpit-agent-option${active ? ' is-selected' : ''}" role="option" aria-selected="${active}" tabindex="${active ? '0' : '-1'}" data-agent-pick="${esc(agent.id)}" data-agent-engine="${esc(agent.engine)}"><span class="cockpit-agent-option-icon ${agentEngineClass(agent.engine)}" aria-hidden="true">${agentEngineIcon(agent.iconKey || agent.engine)}</span><span class="cockpit-picker-option-main"><span class="cockpit-picker-option-label">${esc(agentDisplayName(agent))}</span>${protoTag}</span><span class="cockpit-picker-check">${active ? RAIL_ICONS.check : ''}</span></button>`;
+        }).join('') : '<div class="cockpit-picker-empty">没有匹配的 Agent</div>'}</div><div class="cockpit-picker-foot"><button type="button" class="cockpit-picker-option cockpit-picker-add" data-open-engines-view="all"><span class="cockpit-picker-option-main"><span class="cockpit-picker-option-label">管理 / 发现更多 Agent…</span></span></button></div>`
+      : '';
+    return `<span class="cockpit-picker-anchor cockpit-agent-anchor"><input type="hidden" name="agent" value="${esc(selectedId)}"><button type="button" class="cockpit-ghost-btn cockpit-icon-btn cockpit-agent-trigger${open ? ' is-open' : ''}${disabled ? ' is-disabled' : ''}" data-agent-toggle data-agent-value="${esc(selectedId)}" data-agent-engine="${esc(selectedEngine)}" aria-label="执行 Agent：${esc(selectedLabel)}" aria-haspopup="dialog" aria-expanded="${open}" aria-controls="cockpit-agent-new" title="执行 Agent：${esc(selectedLabel)}"${disabled ? ' disabled' : ''}><span class="cockpit-agent-trigger-icon ${agentEngineClass(selectedEngine)}" aria-hidden="true">${agentEngineIcon(selectedAgent?.iconKey || selectedEngine)}</span></button><div id="cockpit-agent-new" class="cockpit-picker-popover cockpit-agent-popover" data-agent-popover role="dialog" aria-label="选择 Agent"${open ? '' : ' hidden'}>${popoverBody}</div></span>`;
   }
 
   private syncNewAgentControl(): void {
@@ -4499,11 +4512,24 @@ export class CockpitApp {
     if (!wrap) return;
     const agent = this.data?.agents.find(candidate => candidate.id === this.newAgent);
     const disabled = !this.online || this.busy || !this.data?.available || !this.newAgents().length;
-    const key = JSON.stringify([this.newAgents().map(a => [a.id, a.name, a.engine]), this.newAgent, this.agentPopoverOpen, disabled]);
+    const key = JSON.stringify([this.newAgents().map(a => [a.id, a.name, a.engine, a.iconKey, a.protocol]), this.newAgent, this.agentPopoverOpen, this.agentSearchQuery, disabled]);
     if (wrap.dataset.agentKey === key) return;
+    const prevSearch = wrap.querySelector<HTMLInputElement>('[data-agent-search]');
+    const searchFocused = Boolean(prevSearch && document.activeElement === prevSearch);
+    const selStart = prevSearch?.selectionStart ?? null;
+    const selEnd = prevSearch?.selectionEnd ?? null;
     wrap.dataset.agentKey = key;
     wrap.innerHTML = this.renderNewAgentControl(agent, disabled);
     if (this.agentPopoverOpen) this.positionAgentPopover();
+    if (searchFocused) {
+      const nextSearch = wrap.querySelector<HTMLInputElement>('[data-agent-search]');
+      if (nextSearch) {
+        nextSearch.focus();
+        if (selStart !== null && selEnd !== null) {
+          try { nextSearch.setSelectionRange(selStart, selEnd); } catch { /* ignore */ }
+        }
+      }
+    }
   }
 
   private hasOpenPositionedPopover(): boolean {
@@ -4716,12 +4742,22 @@ export class CockpitApp {
   private renderPermissionControlHtml(scope: 'new' | 'session', engine: string, selected: ReturnType<typeof coercePermissionMode>, disabled: boolean): string {
     const open = !disabled && this.permissionPopover === scope;
     const nextTurn = scope === 'session' && engine === 'codex';
-    const isBypass = selected === 'bypassPermissions';
-    return `<span class="cockpit-picker-anchor cockpit-permission-anchor">${scope === 'new' ? `<input type="hidden" name="permissionMode" value="${selected}">` : ''}<button type="button" class="cockpit-ghost-btn cockpit-icon-btn cockpit-permission-trigger${isBypass ? ' is-bypass' : ''}${open ? ' is-open' : ''}${disabled ? ' is-disabled' : ''}" data-permission-toggle="${scope}"${scope === 'session' ? ' data-session-mode' : ''} data-permission-value="${selected}" aria-label="权限模式：${permissionModeLabel[selected]}" aria-haspopup="dialog" aria-expanded="${open}" aria-controls="cockpit-permission-${scope}" title="权限模式：${permissionModeLabel[selected]}${nextTurn ? '（Codex 下一轮生效）' : ''}"${disabled ? ' disabled' : ''}><span class="cockpit-permission-trigger-icon" aria-hidden="true">${PERMISSION_DETAILS[selected].icon}</span></button><div id="cockpit-permission-${scope}" class="cockpit-picker-popover cockpit-permission-popover" data-permission-popover="${scope}" role="dialog" aria-label="操作审批"${open ? '' : ' hidden'}><div class="cockpit-picker-head cockpit-permission-head"><span class="cockpit-picker-title">应如何批准操作？</span><span class="cockpit-picker-meta">${esc(engineLabel(engine))}</span></div><div class="cockpit-permission-list" role="listbox" aria-label="权限模式">${permissionModesForEngine(engine).map(mode => {
-      const active = mode === selected;
+    const matchedAgent = this.data?.agents.find(candidate => candidate.engine === engine);
+    const rawModes = matchedAgent?.capabilities?.permissionModes;
+    const allowedModes = rawModes?.length
+      ? permissionModesForEngine(engine).filter(mode => rawModes.includes(mode))
+      : permissionModesForEngine(engine);
+    const effectiveModes = allowedModes.length ? allowedModes : permissionModesForEngine(engine);
+    const effectiveSelected = effectiveModes.includes(selected) ? selected : effectiveModes[0];
+    const isBypass = effectiveSelected === 'bypassPermissions';
+    const l3Note = matchedAgent?.capabilities?.hostApproval === 'none'
+      ? '<p class="cockpit-permission-note">该引擎由 CLI 自行执行工具，暂不支持逐项弹窗拦截，驾驶舱通过独立 Worktree 与快照兜底（L3）</p>'
+      : '';
+    return `<span class="cockpit-picker-anchor cockpit-permission-anchor">${scope === 'new' ? `<input type="hidden" name="permissionMode" value="${effectiveSelected}">` : ''}<button type="button" class="cockpit-ghost-btn cockpit-icon-btn cockpit-permission-trigger${isBypass ? ' is-bypass' : ''}${open ? ' is-open' : ''}${disabled ? ' is-disabled' : ''}" data-permission-toggle="${scope}"${scope === 'session' ? ' data-session-mode' : ''} data-permission-value="${effectiveSelected}" aria-label="权限模式：${permissionModeLabel[effectiveSelected]}" aria-haspopup="dialog" aria-expanded="${open}" aria-controls="cockpit-permission-${scope}" title="权限模式：${permissionModeLabel[effectiveSelected]}${nextTurn ? '（Codex 下一轮生效）' : ''}"${disabled ? ' disabled' : ''}><span class="cockpit-permission-trigger-icon" aria-hidden="true">${PERMISSION_DETAILS[effectiveSelected].icon}</span></button><div id="cockpit-permission-${scope}" class="cockpit-picker-popover cockpit-permission-popover" data-permission-popover="${scope}" role="dialog" aria-label="操作审批"${open ? '' : ' hidden'}><div class="cockpit-picker-head cockpit-permission-head"><span class="cockpit-picker-title">应如何批准操作？</span><span class="cockpit-picker-meta">${esc(engineLabel(engine))}</span></div><div class="cockpit-permission-list" role="listbox" aria-label="权限模式">${effectiveModes.map(mode => {
+      const active = mode === effectiveSelected;
       const { description, icon } = PERMISSION_DETAILS[mode];
       return `<button type="button" class="cockpit-picker-option cockpit-permission-option${active ? ' is-selected' : ''}" role="option" aria-selected="${active}" tabindex="${active ? '0' : '-1'}" data-permission-pick="${mode}" data-permission-scope="${scope}"><span class="cockpit-permission-icon">${icon}</span><span class="cockpit-picker-option-main"><span class="cockpit-picker-option-label">${permissionModeLabel[mode]}</span><span class="cockpit-picker-option-sub">${description}</span></span><span class="cockpit-picker-check">${active ? RAIL_ICONS.check : ''}</span></button>`;
-    }).join('')}</div>${nextTurn ? '<p class="cockpit-permission-note">权限更改于下一轮生效</p>' : ''}</div></span>`;
+    }).join('')}</div>${nextTurn ? '<p class="cockpit-permission-note">权限更改于下一轮生效</p>' : l3Note}</div></span>`;
   }
 
   private syncNewPermissionControl(): void {
@@ -4881,24 +4917,28 @@ export class CockpitApp {
     if (!wrap) return;
     const agent = this.data?.agents.find(candidate => candidate.id === this.newAgent);
     const engine = agent?.engine ?? 'claude-code';
+    const serviceTierSupported = agent?.capabilities ? Boolean(agent.capabilities.serviceTier) : engine !== 'agy';
     const disabled = !this.online || this.busy || !this.data?.available || !this.data.agents.length;
     const options = effectiveAgentModels(agent, this.newModel);
     const meta = resolveModelServiceTierMeta(options, this.newModel, this.newServiceTier, undefined, { engine });
-    const key = JSON.stringify([agent?.id, engine, this.newModel, this.newServiceTier, meta.supported, meta.defaultServiceTier, this.serviceTierPopover === 'new', disabled]);
+    const key = JSON.stringify([agent?.id, engine, serviceTierSupported, this.newModel, this.newServiceTier, meta.supported, meta.defaultServiceTier, this.serviceTierPopover === 'new', disabled]);
     if (!force && wrap.dataset.serviceTierKey === key) return;
     wrap.dataset.serviceTierKey = key;
-    wrap.innerHTML = this.renderServiceTierControlHtml({
-      scope: 'new',
-      engine,
-      meta,
-      disabled,
-      appliesNextTurn: engine === 'codex',
-    });
-    if (this.serviceTierPopover === 'new') this.positionServiceTierPopover('new');
+    wrap.innerHTML = serviceTierSupported
+      ? this.renderServiceTierControlHtml({
+          scope: 'new',
+          engine,
+          meta,
+          disabled,
+          appliesNextTurn: engine === 'codex',
+        })
+      : '';
+    if (serviceTierSupported && this.serviceTierPopover === 'new') this.positionServiceTierPopover('new');
   }
 
   private renderSessionServiceTierControl(item: CockpitItem, agent: CockpitAgent | undefined, sessionEngine: string): string {
-    if (sessionEngine === 'agy') return '';
+    const serviceTierSupported = agent?.capabilities ? Boolean(agent.capabilities.serviceTier) : sessionEngine !== 'agy';
+    if (!serviceTierSupported || sessionEngine === 'agy') return '';
     const model = item.session.model;
     const options = sessionModelOptions(model, agent);
     const selectedModel = model?.requested?.trim() || 'default';
@@ -5616,10 +5656,12 @@ export class CockpitApp {
   private syncNewGoalControl(): void {
     const addWrap = this.root.querySelector<HTMLElement>('[data-composer-add-wrap="new"]');
     const chipWrap = this.root.querySelector<HTMLElement>('[data-new-goal-wrap]');
+    const selectedAgent = this.data?.agents.find(candidate => candidate.id === this.newAgent);
+    const goalSupported = supportsGoalMode(selectedAgent?.capabilities);
     const disabled = !this.online || this.busy || !this.data?.available || !this.newAgents().length;
     if (disabled && this.composerAddPopover === 'new') this.composerAddPopover = null;
     const leadingGoal = parseLeadingGoalCommand(this.newGoal);
-    const active = this.newGoalMode || leadingGoal?.action === 'set';
+    const active = goalSupported && (this.newGoalMode || leadingGoal?.action === 'set');
     const open = !disabled && this.composerAddPopover === 'new';
     const placeholder = active
       ? '输入目标与验收标准，Agent 将持续推进直至达成…'
@@ -5631,17 +5673,18 @@ export class CockpitApp {
     const attachInput = this.root.querySelector<HTMLInputElement>('[data-session-new] [data-attach-input]');
     if (attachInput) attachInput.disabled = disabled;
     if (addWrap) {
-      const addKey = JSON.stringify([open, disabled, active]);
+      const addKey = JSON.stringify([open, disabled, active, goalSupported]);
       this.patchComposerAddWrap(addWrap, {
         scope: 'new',
         open,
         disabled,
         goalArmed: active,
+        goalSupported,
       }, addKey);
       if (open) this.positionComposerAddPopover('new');
     }
     if (chipWrap) {
-      const chipKey = JSON.stringify([active, disabled]);
+      const chipKey = JSON.stringify([active, disabled, goalSupported]);
       if (chipWrap.dataset.goalControlKey !== chipKey) {
         chipWrap.dataset.goalControlKey = chipKey;
         chipWrap.innerHTML = composerGoalActiveChipHtml({ scope: 'new', active, disabled });
@@ -5741,7 +5784,10 @@ export class CockpitApp {
     const canWakeReply = opts?.canWakeReply ?? this.canSessionWakeReply(item);
     const disabled = opts?.replyDisabled ?? (!this.online || (!canWakeReply && item.stage.status !== 'claimed') || item.session.state === 'elsewhere' || this.busy);
     if (disabled && this.composerAddPopover === 'session') this.composerAddPopover = null;
-    const goalArmed = !switchArmed && this.isSessionGoalArmed(item);
+    const curAgentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop;
+    const curAgent = this.data?.agents.find(candidate => candidate.id === curAgentId);
+    const goalSupported = supportsGoalMode(curAgent?.capabilities);
+    const goalArmed = goalSupported && !switchArmed && this.isSessionGoalArmed(item);
     const open = !disabled && this.composerAddPopover === 'session';
     const goalDisabledReason = switchArmed ? '交接中不可用' : undefined;
 
@@ -5749,7 +5795,7 @@ export class CockpitApp {
     if (attachInput && attachInput.disabled !== disabled) attachInput.disabled = disabled;
 
     if (addWrap) {
-      const addKey = JSON.stringify([open, disabled, goalArmed, existingGoal?.status ?? '', existingGoal?.objective ?? '', goalDisabledReason ?? '']);
+      const addKey = JSON.stringify([open, disabled, goalArmed, goalSupported, existingGoal?.status ?? '', existingGoal?.objective ?? '', goalDisabledReason ?? '']);
       this.patchComposerAddWrap(addWrap, {
         scope: 'session',
         open,
@@ -5757,6 +5803,7 @@ export class CockpitApp {
         goalArmed,
         existingGoal,
         goalDisabledReason,
+        goalSupported,
       }, addKey);
       if (open) this.positionComposerAddPopover('session');
     }
@@ -5908,7 +5955,8 @@ export class CockpitApp {
     if (wrap) {
       const legacyCollabMode = this.isLegacyCollabCore();
       const catalogSig = this.collabAgentsCatalogSig(agents);
-      const key = JSON.stringify([policy, this.newAgent, popoverOpen, focusedReviewerSlot, disabled, legacyCollabMode, catalogSig]);
+      const presetsSig = this.collaborationPresets.map(p => `${p.id}:${p.name}`).join('|');
+      const key = JSON.stringify([policy, this.newAgent, popoverOpen, focusedReviewerSlot, disabled, legacyCollabMode, catalogSig, presetsSig]);
       if (wrap.dataset.collabControlKey !== key) {
         wrap.dataset.collabControlKey = key;
         const patched = this.patchCollabControlInPlace(wrap, {
@@ -5922,6 +5970,7 @@ export class CockpitApp {
           disabled,
           activeCount: 0,
           legacyCollabMode,
+          presetsCount: this.collaborationPresets.length,
         });
         if (!patched) {
           wrap.innerHTML = collaborationComposerControlHtml({
@@ -5934,6 +5983,7 @@ export class CockpitApp {
             envReady: true,
             disabled,
             legacyCollabMode,
+            presets: this.collaborationPresets,
           });
         }
       }
@@ -6128,7 +6178,7 @@ export class CockpitApp {
       if (missing) {
         agentEmpty.textContent = `「${project!.name}」的目录不存在，可能已被移动或删除。重新定位文件夹后再开会话。`;
       } else if (noGlobalAgents) {
-        agentEmpty.innerHTML = `<span>尚未接入任何本机 CLI 引擎（Claude Code / Codex / Antigravity）。</span> <button type="button" class="btn-line" data-open-engines-view>扫描 / 添加本机 CLI</button>`;
+        agentEmpty.innerHTML = `<span>尚未接入任何本机 CLI 引擎（支持 Claude / Codex / Antigravity / DSH / OMP / CodeBuddy 等 30+ 主流 Agent）。</span> <button type="button" class="btn-line" data-open-engines-view>扫描 / 添加本机 CLI</button>`;
       } else if (empty) {
         agentEmpty.textContent = `没有能用于「${project!.name}」的 Agent。在工厂的设置里给 Agent 加上这个项目，重启核心后生效。`;
       } else {
@@ -6865,12 +6915,14 @@ export class CockpitApp {
       disabled: boolean;
       activeCount: number;
       legacyCollabMode?: boolean;
+      presetsCount?: number;
     },
   ): boolean {
-    const { scope, policy, agents, parentAgentId, popoverOpen, focusedReviewerSlot, envReady, pendingRestartNotice, disabled, activeCount, legacyCollabMode = false } = opts;
+    const { scope, policy, agents, parentAgentId, popoverOpen, focusedReviewerSlot, envReady, pendingRestartNotice, disabled, activeCount, legacyCollabMode = false, presetsCount = 0 } = opts;
     const toggleBtn = slot.querySelector<HTMLButtonElement>(`[data-collab-open-popover="${scope}"]`);
     const popover = slot.querySelector<HTMLElement>(`[data-collab-popover="${scope}"]`);
     if (!toggleBtn || popoverOpen !== Boolean(popover)) return false;
+    if (popover && (presetsCount > 0) !== Boolean(popover.querySelector('[data-collab-presets]'))) return false;
 
     const toggleMeta = collaborationToggleMeta({ policy, agents, parentAgentId, activeCount, legacyCollabMode });
     const showClearTurn = Boolean(toggleMeta.isTurnScoped && activeCount === 0);
@@ -7120,7 +7172,8 @@ export class CockpitApp {
     const focusedSlot = popoverOpen ? this.collabFocusedReviewerSlot : null;
     const legacyCollabMode = this.isLegacyCollabCore();
     const catalogSig = this.collabAgentsCatalogSig(agents);
-    const key = JSON.stringify([policy, parentAgentId, activeCount, popoverOpen, focusedSlot, collab?.envReady ?? null, collab?.pendingRestartNotice ?? '', disabled, legacyCollabMode, catalogSig]);
+    const presetsSig = this.collaborationPresets.map(p => `${p.id}:${p.name}`).join('|');
+    const key = JSON.stringify([policy, parentAgentId, activeCount, popoverOpen, focusedSlot, collab?.envReady ?? null, collab?.pendingRestartNotice ?? '', disabled, legacyCollabMode, catalogSig, presetsSig]);
     slot.hidden = false;
     if (slot.dataset.collabSlotKey !== key) {
       slot.dataset.collabSlotKey = key;
@@ -7136,6 +7189,7 @@ export class CockpitApp {
         disabled,
         activeCount,
         legacyCollabMode,
+        presetsCount: this.collaborationPresets.length,
       });
       if (!patched) {
         slot.innerHTML = collaborationComposerControlHtml({
@@ -7150,6 +7204,7 @@ export class CockpitApp {
           disabled,
           activeCount,
           legacyCollabMode,
+          presets: this.collaborationPresets,
         });
       }
     }
@@ -8425,6 +8480,7 @@ export class CockpitApp {
   private closeHandoffPalette(restoreFocus = false): void {
     this.clearHandoffHoverTimer();
     this.handoffPointerTrail = [];
+    this.handoffSearchQuery = '';
     if (!this.handoffPalette) return;
     if (this.effortDrag?.scope === 'handoff') this.cancelActiveEffortDrag();
     this.handoffPalette = null;
@@ -8483,6 +8539,7 @@ export class CockpitApp {
     this.headerCustomModel.open = false;
     if (this.railPopover) { this.railPopover = null; this.renderRailState(); }
 
+    this.handoffSearchQuery = '';
     this.handoffPalette = {
       workItemId: item.workItem.id,
       mode: requestedMode,
@@ -8815,6 +8872,33 @@ export class CockpitApp {
     (match ?? fallback)?.focus({ preventScroll: true });
   }
 
+  private computeHandoffPreflightNotice(
+    targetAgent: CockpitAgent | undefined,
+    mode: HandoffMode,
+    sessionGoal: CockpitItem['session']['goal'],
+    resumesNative: boolean,
+  ): string {
+    if (!targetAgent?.capabilities) return '';
+    const caps = targetAgent.capabilities;
+    const notes: string[] = [];
+    if (mode === 'inplace' && !supportsNativeResume(caps)) {
+      notes.push('不支持原生续接，将自动注入结构化上下文摘要');
+    } else if (mode === 'inplace' && !resumesNative && caps.nativeResume === 'none') {
+      notes.push('将自动注入结构化上下文摘要');
+    }
+    if (caps.images === 'path-fallback') {
+      notes.push('图片附件将自动降级为文件路径');
+    }
+    if (sessionGoal && sessionGoal.status !== 'complete' && !supportsGoalMode(caps)) {
+      notes.push('目标模式进度不会自动延续');
+    }
+    const tier = targetAgent.safetyTier ?? caps.collaboration?.safetyTier;
+    if (tier === 'L3-snapshot') {
+      notes.push('L3 快照兜底，建议保持逐项询问');
+    }
+    return notes.join(' · ');
+  }
+
   private buildHandoffPaletteModel(
     item: CockpitItem,
     menu: ReturnType<typeof switchMenu>,
@@ -8841,26 +8925,42 @@ export class CockpitApp {
     const mirror = this.getSessionRefs(item.workItem.id)?.input ?? this.root.querySelector<HTMLTextAreaElement>('[data-session-compose] textarea');
     const draftNote = `${editor ? readComposerValue(editor) : ''}${mirror?.value ?? ''}`.trim();
 
-    const agentRows = menu.others.length
-      ? menu.others.map(entry => {
-          const active = entry.agent.id === palette.agentId;
-          const options = effectiveAgentModels(entry.agent, entry.native?.model);
-          const defaultSub = this.resolveDefaultModelSub(options, undefined, entry.agent.defaultModel);
-          const sub = palette.mode === 'fork'
-            ? (ready?.round ? `独立快照 · 第 ${ready.round} 轮` : '独立快照')
-            : entry.resumesNative
-              ? (entry.native?.lastRound !== undefined
-                ? (entry.native.model ? `接回第 ${entry.native.lastRound} 轮 · ${shortModelLabel(options, entry.native.model, entry.native.model)}` : `接回第 ${entry.native.lastRound} 轮`)
-                : (entry.native?.model ? `接回原会话 · ${shortModelLabel(options, entry.native.model, entry.native.model)}` : '接回原会话'))
-              : (defaultSub ? `新接手 · 默认 ${defaultSub}` : '新接手');
-          return `<button type="button" class="handoff-agent-row${active ? ' is-active' : ''}" role="option" aria-selected="${active ? 'true' : 'false'}" data-handoff-agent="${esc(entry.agent.id)}">
-            ${this.agentAvatar(entry.agent.id)}
-            <span class="handoff-agent-name">${esc(this.agentName(entry.agent.id))}</span>
-            <span class="handoff-agent-chev" aria-hidden="true">${HANDOFF_ICONS.chevRight}</span>
-            <span class="handoff-agent-sub">${esc(sub)}</span>
-          </button>`;
-        }).join('')
-      : '<p class="setup-note handoff-empty-note">还没有其他已接入的 Agent。</p>';
+    const searchQ = this.handoffSearchQuery.trim().toLowerCase();
+    const filteredOthers = searchQ
+      ? menu.others.filter(entry => `${entry.agent.name} ${entry.agent.displayName ?? ''} ${entry.agent.engine} ${entry.agent.id}`.toLowerCase().includes(searchQ))
+      : menu.others;
+
+    const renderAgentRow = (entry: (typeof menu.others)[number]) => {
+      const active = entry.agent.id === palette.agentId;
+      const options = effectiveAgentModels(entry.agent, entry.native?.model);
+      const defaultSub = this.resolveDefaultModelSub(options, undefined, entry.agent.defaultModel);
+      const sub = palette.mode === 'fork'
+        ? (ready?.round ? `独立快照 · 第 ${ready.round} 轮` : '独立快照')
+        : entry.resumesNative
+          ? (entry.native?.lastRound !== undefined
+            ? (entry.native.model ? `接回第 ${entry.native.lastRound} 轮 · ${shortModelLabel(options, entry.native.model, entry.native.model)}` : `接回第 ${entry.native.lastRound} 轮`)
+            : (entry.native?.model ? `接回原会话 · ${shortModelLabel(options, entry.native.model, entry.native.model)}` : '接回原会话'))
+          : (defaultSub ? `新接手 · 默认 ${defaultSub}` : '新接手');
+      return `<button type="button" class="handoff-agent-row${active ? ' is-active' : ''}" role="option" aria-selected="${active ? 'true' : 'false'}" data-handoff-agent="${esc(entry.agent.id)}">
+        ${this.agentAvatar(entry.agent.id)}
+        <span class="handoff-agent-name">${esc(this.agentName(entry.agent.id))}</span>
+        <span class="handoff-agent-chev" aria-hidden="true">${HANDOFF_ICONS.chevRight}</span>
+        <span class="handoff-agent-sub">${esc(sub)}</span>
+      </button>`;
+    };
+
+    const participated = filteredOthers.filter(e => e.resumesNative);
+    const otherEnabled = filteredOthers.filter(e => !e.resumesNative);
+    let agentRows: string;
+    if (!menu.others.length) {
+      agentRows = '<p class="setup-note handoff-empty-note">还没有其他已接入的 Agent。</p>';
+    } else if (!filteredOthers.length) {
+      agentRows = '<p class="setup-note handoff-empty-note">没有匹配的目标 Agent。</p>';
+    } else if (participated.length && otherEnabled.length) {
+      agentRows = `<div class="handoff-group-label">曾参与本会话</div>${participated.map(renderAgentRow).join('')}<div class="handoff-group-label">其他已启用</div>${otherEnabled.map(renderAgentRow).join('')}`;
+    } else {
+      agentRows = filteredOthers.map(renderAgentRow).join('');
+    }
 
     const leftFoot = running
       ? `${HANDOFF_ICONS.clock}<span>本轮结束后自动交接</span>`
@@ -8970,12 +9070,17 @@ export class CockpitApp {
           : (draftNote ? '带说明交接' : '立即交接');
       const primaryIcon = palette.mode === 'fork' ? HANDOFF_ICONS.fork : running ? HANDOFF_ICONS.clock : HANDOFF_ICONS.handoff;
       const commitDisabled = disabled || (palette.mode === 'fork' && !forkEnabled);
+      const preflightNotice = this.computeHandoffPreflightNotice(targetAgent, palette.mode, session.goal, isNativeInplace);
+      const preflightHtml = preflightNotice
+        ? `<div class="handoff-preflight-notice" data-handoff-preflight-notice role="status">${esc(preflightNotice)}</div>`
+        : '';
 
       rightPaneHtml = `<div class="handoff-palette-right" data-handoff-right>
         <div class="handoff-right-head">
           <span class="handoff-right-agent">${this.agentAvatar(targetAgent.id)}<span>${esc(this.agentName(targetAgent.id))}</span><span class="handoff-right-tag">${esc(rightTag)}</span></span>
           <button type="button" class="handoff-reset-btn" data-handoff-reset${isResetDisabled ? ' disabled' : ''}>恢复默认</button>
         </div>
+        ${preflightHtml}
         <div class="handoff-models-list" role="listbox" aria-label="选择目标模型">${rows.join('')}</div>
         ${customFoot}
         ${caliperHtml}
@@ -8991,11 +9096,15 @@ export class CockpitApp {
       : (ready?.reason ?? '当前没有可转交的完整快照');
 
     const currentRoundTag = menu.current?.detail?.replace(/^正在做\s*·\s*/, '') ?? '';
+    const handoffSearchHtml = menu.others.length > 3
+      ? `<div class="handoff-search-wrap"><input type="search" class="handoff-search-input" data-handoff-search value="${esc(this.handoffSearchQuery)}" placeholder="搜索目标 Agent…" aria-label="搜索目标 Agent"></div>`
+      : '';
     const innerHtml = `<div class="handoff-palette-left" data-handoff-left>
         <div class="handoff-mode-seg" role="radiogroup" aria-label="交接方式">
           <button type="button" class="handoff-mode-btn${palette.mode === 'inplace' ? ' is-active' : ''}" role="radio" aria-checked="${palette.mode === 'inplace' ? 'true' : 'false'}" data-handoff-mode="inplace">本会话</button>
           <button type="button" class="handoff-mode-btn${palette.mode === 'fork' ? ' is-active' : ''}" role="radio" aria-checked="${palette.mode === 'fork' ? 'true' : 'false'}" data-handoff-mode="fork" title="${esc(forkTitle)}"${forkEnabled ? '' : ' disabled'}>另开会话</button>
         </div>
+        ${handoffSearchHtml}
         <div class="handoff-palette-source"><span class="handoff-source-label">当前 ·</span>${currentId ? this.agentAvatar(currentId) : ''}<span class="handoff-source-name">${esc(currentName)}</span>${currentRoundTag && currentRoundTag !== '正在做' ? `<span class="handoff-source-detail">${esc(currentRoundTag)}</span>` : ''}</div>
         <div class="handoff-palette-agents" role="listbox" aria-label="目标 Agent">${agentRows}</div>
         ${!forkEnabled && ready?.reason ? `<div class="handoff-fork-reason" data-handoff-fork-reason>${esc(ready.reason)}</div>` : ''}
@@ -9006,7 +9115,7 @@ export class CockpitApp {
     const structureSig = JSON.stringify([
       item.workItem.id, item.stage.attempts, session.state, currentId,
       palette.mode, palette.agentId, palette.customOpen, palette.customError,
-      renderedModelValues, menu, ready, this.online, this.busy, Boolean(draftNote),
+      this.handoffSearchQuery, renderedModelValues, menu, ready, this.online, this.busy, Boolean(draftNote),
     ]);
 
     return {
@@ -10961,6 +11070,68 @@ export class CockpitApp {
   }
 
   /** B+C / CD2-02：统一更新协作策略或指定评审位（默认仅本轮，可显式切换持续每轮），支持新建页与已开启会话 0ms 热切换 */
+  private async ensureCollabPresetsLoaded(): Promise<void> {
+    if (this.collabPresetsLoaded || !this.online || typeof this.client.listCollaborationPresets !== 'function') return;
+    this.collabPresetsLoaded = true;
+    try {
+      const res = await this.client.listCollaborationPresets();
+      this.collaborationPresets = res.presets ?? [];
+      if (this.collabPopoverScope === 'new') this.syncNewCollabControl();
+      else if (this.collabPopoverScope === 'session' && this.current) this.renderSession(this.current);
+    } catch {
+      this.collabPresetsLoaded = false;
+    }
+  }
+
+  private applyCollabPreset(scope: 'new' | 'session', presetId: string): void {
+    const preset = this.collaborationPresets.find(p => p.id === presetId);
+    if (!preset) return;
+    const agents = scope === 'new'
+      ? this.newAgents()
+      : (this.current ? agentsForProject(this.data?.agents ?? [], this.current.workItem.projectId) : []);
+    const parentAgentId = scope === 'new'
+      ? this.newAgent
+      : (this.current?.stage.agentId ?? this.current?.workItem.requestedAgents?.develop);
+    const resolvedReviewers: CollaborationReviewerSpec[] = [];
+    for (const slot of preset.slots) {
+      const matched = (slot.agentId ? agents.find(a => a.id === slot.agentId) : undefined)
+        ?? agents.find(a => a.engine === slot.engine && a.id !== parentAgentId)
+        ?? agents.find(a => a.engine === slot.engine);
+      if (!matched) continue;
+      resolvedReviewers.push({
+        agentId: matched.id,
+        ...(slot.model ? { model: slot.model } : {}),
+        ...(slot.effort ? { effort: slot.effort } : {}),
+        ...(slot.role ? { focus: slot.role } : {}),
+      });
+    }
+    const strategy = normalizeCollaborationStrategyUi(preset.strategy);
+    const nextScope: CollaborationStrategyScope = preset.defaultScope === 'session' ? 'session' : 'turn';
+    if (scope === 'new') {
+      this.newCollabEnabled = true;
+      this.newCollabStrategy = strategy;
+      this.newCollabStrategyScope = nextScope;
+      this.newCollabReviewers = resolvedReviewers.length
+        ? resolvedReviewers
+        : resolveEffectiveReviewers(agents, this.newAgent, strategy, this.newCollabReviewers);
+      this.collabFocusedReviewerSlot = strategy === 'dual_review' ? 0 : null;
+      this.syncNewCollabControl();
+      return;
+    }
+    const item = this.current;
+    if (!item) return;
+    const reviewers = resolvedReviewers.length
+      ? resolvedReviewers
+      : resolveEffectiveReviewers(agents, parentAgentId, strategy, item.session.collaboration?.policy?.reviewers);
+    this.collabFocusedReviewerSlot = strategy === 'dual_review' ? 0 : null;
+    this.mutateSessionCollabPolicy(item, {
+      enabled: true,
+      strategy,
+      strategyScope: nextScope,
+      ...(reviewers.length ? { reviewers } : {}),
+    });
+  }
+
   private updateCollabStrategy(
     scope: 'new' | 'session',
     strategy: CollaborationStrategy,
@@ -12332,9 +12503,10 @@ export class CockpitApp {
         return;
       }
       if (target.hasAttribute('data-open-engines-view')) {
-        const eng = target.dataset.openEnginesView;
-        const engineId = (eng === 'claude-code' || eng === 'codex' || eng === 'agy') ? eng : undefined;
+        const eng = target.dataset.openEnginesView?.trim();
+        const engineId = eng && eng !== 'all' ? eng : undefined;
         this.railPopover = null;
+        this.agentPopoverOpen = false;
         this.openEnginesView(engineId);
         return;
       }
@@ -13049,10 +13221,18 @@ export class CockpitApp {
         const scope = target.dataset.collabOpenPopover === 'new' ? 'new' : 'session';
         this.collabPopoverScope = this.collabPopoverScope === scope ? null : scope;
         this.collabFocusedReviewerSlot = null;
-        if (this.collabPopoverScope) this.closeComposerAddPopover();
+        if (this.collabPopoverScope) {
+          this.closeComposerAddPopover();
+          void this.ensureCollabPresetsLoaded();
+        }
         if (scope === 'new') this.syncNewCollabControl();
         else if (this.current) this.renderSession(this.current);
         else this.render();
+        return;
+      }
+      if (target.dataset.collabPresetPick && target.dataset.collabScope) {
+        const scope = target.dataset.collabScope === 'new' ? 'new' : 'session';
+        this.applyCollabPreset(scope, target.dataset.collabPresetPick);
         return;
       }
       if (target.dataset.collabDismissMissed && this.current) {
@@ -13510,6 +13690,26 @@ export class CockpitApp {
       }
     }, { signal });
     this.root.addEventListener('input', event => {
+      const targetEl = event.target as HTMLInputElement | null;
+      if (targetEl?.hasAttribute?.('data-agent-search')) {
+        this.agentSearchQuery = targetEl.value;
+        this.syncNewAgentControl();
+        return;
+      }
+      if (targetEl?.hasAttribute?.('data-handoff-search')) {
+        this.handoffSearchQuery = targetEl.value;
+        if (this.current) {
+          const refs = this.getSessionRefs(this.current.workItem.id);
+          if (refs) this.renderSwitch(this.current, refs.switchSlot, refs.switchStrip, refs.handoffPaletteHost);
+          const nextSearch = this.root.querySelector<HTMLInputElement>('[data-handoff-search]');
+          if (nextSearch) {
+            nextSearch.focus();
+            const len = nextSearch.value.length;
+            try { nextSearch.setSelectionRange(len, len); } catch { /* ignore */ }
+          }
+        }
+        return;
+      }
       const editor = (event.target as Element).closest?.<HTMLElement>('[data-composer-editor]');
       if (editor) {
         const scope = editor.dataset.composerEditor === 'new' ? 'new' : 'session';

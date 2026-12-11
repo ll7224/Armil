@@ -5,8 +5,10 @@ import type { ApprovalRequest, AttemptInbox, InboxEntry, InlineImage, TurnSignal
 import { inlineImages, publicAttachment, type DeliveredAttachment } from './attachments.js';
 import { buildRoundError, classifySessionFault, cloneSessionGoalState, cloneSessionRound, entryDelivered, goalCapabilitiesForEngine, inputActor, inputAttachments, inputClientId, inputSkills, mergeSessionContextUsage, nonNegativeInt, positiveInt, promptCacheFields, redactSessionSecrets, selectSingleRequestMetric, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionGoalState, type SessionRound, type SessionState, type SessionStep, type SessionStepKind, type SingleRequestMetric } from './session.js';
 import type { AgyPermissionMode, CockpitPermissionMode } from './permission.js';
-import { coerceStoredPermissionMode } from './permission.js';
+import { coerceStoredPermissionMode, type UnifiedCockpitPermissionMode } from './permission.js';
 import { parseAgyConfigOptions, parseAgyThoughtOptions } from './session-model.js';
+import { acpSetModelLine, mapPermissionToAcpMode, type AcpMcpStdioServerSpec } from './engines/drivers/acp-driver.js';
+import type { AgentLaunchQuirks } from './engines/types.js';
 
 interface RpcMessage {
   id?: string | number;
@@ -16,7 +18,19 @@ interface RpcMessage {
   error?: { code?: number; message?: unknown };
 }
 
-interface AgyState {
+export interface AgyState {
+  /** 引擎 ID（缺省视为 'agy' 以兼容历史 agy.json） */
+  engine?: string;
+  /** ACP 协议版本协商策略（agy 默认 v1；通用 ACP 默认 auto，即 v2→v1 自动回退） */
+  protocolVersion?: 'auto' | 'v1' | 'v2';
+  negotiatedProtocolVersion?: number;
+  v1FallbackSent?: boolean;
+  /** 模型切换方式：优先 configOptions（set_config_option），兼容 ACP models（session/set_model） */
+  modelSwitchMethod?: 'config_option' | 'set_model';
+  permissionModeMap?: AgentLaunchQuirks['permissionModeMap'];
+  mcpServers?: AcpMcpStdioServerSpec[];
+  /** 是否为协作子会话（非 agy 通用 ACP 子会话在 bypassPermissions 下不向子进程下发原生 bypass，保留宿主 L2 红线门禁） */
+  isDelegationChild?: boolean;
   cwd: string;
   permissionMode: AgyPermissionMode;
   requestedModel?: string;
@@ -265,6 +279,18 @@ export function agyConfigOptionLine(seq: number, sessionId: string, configId: st
 }
 
 const CONTROL_DIR_STATE = 'agy.json';
+export const GENERIC_ACP_STATE_FILE = 'acp.json';
+
+export function acpStateFileForEngine(engine?: string): string {
+  return !engine || engine === 'agy' ? CONTROL_DIR_STATE : GENERIC_ACP_STATE_FILE;
+}
+
+export function readAcpState(controlDir: string, engine?: string): AgyState | undefined {
+  const primary = readState(join(controlDir, acpStateFileForEngine(engine)));
+  if (primary) return primary;
+  if (engine && engine !== 'agy') return readState(join(controlDir, CONTROL_DIR_STATE));
+  return undefined;
+}
 
 /**
  * Drives the ACP startup handshake from responses already persisted in the inbox/log.
@@ -276,9 +302,15 @@ export class AgyDriver {
   private modelChangedDuringInit = false;
 
   constructor(private readonly inbox: AttemptInbox, controlDir: string, initial: AgyState) {
-    this.file = join(controlDir, CONTROL_DIR_STATE);
+    this.file = join(controlDir, acpStateFileForEngine(initial.engine));
     const stored = readState(this.file);
-    this.state = stored ? { ...stored, permissionMode: coerceStoredPermissionMode(stored.permissionMode as CockpitPermissionMode) } : initial;
+    this.state = stored
+      ? {
+          ...stored,
+          ...(initial.isDelegationChild ? { isDelegationChild: true } : {}),
+          permissionMode: coerceStoredPermissionMode(stored.permissionMode as CockpitPermissionMode),
+        }
+      : initial;
     if (this.state.defaultModelHint && !this.state.initialModel) this.state.initialModel = this.state.defaultModelHint;
     if (
       this.state.defaultEffortHint
@@ -290,10 +322,28 @@ export class AgyDriver {
     if (!existsSync(this.file)) this.save(this.state);
   }
 
+  private isAgy(): boolean {
+    return !this.state.engine || this.state.engine === 'agy';
+  }
+
+  private engineLabel(): string {
+    return this.isAgy() ? 'agy ACP' : `${this.state.engine} ACP`;
+  }
+
   snapshot(): AgyState { return { ...this.state }; }
 
   start(): void {
-    this.queueOnce('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: true } });
+    if (this.isAgy()) {
+      this.queueOnce('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: true } });
+      return;
+    }
+    const preferred = this.state.protocolVersion ?? 'auto';
+    const version = preferred === 'v1' ? 1 : 2;
+    this.queueOnce('initialize', {
+      protocolVersion: version,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientInfo: { name: 'armil', version: '1.0.0' },
+    });
   }
 
   line(text: string): void {
@@ -308,13 +358,32 @@ export class AgyDriver {
     if (!Number.isSafeInteger(seq)) return;
     const entry = this.inbox.entries().find(candidate => candidate.seq === seq);
     if (!entry?.method) return;
+    if (entry.method === 'session/set_model') {
+      if (message.error) {
+        this.state.modelError = redactSessionSecrets(String(message.error.message ?? `${this.engineLabel()} 拒绝切换该模型`));
+        this.state.modelErrorSeq = entry.seq;
+        this.state.modelSettledSeq = entry.seq;
+        this.state.requestedModel = this.state.model ?? this.state.initialModel ?? 'default';
+      } else {
+        if (typeof entry.text === 'string' && entry.text.trim()) {
+          this.state.model = entry.text.trim();
+        }
+        delete this.state.modelError;
+        delete this.state.modelErrorSeq;
+        this.state.modelSettledSeq = entry.seq;
+        if (!this.state.ready) this.modelChangedDuringInit = true;
+      }
+      if (!this.state.ready) this.setConfigEffortOrReady();
+      this.save(this.state);
+      return;
+    }
     if (entry.method === 'session/set_config_option') {
       const sentConfigId = parseRpc(entry.line ?? '{}')?.params?.configId;
       const isEffort = entry.kind === 'effort'
         || (typeof sentConfigId === 'string' && (sentConfigId === this.state.effortConfigId || sentConfigId.toLowerCase() === 'thought_level'));
       if (isEffort) {
         if (message.error) {
-          this.state.effortError = redactSessionSecrets(String(message.error.message ?? 'agy ACP 拒绝切换思考强度'));
+          this.state.effortError = redactSessionSecrets(String(message.error.message ?? `${this.engineLabel()} 拒绝切换思考强度`));
           this.state.effortErrorSeq = entry.seq;
           this.state.effortSettledSeq = entry.seq;
           this.state.requestedEffort = this.state.effort ?? this.state.initialEffort ?? 'default';
@@ -333,7 +402,7 @@ export class AgyDriver {
         return;
       }
       if (message.error) {
-        this.state.modelError = redactSessionSecrets(String(message.error.message ?? 'agy ACP 拒绝切换该模型'));
+        this.state.modelError = redactSessionSecrets(String(message.error.message ?? `${this.engineLabel()} 拒绝切换该模型`));
         this.state.modelErrorSeq = entry.seq;
         this.state.modelSettledSeq = entry.seq;
         this.state.requestedModel = this.state.model ?? this.state.initialModel ?? 'default';
@@ -358,8 +427,29 @@ export class AgyDriver {
       if (entry.method === 'session/prompt') {
         return;
       }
+      // 通用 ACP v2→v1 自动回退：若 v2 initialize 被拒且尚未回退过，自动改用 v1 重试一次
+      if (entry.method === 'initialize' && !this.isAgy() && (this.state.protocolVersion ?? 'auto') === 'auto' && !this.state.v1FallbackSent) {
+        this.state.v1FallbackSent = true;
+        this.inbox.send(
+          nextSeq => agyRequestLine(nextSeq, 'initialize', {
+            protocolVersion: 1,
+            clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+            clientInfo: { name: 'armil', version: '1.0.0' },
+          }),
+          { actor: 'core', kind: 'protocol', method: 'initialize', text: 'v1-fallback' },
+        );
+        this.save(this.state);
+        return;
+      }
+      // 通用 ACP 服务端可能未实现 session/set_mode 或不识别某模式名：温和降级不终止会话
+      if (entry.method === 'session/set_mode' && !this.isAgy()) {
+        if (!this.state.ready) this.setConfigModelOrReady();
+        this.save(this.state);
+        return;
+      }
       const rawMsg = String(message.error.message ?? 'ACP 请求失败');
-      const crossAccountHint = entry.method === 'session/load'
+      const crossAccountHint = this.isAgy()
+        && entry.method === 'session/load'
         && /not found|permission|unauthorized|forbidden|unauthenticated|invalid|access/i.test(rawMsg)
         ? '（若刚切换过 agy 账号，原会话可能无法跨账号直接续接，可用「交给…」携带对话与代码快照开启新会话）'
         : '';
@@ -371,7 +461,7 @@ export class AgyDriver {
       case 'authenticate': this.openSession(); break;
       case 'session/new': {
         const sessionId = message.result?.sessionId;
-        if (typeof sessionId !== 'string' || !sessionId) { this.fail('agy ACP 新建会话没有返回 sessionId'); break; }
+        if (typeof sessionId !== 'string' || !sessionId) { this.fail(`${this.engineLabel()} 新建会话没有返回 sessionId`); break; }
         this.state.sessionId = sessionId;
         this.readModelOption(message.result ?? {});
         this.setModeOrPrompt();
@@ -393,6 +483,9 @@ export class AgyDriver {
   fatal(): string | undefined { return this.state.failure; }
 
   private onInitialized(result: Record<string, unknown>): void {
+    if (typeof result.protocolVersion === 'number' && Number.isFinite(result.protocolVersion)) {
+      this.state.negotiatedProtocolVersion = result.protocolVersion;
+    }
     const methods = Array.isArray(result.authMethods) ? result.authMethods as Array<Record<string, unknown>> : [];
     const preferred = methods.find(method => method.id === this.state.authMethod);
     const selected = preferred ?? methods.find(method => typeof method.id === 'string');
@@ -404,15 +497,26 @@ export class AgyDriver {
   }
 
   private openSession(): void {
+    const mcpServers = this.state.mcpServers?.length ? [...this.state.mcpServers] : [];
     if (this.state.resumeSessionId) {
-      this.queueOnce('session/load', { sessionId: this.state.resumeSessionId, cwd: this.state.cwd, mcpServers: [] });
+      this.queueOnce('session/load', { sessionId: this.state.resumeSessionId, cwd: this.state.cwd, mcpServers });
       return;
     }
-    this.queueOnce('session/new', { cwd: this.state.cwd, mcpServers: [] });
+    this.queueOnce('session/new', { cwd: this.state.cwd, mcpServers });
   }
 
   private setModeOrPrompt(): void {
-    const modeId = agyAcpModeForPermission(this.state.permissionMode);
+    // 协作子会话不得向非 agy 通用 ACP 适配器下发原生 bypassPermissions，否则适配器可能跳过 session/request_permission 令宿主 L2 红线失效；
+    // 统一降为 default，由宿主门禁检查 evaluateChildSafetyRedlines() 后自动放行安全调用。
+    const effectiveWirePermission = !this.isAgy() && this.state.isDelegationChild && this.state.permissionMode === 'bypassPermissions'
+      ? 'default'
+      : this.state.permissionMode;
+    const modeId = this.isAgy()
+      ? agyAcpModeForPermission(effectiveWirePermission)
+      : mapPermissionToAcpMode(
+        effectiveWirePermission as UnifiedCockpitPermissionMode,
+        this.state.permissionModeMap ? { permissionModeMap: this.state.permissionModeMap } : undefined,
+      );
     if (modeId !== 'default') {
       this.queueOnce('session/set_mode', { sessionId: this.state.sessionId, modeId }, this.state.permissionMode);
       return;
@@ -441,8 +545,12 @@ export class AgyDriver {
       this.queueOnce('session/set_config_option', { sessionId: this.state.sessionId, configId: this.state.modelConfigId, value: target }, target);
       return;
     }
+    if (this.state.modelSwitchMethod === 'set_model' && (!known.length || known.some(option => option.value === target))) {
+      this.queueOnce('session/set_model', { sessionId: this.state.sessionId, modelId: target }, target);
+      return;
+    }
     if (isExplicit) {
-      this.state.modelError = `agy ACP 当前不支持模型 ${target}，已使用默认模型${this.state.model ? ` ${this.state.model}` : ''}`;
+      this.state.modelError = `${this.engineLabel()} 当前不支持模型 ${target}，已使用默认模型${this.state.model ? ` ${this.state.model}` : ''}`;
       this.state.modelErrorSeq = 0;
       this.state.requestedModel = this.state.model ?? this.state.initialModel ?? 'default';
     }
@@ -477,7 +585,7 @@ export class AgyDriver {
       return;
     }
     if (isExplicit) {
-      this.state.effortError = `agy ACP 当前不支持思考强度 ${target}，已使用默认档${this.state.effort ? ` ${this.state.effort}` : ''}`;
+      this.state.effortError = `${this.engineLabel()} 当前不支持思考强度 ${target}，已使用默认档${this.state.effort ? ` ${this.state.effort}` : ''}`;
       this.state.effortErrorSeq = 0;
       this.state.requestedEffort = this.state.effort ?? this.state.initialEffort ?? 'default';
     }
@@ -606,12 +714,44 @@ export class AgyDriver {
 
   private readModelOption(result: Record<string, unknown>): void {
     this.applyConfigOptions(result.configOptions);
+    // 兼容 ACP `models: { currentModelId, availableModels }` 标准结构（如 OpenCode / Gemini CLI / DSH 等）
+    if (!this.state.modelConfigId && result.models && typeof result.models === 'object' && !Array.isArray(result.models)) {
+      const modelsObj = result.models as Record<string, unknown>;
+      const rawAvailable = Array.isArray(modelsObj.availableModels) ? modelsObj.availableModels : [];
+      const parsedOptions: Array<{ value: string; name?: string }> = [];
+      for (const item of rawAvailable) {
+        if (!item || typeof item !== 'object') continue;
+        const obj = item as Record<string, unknown>;
+        const id = typeof obj.modelId === 'string' ? obj.modelId.trim() : typeof obj.id === 'string' ? obj.id.trim() : '';
+        if (!id) continue;
+        const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : undefined;
+        parsedOptions.push({ value: id, ...(name ? { name } : {}) });
+      }
+      if (parsedOptions.length) {
+        this.state.modelOptions = parsedOptions;
+        this.state.modelSwitchMethod = 'set_model';
+      }
+      const current = typeof modelsObj.currentModelId === 'string' && modelsObj.currentModelId.trim()
+        ? modelsObj.currentModelId.trim()
+        : undefined;
+      if (current) {
+        this.state.model = current;
+        this.state.modelSwitchMethod = 'set_model';
+        if (!this.state.initialModel && !this.state.resumeSessionId && !this.state.defaultModelHint) {
+          this.state.initialModel = current;
+        }
+      }
+    }
   }
 
   private applyConfigOptions(rawOptions: unknown): void {
     const parsed = parseAgyConfigOptions(rawOptions);
-    if (parsed.configId) this.state.modelConfigId = parsed.configId;
-    else if (Array.isArray(rawOptions)) delete this.state.modelConfigId;
+    if (parsed.configId) {
+      this.state.modelConfigId = parsed.configId;
+      this.state.modelSwitchMethod = 'config_option';
+    } else if (Array.isArray(rawOptions)) {
+      delete this.state.modelConfigId;
+    }
     if (parsed.options.length) this.state.modelOptions = parsed.options;
     if (parsed.currentValue) {
       this.state.model = parsed.currentValue;
@@ -1042,6 +1182,12 @@ class AgyReplayParser implements IncrementalReplayParser {
   private ignoredResponseIds = new Set<number>();
   private forceReparse = false;
 
+  constructor(private readonly options: { engine?: string } = {}) {}
+
+  private isAgy(): boolean {
+    return !this.options.engine || this.options.engine === 'agy';
+  }
+
   get stableOffset(): number { return this._stableOffset; }
   get stableRounds(): SessionRound[] { return this._stableRounds; }
   get contextUsage(): SessionContextUsage | undefined { return this._contextUsage ? { ...this._contextUsage } : undefined; }
@@ -1078,6 +1224,7 @@ class AgyReplayParser implements IncrementalReplayParser {
   usedKeys(): ReadonlySet<string> { return new Set([...this.used].map(seq => String(seq))); }
 
   private trackPromptGoal(entry: InboxEntry, rawText: string): void {
+    if (!this.isAgy()) return;
     const objective = parseAgyGoalPrompt(rawText) ?? (typeof entry.text === 'string' ? parseAgyGoalPrompt(entry.text) : undefined);
     if (!objective) {
       if (this._goalState?.status === 'complete') {
@@ -1127,7 +1274,7 @@ class AgyReplayParser implements IncrementalReplayParser {
   }
 
   clone(): IncrementalReplayParser {
-    const copy = new AgyReplayParser();
+    const copy = new AgyReplayParser(this.options);
     copy._stableOffset = this._stableOffset;
     copy._consumedBytes = this._consumedBytes;
     copy._stableRounds = this._stableRounds.slice();
@@ -1527,14 +1674,16 @@ class AgyReplayParser implements IncrementalReplayParser {
             else {
               addText(round, content.text, activeSeq !== undefined && this.wakeupSeqs.has(activeSeq));
               const latestStepText = round.steps.at(-1)?.kind === 'text' ? (round.steps.at(-1)?.text ?? '') : content.text;
-              // 快速跳过常规流式文本块：仅当新增片段或跨块尾窗包含 GOAL_ 标记闭合符时才运行全量围栏扫描
-              const boundaryStart = Math.max(0, latestStepText.length - content.text.length - 48);
-              const markerWindow = boundaryStart === 0 ? latestStepText : latestStepText.slice(boundaryStart);
-              if (markerWindow.includes('GOAL_') && markerWindow.includes('-->')) {
-                const marker = detectAgyGoalMarker(latestStepText);
-                if (marker) {
-                  if (activeSeq !== undefined) this.roundGoalMarker.set(activeSeq, marker);
-                  this.applyDetectedGoalMarker(marker);
+              // 快速跳过常规流式文本块：仅当 agy 且新增片段或跨块尾窗包含 GOAL_ 标记闭合符时才运行全量围栏扫描
+              if (this.isAgy()) {
+                const boundaryStart = Math.max(0, latestStepText.length - content.text.length - 48);
+                const markerWindow = boundaryStart === 0 ? latestStepText : latestStepText.slice(boundaryStart);
+                if (markerWindow.includes('GOAL_') && markerWindow.includes('-->')) {
+                  const marker = detectAgyGoalMarker(latestStepText);
+                  if (marker) {
+                    if (activeSeq !== undefined) this.roundGoalMarker.set(activeSeq, marker);
+                    this.applyDetectedGoalMarker(marker);
+                  }
                 }
               }
             }
@@ -1562,6 +1711,13 @@ class AgyReplayParser implements IncrementalReplayParser {
                 this.settleWakeup(activeSeq, round, 'end_turn');
               }
             }
+          }
+        } else if (kind === 'agent_thought_chunk') {
+          const content = update.content as Record<string, unknown> | undefined;
+          if (content?.type === 'text' && typeof content.text === 'string' && content.text) {
+            const last = round.steps.at(-1);
+            if (last?.kind === 'reasoning') last.text = (last.text ?? '') + content.text;
+            else round.steps.push({ kind: 'reasoning', id: `acp-thought-${round.number}-${round.steps.length}`, name: '思考', text: content.text });
           }
         } else if (kind === 'tool_call' || kind === 'tool_call_update') {
           step(round, update);
@@ -1679,8 +1835,15 @@ class AgyReplayParser implements IncrementalReplayParser {
   }
 }
 
-export function createAgyReplayParser(): IncrementalReplayParser {
-  return new AgyReplayParser();
+export { AgyDriver as UniversalAcpDriver, acpSetModelLine };
+export type { AgyState as AcpState };
+
+export function createAgyReplayParser(options?: { engine?: string }): IncrementalReplayParser {
+  return new AgyReplayParser(options);
+}
+
+export function createAcpReplayParser(engine?: string): IncrementalReplayParser {
+  return new AgyReplayParser({ engine });
 }
 
 /** Replay ACP updates and prompt responses into the common cockpit round shape. */

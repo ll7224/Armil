@@ -1,10 +1,11 @@
 /**
- * 本机 CLI Preflight 扫描器（AP-02）。
+ * 本机 CLI 两级 Preflight 扫描器（AP-02 + MA-01 升级版）。
  *
- * 借鉴 Orca installed-agent-detection 与仓库既有 codex-bin.ts：
- * - 统一探测 Claude Code、Codex 与 agy 的本机可执行文件候选路径、版本与宿主默认鉴权态；
- * - 严格只读、不返回明文凭证、单子进程超时 3s、带结果缓存；
- * - 支持按引擎子集扫描（后台跳过已禁用引擎，避免无谓子进程开销）。
+ * 借鉴 Orca installed-agent-detection 与 T3 Code Preflight 原则：
+ * - Tier 1（`scanFast`）：纯文件系统 / PATH 存在性探测，零子进程（< 50ms 扫完 30+ 主流 Agent），用于发现本机已装 CLI；
+ * - Tier 2（`scanOne` / `scan`）：按需对已启用或用户点选的引擎跑版本号与宿主鉴权懒探测（3s 超时 + 30s 缓存）；
+ * - 老三家（Claude Code / Codex / agy）完整保留既有深度探测、Codex semver 排序与 Magpie 包装识别；
+ * - 其余 30+ Preset 与自定义 ACP / Pi-RPC 引擎统一按 AgentCatalog 声明档案驱动，零硬编码分支。
  */
 import { execFile } from 'node:child_process';
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
@@ -19,6 +20,17 @@ import {
 } from './agy-auth.js';
 import { readClaudeBaseUrlHost, type SessionModelEngine } from './session-model.js';
 import { BUILTIN_COCKPIT_ENGINES } from './engine-account-registry.js';
+import {
+  ALL_BUILTIN_AGENT_SPECS,
+  DEFAULT_AGENT_CATALOG,
+  probeAcpHandshake,
+  probePiRpcHandshake,
+  type AgentCatalog,
+  type AgentLaunchSpec,
+  type DriverHandshakeResult,
+  type EngineId,
+  type EngineProtocol,
+} from './engines/index.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -50,34 +62,41 @@ export interface CliScanEntry {
   scannedAt: string;
 }
 
+/** Tier 1 极速扫描条目（零子进程，用于 30+ 目录发现页瞬间点亮本机已装 CLI） */
+export interface CliFastDetectEntry {
+  engine: EngineId;
+  installed: boolean;
+  selectedPath?: string;
+  suggestedCommand?: string[];
+  hostAuthDetected: HostAuthKind;
+  scannedAt: string;
+}
+
 export interface CliScannerOptions {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   timeoutMs?: number;
   cacheTtlMs?: number;
   agyAuth?: AgyAuthAdapter;
+  catalog?: AgentCatalog;
   includeMacAppBundles?: boolean;
   /** 仅用于测试：替换 macOS App bundle 候选路径 */
   macAgyMagpiePath?: string;
 }
 
-export const CLI_INSTALL_HINTS: Record<SessionModelEngine, CliInstallHint> = {
-  'claude-code': {
-    command: 'npm install -g @anthropic-ai/claude-code',
-    docsUrl: 'https://docs.anthropic.com/en/docs/claude-code',
-    note: '安装后可直接在偃师内点击「官方账号登录」，或先在终端运行 claude auth login',
-  },
-  codex: {
-    command: 'npm install -g @openai/codex',
-    docsUrl: 'https://github.com/openai/codex',
-    note: '安装后可直接在偃师内点击「官方账号登录」，也支持配置中转或 API Key',
-  },
-  agy: {
-    command: 'curl -fsSL https://antigravity.google/install.sh | sh',
-    docsUrl: 'https://antigravity.google/docs/getting-started',
-    note: '支持未修改的 agy acp 协议与个人 Google 账号登录，也支持 GEMINI_API_KEY',
-  },
+const DEFAULT_FALLBACK_INSTALL_HINT: CliInstallHint = {
+  command: '',
+  docsUrl: 'https://agentclientprotocol.com',
+  note: '请先在本机安装对应 CLI 并确认可执行文件位于 PATH 中，或直接指定绝对路径',
 };
+
+export const CLI_INSTALL_HINTS: Record<string, CliInstallHint> = Object.fromEntries(
+  ALL_BUILTIN_AGENT_SPECS.map(spec => [spec.id, spec.meta.installHint]),
+);
+
+export function installHintForEngine(engine: string, catalog: AgentCatalog = DEFAULT_AGENT_CATALOG): CliInstallHint {
+  return catalog.get(engine)?.meta.installHint ?? CLI_INSTALL_HINTS[engine] ?? DEFAULT_FALLBACK_INSTALL_HINT;
+}
 
 const DEFAULT_SCAN_TIMEOUT_MS = 3_000;
 const DEFAULT_CACHE_TTL_MS = 30_000;
@@ -105,12 +124,12 @@ function extractSemver(raw: string): string | undefined {
 
 async function probeBinaryVersion(
   binPath: string,
-  args: string[],
+  args: readonly string[],
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
 ): Promise<string | undefined> {
   try {
-    const { stdout, stderr } = await execFileAsync(binPath, args, {
+    const { stdout, stderr } = await execFileAsync(binPath, [...args], {
       env,
       timeout: timeoutMs,
       encoding: 'utf8',
@@ -123,27 +142,35 @@ async function probeBinaryVersion(
 }
 
 function collectCandidates(
-  binName: string,
+  binNames: string | readonly string[],
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
   extras: Array<{ path: string; source: CliBinaryCandidate['source']; wrapper?: 'magpie' }> = [],
 ): Array<{ path: string; realPath: string; source: CliBinaryCandidate['source']; wrapper?: 'magpie' }> {
   const home = env.HOME || homedir();
+  const list = typeof binNames === 'string' ? [binNames] : binNames;
   const raw: Array<{ path: string; source: CliBinaryCandidate['source']; wrapper?: 'magpie' }> = [];
-  const names = platform === 'win32' ? [`${binName}.exe`, `${binName}.cmd`, binName] : [binName];
 
-  if (platform !== 'win32') {
-    for (const name of names) raw.push({ path: join(home, '.local', 'bin', name), source: 'local-bin' });
-  }
-  const pathEnv = env.PATH ?? '';
-  for (const dir of pathEnv.split(delimiter)) {
-    const clean = dir.trim();
-    if (!clean) continue;
-    for (const name of names) raw.push({ path: join(clean, name), source: 'path' });
-  }
-  if (platform !== 'win32') {
-    for (const dir of ['/opt/homebrew/bin', '/usr/local/bin']) {
-      for (const name of names) raw.push({ path: join(dir, name), source: 'homebrew' });
+  for (const binName of list) {
+    if (!binName) continue;
+    if (isAbsolute(binName)) {
+      raw.push({ path: binName, source: 'custom' });
+      continue;
+    }
+    const names = platform === 'win32' ? [`${binName}.exe`, `${binName}.cmd`, binName] : [binName];
+    if (platform !== 'win32') {
+      for (const name of names) raw.push({ path: join(home, '.local', 'bin', name), source: 'local-bin' });
+    }
+    const pathEnv = env.PATH ?? '';
+    for (const dir of pathEnv.split(delimiter)) {
+      const clean = dir.trim();
+      if (!clean) continue;
+      for (const name of names) raw.push({ path: join(clean, name), source: 'path' });
+    }
+    if (platform !== 'win32') {
+      for (const dir of ['/opt/homebrew/bin', '/usr/local/bin']) {
+        for (const name of names) raw.push({ path: join(dir, name), source: 'homebrew' });
+      }
     }
   }
   raw.push(...extras);
@@ -201,14 +228,23 @@ async function detectHostAgyAuth(env: NodeJS.ProcessEnv, adapter: AgyAuthAdapter
   return 'none';
 }
 
-export function suggestedCommandForCandidate(engine: SessionModelEngine, candidate: CliBinaryCandidate): string[] {
-  if (engine === 'codex') return [candidate.path, 'app-server'];
-  if (engine === 'agy') {
-    return candidate.wrapper === 'magpie'
-      ? [candidate.path, 'agy', 'run', 'acp']
-      : [candidate.path, 'acp'];
-  }
-  return [candidate.path];
+/** 面向任意 Preset / 自定义引擎的纯文件系统 + 环境变量只读鉴权探测（零子进程） */
+function detectGenericHostAuth(spec: AgentLaunchSpec | undefined, env: NodeJS.ProcessEnv): HostAuthKind {
+  const hints = spec?.detect.hostAuthHints;
+  if (!hints) return 'none';
+  if (hints.relayEnvVars?.some(key => Boolean(env[key]?.trim()))) return 'relay';
+  if (hints.envVars?.some(key => Boolean(env[key]?.trim()))) return 'api-key';
+  const home = env.HOME || homedir();
+  if (hints.configPaths?.some(rel => existsSync(join(home, rel)))) return 'oauth';
+  return 'none';
+}
+
+export function suggestedCommandForCandidate(
+  engine: SessionModelEngine,
+  candidate: CliBinaryCandidate,
+  catalog: AgentCatalog = DEFAULT_AGENT_CATALOG,
+): string[] {
+  return catalog.suggestedCommandFor(engine, candidate.path, candidate.wrapper);
 }
 
 export class CliScanner {
@@ -217,6 +253,7 @@ export class CliScanner {
   private readonly timeoutMs: number;
   private readonly cacheTtlMs: number;
   private readonly agyAuth: AgyAuthAdapter;
+  private readonly catalog: AgentCatalog;
   private readonly includeMacAppBundles?: boolean;
   private readonly macAgyMagpiePath: string;
   private readonly cache = new Map<SessionModelEngine, { entry: CliScanEntry; at: number }>();
@@ -227,6 +264,7 @@ export class CliScanner {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_SCAN_TIMEOUT_MS;
     this.cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
     this.agyAuth = options.agyAuth ?? createDefaultAgyAuthAdapter();
+    this.catalog = options.catalog ?? DEFAULT_AGENT_CATALOG;
     this.includeMacAppBundles = options.includeMacAppBundles;
     this.macAgyMagpiePath = options.macAgyMagpiePath ?? MAGPIE_DEFAULT_PATH;
   }
@@ -235,6 +273,57 @@ export class CliScanner {
     return this.cache.get(engine)?.entry;
   }
 
+  /**
+   * Tier 1 极速静态发现：仅查 PATH 与预设路径的文件存在性与宿主只读线索，零子进程。
+   * 用于 30+ Agent 目录页毫秒级展示“本机已发现 · 未启用”。
+   */
+  scanOneFast(spec: AgentLaunchSpec): CliFastDetectEntry {
+    const nowIso = new Date().toISOString();
+    const extras: Array<{ path: string; source: CliBinaryCandidate['source']; wrapper?: 'magpie' }> = [];
+    if (this.platform === 'darwin' && this.includeMacAppBundles !== false) {
+      if (spec.id === 'agy' && this.macAgyMagpiePath) {
+        extras.push({ path: this.macAgyMagpiePath, source: 'app-bundle', wrapper: 'magpie' });
+      } else {
+        for (const p of spec.detect.extraPaths ?? []) {
+          extras.push({ path: p, source: 'app-bundle' });
+        }
+      }
+    }
+    const candidates = collectCandidates(spec.detect.binaries, this.env, this.platform, extras);
+    const selected = spec.id === 'agy'
+      ? (candidates.find(c => !c.wrapper) ?? candidates[0])
+      : candidates[0];
+    let hostAuthDetected: HostAuthKind = 'none';
+    if (spec.id === 'claude-code') hostAuthDetected = detectHostClaudeAuth(this.env);
+    else if (spec.id === 'codex') hostAuthDetected = detectHostCodexAuth(this.env);
+    else if (spec.id === 'agy') {
+      const home = this.env.HOME || homedir();
+      hostAuthDetected = this.env.GEMINI_API_KEY?.trim()
+        ? 'api-key'
+        : existsSync(agyOAuthTokenPath(home))
+          ? 'oauth'
+          : 'none';
+    } else {
+      hostAuthDetected = detectGenericHostAuth(spec, this.env);
+    }
+    return {
+      engine: spec.id,
+      installed: Boolean(selected),
+      ...(selected ? {
+        selectedPath: selected.path,
+        suggestedCommand: suggestedCommandForCandidate(spec.id, selected, this.catalog),
+      } : {}),
+      hostAuthDetected,
+      scannedAt: nowIso,
+    };
+  }
+
+  /** Tier 1 批量极速扫描：全目录 30+ Agent 均在毫秒级返回 */
+  scanFast(specs: readonly AgentLaunchSpec[] = this.catalog.listAll()): CliFastDetectEntry[] {
+    return specs.map(spec => this.scanOneFast(spec));
+  }
+
+  /** Tier 2 深度懒探测：只对指定（或已启用）引擎跑版本探测与详细宿主鉴权检查 */
   async scanOne(engine: SessionModelEngine, options: { force?: boolean } = {}): Promise<CliScanEntry> {
     const now = Date.now();
     const cached = this.cache.get(engine);
@@ -245,6 +334,7 @@ export class CliScanner {
     let candidates: CliBinaryCandidate[] = [];
     let selected: CliBinaryCandidate | undefined;
     let hostAuthDetected: HostAuthKind = 'none';
+    const spec = this.catalog.get(engine);
 
     if (engine === 'claude-code') {
       const found = collectCandidates('claude', this.env, this.platform);
@@ -282,7 +372,7 @@ export class CliScanner {
       });
       selected = candidates.find(c => c.path === preferred || c.realPath === safeRealpath(preferred)) ?? candidates[0];
       hostAuthDetected = detectHostCodexAuth(this.env);
-    } else {
+    } else if (engine === 'agy') {
       const magpieExtras = this.platform === 'darwin' && this.includeMacAppBundles !== false && this.macAgyMagpiePath
         ? [{ path: this.macAgyMagpiePath, source: 'app-bundle' as const, wrapper: 'magpie' as const }]
         : [];
@@ -295,6 +385,19 @@ export class CliScanner {
       // 优先选择原生 agy 二进制，找不到原生时再回落 Magpie 包装
       selected = candidates.find(c => !c.wrapper) ?? candidates[0];
       hostAuthDetected = await detectHostAgyAuth(this.env, this.agyAuth);
+    } else {
+      const binaries = spec?.detect.binaries ?? [engine];
+      const extras = this.platform === 'darwin' && this.includeMacAppBundles !== false
+        ? (spec?.detect.extraPaths ?? []).map(path => ({ path, source: 'app-bundle' as const }))
+        : [];
+      const found = collectCandidates(binaries, this.env, this.platform, extras);
+      const versionArgs = spec?.detect.versionArgs ?? ['--version'];
+      candidates = await Promise.all(found.map(async item => {
+        const version = await probeBinaryVersion(item.path, versionArgs, this.env, this.timeoutMs);
+        return { ...item, ...(version ? { version } : {}) };
+      }));
+      selected = candidates[0];
+      hostAuthDetected = detectGenericHostAuth(spec, this.env);
     }
 
     const entry: CliScanEntry = {
@@ -303,29 +406,30 @@ export class CliScanner {
       candidates,
       ...(selected ? {
         selectedPath: selected.path,
-        suggestedCommand: suggestedCommandForCandidate(engine, selected),
+        suggestedCommand: suggestedCommandForCandidate(engine, selected, this.catalog),
         ...(selected.version ? { version: selected.version } : {}),
       } : {}),
       hostAuthDetected,
-      installHint: CLI_INSTALL_HINTS[engine],
+      installHint: installHintForEngine(engine, this.catalog),
       scannedAt: new Date(now).toISOString(),
     };
     this.cache.set(engine, { entry, at: now });
     return entry;
   }
 
-  /** 扫描指定引擎子集（不传则扫描全部三家）；后台任务只传 enabledEngines 跳过禁用引擎 */
+  /** 扫描指定引擎子集（不传则默认扫描老三家）；后台任务只传 enabledEngines 跳过禁用引擎 */
   async scan(engines: readonly SessionModelEngine[] = BUILTIN_COCKPIT_ENGINES, options: { force?: boolean } = {}): Promise<CliScanEntry[]> {
     const unique = [...new Set(engines)];
     return Promise.all(unique.map(engine => this.scanOne(engine, options)));
   }
 
-  /** 校验用户自定义命令或二进制路径是否可执行并返回版本号 */
+  /** 校验用户自定义命令或二进制路径是否可执行并返回版本号（ACP / Pi-RPC 可选执行现场握手验证） */
   async testCommand(
     engine: SessionModelEngine,
     command: readonly string[],
     customEnv?: Record<string, string>,
-  ): Promise<{ ok: boolean; binaryPath?: string; version?: string; message: string }> {
+    options: { handshakeProbe?: boolean; protocol?: EngineProtocol } = {},
+  ): Promise<{ ok: boolean; binaryPath?: string; version?: string; message: string; handshake?: DriverHandshakeResult }> {
     const bin = command[0]?.trim();
     if (!bin) return { ok: false, message: '命令不能为空' };
     const mergedEnv = { ...this.env, ...(customEnv ?? {}) };
@@ -339,9 +443,40 @@ export class CliScanner {
       if (!found) return { ok: false, message: `在 PATH 中找不到可执行文件：${bin}` };
       resolvedBin = found.path;
     }
+    const spec = this.catalog.get(engine);
+    const effectiveProtocol = options.protocol ?? spec?.protocol ?? 'acp';
+    if (options.handshakeProbe && effectiveProtocol === 'pi-rpc') {
+      const handshake = await probePiRpcHandshake({
+        command: [resolvedBin, ...command.slice(1)],
+        env: mergedEnv,
+        timeoutMs: this.timeoutMs,
+      });
+      return {
+        ok: handshake.ok,
+        binaryPath: resolvedBin,
+        ...(handshake.agentVersion ? { version: handshake.agentVersion } : {}),
+        message: handshake.message,
+        handshake,
+      };
+    }
+    if (options.handshakeProbe && effectiveProtocol === 'acp') {
+      const handshake = await probeAcpHandshake({
+        command: [resolvedBin, ...command.slice(1)],
+        env: mergedEnv,
+        timeoutMs: this.timeoutMs,
+        preferredVersion: spec?.quirks?.acpProtocolVersion,
+      });
+      return {
+        ok: handshake.ok,
+        binaryPath: resolvedBin,
+        ...(handshake.agentVersion ? { version: handshake.agentVersion } : {}),
+        message: handshake.message,
+        handshake,
+      };
+    }
     const versionArgs = engine === 'agy' && /magpie/i.test(resolvedBin)
       ? ['agy', 'run', '--version']
-      : ['--version'];
+      : (spec?.detect.versionArgs ?? ['--version']);
     const version = await probeBinaryVersion(resolvedBin, versionArgs, mergedEnv, this.timeoutMs);
     if (!version) {
       return {

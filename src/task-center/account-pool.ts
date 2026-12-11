@@ -45,7 +45,7 @@ export interface RuntimeFailureResult {
   cooldownUntil?: string;
 }
 
-const DEFAULT_COOLDOWN_MS: Record<SessionModelEngine, number> = {
+const DEFAULT_COOLDOWN_MS: Record<string, number> = {
   'claude-code': 30 * 60_000,
   codex: 15 * 60_000,
   agy: 15 * 60_000,
@@ -57,7 +57,7 @@ export function parseCooldownUntilFromError(
   engine: SessionModelEngine,
   nowMs = Date.now(),
 ): string {
-  const fallback = new Date(nowMs + DEFAULT_COOLDOWN_MS[engine]).toISOString();
+  const fallback = new Date(nowMs + (DEFAULT_COOLDOWN_MS[engine] ?? 15 * 60_000)).toISOString();
   if (!rawError) return fallback;
 
   // 1. "Resets in 2h47m37s" / "in 1h 20m" / "in 45m" / "in 90s"

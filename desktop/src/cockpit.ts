@@ -248,11 +248,185 @@ export interface CockpitEngineAlert {
   summary: string;
   at: string;
 }
-export type CockpitEngineId = 'claude-code' | 'codex' | 'agy';
-export type CockpitAccountKind = 'host_default' | 'oauth' | 'relay' | 'api_key';
+export type CockpitEngineId = string;
+export type CockpitAccountKind = 'host_default' | 'oauth' | 'relay' | 'api_key' | 'env_profile';
 export type CockpitAccountStatus = 'unauthenticated' | 'ready' | 'cooling' | 'auth_expired';
 export type CockpitRotationStrategy = 'priority' | 'quota';
 export type CockpitProjectAccountPolicyMode = 'inherit' | 'pin' | 'allowlist';
+export type EngineProtocolKind = 'claude-stream' | 'codex-rpc' | 'acp' | 'pi-rpc';
+export type EngineCategory = 'native' | 'cn' | 'global' | 'oss' | 'custom';
+export type EngineSafetyTier = 'L1-sandbox' | 'L2-host-gate' | 'L3-snapshot';
+export type EngineAccountPoolCapability = 'full-isolated' | 'env-profiles' | 'host-only';
+export type CollaborationParentChannel = 'mcp' | 'cli' | 'host-tool' | 'both' | 'none';
+
+export interface EngineCapabilities {
+  streaming: boolean;
+  interrupt: boolean;
+  nativeResume: 'native' | 'none';
+  images: 'native' | 'path-fallback';
+  modelSwitch: 'live' | 'next-turn' | 'startup-only' | 'none';
+  allowCustomModel: boolean;
+  effort: boolean;
+  serviceTier: boolean;
+  permissionModes: readonly string[];
+  hostApproval: 'native' | 'acp-host' | 'pi-host' | 'none';
+  accountPool: EngineAccountPoolCapability;
+  goalMode: 'native' | 'marker-loop' | 'none';
+  terminalHandoff: 'native-resume' | 'open-cwd' | 'none';
+  collaboration: {
+    asParent: CollaborationParentChannel;
+    asChild: boolean;
+    safetyTier: EngineSafetyTier;
+  };
+}
+
+export interface EngineModelPrefs {
+  defaultModel?: string;
+  hiddenModels?: string[];
+  customModels?: string[];
+  modelOrder?: string[];
+}
+
+export interface CockpitCatalogEntry {
+  engine: string;
+  source?: string;
+  displayName: string;
+  shortName: string;
+  vendor?: string;
+  iconKey: string;
+  category: EngineCategory;
+  protocol: EngineProtocolKind;
+  safetyTier: EngineSafetyTier;
+  capabilities: EngineCapabilities;
+  docsUrl?: string;
+  installHint: { command: string; docsUrl: string; note: string };
+  authHint?: { command?: string; note: string };
+  registered?: boolean;
+  installed: boolean;
+  enabled: boolean;
+  selectedPath?: string;
+  suggestedCommand?: string[];
+  hostAuthDetected?: string;
+  version?: string;
+}
+
+export interface AcpRegistryEntryView {
+  id: string;
+  name: string;
+  description: string;
+  vendor?: string;
+  version?: string;
+  homepage?: string;
+  installCommand?: string;
+  suggestedCommand?: string[];
+  protocol: 'acp';
+  source: 'acp-registry';
+}
+
+export interface AcpRegistryStateView {
+  syncedAt?: string;
+  source: 'remote' | 'cache' | 'fallback';
+  registryUrl: string;
+  items: AcpRegistryEntryView[];
+  lastError?: string;
+  error?: string;
+}
+
+export interface CockpitCatalogResponse {
+  items: CockpitCatalogEntry[];
+  scannedAt?: string;
+  registry?: AcpRegistryStateView;
+}
+
+export interface CustomEngineCreateInput {
+  displayName: string;
+  shortName?: string;
+  protocol: 'acp' | 'pi-rpc';
+  command: string[];
+  env?: Record<string, string>;
+  iconKey?: string;
+  description?: string;
+  defaultModel?: string;
+  enabled?: boolean;
+}
+
+export interface CustomEngineProbeResult {
+  ok: boolean;
+  binaryPath?: string;
+  protocol?: 'acp' | 'pi-rpc';
+  command?: string[];
+  version?: string;
+  protocolVersion?: string | number;
+  models?: Array<{ id?: string; value?: string; name?: string; label?: string; supportedEfforts?: string[] }>;
+  handshake?: {
+    ok: boolean;
+    protocol: 'acp' | 'pi-rpc' | 'claude-stream' | 'codex-rpc';
+    protocolVersion?: string;
+    agentName?: string;
+    agentVersion?: string;
+    binaryPath?: string;
+    models?: Array<{ value: string; label?: string }>;
+    supportsHostApproval?: boolean;
+    supportsMcp?: boolean;
+    supportsImages?: boolean;
+    latencyMs: number;
+    message: string;
+  };
+  capabilities?: Partial<EngineCapabilities>;
+  message: string;
+  latencyMs?: number;
+}
+
+export interface HandoffPreflightDegradation {
+  code: string;
+  message: string;
+  severity: 'info' | 'warn';
+}
+
+export interface HandoffPreflightResponse {
+  sourceEngine: string;
+  targetEngine: string;
+  mode: 'inplace' | 'fork';
+  nativeResumeAvailable: boolean;
+  forceFreshBriefing: boolean;
+  degradations: HandoffPreflightDegradation[];
+  noticeText?: string;
+}
+
+export interface CollaborationPresetSlot {
+  role: string;
+  agentId?: string;
+  engine: string;
+  model?: string;
+  effort?: string;
+  mode?: 'readonly' | 'write';
+}
+
+export interface CollaborationPresetRecord {
+  id: string;
+  name: string;
+  label?: string;
+  description?: string;
+  primaryEngine?: string;
+  strategy: 'auto' | 'verify' | 'dual_review';
+  defaultScope?: 'turn' | 'session';
+  slots: CollaborationPresetSlot[];
+  isBuiltin: boolean;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CollaborationPresetInput {
+  id?: string;
+  name: string;
+  description?: string;
+  primaryEngine?: string;
+  strategy?: 'auto' | 'verify' | 'dual_review';
+  defaultScope?: 'turn' | 'session';
+  slots: CollaborationPresetSlot[];
+  sortOrder?: number;
+}
 
 export interface CockpitEnginePoolSummary {
   total: number;
@@ -344,8 +518,20 @@ export interface CockpitAccountView {
 
 export interface CockpitEngineFullView {
   engine: CockpitEngineId;
-  kind: 'builtin' | 'custom-acp';
+  kind: 'builtin' | 'native' | 'preset-acp' | 'preset-pi' | 'custom-acp' | 'custom-pi';
   displayName: string;
+  shortName?: string;
+  iconKey?: string;
+  protocol?: EngineProtocolKind;
+  category?: EngineCategory;
+  sortOrder?: number;
+  safetyTier?: EngineSafetyTier;
+  capabilities?: EngineCapabilities;
+  modelPrefs?: EngineModelPrefs;
+  authHint?: { command?: string; note: string };
+  authCommand?: string;
+  description?: string;
+  isCustom?: boolean;
   enabled: boolean;
   installed: boolean;
   selectedPath?: string;
@@ -392,6 +578,14 @@ export interface CockpitProjectAccountPolicy {
 
 export interface CockpitEngineStatus {
   engine: CockpitEngineId;
+  displayName?: string;
+  shortName?: string;
+  iconKey?: string;
+  protocol?: EngineProtocolKind;
+  category?: EngineCategory;
+  sortOrder?: number;
+  safetyTier?: EngineSafetyTier;
+  capabilities?: EngineCapabilities;
   version?: string;
   routeKind: CockpitEngineRouteKind;
   routeLabel: string;
@@ -425,7 +619,7 @@ export interface CockpitEngineStatus {
 export interface SessionModelState {
   requested?: string;
   value?: string;
-  source?: 'claude' | 'codex' | 'acp';
+  source?: 'claude' | 'codex' | 'acp' | 'pi-rpc';
   options?: SessionModelOption[];
   switchable?: boolean;
   pending?: boolean;
@@ -458,6 +652,13 @@ export interface CockpitAgent {
   id: string;
   name: string;
   engine: string;
+  displayName?: string;
+  shortName?: string;
+  iconKey?: string;
+  protocol?: EngineProtocolKind;
+  category?: EngineCategory;
+  safetyTier?: EngineSafetyTier;
+  capabilities?: EngineCapabilities;
   permissionMode?: PermissionMode;
   /** 这个 Agent 能用的驾驶舱项目；旧核心不给，视为全部项目 */
   projectIds?: string[];
@@ -468,7 +669,7 @@ export interface CockpitAgent {
 export interface SessionContextUsage {
   usedTokens: number;
   contextWindowTokens?: number;
-  source?: 'claude' | 'codex' | 'acp';
+  source?: 'claude' | 'codex' | 'acp' | 'pi-rpc';
   updatedAt?: string;
   /** 最近一次请求的提示 token（核心已归一为含缓存读写） */
   inputTokens?: number;
@@ -751,7 +952,7 @@ export interface ProcessInventorySummary {
   outdated: number;
   elsewhere: number;
   hibernated: number;
-  byEngine: { codex: number; 'claude-code': number; agy: number };
+  byEngine: Record<string, number>;
 }
 
 export interface ProcessInventoryResponse {
@@ -1297,9 +1498,94 @@ export function coercePermissionMode(mode?: PermissionMode): UnifiedPermissionMo
 export function permissionModesForEngine(_engine: string): readonly UnifiedPermissionMode[] { return permissionModes; }
 export function defaultPermissionModeForEngine(_engine: string): UnifiedPermissionMode { return 'auto'; }
 export function permissionGroupForEngine(engine: string): 'claude' | 'agy' | 'codex' | undefined { return engine === 'claude-code' ? 'claude' : engine === 'agy' || engine === 'codex' ? engine : undefined; }
-export function engineLabel(engine: string): string { return engine === 'agy' ? 'Antigravity' : engine === 'codex' ? 'Codex' : 'Claude'; }
-export function agentDisplayName(agent: { name?: string; engine?: string } | undefined, fallbackEngine = 'claude-code'): string {
-  const name = agent?.name?.trim();
+const KNOWN_ENGINE_LABELS: Record<string, string> = {
+  'claude-code': 'Claude',
+  codex: 'Codex',
+  agy: 'Antigravity',
+  dsh: 'DSH',
+  codebuddy: 'CodeBuddy',
+  mcode: 'MiniMax Code',
+  zcode: 'ZCode',
+  qoder: 'Qoder',
+  'qwen-code': 'Qwen Code',
+  kimi: 'Kimi',
+  mimo: 'MiMo Code',
+  iflow: 'iFlow',
+  trae: 'Trae',
+  'gemini-cli': 'Gemini CLI',
+  cursor: 'Cursor',
+  copilot: 'Copilot',
+  grok: 'Grok',
+  kiro: 'Kiro',
+  devin: 'Devin',
+  droid: 'Droid',
+  auggie: 'Auggie',
+  junie: 'Junie',
+  vibe: 'Vibe',
+  muse: 'Muse',
+  amp: 'Amp',
+  omp: 'OMP',
+  pi: 'Pi',
+  opencode: 'OpenCode',
+  cline: 'Cline',
+  kilo: 'Kilo Code',
+  goose: 'Goose',
+  hermes: 'Hermes',
+  openclaw: 'OpenClaw',
+};
+
+export function engineLabel(
+  engine: string,
+  meta?: { displayName?: string; shortName?: string; name?: string },
+): string {
+  const fromMeta = meta?.shortName?.trim() || meta?.displayName?.trim() || meta?.name?.trim();
+  if (fromMeta) {
+    if (engine === 'agy' && fromMeta.toLowerCase() === 'agy') return 'Antigravity';
+    return fromMeta;
+  }
+  return KNOWN_ENGINE_LABELS[engine] ?? (engine.startsWith('custom:') ? engine.slice(7) : engine || 'Claude');
+}
+
+export function protocolDisplayLabel(protocol?: EngineProtocolKind, engine?: string): string {
+  if (protocol === 'claude-stream' || engine === 'claude-code') return '原生流式';
+  if (protocol === 'codex-rpc' || engine === 'codex') return '原生 RPC';
+  if (protocol === 'pi-rpc' || engine === 'omp' || engine === 'pi') return 'Pi RPC';
+  if (engine === 'agy') return 'ACP + 扩展';
+  return 'ACP';
+}
+
+export function supportsGoalMode(caps?: Partial<EngineCapabilities>): boolean {
+  if (!caps || caps.goalMode === undefined) return true;
+  return caps.goalMode !== 'none';
+}
+
+export function supportsNativeResume(caps?: Partial<EngineCapabilities>): boolean {
+  if (!caps || caps.nativeResume === undefined) return true;
+  return caps.nativeResume === 'native';
+}
+
+export function safetyTierLabel(tier?: EngineSafetyTier, engine?: string): string {
+  if (tier === 'L1-sandbox' || (!tier && (engine === 'claude-code' || engine === 'codex'))) return 'L1 沙箱';
+  if (tier === 'L3-snapshot') return 'L3 快照';
+  return 'L2 审批拦截';
+}
+
+export function collabChannelLabel(agent?: { engine?: string; protocol?: EngineProtocolKind; capabilities?: Partial<EngineCapabilities> }): string {
+  if (!agent) return 'CLI';
+  const asParent = agent.capabilities?.collaboration?.asParent;
+  if (asParent === 'both') return 'CLI + MCP';
+  if (asParent === 'mcp') return 'MCP 自动挂载';
+  if (asParent === 'host-tool') return 'Host Tool';
+  if (asParent === 'cli') return 'CLI';
+  if (asParent === 'none') return '仅作协作者';
+  if (agent.engine === 'claude-code' || agent.engine === 'codex') return 'CLI + MCP';
+  if (agent.protocol === 'pi-rpc' || agent.engine === 'omp' || agent.engine === 'pi') return 'Host Tool';
+  if (agent.protocol === 'acp' || agent.engine === 'agy') return 'MCP 自动挂载';
+  return 'CLI / MCP';
+}
+
+export function agentDisplayName(agent: { name?: string; displayName?: string; shortName?: string; engine?: string } | undefined, fallbackEngine = 'claude-code'): string {
+  const name = agent?.name?.trim() || agent?.shortName?.trim() || agent?.displayName?.trim();
   if (!name) return engineLabel(agent?.engine ?? fallbackEngine);
   if (agent?.engine === 'agy' && name.toLowerCase() === 'agy') return 'Antigravity';
   return name;

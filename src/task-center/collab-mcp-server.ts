@@ -1,0 +1,235 @@
+/**
+ * 驾驶舱零网络本机 stdio MCP 协作服务封装与 ACP/Pi 挂载配置（MA-03）。
+ *
+ * 与 `yanshi-collab` CLI 共享同一控制目录 File-Box IPC（`sendFileBoxRequest` + 随机 `nonce`）：
+ * - ACP Agent 通过 `session/new.mcpServers` 零配置自动挂载；
+ * - Pi / OMP 同时具备 `yanshi-collab` CLI 与 `YANSHI_COLLAB_MCP_SCRIPT` 环境变量；
+ * - 子会话严禁挂载 MCP Server 与环境变量，机械保证嵌套深度 = 1。
+ */
+import { randomUUID } from 'node:crypto';
+import { chmodSync, copyFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { sendFileBoxRequest, type DelegationIpcDelegateParams, type FileBoxClientOptions } from './delegation-ipc.js';
+import type { AcpMcpStdioServerSpec } from './engines/drivers/acp-driver.js';
+
+export const COLLAB_MCP_SERVER_NAME = 'armil-collab';
+
+export interface CollabMcpToolDefinition {
+  name: 'collab_agents' | 'collab_delegate' | 'collab_continue' | 'collab_status';
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export const COLLAB_MCP_TOOLS: readonly CollabMcpToolDefinition[] = [
+  {
+    name: 'collab_agents',
+    description: '列出当前会话可委派的本地协作 Agent 列表、协议、安全防护等级及默认角色偏好。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'collab_delegate',
+    description: '将只读审查、独立排查或受控改动任务委派给另一个已启用的本地 Agent；完成后底座自动回传结果并唤醒当前会话。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        to: { type: 'string' },
+        title: { type: 'string' },
+        task: { type: 'string' },
+        reason: { type: 'string' },
+        mode: { type: 'string', enum: ['readonly', 'write'] },
+        model: { type: 'string' },
+        effort: { type: 'string' },
+        files: { type: 'array', items: { type: 'string' } },
+        includeContext: { type: 'boolean' },
+      },
+      required: ['to', 'task'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'collab_continue',
+    description: '向已有协作子任务追问或发起复检（复用原协作上下文与子会话）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        delegationId: { type: 'string' },
+        task: { type: 'string' },
+        mode: { type: 'string', enum: ['readonly', 'write'] },
+        files: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['delegationId', 'task'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'collab_status',
+    description: '查询当前会话已发起的协作子任务状态（可按 delegationId 过滤）。',
+    inputSchema: {
+      type: 'object',
+      properties: { delegationId: { type: 'string' } },
+      additionalProperties: false,
+    },
+  },
+];
+
+/** 原子同步 `<dataDir>/local-bin/yanshi-collab-mcp.cjs` 可执行脚本并返回绝对路径 */
+export function ensureCollabMcpScript(dataDir: string): string {
+  const binDir = join(dataDir, 'local-bin');
+  mkdirSync(binDir, { recursive: true, mode: 0o700 });
+  const suffix = `.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
+
+  const pkgTarget = join(binDir, 'package.json');
+  const pkgContent = '{"type":"commonjs"}\n';
+  let needPkg = true;
+  try {
+    if (readFileSync(pkgTarget, 'utf8') === pkgContent) needPkg = false;
+  } catch { /* missing */ }
+  if (needPkg) {
+    const pkgTmp = join(binDir, `package.json${suffix}`);
+    writeFileSync(pkgTmp, pkgContent, { mode: 0o644 });
+    renameSync(pkgTmp, pkgTarget);
+  }
+
+  const target = join(binDir, 'yanshi-collab-mcp.cjs');
+  const source = fileURLToPath(new URL('../../scripts/cockpit/yanshi-collab-mcp.cjs', import.meta.url));
+  const tmp = join(binDir, `yanshi-collab-mcp${suffix}.cjs`);
+  copyFileSync(source, tmp);
+  chmodSync(tmp, 0o755);
+  renameSync(tmp, target);
+  return target;
+}
+
+/** 构造 ACP `session/new` / `session/load` 所需的零网络本机 stdio MCP 挂载项 */
+export function buildAcpCollabMcpServerSpec(
+  dataDir: string,
+  attachment: { collabDir: string; nonce: string; stageId: string },
+  nodeBinary = process.execPath,
+): AcpMcpStdioServerSpec {
+  const scriptPath = ensureCollabMcpScript(dataDir);
+  return {
+    name: COLLAB_MCP_SERVER_NAME,
+    command: nodeBinary,
+    args: [scriptPath],
+    env: [
+      { name: 'YANSHI_COLLAB_DIR', value: attachment.collabDir },
+      { name: 'YANSHI_COLLAB_NONCE', value: attachment.nonce },
+      { name: 'YANSHI_COLLAB_STAGE_ID', value: attachment.stageId },
+    ],
+  };
+}
+
+/** 进程内处理单条 MCP JSON-RPC 请求（供单测及轻量宿主桥接复用） */
+export async function handleCollabMcpRpcRequest(
+  message: { id?: string | number; method?: string; params?: Record<string, unknown> },
+  client?: FileBoxClientOptions,
+): Promise<Record<string, unknown> | undefined> {
+  if (message.id === undefined || message.id === null) return undefined;
+  const { id, method, params } = message;
+  if (method === 'initialize') {
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: typeof params?.protocolVersion === 'string' ? params.protocolVersion : '2024-11-05',
+        capabilities: { tools: {} },
+        serverInfo: { name: COLLAB_MCP_SERVER_NAME, version: '1.0.0' },
+      },
+    };
+  }
+  if (method === 'ping') {
+    return { jsonrpc: '2.0', id, result: {} };
+  }
+  if (method === 'tools/list') {
+    return { jsonrpc: '2.0', id, result: { tools: COLLAB_MCP_TOOLS } };
+  }
+  if (method === 'tools/call') {
+    const toolName = typeof params?.name === 'string' ? params.name : '';
+    const args = params?.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+      ? params.arguments as Record<string, unknown>
+      : {};
+    if (!client) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify({ ok: false, code: 'COLLAB_DISABLED', error: '当前会话未启用协作环境' }) }],
+          isError: true,
+        },
+      };
+    }
+    let ipcRes;
+    if (toolName === 'collab_agents') {
+      ipcRes = await sendFileBoxRequest(client, 'agents');
+    } else if (toolName === 'collab_status') {
+      const delegationId = typeof args.delegationId === 'string' && args.delegationId.trim() ? args.delegationId.trim() : undefined;
+      ipcRes = await sendFileBoxRequest(client, 'status', delegationId ? { delegationId } : undefined);
+    } else if (toolName === 'collab_delegate') {
+      const to = typeof args.to === 'string' ? args.to.trim() : '';
+      const task = typeof args.task === 'string' ? args.task.trim() : '';
+      if (!to || !task) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: JSON.stringify({ ok: false, code: 'INVALID_ARGS', error: '缺少必填参数 to 或 task' }) }],
+            isError: true,
+          },
+        };
+      }
+      const reqParams: DelegationIpcDelegateParams = {
+        to,
+        task,
+        ...(typeof args.title === 'string' && args.title.trim() ? { title: args.title.trim() } : {}),
+        ...(typeof args.reason === 'string' && args.reason.trim() ? { reason: args.reason.trim() } : {}),
+        ...(args.mode === 'write' || args.mode === 'readonly' ? { mode: args.mode } : {}),
+        ...(typeof args.model === 'string' && args.model.trim() ? { model: args.model.trim() } : {}),
+        ...(typeof args.effort === 'string' && args.effort.trim() ? { effort: args.effort.trim() } : {}),
+        ...(Array.isArray(args.files) ? { files: args.files.map(String).filter(Boolean) } : {}),
+        ...(args.includeContext === true ? { includeContext: true } : {}),
+      };
+      ipcRes = await sendFileBoxRequest(client, 'delegate', reqParams);
+    } else if (toolName === 'collab_continue') {
+      const delegationId = typeof args.delegationId === 'string' ? args.delegationId.trim() : '';
+      const task = typeof args.task === 'string' ? args.task.trim() : '';
+      if (!delegationId || !task) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: JSON.stringify({ ok: false, code: 'INVALID_ARGS', error: '缺少必填参数 delegationId 或 task' }) }],
+            isError: true,
+          },
+        };
+      }
+      ipcRes = await sendFileBoxRequest(client, 'delegate', {
+        continueDelegationId: delegationId,
+        task,
+        ...(args.mode === 'write' || args.mode === 'readonly' ? { mode: args.mode } : {}),
+        ...(Array.isArray(args.files) ? { files: args.files.map(String).filter(Boolean) } : {}),
+      });
+    } else {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify({ ok: false, code: 'UNKNOWN_TOOL', error: `未知协作工具：${toolName}` }) }],
+          isError: true,
+        },
+      };
+    }
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        content: [{ type: 'text', text: JSON.stringify(ipcRes, null, 2) }],
+        ...(!ipcRes.ok ? { isError: true } : {}),
+      },
+    };
+  }
+  return {
+    jsonrpc: '2.0',
+    id,
+    error: { code: -32601, message: `Method not found: ${method}` },
+  };
+}

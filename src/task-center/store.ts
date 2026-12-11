@@ -1231,6 +1231,10 @@ export class TaskStore {
     private readonly now: () => number = Date.now,
   ) {}
 
+  getDatabase(): DatabaseSync {
+    return this.db;
+  }
+
   private stmt(sql: string): StatementSync {
     let cached = this.stmtCache.get(sql);
     if (!cached) {

@@ -150,7 +150,7 @@ export class AgentRegistry {
     const singleStaticLocal = this.nativeCliAuth ? this.isSingleStaticLocalSetup() : false;
     return this.getAgents().filter(agent => {
       if (!agent.capabilities.includes(capability)) return false;
-      const isLocalCockpitEngine = agent.engine === 'claude-code' || agent.engine === 'codex' || agent.engine === 'agy';
+      const isLocalCockpitEngine = agent.engine !== 'direct' && agent.engine !== 'core' && !agent.connectionId;
       if (this.nativeCliAuth && isLocalCockpitEngine && isLocalCockpitProject(project) && (project.origin === 'cockpit' || singleStaticLocal)) {
         return true;
       }

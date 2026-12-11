@@ -25,6 +25,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { LocalAccountRecord } from './engine-account-registry.js';
 import type { AccountSecretEntry } from './account-secrets.js';
 import type { SessionModelEngine } from './session-model.js';
+import { DEFAULT_AGENT_CATALOG, resolveEnvTemplate } from './engines/index.js';
 
 export interface PreparedAccountEnv {
   isolated: boolean;
@@ -69,7 +70,11 @@ export function accountIsolationDir(dataDir: string, engine: SessionModelEngine,
   if (!/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(accountId)) {
     throw new Error(`非法账号目录标识：${accountId}`);
   }
-  return join(accountsRootDir(dataDir), engine, accountId);
+  const safeEngineDir = engine.replace(/[^a-z0-9_-]/gi, '_');
+  if (!safeEngineDir || safeEngineDir === '.' || safeEngineDir === '..') {
+    throw new Error(`非法引擎目录标识：${engine}`);
+  }
+  return join(accountsRootDir(dataDir), safeEngineDir, accountId);
 }
 
 function assertInsideAccountsRoot(dataDir: string, targetDir: string): void {
@@ -133,8 +138,9 @@ function prepareClaudeAccount(params: {
   hostClaudeDir: string;
   account: AccountEnvironmentSpec;
   secret?: AccountSecretEntry;
+  hostEnv: NodeJS.ProcessEnv;
 }): PreparedAccountEnv {
-  const { accountDir, hostClaudeDir, account, secret } = params;
+  const { accountDir, hostClaudeDir, account, secret, hostEnv } = params;
   mkdirSync(accountDir, { recursive: true, mode: 0o700 });
   const hostProjects = join(hostClaudeDir, 'projects');
   try { mkdirSync(hostProjects, { recursive: true }); } catch { /* host may be read-only in tests */ }
@@ -171,7 +177,8 @@ function prepareClaudeAccount(params: {
 
   const envOverrides: Record<string, string> = {
     CLAUDE_CONFIG_DIR: accountDir,
-    ...(account.config?.extraEnv ?? {}), ...secret?.env,
+    ...resolveEnvTemplate(account.config?.extraEnv, hostEnv),
+    ...secret?.env,
   };
   const unsetEnvKeys: string[] = [
     'CLAUDE_CODE_OAUTH_TOKEN',
@@ -209,8 +216,9 @@ function prepareCodexAccount(params: {
   hostCodexDir: string;
   account: AccountEnvironmentSpec;
   secret?: AccountSecretEntry;
+  hostEnv: NodeJS.ProcessEnv;
 }): PreparedAccountEnv {
-  const { accountDir, hostCodexDir, account, secret } = params;
+  const { accountDir, hostCodexDir, account, secret, hostEnv } = params;
   mkdirSync(accountDir, { recursive: true, mode: 0o700 });
   const hostSessions = join(hostCodexDir, 'sessions');
   try { mkdirSync(hostSessions, { recursive: true }); } catch { /* ignore read-only host */ }
@@ -226,7 +234,8 @@ function prepareCodexAccount(params: {
 
   const envOverrides: Record<string, string> = {
     CODEX_HOME: accountDir,
-    ...(account.config?.extraEnv ?? {}), ...secret?.env,
+    ...resolveEnvTemplate(account.config?.extraEnv, hostEnv),
+    ...secret?.env,
   };
   const unsetEnvKeys: string[] = ['OPENAI_BASE_URL', 'OPENAI_API_KEY', 'AGENT_OS_CODEX_API_KEY'];
 
@@ -285,8 +294,9 @@ function prepareAgyAccount(params: {
   account: AccountEnvironmentSpec;
   secret?: AccountSecretEntry;
   mode: 'runtime' | 'login';
+  hostEnv: NodeJS.ProcessEnv;
 }): PreparedAccountEnv {
-  const { accountDir, hostHome, account, secret, mode } = params;
+  const { accountDir, hostHome, account, secret, mode, hostEnv } = params;
   const realGemini = join(hostHome, '.gemini');
   const realCliDir = join(realGemini, 'antigravity-cli');
   const realConversations = join(realCliDir, 'conversations');
@@ -330,7 +340,8 @@ function prepareAgyAccount(params: {
     HOME: accountDir,
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE: 'true',
     ...(mode === 'runtime' ? { SSH_CONNECTION: '127.0.0.1 0 127.0.0.1 0' } : {}),
-    ...(account.config?.extraEnv ?? {}), ...secret?.env,
+    ...resolveEnvTemplate(account.config?.extraEnv, hostEnv),
+    ...secret?.env,
   };
   const unsetEnvKeys: string[] = ['GEMINI_API_KEY', 'GOOGLE_GEMINI_BASE_URL'];
   if (mode === 'login') {
@@ -344,16 +355,61 @@ function prepareAgyAccount(params: {
   return { isolated: true, accountDir, envOverrides, unsetEnvKeys };
 }
 
-/** 统一准备三家账号的运行/登录环境；host_default 返回非隔离宿主环境，托管账号全部隔离并软链共享会话与技能 */
+/**
+ * 构造非原生扩展引擎（通用 ACP / Pi-RPC / 自定义 CLI）的环境变量 Profile：
+ * - 不篡改 HOME、不注入 AGY_* 变量、不清空 GEMINI_*，完整保留外部 CLI 自身的登录态与配置文件路径；
+ * - 展开 extraEnv 里的 `${env:VAR}` 模板，叠加 0600 密钥库里的 secret.env；
+ * - 若保存了 secret.apiKey 或 baseUrl，自动注入到显式配置变量名或预设声明的主 Key / 中转变量名。
+ */
+function prepareGenericEnvProfileAccount(params: {
+  account: AccountEnvironmentSpec;
+  secret?: AccountSecretEntry;
+  hostEnv: NodeJS.ProcessEnv;
+}): PreparedAccountEnv {
+  const { account, secret, hostEnv } = params;
+  const spec = DEFAULT_AGENT_CATALOG.get(account.engine);
+  const envOverrides: Record<string, string> = {
+    ...resolveEnvTemplate(account.config?.extraEnv, hostEnv),
+    ...secret?.env,
+  };
+  if (secret?.apiKey) {
+    const keyVar = account.config?.apiKeyEnvVar?.trim()
+      || spec?.detect.hostAuthHints?.envVars?.[0]
+      || 'OPENAI_API_KEY';
+    if (!envOverrides[keyVar]) {
+      envOverrides[keyVar] = secret.apiKey;
+    }
+  }
+  if (account.baseUrl) {
+    const baseUrlVar = account.config?.baseUrlEnvVar?.trim()
+      || spec?.detect.hostAuthHints?.relayEnvVars?.[0];
+    if (baseUrlVar && !envOverrides[baseUrlVar]) {
+      envOverrides[baseUrlVar] = account.baseUrl;
+    }
+  }
+  return { isolated: false, envOverrides, unsetEnvKeys: [] };
+}
+
+/** 统一准备各引擎账号的运行/登录环境；老三家走完整目录隔离，其他引擎走无侵入 env-profile 注入 */
 export function prepareAccountEnvironment(params: PrepareAccountEnvParams): PreparedAccountEnv {
   const hostEnv = params.hostEnv ?? process.env;
   const mode = params.mode ?? 'runtime';
   if (params.account.kind === 'host_default') {
     return {
       isolated: false,
-      envOverrides: { ...(params.account.config?.extraEnv ?? {}), ...params.secret?.env },
+      envOverrides: {
+        ...resolveEnvTemplate(params.account.config?.extraEnv, hostEnv),
+        ...params.secret?.env,
+      },
       unsetEnvKeys: [],
     };
+  }
+  if (params.account.engine !== 'claude-code' && params.account.engine !== 'codex' && params.account.engine !== 'agy') {
+    return prepareGenericEnvProfileAccount({
+      account: params.account,
+      secret: params.secret,
+      hostEnv,
+    });
   }
   const hostHome = hostEnv.HOME || homedir();
   const dir = accountIsolationDir(params.dataDir, params.account.engine, params.account.credentialSlot ?? params.account.id);
@@ -368,6 +424,7 @@ export function prepareAccountEnvironment(params: PrepareAccountEnvParams): Prep
       hostClaudeDir,
       account: params.account,
       secret: params.secret,
+      hostEnv,
     });
   }
   if (params.account.engine === 'codex') {
@@ -377,6 +434,7 @@ export function prepareAccountEnvironment(params: PrepareAccountEnvParams): Prep
       hostCodexDir,
       account: params.account,
       secret: params.secret,
+      hostEnv,
     });
   }
   return prepareAgyAccount({
@@ -385,6 +443,7 @@ export function prepareAccountEnvironment(params: PrepareAccountEnvParams): Prep
     account: params.account,
     secret: params.secret,
     mode,
+    hostEnv,
   });
 }
 

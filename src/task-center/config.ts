@@ -288,10 +288,12 @@ export type ModelConnection = z.infer<typeof ModelConnectionSchema>;
  * - core：核心内置的确定性步骤（如交付检查与推送），不调用模型，只供内置 Agent 使用，不能写在配置里
  */
 export const AGENT_ENGINES = ['claude-code', 'codex', 'gemini-cli', 'agy', 'direct', 'core'] as const;
-export type AgentEngine = (typeof AGENT_ENGINES)[number];
+export type BuiltinFactoryAgentEngine = (typeof AGENT_ENGINES)[number];
+/** 运行时 Agent 引擎：包含工厂固定枚举与驾驶舱开放式 EngineId（如 dsh / omp / opencode / custom:*） */
+export type AgentEngine = BuiltinFactoryAgentEngine | (string & {});
 
-/** CLI 引擎与其唯一允许的模型厂商 */
-export const NATIVE_ENGINE_PROVIDER: Record<Exclude<AgentEngine, 'direct' | 'core'>, ModelProvider> = {
+/** 工厂模式 CLI 引擎与其唯一允许的模型厂商 */
+export const NATIVE_ENGINE_PROVIDER: Record<string, ModelProvider> = {
   'claude-code': 'anthropic',
   codex: 'openai',
   'gemini-cli': 'google',
@@ -350,7 +352,7 @@ const AgentSchema = z.object({
   /** 该 Agent 同时执行的阶段数上限（跨项目合计） */
   maxConcurrency: z.number().int().min(1).default(1),
 });
-export type AgentConfig = z.infer<typeof AgentSchema>;
+export type AgentConfig = Omit<z.infer<typeof AgentSchema>, 'engine'> & { engine: AgentEngine };
 
 /** 是否为本机回环地址；非回环监听必须配置 TLS */
 export function isLoopbackHost(host: string): boolean {

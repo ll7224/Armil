@@ -11,7 +11,6 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   BUILTIN_COCKPIT_ENGINES,
   EngineAccountError,
-  isBuiltinCockpitEngine,
   validateCommandArray,
   validateEnvRecord,
   type EngineAccountRegistry,
@@ -27,8 +26,20 @@ import type { LocalStageExecutor } from './local-executor.js';
 import type { TaskStore } from './store.js';
 import type { ModelPrice, ProjectConfig, UpstreamAuthMode } from './config.js';
 import { cleanupAccountIsolationDir } from './account-isolation.js';
-import { CLI_INSTALL_HINTS } from './cli-scanner.js';
+import { installHintForEngine } from './cli-scanner.js';
 import { collectAccountUsageSummaries, type CockpitAccountUsageSummary } from './account-usage.js';
+import {
+  getBuiltinAgentSpec,
+  isValidEngineId,
+  type AcpRegistryCacheState,
+  type AcpRegistrySyncService,
+  type EngineCapabilities,
+  type EngineCategory,
+  type EngineModelPreferences,
+  type EngineProtocol,
+  type SafetyTier,
+} from './engines/index.js';
+import { CollaborationPresetError, type CollaborationPresetStore } from './collaboration-presets.js';
 
 export interface CockpitEnginesRouteContext {
   dataDir: string;
@@ -40,6 +51,8 @@ export interface CockpitEnginesRouteContext {
   accountPool: AccountPoolSelector;
   modelCatalog?: LocalModelCatalog;
   skillCatalog?: LocalSkillCatalog;
+  registrySync?: AcpRegistrySyncService;
+  collaborationPresets?: CollaborationPresetStore;
   pricing?: readonly ModelPrice[];
   defaultProject?: () => ProjectConfig | undefined;
   engineForAgent?: (agentId: string) => string | undefined;
@@ -65,7 +78,15 @@ export interface CockpitAccountView extends LocalAccountRecord {
 export interface CockpitEngineFullView {
   engine: SessionModelEngine;
   kind: LocalEngineRecord['kind'];
+  protocol: EngineProtocol;
   displayName: string;
+  shortName: string;
+  iconKey: string;
+  category: EngineCategory;
+  sortOrder: number;
+  safetyTier: SafetyTier;
+  capabilities: EngineCapabilities;
+  modelPrefs?: EngineModelPreferences;
   enabled: boolean;
   installed: boolean;
   selectedPath?: string;
@@ -80,10 +101,33 @@ export interface CockpitEngineFullView {
   lastScannedAt?: string;
   candidates: CliScanEntry['candidates'];
   installHint: CliScanEntry['installHint'];
+  authHint?: { command?: string; note: string };
   poolSummary: ReturnType<EngineAccountRegistry['poolSummary']>;
   failoverOrder?: string[];
   accounts: CockpitAccountView[];
   status: ReturnType<LocalModelCatalog['engineStatus']> | undefined;
+}
+
+export interface CockpitCatalogItemView {
+  engine: SessionModelEngine;
+  source: string;
+  protocol: EngineProtocol;
+  displayName: string;
+  shortName: string;
+  vendor: string;
+  category: EngineCategory;
+  iconKey: string;
+  docsUrl: string;
+  installHint: CliScanEntry['installHint'];
+  authHint?: { command?: string; note: string };
+  registered: boolean;
+  enabled: boolean;
+  installed: boolean;
+  selectedPath?: string;
+  suggestedCommand?: string[];
+  hostAuthDetected: string;
+  safetyTier: SafetyTier;
+  capabilities: EngineCapabilities;
 }
 
 function buildAccountView(
@@ -127,10 +171,20 @@ export function buildEngineFullView(
   const installed = Boolean(scan?.installed || rec.lastDetectedPath || rec.customCommand?.length);
   const baseStatus = ctx.modelCatalog?.engineStatus(engine);
   const skillCounts = ctx.skillCatalog ? ctx.skillCatalog.engineSkillCounts(engine, ctx.defaultProject?.()) : undefined;
+  const spec = ctx.engineAccounts.catalog.get(engine);
+  const capabilities = ctx.engineAccounts.catalog.capabilitiesFor(engine);
   return {
     engine: rec.engine,
     kind: rec.kind,
+    protocol: rec.protocol,
     displayName: rec.displayName,
+    shortName: spec?.meta.shortName ?? rec.displayName,
+    iconKey: spec?.meta.iconKey ?? 'custom',
+    category: spec?.meta.category ?? 'custom',
+    sortOrder: rec.sortOrder,
+    safetyTier: capabilities.collaboration.safetyTier,
+    capabilities,
+    ...(rec.modelPrefs ? { modelPrefs: rec.modelPrefs } : {}),
     enabled: rec.enabled,
     installed,
     ...(scan?.selectedPath ?? rec.lastDetectedPath ? { selectedPath: scan?.selectedPath ?? rec.lastDetectedPath } : {}),
@@ -144,7 +198,8 @@ export function buildEngineFullView(
     ...(rec.tosAcknowledgedAt ? { tosAcknowledgedAt: rec.tosAcknowledgedAt } : {}),
     ...(scan?.scannedAt ?? rec.lastScannedAt ? { lastScannedAt: scan?.scannedAt ?? rec.lastScannedAt } : {}),
     candidates: scan?.candidates ?? [],
-    installHint: scan?.installHint ?? CLI_INSTALL_HINTS[engine],
+    installHint: scan?.installHint ?? installHintForEngine(engine, ctx.engineAccounts.catalog),
+    ...(spec?.meta.authHint ? { authHint: spec.meta.authHint } : {}),
     poolSummary: ctx.engineAccounts.poolSummary(engine),
     failoverOrder: ctx.accountPool.failoverOrder(engine).map(a => a.id),
     accounts,
@@ -153,17 +208,60 @@ export function buildEngineFullView(
 }
 
 export function buildAllEnginesFullView(ctx: CockpitEnginesRouteContext): CockpitEngineFullView[] {
-  const allAccounts = BUILTIN_COCKPIT_ENGINES.flatMap(eng => ctx.engineAccounts.listAccounts(eng));
+  const registered = ctx.engineAccounts.listEngines();
+  const allAccounts = registered.flatMap(eng => ctx.engineAccounts.listAccounts(eng.engine));
   const usageMap = collectAccountUsageSummaries({
     dataDir: ctx.dataDir,
     accounts: allAccounts,
     activeSessionsByAccount: ctx.executor.countActiveSessionsByAccount?.(),
     pricing: ctx.pricing,
   });
-  return BUILTIN_COCKPIT_ENGINES.map(engine => buildEngineFullView(ctx, engine, usageMap));
+  return registered.map(eng => buildEngineFullView(ctx, eng.engine, usageMap));
 }
 
-/** 为 GET /api/v1/cockpit 里的每个引擎卡片补充池摘要、当前账号用量折算与快捷切号下拉预览 */
+export function buildCockpitCatalogView(ctx: Pick<CockpitEnginesRouteContext, 'engineAccounts' | 'cliScanner' | 'registrySync'>): {
+  items: CockpitCatalogItemView[];
+  scannedAt: string;
+  registry?: AcpRegistryCacheState;
+} {
+  const specs = ctx.engineAccounts.catalog.listAll();
+  const registeredMap = new Map(ctx.engineAccounts.listEngines().map(e => [e.engine, e]));
+  const fastResults = ctx.cliScanner.scanFast(specs);
+  const fastByEngine = new Map(fastResults.map(r => [r.engine, r]));
+  const scannedAt = fastResults[0]?.scannedAt ?? new Date().toISOString();
+  const items: CockpitCatalogItemView[] = specs.map(spec => {
+    const reg = registeredMap.get(spec.id);
+    const fast = fastByEngine.get(spec.id);
+    const cached = ctx.cliScanner.getCached(spec.id);
+    const installed = Boolean(fast?.installed || cached?.installed || reg?.lastDetectedPath || reg?.customCommand?.length);
+    const selectedPath = fast?.selectedPath ?? cached?.selectedPath ?? reg?.lastDetectedPath;
+    return {
+      engine: spec.id,
+      source: spec.source,
+      protocol: spec.protocol,
+      displayName: reg?.displayName ?? spec.meta.displayName,
+      shortName: spec.meta.shortName,
+      vendor: spec.meta.vendor,
+      category: spec.meta.category,
+      iconKey: spec.meta.iconKey,
+      docsUrl: spec.meta.docsUrl,
+      installHint: spec.meta.installHint,
+      ...(spec.meta.authHint ? { authHint: spec.meta.authHint } : {}),
+      registered: Boolean(reg),
+      enabled: Boolean(reg?.enabled),
+      installed,
+      ...(selectedPath ? { selectedPath } : {}),
+      ...(fast?.suggestedCommand ?? cached?.suggestedCommand ? { suggestedCommand: fast?.suggestedCommand ?? cached?.suggestedCommand } : {}),
+      hostAuthDetected: fast?.hostAuthDetected ?? cached?.hostAuthDetected ?? 'none',
+      safetyTier: spec.capabilities.collaboration.safetyTier,
+      capabilities: spec.capabilities,
+    };
+  });
+  const registry = ctx.registrySync?.getCached();
+  return { items, scannedAt, ...(registry ? { registry } : {}) };
+}
+
+/** 为 GET /api/v1/cockpit 里的每个引擎卡片补充池摘要、能力元数据、当前账号用量折算与快捷切号下拉预览 */
 export function enrichCockpitEngineStatus<T extends { engine: SessionModelEngine }>(
   status: T,
   ctx?: Pick<CockpitEnginesRouteContext, 'engineAccounts' | 'cliScanner' | 'modelCatalog'> & {
@@ -171,22 +269,33 @@ export function enrichCockpitEngineStatus<T extends { engine: SessionModelEngine
   },
 ) {
   if (!ctx) return status;
-  const rec = ctx.engineAccounts.getEngine(status.engine);
-  const active = ctx.engineAccounts.getActiveAccount(status.engine);
-  const accounts = ctx.engineAccounts.listAccounts(status.engine);
+  const rec = ctx.engineAccounts.hasEngine(status.engine) ? ctx.engineAccounts.getEngine(status.engine) : undefined;
+  const spec = ctx.engineAccounts.catalog.get(status.engine);
+  const capabilities = ctx.engineAccounts.catalog.capabilitiesFor(status.engine);
+  const active = rec ? ctx.engineAccounts.getActiveAccount(status.engine) : undefined;
+  const accounts = rec ? ctx.engineAccounts.listAccounts(status.engine) : [];
   const scan = ctx.cliScanner.getCached(status.engine);
   const activeCatalog = active ? ctx.modelCatalog?.accountCatalog(status.engine, active.id) : undefined;
   const activeUsage = active ? ctx.usageByAccount?.get(active.id) : undefined;
   return {
     ...status,
+    displayName: rec?.displayName ?? spec?.meta.displayName ?? status.engine,
+    shortName: spec?.meta.shortName ?? rec?.displayName ?? status.engine,
+    iconKey: spec?.meta.iconKey ?? 'custom',
+    protocol: rec?.protocol ?? spec?.protocol ?? 'acp',
+    category: spec?.meta.category ?? 'custom',
+    sortOrder: rec?.sortOrder ?? spec?.defaultSortOrder ?? 100,
+    safetyTier: capabilities.collaboration.safetyTier,
+    capabilities,
+    ...(rec?.modelPrefs ? { modelPrefs: rec.modelPrefs } : {}),
     ...(active?.accountLabel ? { accountLabel: active.accountLabel } : {}),
     ...(active?.routeLabel ? { routeLabel: active.routeLabel } : {}),
     ...(activeCatalog?.quota ? { quota: activeCatalog.quota, quotaState: 'available' as const, quotaError: undefined } : activeCatalog?.quotaError ? { quotaError: activeCatalog.quotaError } : {}),
     ...(activeUsage ? { usageSummary: activeUsage } : {}),
-    enabled: rec.enabled,
-    installed: Boolean(scan?.installed || rec.lastDetectedPath || rec.customCommand?.length),
+    enabled: rec?.enabled ?? true,
+    installed: Boolean(scan?.installed || rec?.lastDetectedPath || rec?.customCommand?.length),
     ...(active ? { activeAccountId: active.id, activeAccountName: active.label } : {}),
-    poolSummary: ctx.engineAccounts.poolSummary(status.engine),
+    ...(rec ? { poolSummary: ctx.engineAccounts.poolSummary(status.engine) } : {}),
     accountsPreview: accounts.map(acct => {
       const cat = ctx.modelCatalog?.accountCatalog(status.engine, acct.id);
       return {
@@ -211,8 +320,21 @@ export async function runScanAndSyncRegistry(
   ctx: Pick<CockpitEnginesRouteContext, 'engineAccounts' | 'cliScanner' | 'modelCatalog'>,
   options: { engines?: readonly SessionModelEngine[]; force?: boolean; autoToggleIfUnconfigured?: boolean } = {},
 ): Promise<CliScanEntry[]> {
-  const entries = await ctx.cliScanner.scan(options.engines ?? BUILTIN_COCKPIT_ENGINES, { force: options.force });
+  const defaultEngines = ctx.engineAccounts.listEngines().map(e => e.engine);
+  const targetEngines = options.engines?.length ? options.engines : (defaultEngines.length ? defaultEngines : BUILTIN_COCKPIT_ENGINES);
+  const entries = await ctx.cliScanner.scan(targetEngines, { force: options.force });
   for (const entry of entries) {
+    if (!ctx.engineAccounts.hasEngine(entry.engine)) {
+      if (getBuiltinAgentSpec(entry.engine)) {
+        ctx.engineAccounts.ensurePresetEngine(entry.engine, {
+          enabled: false,
+          detectedPath: entry.selectedPath,
+          detectedVersion: entry.version,
+        });
+      } else {
+        continue;
+      }
+    }
     ctx.engineAccounts.recordScanResult(entry.engine, {
       installed: entry.installed,
       selectedPath: entry.selectedPath,
@@ -244,12 +366,128 @@ export async function handleCockpitEnginesRoute(
   ctx: CockpitEnginesRouteContext,
 ): Promise<boolean> {
   const sendErr = (error: unknown) => {
-    if (error instanceof EngineAccountError) {
+    if (error instanceof EngineAccountError || error instanceof CollaborationPresetError) {
       ctx.send(res, error.status, { error: error.message });
       return;
     }
     ctx.send(res, 400, { error: (error as Error)?.message ?? '操作失败' });
   };
+
+  const resolveKnownEngine = (engine: string, autoMaterializePreset = false): boolean => {
+    if (!isValidEngineId(engine)) return false;
+    if (ctx.engineAccounts.hasEngine(engine)) return true;
+    if (autoMaterializePreset && getBuiltinAgentSpec(engine)) {
+      const fast = ctx.cliScanner.scanOneFast(getBuiltinAgentSpec(engine)!);
+      ctx.engineAccounts.ensurePresetEngine(engine, {
+        enabled: false,
+        detectedPath: fast.selectedPath,
+      });
+      if (fast.installed || fast.hostAuthDetected !== 'none') {
+        const routeKind = fast.hostAuthDetected === 'relay'
+          ? 'relay'
+          : fast.hostAuthDetected === 'api-key'
+            ? 'api-key'
+            : fast.hostAuthDetected === 'oauth'
+              ? 'official'
+              : 'unknown';
+        ctx.engineAccounts.ensureHostDefaultAccount(engine, {
+          routeKind,
+          status: fast.hostAuthDetected === 'none' ? 'unauthenticated' : 'ready',
+        });
+      }
+      return true;
+    }
+    return false;
+  };
+
+  // GET /api/v1/cockpit/catalog (Tier 1 零子进程极速发现目录 + ACP Registry 缓存)
+  if (path === '/api/v1/cockpit/catalog' && method === 'GET') {
+    ctx.send(res, 200, buildCockpitCatalogView(ctx));
+    return true;
+  }
+
+  // POST /api/v1/cockpit/catalog/registry/sync (手动只读同步官方 ACP Registry)
+  if (path === '/api/v1/cockpit/catalog/registry/sync' && method === 'POST') {
+    if (!ctx.registrySync) {
+      ctx.send(res, 409, { error: '当前核心未启用 ACP Registry 同步服务' });
+      return true;
+    }
+    try {
+      const state = await ctx.registrySync.syncNow();
+      ctx.send(res, 200, state);
+    } catch (error) {
+      sendErr(error);
+    }
+    return true;
+  }
+
+  // GET / POST / PATCH / DELETE /api/v1/cockpit/collaboration-presets
+  if (path === '/api/v1/cockpit/collaboration-presets' && method === 'GET') {
+    const presets = ctx.collaborationPresets?.listPresets() ?? [];
+    ctx.send(res, 200, { presets });
+    return true;
+  }
+  if (path === '/api/v1/cockpit/collaboration-presets' && method === 'POST') {
+    if (!ctx.collaborationPresets) {
+      ctx.send(res, 409, { error: '当前核心未启用协作预设存储' });
+      return true;
+    }
+    try {
+      const body = await ctx.readJsonBody(req);
+      const preset = ctx.collaborationPresets.createPreset({
+        ...(typeof body.id === 'string' && body.id.trim() ? { id: body.id.trim() } : {}),
+        name: typeof body.name === 'string' ? body.name : '',
+        ...(typeof body.description === 'string' ? { description: body.description } : {}),
+        ...(typeof body.primaryEngine === 'string' ? { primaryEngine: body.primaryEngine } : {}),
+        ...(body.strategy === 'auto' || body.strategy === 'verify' || body.strategy === 'dual_review' ? { strategy: body.strategy } : {}),
+        ...(body.defaultScope === 'turn' || body.defaultScope === 'session' ? { defaultScope: body.defaultScope } : {}),
+        slots: Array.isArray(body.slots) ? body.slots as import('./collaboration-presets.js').CollaborationPresetSlot[] : [],
+        ...(typeof body.sortOrder === 'number' ? { sortOrder: body.sortOrder } : {}),
+      });
+      ctx.send(res, 201, { preset, presets: ctx.collaborationPresets.listPresets() });
+    } catch (error) {
+      sendErr(error);
+    }
+    return true;
+  }
+  const collabPresetMatch = /^\/api\/v1\/cockpit\/collaboration-presets\/([^/]+)$/.exec(path);
+  if (collabPresetMatch && method === 'PATCH') {
+    if (!ctx.collaborationPresets) {
+      ctx.send(res, 409, { error: '当前核心未启用协作预设存储' });
+      return true;
+    }
+    const id = decodeURIComponent(collabPresetMatch[1]);
+    try {
+      const body = await ctx.readJsonBody(req);
+      const preset = ctx.collaborationPresets.updatePreset(id, {
+        ...(typeof body.name === 'string' ? { name: body.name } : {}),
+        ...(typeof body.description === 'string' ? { description: body.description } : {}),
+        ...(typeof body.primaryEngine === 'string' ? { primaryEngine: body.primaryEngine } : {}),
+        ...(body.strategy === 'auto' || body.strategy === 'verify' || body.strategy === 'dual_review' ? { strategy: body.strategy } : {}),
+        ...(body.defaultScope === 'turn' || body.defaultScope === 'session' ? { defaultScope: body.defaultScope } : {}),
+        ...(Array.isArray(body.slots) ? { slots: body.slots as import('./collaboration-presets.js').CollaborationPresetSlot[] } : {}),
+        ...(typeof body.sortOrder === 'number' ? { sortOrder: body.sortOrder } : {}),
+      });
+      ctx.send(res, 200, { preset, presets: ctx.collaborationPresets.listPresets() });
+    } catch (error) {
+      sendErr(error);
+    }
+    return true;
+  }
+  if (collabPresetMatch && method === 'DELETE') {
+    if (!ctx.collaborationPresets) {
+      ctx.send(res, 409, { error: '当前核心未启用协作预设存储' });
+      return true;
+    }
+    const id = decodeURIComponent(collabPresetMatch[1]);
+    try {
+      const deleted = ctx.collaborationPresets.deletePreset(id);
+      ctx.send(res, 200, { ...deleted, presets: ctx.collaborationPresets.listPresets() });
+    } catch (error) {
+      sendErr(error);
+    }
+    return true;
+  }
 
   // GET /api/v1/cockpit/engines
   if (path === '/api/v1/cockpit/engines' && method === 'GET') {
@@ -262,7 +500,7 @@ export async function handleCockpitEnginesRoute(
     try {
       const body = await ctx.readJsonBody(req);
       const rawEngines = Array.isArray(body.engines)
-        ? body.engines.filter((e): e is SessionModelEngine => typeof e === 'string' && isBuiltinCockpitEngine(e))
+        ? body.engines.filter((e): e is SessionModelEngine => typeof e === 'string' && isValidEngineId(e) && (ctx.engineAccounts.hasEngine(e) || Boolean(getBuiltinAgentSpec(e))))
         : undefined;
       const scan = await runScanAndSyncRegistry(ctx, {
         ...(rawEngines?.length ? { engines: rawEngines } : {}),
@@ -275,11 +513,133 @@ export async function handleCockpitEnginesRoute(
     return true;
   }
 
+  // PUT /api/v1/cockpit/engines/order
+  if (path === '/api/v1/cockpit/engines/order' && method === 'PUT') {
+    try {
+      const body = await ctx.readJsonBody(req);
+      const engineIds = Array.isArray(body.engineIds) ? body.engineIds.map(String) : [];
+      ctx.engineAccounts.reorderEngines(engineIds);
+      ctx.send(res, 200, { engines: buildAllEnginesFullView(ctx) });
+    } catch (error) {
+      sendErr(error);
+    }
+    return true;
+  }
+
+  // POST /api/v1/cockpit/engines/custom
+  if (path === '/api/v1/cockpit/engines/custom' && method === 'POST') {
+    try {
+      const body = await ctx.readJsonBody(req);
+      const protocol = body.protocol === 'pi-rpc' ? 'pi-rpc' : body.protocol === 'acp' ? 'acp' : undefined;
+      if (!protocol) throw new EngineAccountError(400, '自定义引擎仅支持 acp 或 pi-rpc 协议');
+      const created = ctx.engineAccounts.createCustomEngine({
+        ...(typeof body.engine === 'string' && body.engine.trim() ? { engine: body.engine.trim() } : {}),
+        displayName: typeof body.displayName === 'string' ? body.displayName : '',
+        protocol,
+        command: Array.isArray(body.command) ? body.command.map(String) : [],
+        ...(body.env && typeof body.env === 'object' && !Array.isArray(body.env)
+          ? { env: body.env as Record<string, string> }
+          : {}),
+        ...(typeof body.defaultModel === 'string' && body.defaultModel.trim() ? { defaultModel: body.defaultModel.trim() } : {}),
+        ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
+        spec: {
+          ...(typeof body.shortName === 'string' && body.shortName.trim() ? { shortName: body.shortName.trim() } : {}),
+          ...(typeof body.iconKey === 'string' && body.iconKey.trim() ? { iconKey: body.iconKey.trim() } : {}),
+        },
+      });
+      ctx.modelCatalog?.updateMonitoredEngines(ctx.engineAccounts.enabledEngines());
+      ctx.send(res, 201, { engine: buildEngineFullView(ctx, created.engine), engines: buildAllEnginesFullView(ctx) });
+    } catch (error) {
+      sendErr(error);
+    }
+    return true;
+  }
+
+  // POST /api/v1/cockpit/engines/probe-custom
+  if (path === '/api/v1/cockpit/engines/probe-custom' && method === 'POST') {
+    try {
+      const body = await ctx.readJsonBody(req);
+      const command = validateCommandArray(Array.isArray(body.command) ? body.command as string[] : []);
+      const env = body.env !== undefined
+        ? (body.env && typeof body.env === 'object' && !Array.isArray(body.env)
+          ? validateEnvRecord(body.env as Record<string, string>)
+          : (() => { throw new EngineAccountError(400, '自定义环境变量格式无效'); })())
+        : undefined;
+      const protocol = body.protocol === 'pi-rpc' ? 'pi-rpc' : 'acp';
+      const result = await ctx.cliScanner.testCommand('custom:probe', command, env, {
+        handshakeProbe: body.handshakeProbe !== false,
+        protocol,
+      });
+      ctx.send(res, 200, result);
+    } catch (error) {
+      sendErr(error);
+    }
+    return true;
+  }
+
+  // PATCH /api/v1/cockpit/engines/:engine/model-prefs
+  const modelPrefsMatch = /^\/api\/v1\/cockpit\/engines\/([^/]+)\/model-prefs$/.exec(path);
+  if (modelPrefsMatch && method === 'PATCH') {
+    const engine = decodeURIComponent(modelPrefsMatch[1]);
+    if (!resolveKnownEngine(engine, true)) {
+      ctx.send(res, 404, { error: `不支持的引擎：${engine}` });
+      return true;
+    }
+    try {
+      const body = await ctx.readJsonBody(req);
+      const prefs = body === null || Object.keys(body).length === 0
+        ? null
+        : {
+          ...(typeof body.defaultModel === 'string' ? { defaultModel: body.defaultModel } : {}),
+          ...(Array.isArray(body.customModels) ? { customModels: body.customModels.map(String) } : {}),
+          ...(Array.isArray(body.hiddenModels) ? { hiddenModels: body.hiddenModels.map(String) } : {}),
+          ...(Array.isArray(body.modelOrder) ? { modelOrder: body.modelOrder.map(String) } : {}),
+        };
+      ctx.engineAccounts.updateModelPrefs(engine, prefs);
+      ctx.send(res, 200, { engine: buildEngineFullView(ctx, engine), engines: buildAllEnginesFullView(ctx) });
+    } catch (error) {
+      sendErr(error);
+    }
+    return true;
+  }
+
+  // DELETE /api/v1/cockpit/engines/:engine (仅自定义引擎)
+  const engineDeleteMatch = /^\/api\/v1\/cockpit\/engines\/([^/]+)$/.exec(path);
+  if (engineDeleteMatch && method === 'DELETE') {
+    const engine = decodeURIComponent(engineDeleteMatch[1]);
+    try {
+      const current = ctx.engineAccounts.getEngine(engine);
+      const accountsBefore = ctx.engineAccounts.listAccounts(engine);
+      const activeLogin = ctx.authManager.listActiveLogins().some(
+        l => l.engine === engine && (l.status === 'pending' || l.status === 'waiting_browser'),
+      );
+      if (
+        activeLogin
+        || ctx.executor.usesEngine?.(engine)
+        || accountsBefore.some(a => ctx.executor.usesAccount(a.id) || ctx.modelCatalog?.isAccountRefreshing(engine, a.id))
+      ) {
+        throw new EngineAccountError(409, `引擎「${current.displayName}」正有运行中或刷新中的会话，请先停止后再删除`);
+      }
+      const deleted = ctx.engineAccounts.deleteCustomEngine(engine);
+      for (const acct of accountsBefore) {
+        if (acct.kind === 'host_default') continue;
+        try {
+          cleanupAccountIsolationDir(ctx.dataDir, engine, acct.credentialSlot ?? acct.id);
+        } catch { /* best-effort */ }
+      }
+      ctx.modelCatalog?.updateMonitoredEngines(ctx.engineAccounts.enabledEngines());
+      ctx.send(res, 200, { ...deleted, engines: buildAllEnginesFullView(ctx) });
+    } catch (error) {
+      sendErr(error);
+    }
+    return true;
+  }
+
   // PATCH /api/v1/cockpit/engines/:engine
   const enginePatchMatch = /^\/api\/v1\/cockpit\/engines\/([^/]+)$/.exec(path);
   if (enginePatchMatch && method === 'PATCH') {
     const engine = decodeURIComponent(enginePatchMatch[1]);
-    if (!isBuiltinCockpitEngine(engine)) {
+    if (!resolveKnownEngine(engine, true)) {
       ctx.send(res, 404, { error: `不支持的引擎：${engine}` });
       return true;
     }
@@ -315,22 +675,26 @@ export async function handleCockpitEnginesRoute(
   const engineTestMatch = /^\/api\/v1\/cockpit\/engines\/([^/]+)\/test$/.exec(path);
   if (engineTestMatch && method === 'POST') {
     const engine = decodeURIComponent(engineTestMatch[1]);
-    if (!isBuiltinCockpitEngine(engine)) {
+    if (!resolveKnownEngine(engine, true)) {
       ctx.send(res, 404, { error: `不支持的引擎：${engine}` });
       return true;
     }
     try {
       const body = await ctx.readJsonBody(req);
+      const spec = ctx.engineAccounts.catalog.get(engine);
+      const defaultBin = spec?.detect.binaries[0] ?? engine;
       const customCommand = body.customCommand !== undefined
         ? validateCommandArray(Array.isArray(body.customCommand) ? body.customCommand as string[] : [])
         : ctx.engineAccounts.effectiveCommand(engine)
-          ?? (engine === 'claude-code' ? ['claude'] : engine === 'codex' ? ['codex', 'app-server'] : ['agy', 'acp']);
+          ?? [defaultBin, ...(spec?.launch.defaultArgs ?? [])];
       const customEnv = body.customEnv !== undefined
         ? (body.customEnv && typeof body.customEnv === 'object' && !Array.isArray(body.customEnv)
           ? validateEnvRecord(body.customEnv as Record<string, string>)
           : (() => { throw new EngineAccountError(400, '自定义环境变量格式无效'); })())
         : ctx.engineAccounts.runtimeEngineEnv(engine);
-      const result = await ctx.cliScanner.testCommand(engine, customCommand, customEnv);
+      const result = await ctx.cliScanner.testCommand(engine, customCommand, customEnv, {
+        handshakeProbe: body.handshakeProbe === true,
+      });
       ctx.send(res, 200, result);
     } catch (error) {
       sendErr(error);
@@ -338,19 +702,25 @@ export async function handleCockpitEnginesRoute(
     return true;
   }
 
-  // POST /api/v1/cockpit/engines/:engine/accounts  (relay / api_key add or dryRun test)
+  // POST /api/v1/cockpit/engines/:engine/accounts  (relay / api_key / env_profile add or dryRun test)
   const addAccountMatch = /^\/api\/v1\/cockpit\/engines\/([^/]+)\/accounts$/.exec(path);
   if (addAccountMatch && method === 'POST') {
     const engine = decodeURIComponent(addAccountMatch[1]);
-    if (!isBuiltinCockpitEngine(engine)) {
+    if (!resolveKnownEngine(engine, true)) {
       ctx.send(res, 404, { error: `不支持的引擎：${engine}` });
       return true;
     }
     try {
       const body = await ctx.readJsonBody(req);
-      const kind = body.kind === 'api_key' ? 'api_key' : body.kind === 'relay' ? 'relay' : undefined;
+      const kind = body.kind === 'api_key'
+        ? 'api_key'
+        : body.kind === 'relay'
+          ? 'relay'
+          : body.kind === 'env_profile'
+            ? 'env_profile'
+            : undefined;
       if (!kind) {
-        ctx.send(res, 400, { error: '添加非 OAuth 账号时 kind 须为 relay 或 api_key' });
+        ctx.send(res, 400, { error: '添加非 OAuth 账号时 kind 须为 relay、api_key 或 env_profile' });
         return true;
       }
       if (body.dryRun === true) {
@@ -359,7 +729,7 @@ export async function handleCockpitEnginesRoute(
           baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : undefined,
           apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
           authMode: typeof body.authMode === 'string' ? body.authMode as UpstreamAuthMode : undefined,
-          headers: { ...(body.headers as Record<string,string> | undefined), ...(body.secretHeaders as Record<string,string> | undefined) },
+          headers: { ...(body.headers as Record<string, string> | undefined), ...(body.secretHeaders as Record<string, string> | undefined) },
         });
         ctx.send(res, 200, probe);
         return true;
@@ -371,7 +741,7 @@ export async function handleCockpitEnginesRoute(
         ...(typeof body.baseUrl === 'string' ? { baseUrl: body.baseUrl } : {}),
         ...(typeof body.authMode === 'string' ? { authMode: body.authMode as UpstreamAuthMode } : {}),
         ...(typeof body.apiKey === 'string' ? { apiKey: body.apiKey } : {}),
-        secretHeaders: { ...(body.headers as Record<string,string> | undefined), ...(body.secretHeaders as Record<string,string> | undefined) },
+        secretHeaders: { ...(body.headers as Record<string, string> | undefined), ...(body.secretHeaders as Record<string, string> | undefined) },
         ...(body.config && typeof body.config === 'object' ? { config: body.config as LocalAccountRecord['config'] } : {}),
         ...(typeof body.routeLabel === 'string' ? { routeLabel: body.routeLabel } : {}),
       });
@@ -386,7 +756,7 @@ export async function handleCockpitEnginesRoute(
   const loginStartMatch = /^\/api\/v1\/cockpit\/engines\/([^/]+)\/accounts\/login\/start$/.exec(path);
   if (loginStartMatch && method === 'POST') {
     const engine = decodeURIComponent(loginStartMatch[1]);
-    if (!isBuiltinCockpitEngine(engine)) {
+    if (!resolveKnownEngine(engine)) {
       ctx.send(res, 404, { error: `不支持的引擎：${engine}` });
       return true;
     }
@@ -452,7 +822,7 @@ export async function handleCockpitEnginesRoute(
   const orderMatch = /^\/api\/v1\/cockpit\/engines\/([^/]+)\/accounts\/order$/.exec(path);
   if (orderMatch && method === 'PUT') {
     const engine = decodeURIComponent(orderMatch[1]);
-    if (!isBuiltinCockpitEngine(engine)) {
+    if (!resolveKnownEngine(engine)) {
       ctx.send(res, 404, { error: `不支持的引擎：${engine}` });
       return true;
     }
@@ -471,7 +841,7 @@ export async function handleCockpitEnginesRoute(
   const refreshAccountsMatch = /^\/api\/v1\/cockpit\/engines\/([^/]+)\/accounts\/refresh$/.exec(path);
   if (refreshAccountsMatch && method === 'POST') {
     const engine = decodeURIComponent(refreshAccountsMatch[1]);
-    if (!isBuiltinCockpitEngine(engine)) {
+    if (!resolveKnownEngine(engine)) {
       ctx.send(res, 404, { error: `不支持的引擎：${engine}` });
       return true;
     }
@@ -522,7 +892,7 @@ export async function handleCockpitEnginesRoute(
   if (activateMatch && method === 'POST') {
     const engine = decodeURIComponent(activateMatch[1]);
     const accountId = decodeURIComponent(activateMatch[2]);
-    if (!isBuiltinCockpitEngine(engine)) {
+    if (!resolveKnownEngine(engine)) {
       ctx.send(res, 404, { error: `不支持的引擎：${engine}` });
       return true;
     }

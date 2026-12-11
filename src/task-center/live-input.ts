@@ -338,13 +338,18 @@ export function claudeApprovalLine(request: Pick<ApprovalRequest, 'id' | 'input'
     response: allow ? { behavior: 'allow', updatedInput: request.input } : { behavior: 'deny', message } } });
 }
 
+/** Pi / OMP 扩展向人提问的交互方法集合（不得在 bypassPermissions 下被自动空值/首项作答） */
+export const PI_USER_INPUT_METHODS = new Set(['pi:input', 'pi:editor', 'pi:select']);
+
 /**
  * 请求里带的结构化问题；没有时空数组。
- * 只认 Codex 的 requestUserInput：Claude Code 的 AskUserQuestion 权限请求同样带 input.questions，
- * 但题目没有 id、回答格式也不同，仍按普通工具审批处理。
+ * 识别 Codex 的 requestUserInput 与 Pi / OMP 的 input / editor / select 向人提问：
+ * Claude Code 的 AskUserQuestion 权限请求同样带 input.questions，但题目没有 id、回答格式也不同，仍按普通工具审批处理。
  */
 export function questionsOf(request: Pick<ApprovalRequest, 'input' | 'method'>): ApprovalQuestion[] {
-  return request.method === CODEX_USER_INPUT_METHOD && Array.isArray(request.input.questions) ? request.input.questions as ApprovalQuestion[] : [];
+  const isStructured = request.method === CODEX_USER_INPUT_METHOD
+    || (typeof request.method === 'string' && PI_USER_INPUT_METHODS.has(request.method));
+  return isStructured && Array.isArray(request.input.questions) ? request.input.questions as ApprovalQuestion[] : [];
 }
 
 /**

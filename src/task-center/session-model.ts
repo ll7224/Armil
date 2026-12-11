@@ -23,9 +23,17 @@ import {
   type AgyAuthSource,
 } from './agy-auth.js';
 import { withSystemProxyEnv } from './system-proxy.js';
+import {
+  applyModelPreferences,
+  DEFAULT_AGENT_CATALOG,
+  isValidEngineId,
+  type EngineId,
+  type EngineModelPreferences,
+} from './engines/index.js';
 export { maskEmail };
 
-export type SessionModelEngine = 'claude-code' | 'codex' | 'agy';
+export type NativeCockpitEngine = 'claude-code' | 'codex' | 'agy';
+export type SessionModelEngine = EngineId;
 export type SessionModelOptionSource = 'default' | 'config' | 'cli' | 'builtin';
 
 export type CockpitEngineRouteKind = 'official' | 'relay' | 'api-key' | 'unknown';
@@ -122,9 +130,14 @@ export interface CatalogEngineEntry {
   error?: string;
 }
 
-type PersistedCatalog = Partial<Record<SessionModelEngine, CatalogEngineEntry>> & {
+interface PersistedCatalog {
+  'claude-code'?: CatalogEngineEntry;
+  codex?: CatalogEngineEntry;
+  agy?: CatalogEngineEntry;
+  /** 开放式扩展引擎缓存（MA-01：避免与顶层 accounts 键冲突，老三家继续保持顶层字段兼容） */
+  engines?: Record<string, CatalogEngineEntry>;
   accounts?: Record<string, CatalogEngineEntry>;
-};
+}
 
 /** 允许模型名、别名及常见修饰符（例如 claude-opus-5-5[1m]、org/model:tag），禁止空白与控制字符 */
 export const SESSION_MODEL_PATTERN = /^[^\s\x00-\x1f\x7f]{1,160}$/;
@@ -164,7 +177,7 @@ const AGY_LABEL_EFFORT_SUFFIX = /\s*\((low|medium|high|xhigh|max|ultra)\)\s*$/i;
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 
 export function isSessionModelEngine(engine: string): engine is SessionModelEngine {
-  return engine === 'claude-code' || engine === 'codex' || engine === 'agy';
+  return isValidEngineId(engine) && engine !== 'direct' && engine !== 'core';
 }
 
 export function normalizeRequestedModel(model?: string | null): string {
@@ -1086,6 +1099,8 @@ export function mergeAgentModelCatalog(params: {
   agentModel?: string;
   agentModels?: readonly string[];
   cliEntry?: CatalogEngineEntry;
+  modelPrefs?: EngineModelPreferences;
+  allowCustomOverride?: boolean;
   env?: NodeJS.ProcessEnv;
 }): AgentModelCatalog {
   const env = params.env ?? process.env;
@@ -1168,11 +1183,17 @@ export function mergeAgentModelCatalog(params: {
       pushOption(item);
     }
   }
-  return {
-    defaultModel,
-    ...(effectiveDefaultHint ? { resolvedDefaultModel: effectiveDefaultHint } : {}),
+  const applied = applyModelPreferences(
     options,
-    allowCustom: params.engine !== 'agy',
+    params.modelPrefs,
+    modelId => ({ value: modelId, label: modelId, source: 'config' as const }),
+  );
+  const allowCustom = params.allowCustomOverride ?? DEFAULT_AGENT_CATALOG.capabilitiesFor(params.engine).allowCustomModel;
+  return {
+    defaultModel: applied.defaultModel ?? defaultModel,
+    ...(effectiveDefaultHint ? { resolvedDefaultModel: effectiveDefaultHint } : {}),
+    options: applied.options,
+    allowCustom,
     ...(params.cliEntry?.probedAt ? { probedAt: params.cliEntry.probedAt } : {}),
   };
 }
@@ -1799,13 +1820,17 @@ export function watchedFilesForEngine(engine: SessionModelEngine, env: NodeJS.Pr
     const dir = env.CODEX_HOME || join(home, '.codex');
     return [...new Set([join(dir, 'auth.json'), ...codexConfigWatchFiles(env)])];
   }
-  return [
-    join(home, '.gemini', 'antigravity-cli', 'settings.json'),
-    join(home, '.gemini', 'settings.json'),
-    join(home, '.gemini', 'oauth_creds.json'),
-    join(home, '.gemini', 'antigravity', 'config.json'),
-    join(home, '.config', 'antigravity', 'config.json'),
-  ];
+  if (engine === 'agy') {
+    return [
+      join(home, '.gemini', 'antigravity-cli', 'settings.json'),
+      join(home, '.gemini', 'settings.json'),
+      join(home, '.gemini', 'oauth_creds.json'),
+      join(home, '.gemini', 'antigravity', 'config.json'),
+      join(home, '.config', 'antigravity', 'config.json'),
+    ];
+  }
+  const spec = DEFAULT_AGENT_CATALOG.get(engine);
+  return (spec?.detect.hostAuthHints?.configPaths ?? []).map(rel => join(home, rel));
 }
 
 function fileFingerprint(files: readonly string[]): string {
@@ -1976,19 +2001,42 @@ export class LocalModelCatalog {
     } catch { /* catalog cache is best-effort */ }
   }
 
-  catalogForAgent(agent: { engine: string; model?: string; models?: readonly string[] }): AgentModelCatalog | undefined {
+  private getEngineEntry(engine: SessionModelEngine): CatalogEngineEntry | undefined {
+    if (engine === 'claude-code' || engine === 'codex' || engine === 'agy') {
+      return this.cache[engine];
+    }
+    return this.cache.engines?.[engine];
+  }
+
+  private setEngineEntry(engine: SessionModelEngine, entry: CatalogEngineEntry): void {
+    if (engine === 'claude-code' || engine === 'codex' || engine === 'agy') {
+      this.cache = { ...this.cache, [engine]: entry };
+    } else {
+      this.cache = { ...this.cache, engines: { ...(this.cache.engines ?? {}), [engine]: entry } };
+    }
+  }
+
+  catalogForAgent(agent: {
+    engine: string;
+    model?: string;
+    models?: readonly string[];
+    modelPrefs?: EngineModelPreferences;
+    allowCustomOverride?: boolean;
+  }): AgentModelCatalog | undefined {
     if (!isSessionModelEngine(agent.engine)) return undefined;
     return mergeAgentModelCatalog({
       engine: agent.engine,
       agentModel: agent.model,
       agentModels: agent.models,
-      cliEntry: this.cache[agent.engine],
+      cliEntry: this.getEngineEntry(agent.engine),
+      modelPrefs: agent.modelPrefs,
+      allowCustomOverride: agent.allowCustomOverride,
       env: this.options.env ?? process.env,
     });
   }
 
   engineStatus(engine: SessionModelEngine): CockpitEngineStatus {
-    const entry = this.cache[engine];
+    const entry = this.getEngineEntry(engine);
     const alert = this.runtimeAlerts.get(engine);
     const refreshing = this.inflight.has(engine);
     const staleThreshold = this.options.staleThresholdMs ?? STALE_THRESHOLD_MS;
@@ -2051,7 +2099,7 @@ export class LocalModelCatalog {
     detectedDefault?: string,
     defaultServiceTiers?: SessionServiceTierOption[],
   ): void {
-    const prev = this.cache[engine];
+    const prev = this.getEngineEntry(engine);
     const prevByValue = new Map((prev?.options ?? []).map(item => [item.value, item]));
     const normalized: CatalogModelItem[] = options
       .map(item => {
@@ -2083,7 +2131,7 @@ export class LocalModelCatalog {
       && prev.detectedDefault === next.detectedDefault
       && JSON.stringify(prev.defaultServiceTiers ?? null) === JSON.stringify(next.defaultServiceTiers ?? null);
     if (unchanged) return;
-    this.cache = { ...this.cache, [engine]: next };
+    this.setEngineEntry(engine, next);
     this.save();
   }
 
@@ -2094,7 +2142,7 @@ export class LocalModelCatalog {
   recordModelEfforts(engine: SessionModelEngine, modelValue: string, supportedEfforts: readonly string[], currentEffort?: string): void {
     const cleanModel = modelValue.trim();
     if (!cleanModel || cleanModel === 'default') return;
-    const prev = this.cache[engine];
+    const prev = this.getEngineEntry(engine);
     if (!prev?.options?.length) return;
     const idx = prev.options.findIndex(item => item.value === cleanModel);
     if (idx < 0) return;
@@ -2134,7 +2182,7 @@ export class LocalModelCatalog {
       delete next.defaultSupportedEfforts;
       delete next.defaultEffort;
     }
-    this.cache = { ...this.cache, [engine]: next };
+    this.setEngineEntry(engine, next);
     this.save();
   }
 
@@ -2441,11 +2489,8 @@ export class LocalModelCatalog {
   private saveAccountEntry(engine: SessionModelEngine, accountId: string, entry: CatalogEngineEntry, isActive: boolean): void {
     const key = `${engine}:${accountId}`;
     const accounts = { ...(this.cache.accounts ?? {}), [key]: entry };
-    this.cache = {
-      ...this.cache,
-      accounts,
-      ...(isActive ? { [engine]: entry } : {}),
-    };
+    this.cache = { ...this.cache, accounts };
+    if (isActive) this.setEngineEntry(engine, entry);
     this.save();
   }
 
@@ -2612,7 +2657,7 @@ export class LocalModelCatalog {
 
   private isEngineStale(engine: SessionModelEngine, maxAgeMs: number): boolean {
     const activeId = this.options.activeAccountId?.(engine);
-    const entry = (activeId ? this.accountCatalog(engine, activeId) : undefined) ?? this.cache[engine];
+    const entry = (activeId ? this.accountCatalog(engine, activeId) : undefined) ?? this.getEngineEntry(engine);
     if (!entry?.probedAt || entry.error) return true;
     if ((engine === 'codex' || engine === 'claude-code') && (entry.schemaVersion ?? 1) < CATALOG_SCHEMA_VERSION) {
       return true;
@@ -2721,7 +2766,7 @@ export class LocalModelCatalog {
         };
         const entry = await run();
         if (entry && (entry.options.length || entry.detectedDefault || entry.version || entry.routeLabel)) {
-          const prev = activeCtx?.accountId ? this.accountCatalog(engine, activeCtx.accountId) : this.cache[engine];
+          const prev = activeCtx?.accountId ? this.accountCatalog(engine, activeCtx.accountId) : this.getEngineEntry(engine);
           const merged: CatalogEngineEntry = {
             ...prev,
             ...entry,
@@ -2752,7 +2797,7 @@ export class LocalModelCatalog {
           }
           delete merged.error;
           if (activeCtx?.accountId) this.saveAccountEntry(engine, activeCtx.accountId, merged, this.options.activeAccountId?.(engine) === activeCtx.accountId);
-          else { this.cache = { ...this.cache, [engine]: merged }; this.save(); }
+          else { this.setEngineEntry(engine, merged); this.save(); }
           if (engine === 'codex' && merged.version) {
             const prevCodexVer = this.lastKnownCodexVersion ?? prev?.version;
             this.lastKnownCodexVersion = merged.version;
@@ -2769,27 +2814,21 @@ export class LocalModelCatalog {
           if (engine === 'agy') this.lastAgyQuotaProbeAt = Date.now();
           if (isExplicitRefresh) this.runtimeAlerts.delete(engine);
         } else if (isExplicitRefresh) {
-          const prev = this.cache[engine];
-          this.cache = {
-            ...this.cache,
-            [engine]: {
-              options: prev?.options ?? [],
-              ...prev,
-              error: '未探测到 CLI 响应，保留上次可用目录',
-            },
-          };
+          const prev = this.getEngineEntry(engine);
+          this.setEngineEntry(engine, {
+            options: prev?.options ?? [],
+            ...prev,
+            error: '未探测到 CLI 响应，保留上次可用目录',
+          });
         }
       } catch (err) {
         if (isExplicitRefresh) {
-          const prev = this.cache[engine];
-          this.cache = {
-            ...this.cache,
-            [engine]: {
-              options: prev?.options ?? [],
-              ...prev,
-              error: redactAlertSummary((err as Error)?.message ?? '探测失败'),
-            },
-          };
+          const prev = this.getEngineEntry(engine);
+          this.setEngineEntry(engine, {
+            options: prev?.options ?? [],
+            ...prev,
+            error: redactAlertSummary((err as Error)?.message ?? '探测失败'),
+          });
         }
       }
       finally { this.inflight.delete(engine); }
