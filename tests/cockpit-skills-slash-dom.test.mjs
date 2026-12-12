@@ -257,6 +257,36 @@ test('cockpit DOM: persistent left rail Skills workspace, /MODEL -> effort drill
     }), { headers: { 'content-type': 'text/event-stream' } });
     if (path === '/api/v1/snapshot') return Response.json({ seq: 0, workItems: [] });
     if (path === '/api/v1/cockpit') return Response.json(snapshot);
+    if (path === '/api/v1/cockpit/engines') return Response.json({
+      engines: snapshot.engines.map(e => ({
+        engine: e.engine,
+        kind: 'native',
+        displayName: e.engine === 'claude-code' ? 'Claude Code' : e.engine === 'codex' ? 'Codex' : 'Antigravity',
+        enabled: true,
+        installed: true,
+        version: '1.0.0',
+        rotationEnabled: false,
+        rotationStrategy: 'priority',
+        candidates: [],
+        installHint: { command: '', docsUrl: '', note: '' },
+        poolSummary: { total: 1, enabled: 1, ready: 1, cooling: 0, authExpired: 0, unauthenticated: 0, rotationEnabled: false, rotationStrategy: 'priority' },
+        accounts: [{
+          id: `host-${e.engine}`,
+          engine: e.engine,
+          kind: 'host_default',
+          label: '本机默认',
+          enabled: true,
+          active: true,
+          status: 'ready',
+          routeKind: 'official',
+          sortOrder: 0,
+          secretConfigured: false,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        }],
+      })),
+    });
+    if (path === '/api/v1/cockpit/catalog') return Response.json({ items: [] });
     if (path === '/api/v1/cockpit/skills') return Response.json(skillsSnapshot);
     if (path === '/api/v1/cockpit/skills/refresh') return Response.json(skillsSnapshot);
     if (path === '/api/v1/cockpit/skills/content') {
@@ -625,9 +655,10 @@ test('cockpit DOM: persistent left rail Skills workspace, /MODEL -> effort drill
   assert.equal(contentCalls.at(-1).skillId, 'claude-grill', 'replayed skill pill opens matching (engine, name) skill');
   assert.equal(document.querySelector('[data-skills-tab="claude-code"]').classList.contains('is-active'), true);
 
-  // 点击引擎弹窗中的「管理技能 →」直达对应引擎页签
-  document.querySelector('[data-rail-popover-toggle="engines"]').click();
-  const jumpBtn = document.querySelector('[data-open-skills-engine="codex"]');
+  // 点击 Agent 接入中心中 Codex 分组上的「1 技能 →」直达对应引擎页签
+  document.querySelector('[data-rail-engines]').click();
+  await until(() => Boolean(document.querySelector('[data-ea-open-skills="codex"]')));
+  const jumpBtn = document.querySelector('[data-ea-open-skills="codex"]');
   assert.ok(jumpBtn);
   jumpBtn.click();
   assert.equal(document.querySelector('[data-cockpit-body]').classList.contains('is-skills-view'), true);

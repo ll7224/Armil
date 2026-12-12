@@ -332,19 +332,16 @@ test('AP-05 DOM: left-rail popover quick-switch, engines view, ToS gate, OAuth +
     opener: { url: async u => { openedUrls.push(u); } },
   });
 
-  // 1. 打开左侧引擎浮层：验证快切下拉、池摘要与「管理账号 →」入口
-  document.querySelector('[data-rail-popover-toggle="engines"]').click();
-  await until(() => document.querySelector('[data-quick-switch-account="agy"]'));
-  assert.match(document.querySelector('[data-rail-popover="engines"]').textContent, /池内 2\/2 可用/);
-  assert.match(document.querySelector('[data-rail-popover="engines"]').textContent, /管理账号 →/);
-
-  const quickSelect = document.querySelector('[data-quick-switch-account="agy"]');
-  quickSelect.value = 'agy-acc-2';
-  quickSelect.dispatchEvent(new Event('change', { bubbles: true }));
+  // 1. 点击左侧上半区引擎图标直达「Agent 接入中心」，在折叠表行内直接切号
+  document.querySelector('[data-rail-engines]').click();
+  await until(() => document.querySelector('[data-ea-account="agy-acc-2"] [data-ea-activate="agy-acc-2"]'));
+  assert.ok(document.querySelector('[data-cockpit-body]').classList.contains('is-engines-view'));
+  assert.equal(document.querySelector('[data-rail-popover="engines"]'), null, 'retired engine popover must not exist');
+  document.querySelector('[data-ea-account="agy-acc-2"] [data-ea-activate="agy-acc-2"]').click();
   await until(() => requests.some(r => r.path === '/api/v1/cockpit/engines/agy/accounts/agy-acc-2/activate'));
 
-  // 2. 点击「管理账号 →」切到独立引擎与账号管理视图
-  document.querySelector('[data-open-engines-view="agy"]').click();
+  // 2. 点击左侧引擎列表中 Antigravity 进入单引擎详情视图
+  document.querySelector('[data-ea-rail-engine="agy"]').click();
   await until(() => document.querySelector('[data-ea-scan]') && document.querySelector('[data-ea-rotation-toggle]'));
   assert.ok(document.querySelector('[data-cockpit-body]').classList.contains('is-engines-view'));
 
@@ -517,9 +514,9 @@ test('AP-05 DOM: picking a Magpie candidate fills "agy run acp" and pinning same
   await until(() => document.querySelector('[data-worktree-notice]')?.textContent?.includes('已锁定本会话账号'));
 
   // 2. 打开引擎管理页点击 Magpie 候选路径 → 填入 "agy run acp"
-  document.querySelector('[data-rail-popover-toggle="engines"]').click();
-  await until(() => document.querySelector('[data-open-engines-view="agy"]'));
-  document.querySelector('[data-open-engines-view="agy"]').click();
+  document.querySelector('[data-rail-engines]').click();
+  await until(() => document.querySelector('[data-ea-rail-engine="agy"]'));
+  document.querySelector('[data-ea-rail-engine="agy"]').click();
   await until(() => document.querySelector('[data-ea-pick-candidate="/Applications/magpie.app/Contents/MacOS/magpie"]'));
   document.querySelector('[data-ea-pick-candidate="/Applications/magpie.app/Contents/MacOS/magpie"]').click();
   await until(() => document.querySelector('[data-ea-cmd-input]')?.value === '/Applications/magpie.app/Contents/MacOS/magpie agy run acp');
@@ -587,9 +584,9 @@ test('AP-05 DOM: local agy login auto-opens browser once and keeps modal DOM sta
         },
       },
     });
-    document.querySelector('[data-rail-popover-toggle="engines"]').click();
-    await until(() => document.querySelector('[data-open-engines-view="agy"]'));
-    document.querySelector('[data-open-engines-view="agy"]').click();
+    document.querySelector('[data-rail-engines]').click();
+    await until(() => document.querySelector('[data-ea-rail-engine="agy"]'));
+    document.querySelector('[data-ea-rail-engine="agy"]').click();
     await until(() => document.querySelector('[data-ea-open-add]'));
     document.querySelector('[data-ea-open-add]').click();
     await until(() => document.querySelector('[data-ea-start-oauth]'));
@@ -621,9 +618,9 @@ test('AP-05 DOM: local agy login auto-opens browser once and keeps modal DOM sta
       routes: makeRoutes(),
       opener: { url: async u => { claudeLocalOpened.push(u); } },
     });
-    document.querySelector('[data-rail-popover-toggle="engines"]').click();
-    await until(() => document.querySelector('[data-open-engines-view="claude-code"]'));
-    document.querySelector('[data-open-engines-view="claude-code"]').click();
+    document.querySelector('[data-rail-engines]').click();
+    await until(() => document.querySelector('[data-ea-rail-engine="claude-code"]'));
+    document.querySelector('[data-ea-rail-engine="claude-code"]').click();
     await until(() => document.querySelector('[data-ea-open-add]'));
     document.querySelector('[data-ea-open-add]').click();
     await until(() => document.querySelector('[data-ea-start-oauth]'));
@@ -643,9 +640,9 @@ test('AP-05 DOM: local agy login auto-opens browser once and keeps modal DOM sta
       routes: makeRoutes(),
       opener: { url: async u => { remoteOpened.push(u); } },
     });
-    document.querySelector('[data-rail-popover-toggle="engines"]').click();
-    await until(() => document.querySelector('[data-open-engines-view="claude-code"]'));
-    document.querySelector('[data-open-engines-view="claude-code"]').click();
+    document.querySelector('[data-rail-engines]').click();
+    await until(() => document.querySelector('[data-ea-rail-engine="claude-code"]'));
+    document.querySelector('[data-ea-rail-engine="claude-code"]').click();
     await until(() => document.querySelector('[data-ea-open-add]'));
     document.querySelector('[data-ea-open-add]').click();
     await until(() => document.querySelector('[data-ea-start-oauth]'));
@@ -725,9 +722,9 @@ test('DOM: host_default & relay auth_expired accounts render recover CTA (not br
     },
   });
 
-  document.querySelector('[data-rail-popover-toggle="engines"]').click();
-  await until(() => document.querySelector('[data-open-engines-view="claude-code"]'));
-  document.querySelector('[data-open-engines-view="claude-code"]').click();
+  document.querySelector('[data-rail-engines]').click();
+  await until(() => document.querySelector('[data-ea-rail-engine="claude-code"]'));
+  document.querySelector('[data-ea-rail-engine="claude-code"]').click();
   await until(() => document.querySelector('[data-ea-account="host-claude-code"]'));
 
   // host_default relay must NOT show broken data-ea-relogin; must show data-ea-recover

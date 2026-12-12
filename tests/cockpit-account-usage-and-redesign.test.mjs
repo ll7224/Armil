@@ -530,16 +530,22 @@ test('redesigned engines-accounts view renders iconic category cards, compact ti
 
   await ctrl.open();
 
-  const catCards = host.querySelectorAll('.ea-cat-card');
-  assert.equal(catCards.length, 4);
-  for (const card of catCards) {
-    assert.ok(card.querySelector('svg'), `category card "${card.textContent.trim()}" must include an SVG icon`);
-    // Regression: version tag must never live inside Row 1 (.ea-cat-row1) where it would push count pill outside card border
-    assert.equal(card.querySelector('.ea-cat-row1 .ea-cat-ver'), null, 'category card Row 1 must not mix version with title + count pill');
+  const overviewCard = host.querySelector('.ea-cat-card');
+  assert.ok(overviewCard?.querySelector('svg'), 'overview card must include an SVG icon');
+  const railRows = host.querySelectorAll('[data-ea-rail-engine]');
+  assert.equal(railRows.length, 2, 'installed engines rendered in unified switch rail');
+  for (const row of railRows) {
+    assert.ok(row.querySelector('svg'), `rail row "${row.textContent.trim()}" must include an SVG icon`);
+    assert.ok(row.querySelector('[data-ea-toggle-engine]'), 'rail row must include inline enable switch');
   }
 
-  const tiles = host.querySelectorAll('.ea-acct-card');
-  assert.equal(tiles.length, 3);
+  // Proposal A: all account rows start collapsed by default
+  const ledgerItems = host.querySelectorAll('.ea-ledger-item');
+  assert.equal(ledgerItems.length, 3);
+  for (const item of ledgerItems) {
+    assert.equal(item.classList.contains('is-open'), false, 'account rows must start collapsed by default');
+    assert.equal(item.querySelector('.ea-ledger-expand').hidden, true);
+  }
   assert.ok(host.querySelector('.ea-status-dot'), 'active account badge should include live emerald status dot');
   assert.ok(host.querySelector('.ea-cache-pill.is-high'), 'high cache hit rate should render semantic cache pill');
   assert.ok(host.querySelector('.ea-q-label.is-grp-g'), 'Antigravity Gemini window should carry group color class');
@@ -556,11 +562,24 @@ test('redesigned engines-accounts view renders iconic category cards, compact ti
   // Global 7D summary includes priced Claude spend + unpriced agy spend -> displays "+" suffix
   assert.match(host.querySelector('.ea-global-stat').textContent, /\$299\.60\+/);
 
+  // Clicking a collapsed row expands its full telemetry; clicking "全部展开" opens all rows
+  host.querySelector('[data-ea-toggle-expand="c1"]').click();
+  assert.equal(host.querySelector('[data-ea-account="c1"]').classList.contains('is-open'), true);
+  assert.equal(host.querySelector('[data-ea-account="c1"] .ea-ledger-expand').hidden, false);
+  host.querySelector('[data-ea-toggle-expand-all]').click();
+  for (const item of host.querySelectorAll('.ea-ledger-item')) {
+    assert.equal(item.classList.contains('is-open'), true);
+  }
+  host.querySelector('[data-ea-toggle-expand-all]').click();
+  for (const item of host.querySelectorAll('.ea-ledger-item')) {
+    assert.equal(item.classList.contains('is-open'), false);
+  }
+
   host.querySelector('[data-ea-activate="c2"]').click();
   await new Promise(r => setTimeout(r, 10));
   assert.deepEqual(activatedCalls, [{ engine: 'claude-code', accountId: 'c2' }]);
 
-  host.querySelector('[data-ea-select-engine="claude-code"]').click();
+  host.querySelector('[data-ea-rail-engine="claude-code"]').click();
   assert.ok(host.querySelector('.ea-failover-chain'), 'failover chain should render when rotation is enabled');
 
   // Audit CSS in cockpit.css: verify strict 4px spacing grid on .ea-* and .cockpit-engine-popover declarations

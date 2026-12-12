@@ -1,13 +1,14 @@
 /**
- * 驾驶舱「Agent 接入中心与账号池管理」全页视图渲染（MA-04 整体重设计）。
+ * 驾驶舱「Agent 接入中心与账号池管理」全页视图渲染（方案 A：线性折叠表 + 统一 Switch 左栏 + 内嵌下载启用流）。
  *
- * 严格遵循 desktop/DESIGN.md 与定稿原型（prototype.html）：
- * - 90/10 中性灰留白 + 克制信号蓝强调色，4px 间距网格，Reicon 18/1.5/24；
- * - 左侧固定 268px 主列表（全部总览 / 已启用支持排序 / 本机已发现·未启用一键启用 / 发现与自定义入口）；
- * - 右侧按 `capabilities.accountPool` 自适应渲染：
- *   - `full-isolated`（Claude / Codex / Antigravity）：完整多账号遥测小方块、5H/7D 进度条、7D 折算、限额自动轮换与接力链路；
- *   - `env-profiles` / `host-only`（DSH / OMP / CodeBuddy / 自定义 ACP 等）：能力标签条、命令与环境抽屉、本机默认 + 环境 Profile 列表与授权命令复制，零空白配额条；
- * - 统一 3 Tab「发现与接入 Agent」弹窗：30+ 主流目录 / 官方 ACP Registry（只读发现）/ 自定义 ACP·Pi-RPC（带实时握手测试）。
+ * 严格遵循 desktop/DESIGN.md：
+ * - 90/10 中性灰留白 + 克制信号蓝强调色，4px 硬栅格，Reicon 18/1.5/24；
+ * - 左侧固定 280px 主导航：即时搜索 / 全部总览 / 本机已安装（统一 Switch 开关，未启用保留可见呈关闭态）/ 未下载可折叠分组（行内下载入口）/ 进程治理与自定义入口；
+ * - 右侧按选中状态自适应渲染：
+ *   - 全部总览 / 原生多账号引擎（full-isolated）：按引擎分组的 50px 线性手风琴折叠表（默认全部折叠，点行展开完整 5H/7D/累计遥测与倒计时）；引擎头合入模型数、技能快捷入口与运行时告警；
+ *   - 未下载引擎：内嵌受控安装面板（官方命令预览、前置环境检查、一键下载并启用、实时终端日志与取消、装完自动扫描启用并衔接登录引导）；
+ *   - env-profiles / host-only 引擎：能力标签条、命令与环境抽屉、本机默认 + 环境 Profile 列表、模型偏好，零空白配额条；
+ * - 统一 3 Tab「发现与接入 Agent」弹窗：30+ 主流目录（支持直接进入下载启用）/ 官方 ACP Registry / 自定义 ACP·Pi-RPC。
  */
 import {
   collabChannelLabel,
@@ -21,6 +22,8 @@ import {
   type CockpitCatalogEntry,
   type CockpitEngineFullView,
   type CockpitEngineId,
+  type CockpitEngineStatus,
+  type CockpitInstallSessionView,
   type CockpitLoginSessionView,
   type CockpitQuotaWindow,
   type CustomEngineProbeResult,
@@ -85,6 +88,7 @@ export interface EnginesAccountsViewState {
   engines: CockpitEngineFullView[];
   catalogEntries?: CockpitCatalogEntry[];
   registryState?: AcpRegistryStateView;
+  liveEngineStatuses?: readonly CockpitEngineStatus[];
   selectedTab: EnginesViewTab;
   selectedEngine: CockpitEngineId;
   loading: boolean;
@@ -92,6 +96,14 @@ export interface EnginesAccountsViewState {
   refreshingAccounts: boolean;
   notice?: { text: string; tone?: 'info' | 'error' };
   accountFeedback?: ReadonlyMap<string, AccountActionFeedback>;
+  expandedAccountIds?: ReadonlySet<string>;
+  railSearch?: string;
+  uninstalledOpen?: boolean;
+  uninstalledShowAll?: boolean;
+  installsByEngine?: ReadonlyMap<string, CockpitInstallSessionView>;
+  processSummary?: string;
+  canOpenSkills?: boolean;
+  canOpenProcesses?: boolean;
   commandDraft?: string;
   envDraft?: string;
   customModelDraft?: string;
@@ -102,6 +114,7 @@ export interface EnginesAccountsViewState {
 }
 
 const NATIVE_FULL_ISOLATED = new Set(['claude-code', 'codex', 'agy']);
+const DEFAULT_UNINSTALLED_PREVIEW_COUNT = 6;
 
 /** Reicon 18×18 / 1.5px 线宽图标，置入 24×24 透明框（遵循 DESIGN.md Reicon 18/1.5/24 规范） */
 const reicon = (paths: string) =>
@@ -118,6 +131,8 @@ const EA_ICONS = {
   sliders: reicon('<path d="M4 7h10M18 7h2M14 5v4M4 17h4M12 17h8M8 15v4"/>'),
   more: reicon('<circle cx="6" cy="12" r="1.2" fill="currentColor"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/><circle cx="18" cy="12" r="1.2" fill="currentColor"/>'),
   close: reicon('<path d="M6 6l12 12M18 6L6 18"/>'),
+  chevDown: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>',
+  downloadSm: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M8 11l4 4 4-4M5 19h14"/></svg>',
   arrowRight: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10M9.5 4.5 13 8l-3.5 3.5"/></svg>',
 } as const;
 
@@ -145,7 +160,7 @@ function engineDisplayLabelById(engine: string, engines?: readonly CockpitEngine
 export function formatResetCountdown(resetsAt?: string, nowMs = Date.now()): string {
   if (!resetsAt) return '—';
   const target = Date.parse(resetsAt);
-  if (!Number.isFinite(target)) return '—';
+  if (!Number.isFinite(target) || target <= 0) return '—';
   const diffSec = Math.max(0, Math.floor((target - nowMs) / 1000));
   if (diffSec <= 0) return '即将重置';
   const days = Math.floor(diffSec / 86400);
@@ -156,14 +171,24 @@ export function formatResetCountdown(resetsAt?: string, nowMs = Date.now()): str
   return `${Math.max(1, mins)}m`;
 }
 
-function compactWindowLabel(raw: string, totalWindows: number): string {
+function formatAgeLabel(iso?: string, nowMs = Date.now()): string {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts) || ts <= 0) return '';
+  const mins = Math.max(0, Math.floor((nowMs - ts) / 60000));
+  if (mins < 1) return '刚刚检查';
+  if (mins < 60) return `${mins}m 前检查`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h 前检查`;
+  return `${Math.floor(hours / 24)}d 前检查`;
+}
+
+function compactWindowLabel(raw: string, _totalWindows?: number): string {
   const clean = raw.trim();
-  if (totalWindows >= 3) {
-    if (/gemini.*5\s*h/i.test(clean)) return 'G·5H';
-    if (/gemini.*7\s*d/i.test(clean)) return 'G·7D';
-    if (/(?:claude|gpt).*5\s*h/i.test(clean)) return 'C·5H';
-    if (/(?:claude|gpt).*7\s*d/i.test(clean)) return 'C·7D';
-  }
+  if (/gemini.*5\s*h/i.test(clean)) return 'G·5H';
+  if (/gemini.*7\s*d/i.test(clean)) return 'G·7D';
+  if (/(?:claude|gpt).*5\s*h/i.test(clean)) return 'C·5H';
+  if (/(?:claude|gpt).*7\s*d/i.test(clean)) return 'C·7D';
   if (/^5\s*h$/i.test(clean) || /5\s*(?:小时|h)/i.test(clean)) return '5H';
   if (/^7\s*d$/i.test(clean) || /7\s*(?:天|d)/i.test(clean)) return '7D';
   return clean.length > 6 ? clean.slice(0, 6) : clean;
@@ -196,43 +221,37 @@ function formatStatusBadge(acct: CockpitAccountView): { text: string; cls: strin
   return { text: '就绪待命', cls: 'is-ready', cardTone: '' };
 }
 
-function deriveTierAndMeta(acct: CockpitAccountView): { tier: string; meta: string } {
-  const tier = acct.routeLabel
+function deriveCompactRoute(acct: CockpitAccountView): string {
+  const primaryIdentity = (acct.accountLabel || acct.label || '').trim();
+  const cleanTier = acct.routeLabel
     ? acct.routeLabel
       .replace(/^Google\s+/i, '')
       .replace(/^Anthropic\s+/i, '')
       .replace(/^中转\s*·\s*/i, '中转 ')
-    : acct.kind === 'host_default'
-      ? '本机默认'
-      : acct.kind === 'oauth'
-        ? 'OAuth'
-        : acct.kind === 'relay'
-          ? 'Relay'
-          : acct.kind === 'env_profile'
-            ? '环境 Profile'
-            : 'API Key';
-
+      .trim()
+    : '';
   const parts: string[] = [];
   if (acct.kind === 'host_default') {
-    parts.push('宿主共享');
+    if (cleanTier && cleanTier !== primaryIdentity && cleanTier !== '本机默认') parts.push(cleanTier);
+    else parts.push('宿主共享');
   } else if (acct.kind === 'oauth') {
-    parts.push('oauth', '隔离目录');
-  } else if (acct.kind === 'env_profile') {
-    parts.push('环境变量组');
-    const envKeys = Object.keys(acct.config?.extraEnv ?? {});
-    if (envKeys.length) parts.push(envKeys.slice(0, 2).join(', '));
+    parts.push(cleanTier ? `OAuth · ${cleanTier}` : 'OAuth');
   } else if (acct.kind === 'relay') {
-    parts.push('中转通道');
+    let host = '';
     if (acct.baseUrl) {
-      try { parts.push(new URL(acct.baseUrl).host); } catch { parts.push(acct.baseUrl); }
+      try { host = new URL(acct.baseUrl).host; } catch { host = acct.baseUrl; }
     }
-  } else {
-    parts.push('API Key', '0600 密钥');
+    parts.push(host ? `Relay · ${host}` : (cleanTier || '中转'));
+  } else if (acct.kind === 'api_key') {
+    parts.push(cleanTier || 'API Key');
+  } else if (acct.kind === 'env_profile') {
+    const envKeys = Object.keys(acct.config?.extraEnv ?? {});
+    parts.push(envKeys.length ? envKeys.slice(0, 2).join(', ') : '环境 Profile');
   }
-  if (acct.accountLabel && acct.label && acct.label !== acct.accountLabel) {
+  if (acct.accountLabel && acct.label && acct.label !== acct.accountLabel && !parts.includes(acct.label)) {
     parts.push(acct.label);
   }
-  return { tier: tier.length > 14 ? tier.slice(0, 14) : tier, meta: parts.join(' · ') };
+  return parts.join(' · ');
 }
 
 function brandKey(engine: CockpitEngineId): string {
@@ -240,6 +259,37 @@ function brandKey(engine: CockpitEngineId): string {
   if (engine === 'codex') return 'codex';
   if (engine === 'agy') return 'agy';
   return 'generic';
+}
+
+function renderMiniQuotaSummary(acct: CockpitAccountView): string {
+  const windows = acct.quota?.windows ?? [];
+  if (windows.length) {
+    // Pick up to 2 most informative windows (for 4-window agy show G·5H & C·5H; for 2-window show 5H & 7D)
+    const picked = windows.length >= 3
+      ? [
+        windows.find(w => /gemini.*5\s*h/i.test(w.label)) ?? windows[0],
+        windows.find(w => /(?:claude|gpt).*5\s*h/i.test(w.label)) ?? windows[1],
+      ].filter((w, i, arr): w is CockpitQuotaWindow => Boolean(w) && arr.indexOf(w) === i)
+      : windows.slice(0, 2);
+
+    return `<div class="ea-mini-bars">${picked.map(win => {
+      const pct = Math.max(0, Math.min(100, Math.round(win.usedPercent)));
+      const barTone = pct >= 100 ? ' is-stop' : pct >= 85 ? ' is-warn' : pct >= 60 ? ' is-mid' : ' is-ok';
+      const short = compactWindowLabel(win.label, windows.length);
+      const grpTone = short.startsWith('G·') ? ' is-grp-g' : short.startsWith('C·') ? ' is-grp-c' : '';
+      return `<span class="ea-mini-bar" title="${esc(win.label)}：已用 ${pct}%">
+        <span class="ea-mini-label${grpTone}">${esc(short)}</span>
+        <span class="ea-mini-track" aria-hidden="true"><span class="ea-mini-fill${barTone}" style="width:${pct}%"></span></span>
+        <span class="ea-mini-pct${barTone}">${pct}%</span>
+      </span>`;
+    }).join('')}</div>`;
+  }
+
+  if (acct.status === 'auth_expired') return '<span class="ea-ledger-fallback is-stop">凭据失效 · 已暂停</span>';
+  if (acct.kind === 'relay' || acct.routeKind === 'relay') return '<span class="ea-ledger-fallback">服务端管理 · 兜底</span>';
+  if (acct.kind === 'api_key' || acct.routeKind === 'api-key') return '<span class="ea-ledger-fallback">按量计费通道</span>';
+  if (acct.engine === 'claude-code' && acct.routeKind === 'official') return '<span class="ea-ledger-fallback">官方直连 · 被动感知</span>';
+  return '<span class="ea-ledger-fallback">暂未探测额度</span>';
 }
 
 function renderQuotaColumn(acct: CockpitAccountView): string {
@@ -260,10 +310,12 @@ function renderQuotaColumn(acct: CockpitAccountView): string {
         <span class="ea-q-reset${rstTone}">${esc(reset)}</span>
       </div>`;
     }).join('');
-    const foot = windows.length <= 2
-      ? `<div class="ea-q-note">${acct.engine === 'codex' ? '实时推送限额' : '官方额度窗口'}</div>`
-      : '';
-    return `<div class="ea-quota-col">${rows}${foot}</div>`;
+    const credits = acct.quota?.creditsSummary
+      ? `<div class="ea-q-note">${esc(acct.quota.creditsSummary)}</div>`
+      : windows.length <= 2
+        ? `<div class="ea-q-note">${acct.engine === 'codex' ? '实时推送限额' : '官方额度窗口'}</div>`
+        : '';
+    return `<div class="ea-quota-col">${rows}${credits}</div>`;
   }
 
   if (acct.status === 'auth_expired') {
@@ -337,37 +389,43 @@ function formatProbeHint(acct: CockpitAccountView): string {
   return '本机会话实测折算';
 }
 
-function renderAccountTile(
+function renderAccountLedgerRow(
   acct: CockpitAccountView,
   indexInEngine: number,
   totalInEngine: number,
   online: boolean,
+  isOpen: boolean,
   feedback?: AccountActionFeedback,
   engines?: readonly CockpitEngineFullView[],
 ): string {
   const st = formatStatusBadge(acct);
   const busy = feedback?.tone === 'busy';
   const dis = online && !busy ? '' : ' disabled';
-  const { tier, meta } = deriveTierAndMeta(acct);
   const primaryIdentity = acct.accountLabel || acct.label;
+  const routeMeta = deriveCompactRoute(acct);
   const u = acct.usageSummary ?? emptyUsage();
   const activeSessions = u.activeSessions;
-  const slotMax = 6;
-  const slotPct = Math.min(100, Math.round((activeSessions / slotMax) * 100));
+  const cost7d = formatBucketCost(u.window7d);
 
   let primaryCta = '';
+  let rowPinnedCta = '';
   if (acct.kind === 'oauth' && (acct.status === 'auth_expired' || acct.status === 'unauthenticated')) {
-    primaryCta = `<button type="button" class="btn-ink ea-btn-sm ea-intent-btn is-pinned" data-ea-relogin="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>重新登录</button>`;
+    primaryCta = `<button type="button" class="btn-ink ea-btn-xs ea-intent-btn is-pinned" data-ea-relogin="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>重新登录</button>`;
+    rowPinnedCta = primaryCta;
   } else if (acct.kind !== 'oauth' && acct.status === 'auth_expired') {
     const label = busy && feedback?.action === 'recover' ? '恢复中…' : '恢复就绪';
-    primaryCta = `<button type="button" class="btn-ink ea-btn-sm ea-intent-btn is-pinned" data-ea-recover="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>${label}</button>`;
+    primaryCta = `<button type="button" class="btn-ink ea-btn-xs ea-intent-btn is-pinned" data-ea-recover="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>${label}</button>`;
+    rowPinnedCta = primaryCta;
   } else if (acct.status === 'cooling') {
     const label = busy && feedback?.action === 'clearCooldown' ? '解除中…' : '解除冷却';
-    primaryCta = `<button type="button" class="btn-line ea-btn-sm ea-intent-btn is-pinned" data-ea-clear-cooldown="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>${label}</button>`;
+    primaryCta = `<button type="button" class="btn-line ea-btn-xs ea-intent-btn is-pinned" data-ea-clear-cooldown="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>${label}</button>`;
+    rowPinnedCta = primaryCta;
   } else if (!acct.active && acct.enabled && acct.status === 'ready') {
     const switching = busy && feedback?.action === 'activate';
-    primaryCta = `<button type="button" class="btn-ink ea-btn-sm ea-intent-btn${switching ? ' is-pinned' : ''}" data-ea-activate="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>${switching ? '切换中…' : '设为当前'}</button>`;
+    primaryCta = `<button type="button" class="btn-ink ea-btn-xs ea-intent-btn${switching ? ' is-pinned' : ''}" data-ea-activate="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>${switching ? '切换中…' : '设为当前'}</button>`;
+    rowPinnedCta = primaryCta;
   }
+
   const feedbackHtml = feedback
     ? `<div class="ea-tile-feedback is-${feedback.tone}" data-ea-account-feedback="${esc(acct.id)}" role="${feedback.tone === 'error' ? 'alert' : 'status'}">${esc(feedback.text)}</div>`
     : '';
@@ -381,52 +439,30 @@ function renderAccountTile(
     : '';
   const statusDot = st.cls === 'is-run' ? '<i class="ea-status-dot" aria-hidden="true"></i>' : '';
 
-  return `<article class="ea-acct-card is-brand-${brand}${acct.active ? ' is-active' : ''}${st.cardTone}${acct.enabled ? '' : ' is-disabled'}" data-ea-account="${esc(acct.id)}" data-ea-account-engine="${esc(acct.engine)}">
-    <div class="ea-tile-head">
-      <div class="ea-tile-title">
-        <span class="ea-brand-glyph ${agentEngineClass(acct.engine)}" aria-hidden="true">${agentEngineIcon(acct.engine)}</span>
-        <strong class="ea-tile-identity" title="${esc(primaryIdentity)}">${esc(primaryIdentity)}</strong>
-      </div>
-      <span class="ea-status-tag ${st.cls}">${statusDot}${esc(st.text)}</span>
-    </div>
-
-    <div class="ea-tile-meta">
-      <div class="ea-tile-tags">
-        <span class="ea-tier-pill is-tier-${brand}${acct.active ? ' is-active' : ''}">${esc(tier)}</span>
-        <span class="ea-meta-text" title="${esc(meta)}">${esc(meta)}</span>
-      </div>
+  return `<article class="ea-ledger-item is-brand-${brand}${acct.active ? ' is-active' : ''}${st.cardTone}${acct.enabled ? '' : ' is-disabled'}${isOpen ? ' is-open' : ''}" data-ea-account="${esc(acct.id)}" data-ea-account-engine="${esc(acct.engine)}">
+    <div class="ea-ledger-row" data-ea-toggle-expand="${esc(acct.id)}" role="button" tabindex="0" aria-expanded="${isOpen ? 'true' : 'false'}" aria-label="${esc(primaryIdentity)} 账号详情">
       <span class="ea-order-badge" title="${esc(engineDisplayLabelById(acct.engine, engines))} 顺位 #${indexInEngine + 1}">#${indexInEngine + 1}</span>
-    </div>
-
-    <div class="ea-telemetry">
-      ${renderQuotaColumn(acct)}
-      <div class="ea-telemetry-sep" aria-hidden="true"></div>
-      ${renderSpendColumn(acct)}
-    </div>
-
-    <div class="ea-tile-sub">
-      <span class="ea-probe-note${acct.lastError ? ' is-error' : ''}" ${acct.lastError ? 'role="status"' : ''}>${esc(formatProbeHint(acct))}</span>
-      <div class="ea-tile-quick">
-        ${cachePillHtml}
-        <button type="button" class="btn-ghost ea-btn-icon ea-intent-btn${acct.refreshing ? ' is-pinned is-spinning' : ''}" data-ea-refresh-one="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}" title="${acct.refreshing ? '探测中…' : '刷新该账号额度'}" aria-label="刷新该账号额度"${dis || (acct.refreshing ? ' disabled' : '')}>${EA_ICONS.refreshSm}</button>
-        ${primaryCta}
+      <div class="ea-ledger-ident">
+        <strong class="ea-ledger-name" title="${esc(primaryIdentity)}">${esc(primaryIdentity)}</strong>
+        ${routeMeta ? `<span class="ea-ledger-route" title="${esc(routeMeta)}">${esc(routeMeta)}</span>` : ''}
       </div>
-    </div>
-
-    ${feedbackHtml}
-
-    <div class="ea-tile-foot">
-      <div class="ea-slot-meter" title="当前占用该账号的活跃/常驻会话数">
-        <span class="ea-slot-label">活跃会话</span>
-        <span class="ea-slot-track" aria-hidden="true"><span class="ea-slot-fill${activeSessions > 0 ? ' is-on' : ''}" style="width:${slotPct}%"></span></span>
-        <span class="ea-slot-num${activeSessions > 0 ? ' is-on' : ''}"><b>${activeSessions}</b></span>
+      <div class="ea-ledger-status">
+        <span class="ea-status-tag ${st.cls}">${statusDot}${esc(st.text)}</span>
       </div>
-
-      <div class="ea-foot-controls">
-        <button type="button" class="ea-pill-switch${acct.enabled ? ' is-on' : ''}" role="switch" aria-checked="${acct.enabled ? 'true' : 'false'}" aria-label="${acct.enabled ? '停用账号' : '启用账号'}" title="${acct.enabled ? '已启用（点击停用）' : '已停用（点击启用）'}" data-ea-toggle-acct="${esc(acct.id)}" data-ea-next-enabled="${acct.enabled ? '0' : '1'}"${dis}></button>
+      <div class="ea-ledger-quota">${renderMiniQuotaSummary(acct)}</div>
+      <div class="ea-ledger-cost">
+        <span class="ea-s-cost${cost7d.unknown ? ' is-unknown' : ''}" title="${esc(cost7d.title)}">${esc(cost7d.text)}</span>
+      </div>
+      <div class="ea-ledger-sessions" title="当前占用该账号的活跃会话数">
+        <span class="ea-slot-num${activeSessions > 0 ? ' is-on' : ''}"><b>${activeSessions}</b> 会话</span>
+      </div>
+      <div class="ea-ledger-controls">
+        ${rowPinnedCta}
+        <button type="button" class="ea-pill-switch is-sm${acct.enabled ? ' is-on' : ''}" role="switch" aria-checked="${acct.enabled ? 'true' : 'false'}" aria-label="${acct.enabled ? '停用账号' : '启用账号'}" title="${acct.enabled ? '已启用（点击停用）' : '已停用（点击启用）'}" data-ea-toggle-acct="${esc(acct.id)}" data-ea-next-enabled="${acct.enabled ? '0' : '1'}"${dis}></button>
         <details class="ea-more-menu">
           <summary class="btn-ghost ea-more-trigger" aria-label="更多账号操作">${EA_ICONS.more}</summary>
           <div class="ea-more-popover" role="menu">
+            ${!acct.active && acct.enabled && acct.status === 'ready' ? `<button type="button" class="ea-menu-item" role="menuitem" data-ea-activate="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>设为当前账号</button>` : ''}
             ${indexInEngine > 0 ? `<button type="button" class="ea-menu-item" role="menuitem" data-ea-move-up="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>提高顺位优先级</button>` : ''}
             ${indexInEngine < totalInEngine - 1 ? `<button type="button" class="ea-menu-item" role="menuitem" data-ea-move-down="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>降低顺位优先级</button>` : ''}
             <button type="button" class="ea-menu-item" role="menuitem" data-ea-refresh-one="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis || (acct.refreshing ? ' disabled' : '')}>探测模型与剩余额度</button>
@@ -435,6 +471,28 @@ function renderAccountTile(
             ${acct.kind !== 'host_default' ? `<button type="button" class="ea-menu-item is-danger" role="menuitem" data-ea-delete="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>删除托管账号</button>` : ''}
           </div>
         </details>
+        <span class="ea-ledger-chev" aria-hidden="true">${EA_ICONS.chevDown}</span>
+      </div>
+    </div>
+
+    ${feedbackHtml && !isOpen ? `<div class="ea-ledger-feedback-inline">${feedbackHtml}</div>` : ''}
+
+    <div class="ea-ledger-expand"${isOpen ? '' : ' hidden'}>
+      <div class="ea-telemetry">
+        ${renderQuotaColumn(acct)}
+        <div class="ea-telemetry-sep" aria-hidden="true"></div>
+        ${renderSpendColumn(acct)}
+      </div>
+      ${isOpen ? feedbackHtml : ''}
+      <div class="ea-expand-foot">
+        <div class="ea-expand-foot-left">
+          <span class="ea-probe-note${acct.lastError ? ' is-error' : ''}" ${acct.lastError ? 'role="status"' : ''}>${esc(formatProbeHint(acct))}</span>
+          ${cachePillHtml}
+          <span class="ea-order-badge">顺位 #${indexInEngine + 1}</span>
+        </div>
+        <div class="ea-expand-foot-right">
+          <button type="button" class="btn-line ea-btn-xs${acct.refreshing ? ' is-spinning' : ''}" data-ea-refresh-one="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis || (acct.refreshing ? ' disabled' : '')}>${acct.refreshing ? '探测中…' : '刷新额度'}</button>
+        </div>
       </div>
     </div>
   </article>`;
@@ -555,7 +613,7 @@ function renderFailoverChain(engine: CockpitEngineFullView): string {
   </div>`;
 }
 
-function capabilityTagsForEngine(eng: CockpitEngineFullView): string[] {
+function capabilityTagsForEngine(eng: Pick<CockpitEngineFullView, 'engine' | 'protocol' | 'capabilities' | 'safetyTier'>): string[] {
   const caps = eng.capabilities;
   const out: string[] = [];
   out.push(protocolDisplayLabel(eng.protocol, eng.engine));
@@ -681,11 +739,98 @@ function renderModelPrefsSection(eng: CockpitEngineFullView, state: EnginesAccou
   </section>`;
 }
 
+function renderUninstalledDetailPanel(
+  entry: CockpitCatalogEntry,
+  state: EnginesAccountsViewState,
+): string {
+  const dis = state.online ? '' : ' disabled';
+  const install = state.installsByEngine?.get(entry.engine) ?? entry.activeInstall;
+  const isRunning = install?.status === 'running' || install?.status === 'verifying';
+  const prereq = entry.installPrereq;
+  const prereqBlocked = prereq ? !prereq.available : false;
+  const protoLabel = protocolDisplayLabel(entry.protocol, entry.engine);
+  const safetyLabel = safetyTierLabel(entry.safetyTier, entry.engine);
+  const capTags = capabilityTagsForEngine(entry).filter(tag => tag !== protoLabel && tag !== safetyLabel);
+
+  let ctaHtml: string;
+  if (isRunning && install) {
+    ctaHtml = `<button type="button" class="btn-line ea-btn-sm" data-ea-cancel-install="${esc(install.installId)}"${dis}>取消安装</button>`;
+  } else if (install?.status === 'succeeded') {
+    ctaHtml = `<button type="button" class="btn-ink ea-btn-sm" data-ea-select-engine="${esc(entry.engine)}">进入配置</button>`;
+  } else if (prereqBlocked) {
+    ctaHtml = `<button type="button" class="btn-line ea-btn-sm" data-ea-copy-cmd="${esc(entry.installHint.command)}">复制官方命令</button>`;
+  } else {
+    ctaHtml = `<button type="button" class="btn-ink ea-btn-sm" data-ea-start-install="${esc(entry.engine)}"${dis}>${EA_ICONS.downloadSm}<span>${install?.status === 'failed' ? '重试下载并启用' : '下载并启用'}</span></button>`;
+  }
+
+  const prereqChipHtml = prereq
+    ? `<span class="ea-chip${prereq.available ? ' is-ok' : ' is-warn'}" title="${esc(prereq.binaryPath ?? prereq.detail)}">${esc(prereq.detail)}</span>`
+    : '';
+
+  const installProgressHtml = install
+    ? `<div class="ea-install-progress" data-ea-install-status="${esc(install.status)}">
+        <div class="ea-install-stage-row">
+          <span class="ea-install-stage${install.status === 'failed' ? ' is-error' : install.status === 'succeeded' ? ' is-ok' : ''}">${esc(install.stage)}</span>
+          <span class="ea-muted-sm">${install.status === 'running' ? '执行中…' : install.status === 'verifying' ? '自动探测中…' : install.status === 'succeeded' ? '已完成' : install.status === 'cancelled' ? '已取消' : '已中止'}</span>
+        </div>
+        <div class="ea-install-bar${install.status === 'running' || install.status === 'verifying' ? ' is-active' : ''}">
+          <div class="ea-install-bar-fill${install.status === 'succeeded' ? ' is-ok' : install.status === 'failed' ? ' is-stop' : ''}" style="width:${install.status === 'succeeded' ? 100 : install.status === 'verifying' ? 90 : install.status === 'failed' ? 100 : 56}%"></div>
+        </div>
+        ${install.error ? `<p class="ea-error" role="alert">${esc(install.error)}</p>` : ''}
+        <pre class="ea-install-log">${esc(install.outputTail || `$ ${install.command}`)}</pre>
+        ${install.status === 'succeeded' && (install.authHint?.command || entry.authHint?.command) ? `<div class="ea-install-next">
+          <span>后续登录命令：<code>${esc(install.authHint?.command ?? entry.authHint?.command ?? '')}</code></span>
+          <button type="button" class="btn-line ea-btn-xs" data-ea-copy-cmd="${esc(install.authHint?.command ?? entry.authHint?.command ?? '')}">复制登录命令</button>
+        </div>` : ''}
+      </div>`
+    : `<div class="ea-install-note-row">
+        <span class="ea-muted-sm">${prereqBlocked
+          ? `本机未检测到前置工具 ${prereq?.binary ?? ''}，请先安装前置工具后再点「扫描本机」，或复制上方命令自行安装。`
+          : `点击「下载并启用」后将在本机受控终端中执行上述官方安装命令，安装完成后自动扫描并启用。${entry.authHint?.command ? ` 启用后可在终端运行 ${entry.authHint.command} 登录。` : ''}`}</span>
+      </div>`;
+
+  return `<section class="ea-install-panel" data-ea-install-panel="${esc(entry.engine)}">
+    <div class="ea-hero">
+      <div class="ea-hero-main">
+        <span class="ea-hero-icon ${agentEngineClass(entry.engine)}" aria-hidden="true">${agentEngineIcon(entry.iconKey || entry.engine, 22)}</span>
+        <div class="ea-hero-title-group">
+          <h2>${esc(entry.displayName)}</h2>
+          <div class="ea-hero-meta">
+            <span class="ea-chip">${esc(protocolDisplayLabel(entry.protocol, entry.engine))}</span>
+            <span class="ea-chip">${esc(safetyTierLabel(entry.safetyTier, entry.engine))}</span>
+            ${prereqChipHtml}
+          </div>
+        </div>
+      </div>
+      <div class="ea-hero-actions">
+        ${ctaHtml}
+      </div>
+    </div>
+
+    ${capTags.length ? `<div class="ea-cap-strip" aria-label="引擎能力标签">
+      ${capTags.map(tag => `<span class="ea-cap-item"><i class="ea-cap-dot" aria-hidden="true"></i><span>${esc(tag)}</span></span>`).join('')}
+    </div>` : ''}
+
+    <div class="ea-block">
+      <div class="ea-block-head">
+        <h3 class="ea-block-title">官方安装命令</h3>
+        <button type="button" class="btn-line ea-btn-xs" data-ea-copy-cmd="${esc(entry.installHint.command)}">复制命令</button>
+      </div>
+      <div class="ea-install-cmd-box">
+        <code>${esc(entry.installHint.command)}</code>
+      </div>
+      ${entry.installHint.note ? `<p class="ea-muted-sm">${esc(entry.installHint.note)}</p>` : ''}
+      ${installProgressHtml}
+    </div>
+  </section>`;
+}
+
 function renderDiscoveryModal(
   modal: EnginesViewModalState,
   engines: readonly CockpitEngineFullView[],
   catalogEntries: readonly CockpitCatalogEntry[] = [],
   registryState?: AcpRegistryStateView,
+  installsByEngine?: ReadonlyMap<string, CockpitInstallSessionView>,
 ): string {
   const tab: DiscoveryModalTab = modal.discoveryTab ?? 'catalog';
   const filter: CatalogFilterKind = modal.catalogFilter ?? 'all';
@@ -706,7 +851,7 @@ function renderDiscoveryModal(
 
     const filterBtns: Array<{ id: CatalogFilterKind; label: string }> = [
       { id: 'all', label: `全部 (${catalogEntries.length})` },
-      { id: 'installed', label: `已发现 (${catalogEntries.filter(e => e.installed).length})` },
+      { id: 'installed', label: `已安装 (${catalogEntries.filter(e => e.installed).length})` },
       { id: 'cn', label: '国内主流' },
       { id: 'global', label: '海外大厂' },
       { id: 'oss', label: '开源极客' },
@@ -725,13 +870,18 @@ function renderDiscoveryModal(
           const installed = live?.installed ?? entry.installed;
           const enabled = live?.enabled ?? entry.enabled;
           const copied = modal.copiedKey === entry.engine;
+          const activeInstall = installsByEngine?.get(entry.engine) ?? entry.activeInstall;
+          const installing = activeInstall?.status === 'running' || activeInstall?.status === 'verifying';
           let actionHtml: string;
           if (enabled) {
             actionHtml = `<button type="button" class="btn-line ea-btn-sm" data-ea-catalog-open="${esc(entry.engine)}">已启用 · 配置</button>`;
           } else if (installed) {
             actionHtml = `<button type="button" class="btn-ink ea-btn-sm" data-ea-quick-enable="${esc(entry.engine)}"${modal.busy ? ' disabled' : ''}>立即启用</button>`;
+          } else if (installing) {
+            actionHtml = `<button type="button" class="btn-line ea-btn-sm" data-ea-open-install="${esc(entry.engine)}">安装中 · 查看</button>`;
           } else {
-            actionHtml = `<button type="button" class="btn-line ea-btn-sm" data-ea-copy-install="${esc(entry.engine)}" data-ea-copy-cmd="${esc(entry.installHint.command)}">${copied ? '已复制命令' : '复制安装命令'}</button>`;
+            actionHtml = `<button type="button" class="btn-ghost ea-btn-sm" data-ea-copy-install="${esc(entry.engine)}" data-ea-copy-cmd="${esc(entry.installHint.command)}">${copied ? '已复制' : '复制命令'}</button>
+              <button type="button" class="btn-ink ea-btn-sm" data-ea-open-install="${esc(entry.engine)}">下载并启用</button>`;
           }
           return `<div class="ea-catalog-row" data-ea-catalog-row="${esc(entry.engine)}">
             <div class="ea-catalog-left">
@@ -741,7 +891,7 @@ function renderDiscoveryModal(
                   <strong>${esc(entry.displayName)}</strong>
                   <span class="ea-chip">${esc(protocolDisplayLabel(entry.protocol, entry.engine))}</span>
                   <span class="ea-chip">${esc(safetyTierLabel(entry.safetyTier, entry.engine))}</span>
-                  ${installed ? '<span class="ea-chip is-ok">本机已安装</span>' : ''}
+                  ${installed ? '<span class="ea-chip is-ok">本机已安装</span>' : entry.installPrereq ? `<span class="ea-chip${entry.installPrereq.available ? ' is-ok' : ' is-warn'}">${esc(entry.installPrereq.binary)}</span>` : ''}
                 </div>
                 <div class="ea-catalog-sub"><code>${esc(entry.installHint.command)}</code></div>
               </div>
@@ -845,9 +995,10 @@ export function renderEnginesAccountsModal(
   engines: readonly CockpitEngineFullView[],
   catalogEntries?: readonly CockpitCatalogEntry[],
   registryState?: AcpRegistryStateView,
+  installsByEngine?: ReadonlyMap<string, CockpitInstallSessionView>,
 ): string {
   if (modal.kind === 'discovery') {
-    return renderDiscoveryModal(modal, engines, catalogEntries, registryState);
+    return renderDiscoveryModal(modal, engines, catalogEntries, registryState, installsByEngine);
   }
 
   if (modal.kind === 'add-env-profile') {
@@ -1048,20 +1199,142 @@ function formatAggregateCost(agg: Aggregate7dSummary): string {
   return `${formatUsd(agg.costUsd)}${agg.hasUnknown ? '+' : ''}`;
 }
 
+interface InstalledRailItem {
+  engine: string;
+  displayName: string;
+  iconKey: string;
+  protocol?: CockpitEngineFullView['protocol'];
+  version?: string;
+  enabled: boolean;
+  installed: boolean;
+  isFullIsolated: boolean;
+  readyCount: number;
+  totalCount: number;
+  hasWarn: boolean;
+  hasAlert: boolean;
+  draggable: boolean;
+  sortOrder: number;
+}
+
+function resolveEngineStatus(
+  eng: CockpitEngineFullView,
+  liveStatuses?: readonly CockpitEngineStatus[],
+): CockpitEngineStatus | undefined {
+  return liveStatuses?.find(s => s.engine === eng.engine) ?? eng.status;
+}
+
+function renderEngineMetaLinks(
+  eng: CockpitEngineFullView,
+  status: CockpitEngineStatus | undefined,
+  canOpenSkills: boolean,
+): string {
+  const parts: string[] = [];
+  if (typeof status?.modelCount === 'number' && status.modelCount > 0) {
+    parts.push(`<span class="ea-meta-stat">${status.modelCount} 模型</span>`);
+  }
+  if (typeof status?.skillCount === 'number') {
+    const hasSkillErr = Boolean(status.skillErrorCount && status.skillErrorCount > 0);
+    const skillLabel = `${status.skillCount} 技能${hasSkillErr ? ` · ${status.skillErrorCount} 告警` : ''}`;
+    if (canOpenSkills) {
+      parts.push(`<button type="button" class="btn-ghost ea-link-xs${hasSkillErr ? ' is-warn' : ''}" data-ea-open-skills="${esc(eng.engine)}">${esc(skillLabel)} →</button>`);
+    } else {
+      parts.push(`<span class="ea-meta-stat${hasSkillErr ? ' is-warn' : ''}">${esc(skillLabel)}</span>`);
+    }
+  } else if (canOpenSkills && (eng.engine === 'claude-code' || eng.engine === 'codex' || eng.engine === 'agy')) {
+    parts.push(`<button type="button" class="btn-ghost ea-link-xs" data-ea-open-skills="${esc(eng.engine)}">管理技能 →</button>`);
+  }
+  return parts.join('');
+}
+
 export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): string {
   const isAll = state.selectedTab === 'all';
-  const current = state.engines.find(e => e.engine === state.selectedEngine) ?? state.engines[0];
   const dis = state.online ? '' : ' disabled';
+  const railQuery = (state.railSearch ?? '').trim().toLowerCase();
+  const expandedIds = state.expandedAccountIds ?? new Set<string>();
+  const catalogEntries = Array.isArray(state.catalogEntries) ? state.catalogEntries : [];
+  const enginesList = Array.isArray(state.engines) ? state.engines : [];
+  const engineById = new Map(enginesList.map(e => [e.engine, e]));
+  const catalogById = new Map(catalogEntries.map(c => [c.engine, c]));
 
-  // Split engines into enabled vs discovered-but-disabled (plus native disabled stays in primary list if visible)
-  const enabledEngines = state.engines.filter(e => e.enabled || NATIVE_FULL_ISOLATED.has(e.engine));
-  const discoveredEngines = state.engines.filter(e => !e.enabled && !NATIVE_FULL_ISOLATED.has(e.engine) && e.installed);
+  // Build unified Installed list (enabled + installed-but-disabled) and Uninstalled list
+  const installedItems: InstalledRailItem[] = [];
+  const seenInstalled = new Set<string>();
+  for (const eng of state.engines) {
+    if (!eng.installed && !eng.enabled && !eng.isCustom) {
+      // Uninstalled & disabled preset goes to the "未下载" list if present in catalog
+      if (catalogById.has(eng.engine)) continue;
+    }
+    seenInstalled.add(eng.engine);
+    const liveStatus = resolveEngineStatus(eng, state.liveEngineStatuses);
+    const isFull = resolveAccountPoolMode(eng) === 'full-isolated';
+    installedItems.push({
+      engine: eng.engine,
+      displayName: engineDisplayLabel(eng),
+      iconKey: eng.iconKey || eng.engine,
+      protocol: eng.protocol,
+      version: eng.version ?? liveStatus?.version,
+      enabled: eng.enabled,
+      installed: eng.installed,
+      isFullIsolated: isFull,
+      readyCount: eng.poolSummary.ready,
+      totalCount: eng.poolSummary.total,
+      hasWarn: eng.poolSummary.cooling > 0 || eng.poolSummary.authExpired > 0,
+      hasAlert: Boolean(liveStatus?.lastRuntimeAlert || liveStatus?.error),
+      draggable: eng.enabled,
+      sortOrder: eng.sortOrder ?? 100,
+    });
+  }
+  for (const cat of catalogEntries) {
+    if (seenInstalled.has(cat.engine)) continue;
+    if (cat.installed || cat.enabled) {
+      seenInstalled.add(cat.engine);
+      installedItems.push({
+        engine: cat.engine,
+        displayName: cat.displayName,
+        iconKey: cat.iconKey || cat.engine,
+        protocol: cat.protocol,
+        version: cat.version,
+        enabled: cat.enabled,
+        installed: cat.installed,
+        isFullIsolated: cat.capabilities?.accountPool === 'full-isolated',
+        readyCount: 0,
+        totalCount: 0,
+        hasWarn: false,
+        hasAlert: false,
+        draggable: cat.enabled,
+        sortOrder: 500,
+      });
+    }
+  }
+  // Enabled first (by sortOrder), then installed-but-disabled below (by sortOrder)
+  installedItems.sort((a, b) => {
+    if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+    return a.sortOrder - b.sortOrder || a.displayName.localeCompare(b.displayName);
+  });
+
+  const uninstalledEntries = catalogEntries.filter(cat => !seenInstalled.has(cat.engine));
+
+  const matchesSearch = (id: string, name: string, extra = '') => {
+    if (!railQuery) return true;
+    return `${id} ${name} ${extra}`.toLowerCase().includes(railQuery);
+  };
+  const visibleInstalled = installedItems.filter(item => matchesSearch(item.engine, item.displayName));
+  const visibleUninstalled = uninstalledEntries.filter(entry => matchesSearch(entry.engine, entry.displayName, `${entry.vendor ?? ''} ${entry.shortName}`));
+
+  const currentEngine = state.engines.find(e => e.engine === state.selectedEngine);
+  const currentCatalog = catalogById.get(state.selectedEngine);
+  const selectedUninstalled = !isAll && currentCatalog && (!currentEngine || (!currentEngine.installed && !currentEngine.enabled))
+    ? currentCatalog
+    : undefined;
+  const current = currentEngine ?? state.engines[0];
 
   // Global aggregate telemetry across all engines
-  const installedEngines = state.engines.filter(e => e.installed).length;
+  const installedCount = installedItems.filter(i => i.installed).length;
+  const enabledCount = installedItems.filter(i => i.enabled).length;
   let totalReady = 0;
   let totalAccounts = 0;
   const global7d: Aggregate7dSummary = { costUsd: 0, tokens: 0, hasPriced: false, hasUnknown: false };
+  const probeTimestamps: string[] = [];
   for (const eng of state.engines) {
     totalReady += eng.poolSummary.ready;
     totalAccounts += eng.poolSummary.total;
@@ -1070,11 +1343,15 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
     global7d.tokens += s.tokens;
     if (s.hasPriced) global7d.hasPriced = true;
     if (s.hasUnknown) global7d.hasUnknown = true;
+    const st = resolveEngineStatus(eng, state.liveEngineStatuses);
+    if (st?.probedAt) probeTimestamps.push(st.probedAt);
   }
+  const latestProbeLabel = formatAgeLabel(probeTimestamps.sort().at(-1));
 
-  // 1. Left Rail Master List (All Overview + Enabled + Discovered + Discovery/Custom Entry)
+  // 1. Left Master Rail (Search + All Overview + Unified Installed with Switch + Collapsible Uninstalled + Footer)
   const globalCostText = formatAggregateCost(global7d);
   const globalCostCls = globalCostText === '费用未知' ? 'ea-cat-unknown' : 'ea-cat-gold';
+
   const allCatHtml = `<button type="button" class="ea-cat-card${isAll ? ' is-active' : ''}" data-ea-select-engine="all">
     <span class="ea-cat-icon is-all">${EA_ICONS.grid}</span>
     <span class="ea-cat-body">
@@ -1086,124 +1363,175 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
     </span>
   </button>`;
 
-  const engineCatsHtml = enabledEngines.map(eng => {
-    const brand = brandKey(eng.engine);
-    const active = !isAll && eng.engine === current?.engine ? ' is-active' : '';
-    const isFullIsolated = resolveAccountPoolMode(eng) === 'full-isolated';
-    const s7 = sumEngine7d(eng);
-    const hasWarn = eng.poolSummary.cooling > 0 || eng.poolSummary.authExpired > 0;
+  const installedRailHtml = visibleInstalled.map(item => {
+    const brand = brandKey(item.engine);
+    const active = !isAll && item.engine === state.selectedEngine ? ' is-active' : '';
     const subParts: string[] = [];
-    if (eng.version) {
-      subParts.push(`<code class="ea-cat-ver">v${esc(eng.version)}</code>`);
-    }
-    if (!eng.installed) {
+    if (item.version) subParts.push(`v${item.version}`);
+    if (!item.installed) {
       subParts.push('未安装 CLI');
-    } else if (!eng.enabled) {
-      subParts.push('已禁用');
-    } else if (isFullIsolated) {
-      const costText = formatAggregateCost(s7);
-      if (costText !== '费用未知') {
-        subParts.push(`7D <b class="ea-cat-gold">${esc(costText)}</b>`);
-      } else if (s7.tokens > 0) {
-        subParts.push(`7D <span class="ea-cat-tok">${esc(formatCompactTokens(s7.tokens))}</span>`);
-      } else {
-        subParts.push(eng.rotationEnabled ? '自动轮换开' : '手动切号');
-      }
+    } else if (!item.enabled) {
+      subParts.push('未启用');
+    } else if (item.isFullIsolated) {
+      subParts.push(`${item.readyCount}/${item.totalCount}`);
     } else {
-      subParts.push(protocolDisplayLabel(eng.protocol, eng.engine));
+      subParts.push(protocolDisplayLabel(item.protocol, item.engine));
     }
-    const rightBadge = isFullIsolated
-      ? `<span class="ea-cat-count${hasWarn ? ' is-warn' : ''}">${eng.poolSummary.ready}/${eng.poolSummary.total}</span>`
-      : `<span class="ea-cat-count">${esc(safetyTierLabel(eng.safetyTier, eng.engine).split(' ')[0])}</span>`;
-    return `<button type="button" class="ea-cat-card is-brand-${brand}${active}" data-ea-select-engine="${esc(eng.engine)}" data-ea-drag-engine="${esc(eng.engine)}" draggable="true">
-      <span class="ea-cat-icon ${agentEngineClass(eng.engine)}" aria-hidden="true">${agentEngineIcon(eng.iconKey || eng.engine)}</span>
-      <span class="ea-cat-body">
-        <span class="ea-cat-row1">
-          <span class="ea-cat-name" title="${esc(engineDisplayLabel(eng))}">${esc(engineDisplayLabel(eng))}</span>
-          ${rightBadge}
+    const alertDot = item.hasAlert
+      ? '<i class="ea-rail-dot is-stop" title="运行告警" aria-hidden="true"></i>'
+      : item.hasWarn
+        ? '<i class="ea-rail-dot is-warn" title="存在冷却或异常账号" aria-hidden="true"></i>'
+        : '';
+    return `<div class="ea-rail-row is-brand-${brand}${active}${item.enabled ? '' : ' is-off'}" data-ea-rail-engine="${esc(item.engine)}" data-ea-select-engine="${esc(item.engine)}"${item.draggable ? ` data-ea-drag-engine="${esc(item.engine)}" draggable="true"` : ''}>
+      <span class="ea-rail-icon ${agentEngineClass(item.engine)}" aria-hidden="true">${agentEngineIcon(item.iconKey)}</span>
+      <span class="ea-rail-text">
+        <span class="ea-rail-name-row">
+          <span class="ea-rail-name" title="${esc(item.displayName)}">${esc(item.displayName)}</span>
+          ${alertDot}
         </span>
-        <span class="ea-cat-sub">${subParts.join(' · ')}</span>
+        <span class="ea-rail-sub">${esc(subParts.join(' · '))}</span>
       </span>
-    </button>`;
+      <button type="button" class="ea-pill-switch is-sm${item.enabled ? ' is-on' : ''}" role="switch" aria-checked="${item.enabled ? 'true' : 'false'}" aria-label="${item.enabled ? `停用 ${item.displayName}` : `启用 ${item.displayName}`}" title="${item.enabled ? '已启用（点击关闭）' : '未启用（点击开启）'}" data-ea-toggle-engine="${esc(item.engine)}" data-ea-next-enabled="${item.enabled ? '0' : '1'}"${dis}></button>
+    </div>`;
   }).join('');
 
-  const discoveredHtml = discoveredEngines.length
-    ? `<div class="ea-rail-section-title"><span>本机已发现 · 未启用</span><span>${discoveredEngines.length}</span></div>
-      <div class="ea-discovered-list">
-        ${discoveredEngines.map(eng => `<div class="ea-discovered-row" data-ea-discovered="${esc(eng.engine)}">
-          <button type="button" class="ea-discovered-main" data-ea-select-engine="${esc(eng.engine)}">
-            <span class="ea-brand-glyph ${agentEngineClass(eng.engine)}" aria-hidden="true">${agentEngineIcon(eng.iconKey || eng.engine)}</span>
-            <span class="ea-discovered-name">${esc(engineDisplayLabel(eng))}</span>
-          </button>
-          <button type="button" class="btn-line ea-btn-xs" data-ea-quick-enable="${esc(eng.engine)}"${dis}>启用</button>
-        </div>`).join('')}
+  const uninstalledExpanded = Boolean(railQuery) || (state.uninstalledOpen ?? true);
+  const showAllUninstalled = Boolean(railQuery) || Boolean(state.uninstalledShowAll);
+  const shownUninstalled = showAllUninstalled
+    ? visibleUninstalled
+    : visibleUninstalled.slice(0, DEFAULT_UNINSTALLED_PREVIEW_COUNT);
+
+  const uninstalledRailHtml = visibleUninstalled.length
+    ? `<button type="button" class="ea-rail-sec-toggle" data-ea-toggle-uninstalled aria-expanded="${uninstalledExpanded ? 'true' : 'false'}">
+        <span>未下载 · 可安装 (${visibleUninstalled.length})</span>
+        <span class="ea-sec-chev${uninstalledExpanded ? ' is-open' : ''}" aria-hidden="true">${EA_ICONS.chevDown}</span>
+      </button>
+      ${uninstalledExpanded ? `<div class="ea-rail-list" data-ea-uninstalled-list>
+        ${shownUninstalled.map(entry => {
+          const active = !isAll && entry.engine === state.selectedEngine ? ' is-active' : '';
+          const inst = state.installsByEngine?.get(entry.engine) ?? entry.activeInstall;
+          const installing = inst?.status === 'running' || inst?.status === 'verifying';
+          const mgr = entry.installPrereq?.manager ?? 'cli';
+          return `<div class="ea-rail-row is-off${active}" data-ea-uninstalled-row="${esc(entry.engine)}" data-ea-open-install="${esc(entry.engine)}">
+            <span class="ea-rail-icon ${agentEngineClass(entry.engine)}" aria-hidden="true">${agentEngineIcon(entry.iconKey || entry.engine)}</span>
+            <span class="ea-rail-text">
+              <span class="ea-rail-name" title="${esc(entry.displayName)}">${esc(entry.displayName)}</span>
+              <span class="ea-rail-sub">${esc(mgr)} · ${esc(protocolDisplayLabel(entry.protocol, entry.engine))}</span>
+            </span>
+            ${installing
+              ? `<span class="ea-dl-pill is-installing" data-ea-open-install="${esc(entry.engine)}">${inst?.status === 'verifying' ? '探测中' : '安装中'}</span>`
+              : `<button type="button" class="ea-dl-pill" data-ea-open-install="${esc(entry.engine)}" title="查看安装命令并下载启用"${dis}>${EA_ICONS.downloadSm}<span>下载</span></button>`}
+          </div>`;
+        }).join('')}
+        ${!showAllUninstalled && visibleUninstalled.length > DEFAULT_UNINSTALLED_PREVIEW_COUNT
+          ? `<button type="button" class="btn-ghost ea-rail-more-btn" data-ea-expand-uninstalled-all>展开全部 ${visibleUninstalled.length} 项</button>`
+          : ''}
+      </div>` : ''}`
+    : '';
+
+  const processFooterHtml = state.canOpenProcesses
+    ? `<div class="ea-rail-proc-row">
+        <span class="ea-rail-proc-text">${esc(state.processSummary || '本机进程状态')}</span>
+        <button type="button" class="btn-ghost ea-link-xs" data-ea-open-processes${dis}>进程治理 →</button>
       </div>`
     : '';
 
-  const discoveryCardHtml = `<button type="button" class="ea-cat-card is-discovery" data-ea-open-discovery="catalog" title="浏览 30+ 主流 Agent、官方 ACP Registry 或自定义命令">
-    <span class="ea-cat-icon is-future">${EA_ICONS.plug}</span>
-    <span class="ea-cat-body">
-      <span class="ea-cat-row1">
-        <span class="ea-cat-name">发现 / 自定义 Agent</span>
-        <span class="ea-cat-count">30+</span>
-      </span>
-      <span class="ea-cat-sub">主流目录 · ACP Registry · 自定义命令</span>
-    </span>
-  </button>`;
-
   // 2. Right Detail Pane
   let mainBody: string;
-  if (!state.engines.length) {
+  if (!state.engines.length && !catalogEntries.length) {
     mainBody = `<div class="ea-empty"><p>${state.loading ? '正在加载引擎与账号配置…' : '尚未探测到引擎信息'}</p></div>`;
+  } else if (selectedUninstalled) {
+    mainBody = renderUninstalledDetailPanel(selectedUninstalled, state);
   } else if (isAll) {
-    const fullIsolatedAccounts = state.engines.filter(e => resolveAccountPoolMode(e) === 'full-isolated');
+    const fullIsolatedEngines = state.engines.filter(e => resolveAccountPoolMode(e) === 'full-isolated' && (e.installed || e.accounts.length > 0));
     const lightweightEngines = state.engines.filter(e => e.enabled && resolveAccountPoolMode(e) !== 'full-isolated');
-    const allTiles = fullIsolatedAccounts.flatMap(eng =>
-      eng.accounts.map((acct, idx) => renderAccountTile(acct, idx, eng.accounts.length, state.online, state.accountFeedback?.get(acct.id), state.engines)),
-    );
-    const lightweightGrid = lightweightEngines.length
+    const allAccountIds = fullIsolatedEngines.flatMap(eng => eng.accounts.map(a => a.id));
+    const allExpanded = allAccountIds.length > 0 && allAccountIds.every(id => expandedIds.has(id));
+
+    const lightweightStrip = lightweightEngines.length
       ? `<section class="ea-block" data-ea-lightweight-overview>
           <div class="ea-block-head">
             <h3 class="ea-block-title">已启用的 ACP / Pi-RPC 引擎</h3>
             <span class="ea-muted-sm">${lightweightEngines.length} 个已启用</span>
           </div>
           <div class="ea-overview-grid">
-            ${lightweightEngines.map(eng => `<button type="button" class="ea-overview-card" data-ea-select-engine="${esc(eng.engine)}">
-              <div class="ea-overview-top">
-                <span class="ea-overview-title">
-                  <span class="ea-brand-glyph ${agentEngineClass(eng.engine)}" aria-hidden="true">${agentEngineIcon(eng.iconKey || eng.engine)}</span>
-                  <strong>${esc(engineDisplayLabel(eng))}</strong>
-                </span>
-                <span class="ea-profile-dot ${eng.installed ? 'is-ready' : 'is-warn'}" aria-hidden="true"></span>
-              </div>
-              <div class="ea-overview-chips">
-                <span class="ea-chip">${esc(protocolDisplayLabel(eng.protocol, eng.engine))}</span>
-                <span class="ea-chip">${esc(safetyTierLabel(eng.safetyTier, eng.engine))}</span>
-              </div>
-            </button>`).join('')}
+            ${lightweightEngines.map(eng => {
+              const liveStatus = resolveEngineStatus(eng, state.liveEngineStatuses);
+              return `<div class="ea-overview-card" data-ea-select-engine="${esc(eng.engine)}" role="button" tabindex="0">
+                <div class="ea-overview-top">
+                  <span class="ea-overview-title">
+                    <span class="ea-brand-glyph ${agentEngineClass(eng.engine)}" aria-hidden="true">${agentEngineIcon(eng.iconKey || eng.engine)}</span>
+                    <strong>${esc(engineDisplayLabel(eng))}</strong>
+                  </span>
+                  <span class="ea-profile-dot ${eng.installed ? 'is-ready' : 'is-warn'}" aria-hidden="true"></span>
+                </div>
+                <div class="ea-overview-chips">
+                  <span class="ea-chip">${esc(protocolDisplayLabel(eng.protocol, eng.engine))}</span>
+                  <span class="ea-chip">${esc(safetyTierLabel(eng.safetyTier, eng.engine))}</span>
+                  ${typeof liveStatus?.skillCount === 'number' ? `<span class="ea-chip">${liveStatus.skillCount} 技能</span>` : ''}
+                </div>
+              </div>`;
+            }).join('')}
           </div>
         </section>`
       : '';
 
+    const ledgerGroupsHtml = fullIsolatedEngines.map(eng => {
+      const liveStatus = resolveEngineStatus(eng, state.liveEngineStatuses);
+      const s7 = sumEngine7d(eng);
+      const costText = formatAggregateCost(s7);
+      const alertText = liveStatus?.lastRuntimeAlert?.summary || liveStatus?.error;
+      const metaLinks = renderEngineMetaLinks(eng, liveStatus, Boolean(state.canOpenSkills));
+
+      return `<section class="ea-ledger-group" data-ea-ledger-group="${esc(eng.engine)}">
+        <div class="ea-ledger-group-head">
+          <div class="ea-ledger-group-left">
+            <button type="button" class="ea-ledger-group-title" data-ea-select-engine="${esc(eng.engine)}">
+              <span class="ea-brand-glyph ${agentEngineClass(eng.engine)}" aria-hidden="true">${agentEngineIcon(eng.iconKey || eng.engine)}</span>
+              <strong>${esc(engineDisplayLabel(eng))}</strong>
+              ${eng.version ? `<code class="ea-hero-ver">v${esc(eng.version)}</code>` : ''}
+            </button>
+            ${eng.rotationEnabled ? renderFailoverChain(eng) : ''}
+            ${alertText ? `<span class="ea-chip is-stop" title="${esc(alertText)}">告警：${esc(alertText)}</span>` : ''}
+          </div>
+          <div class="ea-ledger-group-right">
+            ${metaLinks}
+            <span class="ea-group-cost">7D <b class="${costText === '费用未知' ? 'ea-cat-unknown' : 'ea-cat-gold'}">${esc(costText)}</b></span>
+            <span class="ea-muted-sm">${eng.poolSummary.ready}/${eng.poolSummary.total} 就绪</span>
+          </div>
+        </div>
+        <div class="ea-ledger-table">
+          ${eng.accounts.map((acct, idx) => renderAccountLedgerRow(
+            acct,
+            idx,
+            eng.accounts.length,
+            state.online,
+            expandedIds.has(acct.id),
+            state.accountFeedback?.get(acct.id),
+            state.engines,
+          )).join('')}
+        </div>
+      </section>`;
+    }).join('');
+
     mainBody = `<div class="ea-toolbar">
         <div class="ea-toolbar-left">
-          <span class="ea-toolbar-path">跨引擎账号池与已启用 Agent 总览 · 拖拽左侧可调整常用顺序</span>
+          <span class="ea-block-title">跨引擎账号池</span>
         </div>
         <div class="ea-toolbar-right">
-          <button type="button" class="btn-line ea-btn-sm" data-ea-refresh-pool${dis || (state.refreshingAccounts ? ' disabled' : '')}>${state.refreshingAccounts ? '串行探测中…' : '刷新全部池额度'}</button>
+          ${allAccountIds.length ? `<button type="button" class="btn-ghost ea-btn-sm" data-ea-toggle-expand-all>${allExpanded ? '全部收起' : '全部展开'}</button>` : ''}
+          <button type="button" class="btn-line ea-btn-sm" data-ea-refresh-pool${dis || (state.refreshingAccounts ? ' disabled' : '')}>${state.refreshingAccounts ? '探测中…' : '刷新池额度'}</button>
         </div>
       </div>
-      ${lightweightGrid}
-      <div class="ea-tiles-grid">
-        ${allTiles.join('')}
-        <button type="button" class="ea-add-slot" data-ea-open-add="oauth"${dis}>
-          ${EA_ICONS.plus}
-          <strong>添加账号或中转通道</strong>
-          <span>独立隔离目录原生 OAuth 登录 · API Key / 自定义中转兜底</span>
-        </button>
-      </div>`;
+      ${lightweightStrip}
+      ${ledgerGroupsHtml}
+      <button type="button" class="ea-add-row" data-ea-open-add="oauth"${dis}>
+        ${EA_ICONS.plus}
+        <span>添加账号或中转通道（独立隔离目录原生 OAuth 登录 · API Key / 自定义中转兜底）</span>
+      </button>`;
   } else {
     const eng = current!;
+    const liveStatus = resolveEngineStatus(eng, state.liveEngineStatuses);
     const poolMode = resolveAccountPoolMode(eng);
     const isFullIsolated = poolMode === 'full-isolated';
     const isCustom = Boolean(eng.isCustom || eng.kind === 'custom-acp' || eng.kind === 'custom-pi');
@@ -1213,7 +1541,11 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
       && eng.accounts.some(a => a.kind === 'oauth' && a.enabled)
       ? '<p class="ea-hint-banner">检测到同时启用了「本机默认」与托管 OAuth 账号；若外部终端也在使用同一默认号，可能发生 refresh token 互踢，建议停用本机默认条目。</p>'
       : '';
+    const alertBanner = (liveStatus?.lastRuntimeAlert?.summary || liveStatus?.error)
+      ? `<p class="ea-error" role="status">运行告警：${esc(liveStatus?.lastRuntimeAlert?.summary || liveStatus?.error || '')}</p>`
+      : '';
     const capTags = capabilityTagsForEngine(eng);
+    const metaLinks = renderEngineMetaLinks(eng, liveStatus, Boolean(state.canOpenSkills));
 
     const heroHtml = `<div class="ea-hero" data-ea-engine-hero="${esc(eng.engine)}">
       <div class="ea-hero-main">
@@ -1224,6 +1556,7 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
             <span class="ea-chip">${esc(protocolDisplayLabel(eng.protocol, eng.engine))}</span>
             ${eng.version ? `<code class="ea-hero-ver">v${esc(eng.version)}</code>` : ''}
             <span class="ea-chip">${esc(safetyTierLabel(eng.safetyTier, eng.engine))}</span>
+            ${metaLinks}
           </div>
         </div>
       </div>
@@ -1236,13 +1569,14 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
         <label class="ea-switch" title="禁用后后台不再扫描或探测该引擎">
           <input type="checkbox" data-ea-engine-enabled${eng.enabled ? ' checked' : ''}${dis}>
           <span class="ea-switch-ui" aria-hidden="true"></span>
-          <span>${eng.enabled ? '已启用' : '已禁用'}</span>
+          <span>${eng.enabled ? '已启用' : '已关闭'}</span>
         </label>
       </div>
     </div>
-    <div class="ea-cap-strip" aria-label="引擎能力标签">
+    ${alertBanner}
+    ${capTags.length ? `<div class="ea-cap-strip" aria-label="引擎能力标签">
       ${capTags.map(tag => `<span class="ea-cap-item"><i class="ea-cap-dot" aria-hidden="true"></i><span>${esc(tag)}</span></span>`).join('')}
-    </div>`;
+    </div>` : ''}`;
 
     const cliDrawerHtml = `<details class="ea-cli-drawer">
       <summary class="ea-cli-summary">${EA_ICONS.sliders}<span>二进制路径、启动参数与环境变量覆盖（免重启生效）</span></summary>
@@ -1265,6 +1599,8 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
     </details>`;
 
     if (isFullIsolated) {
+      const engAcctIds = eng.accounts.map(a => a.id);
+      const engAllExpanded = engAcctIds.length > 0 && engAcctIds.every(id => expandedIds.has(id));
       mainBody = `${heroHtml}
         <div class="ea-toolbar-group">
           <div class="ea-toolbar">
@@ -1297,6 +1633,7 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
             </div>
 
             <div class="ea-toolbar-right">
+              ${engAcctIds.length ? `<button type="button" class="btn-ghost ea-btn-sm" data-ea-toggle-expand-all>${engAllExpanded ? '全部收起' : '全部展开'}</button>` : ''}
               <button type="button" class="btn-line ea-btn-sm" data-ea-refresh-pool${dis || (state.refreshingAccounts ? ' disabled' : '')}>${state.refreshingAccounts ? '探测中…' : '刷新池内额度'}</button>
             </div>
           </div>
@@ -1304,21 +1641,28 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
           ${!eng.installed ? `<div class="ea-install-card">
             <span class="ea-install-title">官方安装命令</span>
             <code class="ea-install-cmd">${esc(eng.installHint.command)}</code>
-            <span class="ea-install-note">${esc(eng.installHint.note)}</span>
+            <button type="button" class="btn-ink ea-btn-xs" data-ea-start-install="${esc(eng.engine)}"${dis}>下载并启用</button>
           </div>` : ''}
 
           ${cliDrawerHtml}
           ${hostConflictHint}
         </div>
 
-        <div class="ea-tiles-grid">
-          ${eng.accounts.map((acct, idx) => renderAccountTile(acct, idx, eng.accounts.length, state.online, state.accountFeedback?.get(acct.id), state.engines)).join('')}
-          <button type="button" class="ea-add-slot" data-ea-open-add="oauth"${dis}>
-            ${EA_ICONS.plus}
-            <strong>添加 ${esc(engineDisplayLabel(eng))} 账号或中转</strong>
-            <span>独立隔离目录原生 OAuth 登录 · API Key / 自定义中转兜底</span>
-          </button>
+        <div class="ea-ledger-table">
+          ${eng.accounts.map((acct, idx) => renderAccountLedgerRow(
+            acct,
+            idx,
+            eng.accounts.length,
+            state.online,
+            expandedIds.has(acct.id),
+            state.accountFeedback?.get(acct.id),
+            state.engines,
+          )).join('')}
         </div>
+        <button type="button" class="ea-add-row" data-ea-open-add="oauth"${dis}>
+          ${EA_ICONS.plus}
+          <span>添加 ${esc(engineDisplayLabel(eng))} 账号或中转通道</span>
+        </button>
         ${renderModelPrefsSection(eng, state)}`;
     } else {
       mainBody = `${heroHtml}
@@ -1328,6 +1672,7 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
             <span class="ea-install-title">安装命令</span>
             <code class="ea-install-cmd">${esc(eng.installHint.command)}</code>
             <button type="button" class="btn-line ea-btn-xs" data-ea-copy-cmd="${esc(eng.installHint.command)}">复制</button>
+            <button type="button" class="btn-ink ea-btn-xs" data-ea-start-install="${esc(eng.engine)}"${dis}>下载并启用</button>
           </div>` : ''}
           ${cliDrawerHtml}
         </div>
@@ -1336,7 +1681,7 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
     }
   }
 
-  const showAddAccountBtn = isAll || (current && resolveAccountPoolMode(current) === 'full-isolated');
+  const showAddAccountBtn = !selectedUninstalled && (isAll || (current && resolveAccountPoolMode(current) === 'full-isolated'));
 
   return `<header class="ea-header">
       <div class="ea-header-left">
@@ -1344,10 +1689,9 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
         <h1>Agent 接入中心</h1>
       </div>
       <div class="ea-header-right">
-        <span class="ea-global-stat">本机 ${installedEngines}/${state.engines.length || 3} 引擎就绪 · 7D 折算 <b class="${globalCostCls}">${esc(globalCostText)}</b> (<span class="ea-cat-tok">${esc(formatCompactTokens(global7d.tokens))}</span>)</span>
-        <button type="button" class="btn-line ea-top-btn" data-ea-scan${dis || (state.scanning ? ' disabled' : '')}>${EA_ICONS.scan}<span>${state.scanning ? '扫描中…' : '重新扫描 CLI'}</span></button>
-        ${showAddAccountBtn ? `<button type="button" class="btn-line ea-top-btn" data-ea-open-add="oauth"${dis}>${EA_ICONS.plus}<span>添加账号 / 中转</span></button>` : ''}
-        <button type="button" class="btn-ink ea-top-btn" data-ea-open-discovery="catalog"${dis}>${EA_ICONS.search}<span>发现 / 添加</span></button>
+        <span class="ea-global-stat">已装 ${installedCount} · 已启 ${enabledCount} · 7D <b class="${globalCostCls}">${esc(globalCostText)}</b> (<span class="ea-cat-tok">${esc(formatCompactTokens(global7d.tokens))}</span>)${latestProbeLabel ? ` · ${esc(latestProbeLabel)}` : ''}</span>
+        <button type="button" class="btn-line ea-top-btn" data-ea-scan${dis || (state.scanning ? ' disabled' : '')}>${EA_ICONS.scan}<span>${state.scanning ? '扫描中…' : '扫描本机'}</span></button>
+        ${showAddAccountBtn ? `<button type="button" class="btn-ink ea-top-btn" data-ea-open-add="oauth"${dis}>${EA_ICONS.plus}<span>添加账号</span></button>` : ''}
       </div>
     </header>
 
@@ -1355,16 +1699,22 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
 
     <div class="ea-content ea-master-detail">
       <aside class="ea-master-rail" aria-label="Agent 引擎列表">
-        <nav class="ea-cat-bar" aria-label="Agent 引擎分类">
+        <div class="ea-rail-top">
+          <input type="search" class="ea-rail-search" data-ea-rail-search value="${esc(state.railSearch ?? '')}" placeholder="筛选 Agent…">
           ${allCatHtml}
-          <div class="ea-rail-section-title"><span>已启用</span><span>${enabledEngines.length}</span></div>
-          ${engineCatsHtml}
-          ${discoveredHtml}
-          <div class="ea-rail-footer">
-            ${discoveryCardHtml}
-            <button type="button" class="btn-ghost ea-rail-foot-link" data-ea-open-discovery="custom">${EA_ICONS.plus}<span>自定义 ACP / Pi-RPC</span></button>
-          </div>
+        </div>
+        <nav class="ea-cat-bar ea-rail-scroll" aria-label="Agent 引擎分类">
+          <div class="ea-rail-section-title"><span>本机已安装</span><span>${visibleInstalled.length}</span></div>
+          <div class="ea-rail-list" data-ea-installed-list>${installedRailHtml || '<p class="ea-muted-sm ea-rail-empty">无匹配已安装引擎</p>'}</div>
+          ${uninstalledRailHtml}
         </nav>
+        <div class="ea-rail-footer">
+          ${processFooterHtml}
+          <div class="ea-rail-foot-links">
+            <button type="button" class="btn-ghost ea-rail-foot-link" data-ea-open-discovery="custom">${EA_ICONS.plus}<span>自定义 ACP</span></button>
+            <button type="button" class="btn-ghost ea-rail-foot-link" data-ea-open-discovery="catalog">${EA_ICONS.search}<span>发现 / Registry</span></button>
+          </div>
+        </div>
       </aside>
       <section class="ea-detail-pane">
         ${mainBody}
@@ -1375,6 +1725,6 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
 export function renderEnginesAccountsView(state: EnginesAccountsViewState): string {
   return `<div class="ea-page" data-ea-view>
     <div class="ea-page-body" data-ea-page-body>${renderEnginesAccountsPageBody(state)}</div>
-    <div class="ea-modal-slot" data-ea-modal-slot>${state.modal ? renderEnginesAccountsModal(state.modal, state.engines, state.catalogEntries, state.registryState) : ''}</div>
+    <div class="ea-modal-slot" data-ea-modal-slot>${state.modal ? renderEnginesAccountsModal(state.modal, state.engines, state.catalogEntries, state.registryState, state.installsByEngine) : ''}</div>
   </div>`;
 }

@@ -375,6 +375,21 @@ export class CoreClient {
   cockpitCatalog(): Promise<import('./cockpit.js').CockpitCatalogResponse> {
     return this.request('/api/v1/cockpit/catalog');
   }
+  installCockpitEngine(
+    engine: string,
+  ): Promise<{ install: import('./cockpit.js').CockpitInstallSessionView }> {
+    return this.request(`/api/v1/cockpit/engines/${encodeURIComponent(engine)}/install`, { method: 'POST', body: '{}' });
+  }
+  getCockpitInstall(
+    installId: string,
+  ): Promise<{ install: import('./cockpit.js').CockpitInstallSessionView; engines?: import('./cockpit.js').CockpitEngineFullView[] }> {
+    return this.request(`/api/v1/cockpit/installs/${encodeURIComponent(installId)}`);
+  }
+  cancelCockpitInstall(
+    installId: string,
+  ): Promise<{ install: import('./cockpit.js').CockpitInstallSessionView }> {
+    return this.request(`/api/v1/cockpit/installs/${encodeURIComponent(installId)}/cancel`, { method: 'POST', body: '{}' });
+  }
   syncAcpRegistry(): Promise<import('./cockpit.js').AcpRegistryStateView> {
     return this.request('/api/v1/cockpit/catalog/registry/sync', { method: 'POST', body: '{}' });
   }
