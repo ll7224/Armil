@@ -27,6 +27,12 @@ import type { TaskStore } from './store.js';
 import type { ModelPrice, ProjectConfig, UpstreamAuthMode } from './config.js';
 import { cleanupAccountIsolationDir } from './account-isolation.js';
 import { installHintForEngine } from './cli-scanner.js';
+import {
+  detectInstallPrereq,
+  type CliInstallManager,
+  type CliInstallSessionView,
+  type InstallPrereqStatus,
+} from './cli-installer.js';
 import { collectAccountUsageSummaries, type CockpitAccountUsageSummary } from './account-usage.js';
 import {
   getBuiltinAgentSpec,
@@ -52,6 +58,7 @@ export interface CockpitEnginesRouteContext {
   modelCatalog?: LocalModelCatalog;
   skillCatalog?: LocalSkillCatalog;
   registrySync?: AcpRegistrySyncService;
+  cliInstaller?: CliInstallManager;
   collaborationPresets?: CollaborationPresetStore;
   pricing?: readonly ModelPrice[];
   defaultProject?: () => ProjectConfig | undefined;
@@ -119,15 +126,18 @@ export interface CockpitCatalogItemView {
   iconKey: string;
   docsUrl: string;
   installHint: CliScanEntry['installHint'];
+  installPrereq: InstallPrereqStatus;
   authHint?: { command?: string; note: string };
   registered: boolean;
   enabled: boolean;
   installed: boolean;
   selectedPath?: string;
+  version?: string;
   suggestedCommand?: string[];
   hostAuthDetected: string;
   safetyTier: SafetyTier;
   capabilities: EngineCapabilities;
+  activeInstall?: CliInstallSessionView;
 }
 
 function buildAccountView(
@@ -219,7 +229,7 @@ export function buildAllEnginesFullView(ctx: CockpitEnginesRouteContext): Cockpi
   return registered.map(eng => buildEngineFullView(ctx, eng.engine, usageMap));
 }
 
-export function buildCockpitCatalogView(ctx: Pick<CockpitEnginesRouteContext, 'engineAccounts' | 'cliScanner' | 'registrySync'>): {
+export function buildCockpitCatalogView(ctx: Pick<CockpitEnginesRouteContext, 'engineAccounts' | 'cliScanner' | 'registrySync' | 'cliInstaller'>): {
   items: CockpitCatalogItemView[];
   scannedAt: string;
   registry?: AcpRegistryCacheState;
@@ -229,12 +239,16 @@ export function buildCockpitCatalogView(ctx: Pick<CockpitEnginesRouteContext, 'e
   const fastResults = ctx.cliScanner.scanFast(specs);
   const fastByEngine = new Map(fastResults.map(r => [r.engine, r]));
   const scannedAt = fastResults[0]?.scannedAt ?? new Date().toISOString();
+  const prereqCache = new Map<string, string | null>();
+  const activeInstalls = new Map((ctx.cliInstaller?.listActive() ?? []).map(inst => [inst.engine, inst]));
   const items: CockpitCatalogItemView[] = specs.map(spec => {
     const reg = registeredMap.get(spec.id);
     const fast = fastByEngine.get(spec.id);
     const cached = ctx.cliScanner.getCached(spec.id);
     const installed = Boolean(fast?.installed || cached?.installed || reg?.lastDetectedPath || reg?.customCommand?.length);
     const selectedPath = fast?.selectedPath ?? cached?.selectedPath ?? reg?.lastDetectedPath;
+    const version = cached?.version ?? reg?.lastDetectedVersion;
+    const activeInstall = activeInstalls.get(spec.id);
     return {
       engine: spec.id,
       source: spec.source,
@@ -246,15 +260,18 @@ export function buildCockpitCatalogView(ctx: Pick<CockpitEnginesRouteContext, 'e
       iconKey: spec.meta.iconKey,
       docsUrl: spec.meta.docsUrl,
       installHint: spec.meta.installHint,
+      installPrereq: detectInstallPrereq(spec.meta.installHint.command, process.env, prereqCache),
       ...(spec.meta.authHint ? { authHint: spec.meta.authHint } : {}),
       registered: Boolean(reg),
       enabled: Boolean(reg?.enabled),
       installed,
       ...(selectedPath ? { selectedPath } : {}),
+      ...(version ? { version } : {}),
       ...(fast?.suggestedCommand ?? cached?.suggestedCommand ? { suggestedCommand: fast?.suggestedCommand ?? cached?.suggestedCommand } : {}),
       hostAuthDetected: fast?.hostAuthDetected ?? cached?.hostAuthDetected ?? 'none',
       safetyTier: spec.capabilities.collaboration.safetyTier,
       capabilities: spec.capabilities,
+      ...(activeInstall ? { activeInstall } : {}),
     };
   });
   const registry = ctx.registrySync?.getCached();
@@ -502,8 +519,17 @@ export async function handleCockpitEnginesRoute(
       const rawEngines = Array.isArray(body.engines)
         ? body.engines.filter((e): e is SessionModelEngine => typeof e === 'string' && isValidEngineId(e) && (ctx.engineAccounts.hasEngine(e) || Boolean(getBuiltinAgentSpec(e))))
         : undefined;
+      let targetEngines = rawEngines;
+      if (!targetEngines?.length) {
+        const registeredIds = ctx.engineAccounts.listEngines().map(e => e.engine);
+        const fastInstalledIds = ctx.cliScanner
+          .scanFast(ctx.engineAccounts.catalog.listAll())
+          .filter(entry => entry.installed)
+          .map(entry => entry.engine);
+        targetEngines = [...new Set([...registeredIds, ...fastInstalledIds])];
+      }
       const scan = await runScanAndSyncRegistry(ctx, {
-        ...(rawEngines?.length ? { engines: rawEngines } : {}),
+        ...(targetEngines?.length ? { engines: targetEngines } : {}),
         force: true,
       });
       ctx.send(res, 200, { scan, engines: buildAllEnginesFullView(ctx) });
@@ -771,6 +797,82 @@ export async function handleCockpitEnginesRoute(
         ...(typeof body.email === 'string' ? { email: body.email } : {}),
       });
       ctx.send(res, 200, { login: session });
+    } catch (error) {
+      sendErr(error);
+    }
+    return true;
+  }
+
+  // POST /api/v1/cockpit/engines/:engine/install (受控白名单 CLI 安装 + 自动探测启用)
+  const engineInstallMatch = /^\/api\/v1\/cockpit\/engines\/([^/]+)\/install$/.exec(path);
+  if (engineInstallMatch && method === 'POST') {
+    if (!ctx.cliInstaller) {
+      ctx.send(res, 409, { error: '当前核心未启用应用内 CLI 安装服务' });
+      return true;
+    }
+    const engine = decodeURIComponent(engineInstallMatch[1]);
+    try {
+      const install = ctx.cliInstaller.startInstall(engine, {
+        onSucceeded: async (targetEngine, { isCancelled }) => {
+          const scanned = await runScanAndSyncRegistry(ctx, { engines: [targetEngine], force: true });
+          const entry = scanned.find(item => item.engine === targetEngine);
+          if (isCancelled()) return { installed: Boolean(entry?.installed) };
+          if (!ctx.engineAccounts.hasEngine(targetEngine) && getBuiltinAgentSpec(targetEngine)) {
+            ctx.engineAccounts.ensurePresetEngine(targetEngine, {
+              enabled: true,
+              detectedPath: entry?.selectedPath,
+              detectedVersion: entry?.version,
+            });
+          } else if (ctx.engineAccounts.hasEngine(targetEngine)) {
+            ctx.engineAccounts.updateEngine(targetEngine, { enabled: true });
+          }
+          ctx.modelCatalog?.updateMonitoredEngines(ctx.engineAccounts.enabledEngines());
+          return {
+            installed: Boolean(entry?.installed),
+            ...(entry?.selectedPath ? { selectedPath: entry.selectedPath } : {}),
+            ...(entry?.version ? { version: entry.version } : {}),
+            ...(!entry?.installed ? { note: '安装命令已退出 0，已启用条目；若尚未识别到可执行文件，请点「扫描本机」或在命令覆盖中指定路径' } : {}),
+          };
+        },
+      });
+      ctx.send(res, 202, { install });
+    } catch (error) {
+      sendErr(error);
+    }
+    return true;
+  }
+
+  // GET /api/v1/cockpit/installs/:installId
+  const installGetMatch = /^\/api\/v1\/cockpit\/installs\/([^/]+)$/.exec(path);
+  if (installGetMatch && method === 'GET') {
+    if (!ctx.cliInstaller) {
+      ctx.send(res, 409, { error: '当前核心未启用应用内 CLI 安装服务' });
+      return true;
+    }
+    const installId = decodeURIComponent(installGetMatch[1]);
+    const install = ctx.cliInstaller.getSession(installId);
+    if (!install) {
+      ctx.send(res, 404, { error: `安装会话不存在：${installId}` });
+      return true;
+    }
+    ctx.send(res, 200, {
+      install,
+      ...(install.status === 'succeeded' ? { engines: buildAllEnginesFullView(ctx) } : {}),
+    });
+    return true;
+  }
+
+  // POST /api/v1/cockpit/installs/:installId/cancel
+  const installCancelMatch = /^\/api\/v1\/cockpit\/installs\/([^/]+)\/cancel$/.exec(path);
+  if (installCancelMatch && method === 'POST') {
+    if (!ctx.cliInstaller) {
+      ctx.send(res, 409, { error: '当前核心未启用应用内 CLI 安装服务' });
+      return true;
+    }
+    const installId = decodeURIComponent(installCancelMatch[1]);
+    try {
+      const install = ctx.cliInstaller.cancelInstall(installId);
+      ctx.send(res, 200, { install });
     } catch (error) {
       sendErr(error);
     }

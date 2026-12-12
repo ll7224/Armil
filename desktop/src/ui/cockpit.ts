@@ -16,7 +16,7 @@ import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { AuthError, StreamGoneError, StreamUnsupportedError, streamSessionEvents } from '../sse.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
-import { adaptEffortForModel, adaptServiceTierForModel, agentDisplayName, agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitEngineId, type CockpitProjectAccountPolicy, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatQuotaReset, formatServiceTierCopy, formatServiceTierDisabledReason, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveModelServiceTierMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ProcessInventoryResponse, type ResolvedEffortMeta, type ResolvedServiceTierMeta, type SessionAttachment, type SessionDeletePreview, type SessionEffortState, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionModelState, type SessionNativeAgentInfo, type SessionRound, type SessionServiceTierState, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, type WorktreeTreeResponse, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
+import { adaptEffortForModel, adaptServiceTierForModel, agentDisplayName, agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitEngineId, type CockpitProjectAccountPolicy, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatServiceTierCopy, formatServiceTierDisabledReason, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveModelServiceTierMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ProcessInventoryResponse, type ResolvedEffortMeta, type ResolvedServiceTierMeta, type SessionAttachment, type SessionDeletePreview, type SessionEffortState, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionModelState, type SessionNativeAgentInfo, type SessionRound, type SessionServiceTierState, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, type WorktreeTreeResponse, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
 import type { EnginesAccountsController } from './engines-accounts-controller.js';
 import { formatGoalElapsed, formatGoalTokenProgress, goalStatusLabel, mergeSessionRoundsByNumber, parseTokenBudgetInput, protocolDisplayLabel, safetyTierLabel, supportsGoalMode, supportsNativeResume, delegationStatusLabel, formatDelegationElapsed, isActiveDelegationStatus, isCollabCallbackText, normalizeCollaborationStrategyScopeUi, normalizeCollaborationStrategyUi, parseCollabCallbackSummary, partitionSessionDelegations, partitionSystemEvents, resolveEffectiveReviewers, reviewerEffortOptions, type CollaborationPresetRecord, type DelegationRecord, type SessionCollaborationState, type StageCollaborationPatch } from '../cockpit.js';
 import { formatBudgetForInput, goalDockBarHtml, type GoalEditDraft } from './goal-bar.js';
@@ -43,7 +43,6 @@ import {
   roundCollaborationStepperHtml,
   sessionOverviewAnchorHtml,
 } from './delegation-ui.js';
-import { formatBucketCost, formatBucketTokensHtml } from './usage-format.js';
 import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, WORKTREE_KIND_LABELS } from './worktrees-settings.js';
 import { processesDialogHtml, type ProcessPolicyDraft } from './processes-settings.js';
 import type { MobileSettingsController } from './mobile-settings.js';
@@ -1535,7 +1534,6 @@ interface CockpitShellRefs {
   enginesToggle: HTMLButtonElement | null;
   enginesBadge: HTMLElement | null;
   enginesTip: HTMLElement | null;
-  enginesPanel: HTMLElement | null;
   themeToggle: HTMLButtonElement | null;
   themeIcon: HTMLElement | null;
   themeTip: HTMLElement | null;
@@ -1909,14 +1907,12 @@ export class CockpitApp {
   private deletePreviewSeq = 0;
   private projectCleanupSeq = 0;
   private processGovernanceSeq = 0;
-  private railPopover: 'engines' | 'theme' | 'core' | null = null;
+  private railPopover: 'theme' | 'core' | null = null;
   private activeView: 'sessions' | 'skills' | 'engines' = 'sessions';
   private navCollapsed = false;
   private enginesRefreshing = false;
   private lastLazyEngineRefreshAt = 0;
-  private engineSelectInteracting = false;
   private currentTheme: 'system' | 'light' | 'dark' = savedTheme();
-  private enginePopoverKey = '';
   private skillsCtrl?: SkillsController;
   private skillsCtrlLoading?: Promise<SkillsController>;
   private enginesCtrl?: EnginesAccountsController;
@@ -2153,6 +2149,14 @@ export class CockpitApp {
           onMutated: () => {
             void this.refresh();
           },
+          onOpenSkills: engine => {
+            this.openSkillsView(engine as SkillsViewTab);
+          },
+          onOpenProcesses: () => {
+            this.openProcessGovernanceDialog();
+          },
+          getProcessSummary: () => this.computeProcessSummaryText(),
+          getLiveEngineStatuses: () => this.data?.engines,
         });
         this.enginesCtrl = ctrl;
         return ctrl;
@@ -2188,6 +2192,9 @@ export class CockpitApp {
             <button type="button" class="cockpit-rail-btn is-active" data-rail-toggle-nav aria-label="驾驶舱会话（点击可收起或展开列表）" aria-pressed="true">${RAIL_ICONS.chat}<span class="cockpit-rail-tip" data-rail-nav-tip>驾驶舱会话 · 收起列表</span></button>
           </div>
           <div class="cockpit-rail-item">
+            <button type="button" class="cockpit-rail-btn" data-rail-engines aria-label="Agent 接入中心" aria-pressed="false">${RAIL_ICONS.engines}<span class="cockpit-rail-badge" data-rail-engines-badge aria-hidden="true"></span><span class="cockpit-rail-tip" data-rail-engines-tip>Agent 接入中心</span></button>
+          </div>
+          <div class="cockpit-rail-item">
             <button type="button" class="cockpit-rail-btn" data-rail-skills aria-label="技能管理" aria-pressed="false">${RAIL_ICONS.skills}<span class="cockpit-rail-badge" data-rail-skills-badge aria-hidden="true" hidden></span><span class="cockpit-rail-tip" data-rail-skills-tip>技能管理</span></button>
           </div>
           <div class="cockpit-rail-item">
@@ -2197,10 +2204,6 @@ export class CockpitApp {
         <div class="cockpit-rail-spacer"></div>
         <div class="cockpit-rail-divider" aria-hidden="true"></div>
         <div class="cockpit-rail-group">
-          <div class="cockpit-rail-item">
-            <button type="button" class="cockpit-rail-btn" data-rail-popover-toggle="engines" aria-label="本机 CLI 引擎状态" aria-expanded="false">${RAIL_ICONS.engines}<span class="cockpit-rail-badge" data-rail-engines-badge aria-hidden="true"></span><span class="cockpit-rail-tip" data-rail-engines-tip>本机 CLI 引擎状态</span></button>
-            <div class="cockpit-rail-popover cockpit-engine-popover" data-rail-popover="engines" role="dialog" aria-label="本机 CLI 引擎状态" hidden></div>
-          </div>
           <div class="cockpit-rail-item">
             <button type="button" class="cockpit-rail-btn" data-rail-popover-toggle="theme" aria-label="切换外观主题" aria-expanded="false"><span data-rail-theme-icon>${RAIL_ICONS.system}</span><span class="cockpit-rail-tip" data-rail-theme-tip>外观主题</span></button>
             <div class="cockpit-rail-popover cockpit-theme-popover" data-rail-popover="theme" role="dialog" aria-label="外观主题" hidden>
@@ -2467,10 +2470,9 @@ export class CockpitApp {
       skillsBtn: rail?.querySelector<HTMLButtonElement>('[data-rail-skills]') ?? null,
       skillsBadge: rail?.querySelector<HTMLElement>('[data-rail-skills-badge]') ?? null,
       skillsTip: rail?.querySelector<HTMLElement>('[data-rail-skills-tip]') ?? null,
-      enginesToggle: rail?.querySelector<HTMLButtonElement>('[data-rail-popover-toggle="engines"]') ?? null,
+      enginesToggle: rail?.querySelector<HTMLButtonElement>('[data-rail-engines]') ?? null,
       enginesBadge: rail?.querySelector<HTMLElement>('[data-rail-engines-badge]') ?? null,
       enginesTip: rail?.querySelector<HTMLElement>('[data-rail-engines-tip]') ?? null,
-      enginesPanel: rail?.querySelector<HTMLElement>('[data-rail-popover="engines"]') ?? null,
       themeToggle: rail?.querySelector<HTMLButtonElement>('[data-rail-popover-toggle="theme"]') ?? null,
       themeIcon: rail?.querySelector<HTMLElement>('[data-rail-theme-icon]') ?? null,
       themeTip: rail?.querySelector<HTMLElement>('[data-rail-theme-tip]') ?? null,
@@ -3658,133 +3660,17 @@ export class CockpitApp {
     this.diffHost?.update({ dark: this.isDarkTheme() });
   }
 
-  private renderEngineCardHtml(status: CockpitEngineStatus): string {
-    const hasAlert = Boolean(status.lastRuntimeAlert);
-    const brand = status.engine === 'claude-code' ? 'claude' : status.engine === 'codex' ? 'codex' : status.engine === 'agy' ? 'agy' : 'generic';
-    const peakUsed = (status.quota?.windows ?? []).reduce(
-      (max, w) => Math.max(max, Number.isFinite(w.usedPercent) ? w.usedPercent : 0),
-      0,
-    );
-    const toneClass = hasAlert ? ' is-alert' : peakUsed >= 85 ? ' is-warn' : '';
-    const routeTone = hasAlert
-      ? ' is-stop'
-      : status.routeKind === 'official'
-        ? ` is-tier-${brand}`
-        : '';
-
-    let quotaHtml = '';
-    if (status.quotaState === 'available' && status.quota?.windows.length) {
-      const bars = status.quota.windows.map(win => {
-        const pct = Math.max(0, Math.min(100, Math.round(win.usedPercent)));
-        const resetText = formatQuotaReset(win.resetsAt);
-        const barTone = pct >= 100 ? ' is-stop' : pct >= 85 ? ' is-warn' : pct >= 60 ? ' is-mid' : ' is-ok';
-        const pctTone = pct === 0 ? ' is-zero' : barTone;
-        const label = win.label.includes('·') ? win.label : `${win.label} 窗口`;
-        const grpTone = /^gemini\b/i.test(label) ? ' is-grp-g' : /^(?:claude|gpt)/i.test(label) ? ' is-grp-c' : '';
-        const rstTone = pct >= 85 ? ' is-warn-rst' : '';
-        return `<div class="cockpit-quota-row" title="${esc(label)}：已用 ${pct}%">
-          <div class="cockpit-quota-head">
-            <span class="cockpit-quota-label${grpTone}">${esc(label)}</span>
-            <span class="cockpit-quota-stat n"><b class="cockpit-quota-pct${pctTone}">已用 ${pct}%</b>${resetText ? `<span class="cockpit-quota-reset${rstTone}"> · ${esc(resetText)}</span>` : ''}</span>
-          </div>
-          <div class="cockpit-quota-track"><div class="cockpit-quota-bar${barTone}" style="width:${pct}%"></div></div>
-        </div>`;
-      }).join('');
-      const extra = [status.quota.creditsSummary, status.quota.spendControlReached ? '已达消费上限' : ''].filter(Boolean).join(' · ');
-      quotaHtml = `<div class="cockpit-quota-list">${bars}${extra ? `<div class="cockpit-engine-sub">${esc(extra)}</div>` : ''}</div>`;
-    } else {
-      const quotaNote = status.quotaState === 'relay'
-        ? '中转接入 · 额度由服务端管理'
-        : status.quotaState === 'unsupported'
-          ? 'CLI 未提供剩余额度接口'
-          : status.quotaError || '暂未获取到额度信息';
-      quotaHtml = `<div class="cockpit-engine-fallback"><span class="cockpit-engine-fallback-state" title="${esc(quotaNote)}">${esc(quotaNote)}</span><span class="cockpit-engine-fallback-meta n">${status.modelCount} 模型</span></div>`;
+  private computeProcessSummaryText(): string {
+    const liveItems = (this.data?.items ?? []).filter(item => !isArchivedSession(item) && item.stage.status === 'claimed');
+    const liveIdleCount = liveItems.filter(item => item.session.state !== 'running' && !item.session.pendingInputs.length).length;
+    const hibernatedCount = (this.data?.items ?? []).filter(item => !isArchivedSession(item) && Boolean(item.session.hibernated)).length;
+    if (liveItems.length) {
+      return `常驻 ${liveItems.length}${liveIdleCount ? `（空闲 ${liveIdleCount}）` : ''}${hibernatedCount ? ` · 休眠 ${hibernatedCount}` : ''}`;
     }
-
-    const usage = status.usageSummary;
-    const spendHtml = usage
-      ? `<div class="cockpit-engine-spend" aria-label="等价 API 金额与 Token 统计">
-          ${([
-            { label: '5H', bucket: usage.window5h },
-            { label: '7D', bucket: usage.window7d },
-            { label: '累计', bucket: usage.total, isTotal: true },
-          ] as const).map(item => {
-            const cost = formatBucketCost(item.bucket);
-            return `<div class="cockpit-spend-cell${'isTotal' in item && item.isTotal ? ' is-total' : ''}">
-              <span class="cockpit-spend-label">${item.label}</span>
-              <span class="cockpit-spend-cost${cost.unknown ? ' is-unknown' : ''}" title="${esc(cost.title)}">${esc(cost.text)}</span>
-              <span class="cockpit-spend-tok">${formatBucketTokensHtml(item.bucket)}</span>
-            </div>`;
-          }).join('')}
-        </div>`
-      : '';
-
-    const previewAccounts = status.accountsPreview ?? [];
-    let accountLine = status.accountLabel
-      ? `<div class="cockpit-engine-account" title="${esc(status.accountLabel)}">${esc(status.accountLabel)}</div>`
-      : '';
-    if (previewAccounts.length >= 2) {
-      const optionsHtml = previewAccounts.map(acc => {
-        const suffix = !acc.enabled ? ' (已停用)'
-          : acc.status === 'cooling' ? ' (冷却中)'
-            : acc.status === 'auth_expired' ? (acc.kind === 'oauth' ? ' (需重登)' : ' (需恢复)')
-              : acc.status === 'unauthenticated' ? ' (未登录)'
-                : acc.kind === 'relay' ? ' (中转)'
-                  : '';
-        const selected = acc.id === status.activeAccountId ? ' selected' : '';
-        return `<option value="${esc(acc.id)}"${selected}${acc.enabled && acc.status === 'ready' ? '' : ' disabled'}>${esc(acc.label + suffix)}</option>`;
-      }).join('');
-      accountLine = `<div class="cockpit-engine-account-switch"><select class="cockpit-engine-account-select" data-quick-switch-account="${esc(status.engine)}" aria-label="切换 ${esc(engineLabel(status.engine))} 账号"${this.online ? '' : ' disabled'}>${optionsHtml}</select></div>`;
-    }
-
-    const poolSummary = status.poolSummary;
-    const cachePct = usage?.cacheHitRate !== undefined ? Math.round(usage.cacheHitRate * 100) : undefined;
-    const cacheBadge = cachePct !== undefined
-      ? `<span class="cockpit-engine-cache-pill${cachePct >= 80 ? ' is-high' : ' is-mid'}">Cache ${cachePct}%</span>`
-      : '';
-    const poolLine = poolSummary || cacheBadge
-      ? `<div class="cockpit-engine-pool-meta">
-          <span class="cockpit-engine-pool-left">
-            ${poolSummary ? `<span class="cockpit-engine-pool-ratio">池内 ${poolSummary.ready}/${poolSummary.total} 可用</span>` : ''}
-            ${cacheBadge}
-          </span>
-          ${poolSummary ? `<span class="cockpit-engine-rot-tag${poolSummary.rotationEnabled ? ' is-on' : ''}">${poolSummary.rotationEnabled ? '自动轮换开' : '自动轮换关'}</span>` : ''}
-        </div>`
-      : '';
-
-    const alertHtml = status.lastRuntimeAlert
-      ? `<div class="cockpit-engine-alert" role="status"><span>告警：${esc(status.lastRuntimeAlert.summary)}</span><span class="n">${esc(since(status.lastRuntimeAlert.at))}</span></div>`
-      : status.error
-        ? `<div class="cockpit-engine-sub is-error">${esc(status.error)}</div>`
-        : '';
-
-    const skillText = typeof status.skillCount === 'number'
-      ? `${status.skillCount} 技能${status.skillErrorCount ? ` · ${status.skillErrorCount} 告警` : ''}`
-      : '技能目录';
-    const hasSkillAlert = Boolean(status.skillErrorCount && status.skillErrorCount > 0);
-    const footHtml = `<div class="cockpit-engine-skills-row"><span class="cockpit-engine-skill-count n${hasSkillAlert ? ' is-warn' : ''}">${esc(skillText)}</span><span class="cockpit-engine-card-links"><button type="button" class="btn-ghost cockpit-engine-skills-link" data-open-engines-view="${esc(status.engine)}">管理账号 →</button><button type="button" class="btn-ghost cockpit-engine-skills-link" data-open-skills-engine="${esc(status.engine)}">管理技能 →</button></span></div>`;
-
-    return `<div class="cockpit-engine-card is-brand-${brand}${toneClass}" data-engine-card="${esc(status.engine)}">
-      <div class="cockpit-engine-card-head">
-        <span class="cockpit-engine-name">
-          <span class="ea-brand-glyph ${agentEngineClass(status.engine)}" aria-hidden="true">${agentEngineIcon(status.engine)}</span>
-          <strong>${esc(engineLabel(status.engine))}</strong>
-          ${status.version ? `<code class="cockpit-engine-ver">v${esc(status.version)}</code>` : ''}
-        </span>
-        <span class="cockpit-engine-route${routeTone}" title="${esc(status.routeLabel)}">${esc(status.routeLabel)}</span>
-      </div>
-      ${accountLine}
-      <div class="cockpit-engine-telemetry">
-        ${quotaHtml}
-        ${spendHtml}
-      </div>
-      ${poolLine}
-      ${alertHtml}
-      ${footHtml}
-    </div>`;
+    return hibernatedCount ? `无常驻 · 已休眠 ${hibernatedCount}` : '无常驻进程';
   }
 
-  private renderRailState(forceEnginesPanel = false): void {
+  private renderRailState(_forceEnginesPanel = false): void {
     const shell = this.getShellRefs();
     const inSkills = this.activeView === 'skills';
     const inEngines = this.activeView === 'engines';
@@ -3835,14 +3721,13 @@ export class CockpitApp {
         : totalSkills > 0 ? `技能管理 · ${totalSkills}` : '技能管理';
     }
     const alertCount = engines.filter(engine => Boolean(engine.lastRuntimeAlert || engine.error)).length;
-    const anyRefreshing = this.enginesRefreshing || engines.some(engine => Boolean(engine.refreshing));
+    const enabledEngineCount = engines.filter(engine => engine.enabled !== false).length;
 
-    const enginesToggle = shell ? shell.enginesToggle : this.root.querySelector<HTMLButtonElement>('[data-rail-popover-toggle="engines"]');
+    const enginesToggle = shell ? shell.enginesToggle : this.root.querySelector<HTMLButtonElement>('[data-rail-engines]');
     if (enginesToggle) {
       enginesToggle.classList.toggle('has-alert', alertCount > 0);
-      enginesToggle.classList.toggle('is-open', this.railPopover === 'engines');
       enginesToggle.classList.toggle('is-active', inEngines);
-      enginesToggle.setAttribute('aria-expanded', String(this.railPopover === 'engines'));
+      enginesToggle.setAttribute('aria-pressed', String(inEngines));
     }
     const enginesBadge = shell ? shell.enginesBadge : this.root.querySelector<HTMLElement>('[data-rail-engines-badge]');
     if (enginesBadge) {
@@ -3852,90 +3737,14 @@ export class CockpitApp {
     }
     const enginesTip = shell ? shell.enginesTip : this.root.querySelector<HTMLElement>('[data-rail-engines-tip]');
     if (enginesTip) {
-      enginesTip.textContent = alertCount > 0 ? `本机引擎 · ${alertCount} 个告警` : engines.length ? `本机引擎 · ${engines.length} 个已接入` : '本机 CLI 引擎状态';
+      enginesTip.textContent = alertCount > 0
+        ? `Agent 接入中心 · ${alertCount} 个告警`
+        : enabledEngineCount > 0
+          ? `Agent 接入中心 · ${enabledEngineCount} 个已启用`
+          : 'Agent 接入中心';
     }
-
-    const enginesPanel = shell ? shell.enginesPanel : this.root.querySelector<HTMLElement>('[data-rail-popover="engines"]');
-    if (enginesPanel) {
-      const enginesOpen = this.railPopover === 'engines';
-      enginesPanel.hidden = !enginesOpen;
-      if (!enginesOpen) {
-        this.engineSelectInteracting = false;
-      }
-      if (enginesOpen || forceEnginesPanel) {
-        const latestProbe = engines.map(item => item.probedAt).filter((v): v is string => Boolean(v)).sort().at(-1);
-        const liveItems = (this.data?.items ?? []).filter(item => !isArchivedSession(item) && item.stage.status === 'claimed');
-        const liveIdleCount = liveItems.filter(item => item.session.state !== 'running' && !item.session.pendingInputs.length).length;
-        const hibernatedCount = (this.data?.items ?? []).filter(item => !isArchivedSession(item) && Boolean(item.session.hibernated)).length;
-        const procSummary = liveItems.length
-          ? `常驻 ${liveItems.length}${liveIdleCount ? `（空闲 ${liveIdleCount}）` : ''}${hibernatedCount ? ` · 休眠 ${hibernatedCount}` : ''}`
-          : hibernatedCount ? `无常驻 · 已休眠 ${hibernatedCount}` : '无常驻进程';
-        const probeAge = latestProbe ? since(latestProbe) : '';
-        const probeLabel = !probeAge ? '等待探测' : probeAge === '刚刚' ? '刚刚检查' : `${probeAge}前检查`;
-        const subText = anyRefreshing
-          ? (probeAge ? `${probeLabel} · 刷新中…` : '正在探测…')
-          : `${probeLabel} · 按需刷新`;
-
-        let cardsHost = enginesPanel.querySelector<HTMLElement>('[data-engine-popover-cards]');
-        if (!cardsHost) {
-          enginesPanel.innerHTML = `<div class="cockpit-popover-head">
-          <div class="cockpit-popover-head-copy"><div class="cockpit-popover-title">本机 CLI 引擎状态</div><div class="cockpit-popover-sub" data-engine-popover-sub></div></div>
-          <div class="cockpit-popover-head-actions">
-            <button type="button" class="btn-line cockpit-popover-btn" data-open-engines-view>扫描 / 管理</button>
-            <button type="button" class="btn-line cockpit-refresh-btn" data-cockpit-engines-refresh>${RAIL_ICONS.refresh}<span>刷新</span></button>
-          </div>
-        </div>
-        <div class="cockpit-engine-cards" data-engine-popover-cards></div>
-        <div class="cockpit-engine-proc-foot">
-          <span class="n" data-engine-proc-summary></span>
-          <button type="button" class="btn-ghost cockpit-engine-skills-link" data-open-process-governance>进程治理 →</button>
-        </div>`;
-          cardsHost = enginesPanel.querySelector<HTMLElement>('[data-engine-popover-cards]');
-          this.enginePopoverKey = '';
-        }
-        const subEl = enginesPanel.querySelector<HTMLElement>('[data-engine-popover-sub]');
-        if (subEl && subEl.textContent !== subText) subEl.textContent = subText;
-        const manageBtn = enginesPanel.querySelector<HTMLButtonElement>('.cockpit-popover-head [data-open-engines-view]');
-        if (manageBtn) manageBtn.disabled = !this.online;
-        const refreshBtn = enginesPanel.querySelector<HTMLButtonElement>('[data-cockpit-engines-refresh]');
-        if (refreshBtn) {
-          refreshBtn.classList.toggle('is-spinning', anyRefreshing);
-          refreshBtn.disabled = !this.online || anyRefreshing;
-        }
-        const procSummaryEl = enginesPanel.querySelector<HTMLElement>('[data-engine-proc-summary]');
-        if (procSummaryEl && procSummaryEl.textContent !== procSummary) procSummaryEl.textContent = procSummary;
-        const procBtn = enginesPanel.querySelector<HTMLButtonElement>('[data-open-process-governance]');
-        if (procBtn) procBtn.disabled = !this.online;
-
-        const cardsKey = JSON.stringify([
-          this.online,
-          engines.map(item => ({
-            engine: item.engine,
-            version: item.version,
-            routeKind: item.routeKind,
-            routeLabel: item.routeLabel,
-            accountLabel: item.accountLabel,
-            quotaState: item.quotaState,
-            quota: item.quota,
-            quotaError: item.quotaError,
-            modelCount: item.modelCount,
-            skillCount: item.skillCount,
-            skillErrorCount: item.skillErrorCount,
-            lastRuntimeAlert: item.lastRuntimeAlert,
-            error: item.error,
-            usageSummary: item.usageSummary,
-            activeAccountId: item.activeAccountId,
-            poolSummary: item.poolSummary,
-            accountsPreview: item.accountsPreview,
-          })),
-        ]);
-        if (cardsHost && !this.engineSelectInteracting && this.enginePopoverKey !== cardsKey) {
-          this.enginePopoverKey = cardsKey;
-          cardsHost.innerHTML = engines.length
-            ? engines.map(status => this.renderEngineCardHtml(status)).join('')
-            : '<div class="cockpit-engine-empty"><p class="setup-note">尚未检测到可用的本机 CLI 引擎。</p><button type="button" class="btn-ink" data-open-engines-view>扫描 / 添加本机 CLI</button></div>';
-        }
-      }
+    if (inEngines) {
+      this.enginesCtrl?.render();
     }
 
     const themeToggle = shell ? shell.themeToggle : this.root.querySelector<HTMLButtonElement>('[data-rail-popover-toggle="theme"]');
@@ -4319,9 +4128,11 @@ export class CockpitApp {
       if (silent) {
         this.renderRailState(true);
         this.syncNewEngineStrip();
+        if (this.activeView === 'engines') void this.enginesCtrl?.load();
       } else {
         this.render();
         this.renderRailState(true);
+        if (this.activeView === 'engines') void this.enginesCtrl?.load();
       }
     }
   }
@@ -12493,6 +12304,15 @@ export class CockpitApp {
         this.openSkillsView(tab, target.dataset.openSkillName);
         return;
       }
+      if (target.hasAttribute('data-rail-engines')) {
+        if (this.activeView === 'engines') {
+          this.activeView = 'sessions';
+          this.render();
+        } else {
+          this.openEnginesView();
+        }
+        return;
+      }
       if (target.hasAttribute('data-rail-skills')) {
         this.openSkillsView();
         return;
@@ -12786,11 +12606,9 @@ export class CockpitApp {
         return;
       }
       if (target.dataset.railPopoverToggle) {
-        const next = target.dataset.railPopoverToggle as 'engines' | 'theme' | 'core';
-        const openingEngines = next === 'engines' && this.railPopover !== 'engines';
+        const next = target.dataset.railPopoverToggle as 'theme' | 'core';
         this.railPopover = this.railPopover === next ? null : next;
         this.renderRailState();
-        if (openingEngines) this.maybeLazyRefreshEngines();
         return;
       }
       if (target.dataset.themeChoice) {
@@ -14269,12 +14087,6 @@ export class CockpitApp {
         }
         return;
       }
-      if (input.dataset.quickSwitchAccount) {
-        this.engineSelectInteracting = false;
-        const eng = input.dataset.quickSwitchAccount as CockpitEngineId;
-        void this.quickSwitchEngineAccount(eng, input.value);
-        return;
-      }
       if (input.dataset.sessionAccountSelect) {
         void this.switchSessionAccount(input.dataset.sessionAccountSelect, input.value, Boolean(this.root.querySelector<HTMLInputElement>('[data-session-account-pin]')?.checked));
         return;
@@ -14335,19 +14147,6 @@ export class CockpitApp {
       if (input.hasAttribute('data-intervention-category') && this.current) {
         const item = this.current; const id = Number(input.getAttribute('data-intervention-category')); const subtype = input.getAttribute('data-intervention-subtype') ?? 'manual_reclassification';
         void this.action(async () => { await this.client.correctCockpitIntervention(id, { category: input.value as InterventionCategory, subtype, reason: '在驾驶舱手动更正分类' }); });
-      }
-    }, { signal });
-    this.root.addEventListener('focusin', event => {
-      const target = event.target as HTMLElement | null;
-      if (target?.matches?.('[data-quick-switch-account]')) {
-        this.engineSelectInteracting = true;
-      }
-    }, { signal });
-    this.root.addEventListener('focusout', event => {
-      const target = event.target as HTMLElement | null;
-      if (target?.matches?.('[data-quick-switch-account]')) {
-        this.engineSelectInteracting = false;
-        if (this.railPopover === 'engines') this.renderRailState();
       }
     }, { signal });
     this.root.addEventListener('keydown', event => {
@@ -18047,6 +17846,7 @@ export class CockpitApp {
     this.closeProjectMenu();
     this.slashCtrl.close();
     this.renderRailState();
+    this.maybeLazyRefreshEngines();
     if (this.enginesCtrl) {
       void this.enginesCtrl.open(engine);
     } else {
@@ -18057,18 +17857,6 @@ export class CockpitApp {
           void ctrl.open(engine);
         }
       });
-    }
-  }
-
-  private async quickSwitchEngineAccount(engine: CockpitEngineId, accountId: string): Promise<void> {
-    if (!this.online || !accountId) return;
-    try {
-      await this.client.activateCockpitAccount(engine, accountId);
-      await this.refresh();
-    } catch (error) {
-      this.error = `切换 ${engineLabel(engine)} 账号失败：${(error as Error).message}`;
-      this.enginePopoverKey = '';
-      this.render();
     }
   }
 

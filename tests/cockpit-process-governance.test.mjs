@@ -597,10 +597,11 @@ test('Desktop UX: hibernated sessions keep calm status, enabled composer, switch
   assert.ok(root.querySelector('[data-context-threshold="warn"]'), 'context threshold bar MUST stay actionable on hibernated session');
   assert.equal(root.querySelector('.session-recovery'), null, 'hibernated resumable session MUST NOT show scary interrupted recovery banner');
 
-  // Open Process Governance dialog from rail engines popover
-  root.querySelector('[data-rail-popover-toggle="engines"]').click();
-  const openGovBtn = root.querySelector('[data-open-process-governance]');
-  assert.ok(openGovBtn, 'process governance entry present in engines popover');
+  // Open Process Governance dialog from Agent Center rail footer
+  root.querySelector('[data-rail-engines]').click();
+  await until(() => Boolean(root.querySelector('[data-ea-open-processes]')), 3_000, 'process governance entry in Agent Center');
+  const openGovBtn = root.querySelector('[data-ea-open-processes]');
+  assert.ok(openGovBtn, 'process governance entry present in Agent Center rail footer');
   openGovBtn.click();
   await until(() => Boolean(root.querySelector('[data-proc-dialog] [data-proc-list]')), 3_000, 'process dialog loaded');
 

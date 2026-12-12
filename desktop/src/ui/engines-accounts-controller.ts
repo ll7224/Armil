@@ -10,6 +10,8 @@ import type {
   CockpitCatalogEntry,
   CockpitEngineFullView,
   CockpitEngineId,
+  CockpitEngineStatus,
+  CockpitInstallSessionView,
   CockpitLoginSessionView,
   CockpitRotationStrategy,
 } from '../cockpit.js';
@@ -33,6 +35,10 @@ export interface EnginesAccountsControllerOptions {
   isOnline: () => boolean;
   onClose: () => void;
   onMutated: () => void;
+  onOpenSkills?: (engine: CockpitEngineId) => void;
+  onOpenProcesses?: () => void;
+  getProcessSummary?: () => string | undefined;
+  getLiveEngineStatuses?: () => readonly CockpitEngineStatus[] | undefined;
 }
 
 function parseEnvText(raw: string): Record<string, string> {
@@ -158,6 +164,13 @@ export class EnginesAccountsController {
   private notice?: { text: string; tone?: 'info' | 'error' };
   private readonly accountFeedback = new Map<string, AccountActionFeedback>();
   private readonly feedbackTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly expandedAccountIds = new Set<string>();
+  private railSearch = '';
+  private uninstalledOpen = true;
+  private uninstalledShowAll = false;
+  private readonly installsByEngine = new Map<string, CockpitInstallSessionView>();
+  private readonly installPollTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private destroyed = false;
   private commandDraft?: string;
   private envDraft?: string;
   private customModelDraft = '';
@@ -210,10 +223,18 @@ export class EnginesAccountsController {
           : Promise.resolve(undefined),
       ]);
       if (seq !== this.loadSeq) return;
-      this.engines = res.engines;
+      this.engines = Array.isArray(res?.engines) ? res.engines : [];
       if (cat) {
-        this.catalogEntries = cat.items ?? [];
+        this.catalogEntries = Array.isArray(cat.items) ? cat.items : [];
         this.registryState = cat.registry;
+        for (const item of this.catalogEntries) {
+          if (item.activeInstall) {
+            this.installsByEngine.set(item.engine, item.activeInstall);
+            if (item.activeInstall.status === 'running' || item.activeInstall.status === 'verifying') {
+              this.scheduleInstallPoll(item.engine, item.activeInstall.installId, 700);
+            }
+          }
+        }
       }
       this.syncDraftsFromCurrent();
     } catch (error) {
@@ -228,8 +249,11 @@ export class EnginesAccountsController {
   }
 
   destroy(): void {
+    this.destroyed = true;
     this.dismissLogin();
     this.clearAllAccountFeedback();
+    for (const timer of this.installPollTimers.values()) clearTimeout(timer);
+    this.installPollTimers.clear();
   }
 
   private setAccountFeedback(accountId: string, feedback: AccountActionFeedback, autoClearMs?: number): void {
@@ -303,6 +327,7 @@ export class EnginesAccountsController {
       engines: this.engines,
       catalogEntries: this.catalogEntries,
       registryState: this.registryState,
+      liveEngineStatuses: this.options.getLiveEngineStatuses?.(),
       selectedTab: this.selectedTab,
       selectedEngine: this.selectedEngine,
       loading: this.loading,
@@ -310,6 +335,14 @@ export class EnginesAccountsController {
       refreshingAccounts: this.refreshingAccounts,
       notice: this.notice,
       accountFeedback: this.accountFeedback,
+      expandedAccountIds: this.expandedAccountIds,
+      railSearch: this.railSearch,
+      uninstalledOpen: this.uninstalledOpen,
+      uninstalledShowAll: this.uninstalledShowAll,
+      installsByEngine: this.installsByEngine,
+      processSummary: this.options.getProcessSummary?.(),
+      canOpenSkills: typeof this.options.onOpenSkills === 'function',
+      canOpenProcesses: typeof this.options.onOpenProcesses === 'function',
       commandDraft: this.commandDraft,
       envDraft: this.envDraft,
       customModelDraft: this.customModelDraft,
@@ -342,6 +375,10 @@ export class EnginesAccountsController {
     const nextPageHtml = renderEnginesAccountsPageBody(viewState);
     if (nextPageHtml !== this.lastPageHtml) {
       const cliOpen = Boolean(pageBody.querySelector<HTMLDetailsElement>('.ea-cli-drawer')?.open);
+      const railSearchInput = pageBody.querySelector<HTMLInputElement>('[data-ea-rail-search]');
+      const railSearchFocused = Boolean(railSearchInput && typeof document !== 'undefined' && railSearchInput === document.activeElement);
+      const railSelStart = railSearchInput?.selectionStart ?? null;
+      const railSelEnd = railSearchInput?.selectionEnd ?? null;
       const detailScrollTop = pageBody.querySelector<HTMLElement>('.ea-detail-pane')?.scrollTop ?? 0;
       const railScrollTop = pageBody.querySelector<HTMLElement>('.ea-master-rail')?.scrollTop ?? 0;
       pageBody.innerHTML = nextPageHtml;
@@ -350,6 +387,15 @@ export class EnginesAccountsController {
         const nextDrawer = pageBody.querySelector<HTMLDetailsElement>('.ea-cli-drawer');
         if (nextDrawer) nextDrawer.open = true;
       }
+      if (railSearchFocused) {
+        const nextRailSearch = pageBody.querySelector<HTMLInputElement>('[data-ea-rail-search]');
+        if (nextRailSearch) {
+          nextRailSearch.focus();
+          if (railSelStart !== null && railSelEnd !== null) {
+            try { nextRailSearch.setSelectionRange(railSelStart, railSelEnd); } catch { /* ignore */ }
+          }
+        }
+      }
       const nextDetail = pageBody.querySelector<HTMLElement>('.ea-detail-pane');
       if (nextDetail && detailScrollTop > 0) nextDetail.scrollTop = detailScrollTop;
       const nextRail = pageBody.querySelector<HTMLElement>('.ea-master-rail');
@@ -357,7 +403,7 @@ export class EnginesAccountsController {
     }
 
     const nextModalHtml = this.modal
-      ? renderEnginesAccountsModal(this.modal, this.engines, this.catalogEntries, this.registryState)
+      ? renderEnginesAccountsModal(this.modal, this.engines, this.catalogEntries, this.registryState, this.installsByEngine)
       : '';
     if (nextModalHtml !== this.lastModalHtml) {
       const activeSearch = modalSlot.querySelector<HTMLInputElement>('[data-ea-catalog-search]');
@@ -439,7 +485,10 @@ export class EnginesAccountsController {
       }
 
       const selector = [
-        '[data-ea-close]', '[data-ea-scan]', '[data-ea-select-engine]', '[data-ea-pick-candidate]',
+        '[data-ea-close]', '[data-ea-scan]', '[data-ea-toggle-engine]', '[data-ea-open-install]',
+        '[data-ea-start-install]', '[data-ea-cancel-install]', '[data-ea-toggle-uninstalled]',
+        '[data-ea-expand-uninstalled-all]', '[data-ea-toggle-expand-all]', '[data-ea-open-skills]',
+        '[data-ea-open-processes]', '[data-ea-select-engine]', '[data-ea-pick-candidate]',
         '[data-ea-test-cmd]', '[data-ea-save-cmd]', '[data-ea-refresh-pool]', '[data-ea-open-add]',
         '[data-ea-open-discovery]', '[data-ea-discovery-tab]', '[data-ea-catalog-filter]',
         '[data-ea-catalog-open]', '[data-ea-quick-enable]', '[data-ea-copy-install]', '[data-ea-copy-cmd]',
@@ -449,9 +498,10 @@ export class EnginesAccountsController {
         '[data-ea-ask-delete-custom]', '[data-ea-confirm-delete-custom]', '[data-ea-cancel-delete-custom]',
         '[data-ea-activate]', '[data-ea-clear-cooldown]', '[data-ea-recover]', '[data-ea-relogin]',
         '[data-ea-refresh-one]', '[data-ea-move-up]', '[data-ea-move-down]', '[data-ea-toggle-acct]',
-        '[data-ea-delete]', '[data-ea-modal-close]', '[data-ea-modal-tab]', '[data-ea-modal-engine]',
-        '[data-ea-tos-confirm]', '[data-ea-start-oauth]', '[data-ea-open-auth-url]', '[data-ea-copy-auth-url]',
-        '[data-ea-pty-send]', '[data-ea-cancel-login]', '[data-ea-test-relay]', '[data-ea-save-relay]',
+        '[data-ea-delete]', '[data-ea-toggle-expand]', '[data-ea-modal-close]', '[data-ea-modal-tab]',
+        '[data-ea-modal-engine]', '[data-ea-tos-confirm]', '[data-ea-start-oauth]', '[data-ea-open-auth-url]',
+        '[data-ea-copy-auth-url]', '[data-ea-pty-send]', '[data-ea-cancel-login]', '[data-ea-test-relay]',
+        '[data-ea-save-relay]',
       ].join(',');
 
       const target = eventEl?.closest<HTMLElement>(selector);
@@ -466,6 +516,52 @@ export class EnginesAccountsController {
         return;
       }
       if (target.hasAttribute('data-ea-scan')) { void this.scanEngines(); return; }
+      if (target.dataset.eaToggleEngine) {
+        event.stopPropagation();
+        void this.toggleEngineById(target.dataset.eaToggleEngine, target.dataset.eaNextEnabled === '1');
+        return;
+      }
+      if (target.dataset.eaOpenInstall) {
+        event.stopPropagation();
+        this.openInstallPanel(target.dataset.eaOpenInstall);
+        return;
+      }
+      if (target.dataset.eaStartInstall) {
+        void this.startInstallEngine(target.dataset.eaStartInstall);
+        return;
+      }
+      if (target.dataset.eaCancelInstall) {
+        void this.cancelInstallEngine(target.dataset.eaCancelInstall);
+        return;
+      }
+      if (target.hasAttribute('data-ea-toggle-uninstalled')) {
+        this.uninstalledOpen = !this.uninstalledOpen;
+        this.render();
+        return;
+      }
+      if (target.hasAttribute('data-ea-expand-uninstalled-all')) {
+        this.uninstalledShowAll = true;
+        this.render();
+        return;
+      }
+      if (target.hasAttribute('data-ea-toggle-expand-all')) {
+        this.toggleExpandAll();
+        return;
+      }
+      if (target.dataset.eaOpenSkills) {
+        event.stopPropagation();
+        this.options.onOpenSkills?.(target.dataset.eaOpenSkills);
+        return;
+      }
+      if (target.hasAttribute('data-ea-open-processes')) {
+        this.options.onOpenProcesses?.();
+        return;
+      }
+      if (target.dataset.eaToggleExpand) {
+        if (eventEl?.closest('button, details.ea-more-menu')) return;
+        this.toggleAccountExpand(target.dataset.eaToggleExpand);
+        return;
+      }
       if (target.dataset.eaSelectEngine) {
         const next = target.dataset.eaSelectEngine as EnginesViewTab;
         this.selectedTab = next;
@@ -701,6 +797,11 @@ export class EnginesAccountsController {
       if (target.hasAttribute('data-ea-cmd-input')) { this.commandDraft = target.value; return; }
       if (target.hasAttribute('data-ea-env-input')) { this.envDraft = target.value; return; }
       if (target.hasAttribute('data-ea-custom-model-input')) { this.customModelDraft = target.value; return; }
+      if (target.hasAttribute('data-ea-rail-search')) {
+        this.railSearch = target.value;
+        this.render();
+        return;
+      }
       if (target.hasAttribute('data-ea-catalog-search') && this.modal?.kind === 'discovery') {
         this.modal.catalogQuery = target.value;
         this.render();
@@ -722,6 +823,12 @@ export class EnginesAccountsController {
       } else if (target.hasAttribute('data-ea-custom-model-input') && event.key === 'Enter' && !event.isComposing) {
         event.preventDefault();
         void this.addCustomModel();
+      } else if (target.hasAttribute('data-ea-toggle-expand') && (event.key === 'Enter' || event.key === ' ')) {
+        if (target === event.target) {
+          event.preventDefault();
+          const acctId = target.getAttribute('data-ea-toggle-expand');
+          if (acctId) this.toggleAccountExpand(acctId);
+        }
       }
     });
 
@@ -1055,13 +1162,152 @@ export class EnginesAccountsController {
   private async toggleEngineEnabled(enabled: boolean): Promise<void> {
     const cur = this.currentEngine();
     if (!cur) return;
+    await this.toggleEngineById(cur.engine, enabled);
+  }
+
+  private async toggleEngineById(engine: string, enabled: boolean): Promise<void> {
     try {
-      const res = await this.options.client.updateCockpitEngine(cur.engine, { enabled });
+      const res = await this.options.client.updateCockpitEngine(engine, { enabled });
       this.engines = res.engines;
-      this.notice = { text: enabled ? `已启用 ${cur.displayName}` : `已禁用 ${cur.displayName}（后台将跳过探测）` };
+      const catEntry = this.catalogEntries.find(c => c.engine === engine);
+      if (catEntry) {
+        catEntry.enabled = enabled;
+        catEntry.registered = true;
+      }
+      const label = res.engine?.displayName ?? catEntry?.displayName ?? engine;
+      this.notice = { text: enabled ? `已启用 ${label}` : `已关闭 ${label}（后台将跳过探测）` };
       this.options.onMutated();
+      void this.refreshCatalog();
     } catch (error) {
-      this.notice = { text: (error as Error).message, tone: 'error' };
+      this.notice = { text: formatErrorText(error), tone: 'error' };
+    }
+    this.render();
+  }
+
+  private toggleAccountExpand(accountId: string): void {
+    if (this.expandedAccountIds.has(accountId)) this.expandedAccountIds.delete(accountId);
+    else this.expandedAccountIds.add(accountId);
+    this.render();
+  }
+
+  private toggleExpandAll(): void {
+    const scopeEngines = this.selectedTab === 'all'
+      ? this.engines.filter(e => resolveAccountPoolMode(e) === 'full-isolated')
+      : [this.currentEngine()].filter((e): e is CockpitEngineFullView => Boolean(e));
+    const ids = scopeEngines.flatMap(e => e.accounts.map(a => a.id));
+    if (!ids.length) return;
+    const allOpen = ids.every(id => this.expandedAccountIds.has(id));
+    if (allOpen) {
+      for (const id of ids) this.expandedAccountIds.delete(id);
+    } else {
+      for (const id of ids) this.expandedAccountIds.add(id);
+    }
+    this.render();
+  }
+
+  private openInstallPanel(engine: string): void {
+    if (this.modal?.kind === 'discovery') this.modal = undefined;
+    this.selectedTab = engine;
+    this.selectedEngine = engine;
+    this.notice = undefined;
+    this.syncDraftsFromCurrent();
+    this.render();
+  }
+
+  private clearInstallPoll(engine: string): void {
+    const prev = this.installPollTimers.get(engine);
+    if (prev) {
+      clearTimeout(prev);
+      this.installPollTimers.delete(engine);
+    }
+  }
+
+  private scheduleInstallPoll(engine: string, installId: string, delayMs: number): void {
+    if (this.destroyed) return;
+    this.clearInstallPoll(engine);
+    const timer = setTimeout(() => {
+      this.installPollTimers.delete(engine);
+      if (this.destroyed) return;
+      void this.pollInstall(engine, installId);
+    }, delayMs);
+    this.installPollTimers.set(engine, timer);
+  }
+
+  private async startInstallEngine(engine: string): Promise<void> {
+    if (this.destroyed || !this.options.isOnline()) return;
+    if (typeof this.options.client.installCockpitEngine !== 'function') {
+      this.notice = { text: '当前核心版本暂不支持应用内安装，请复制命令在终端安装后点击「扫描本机」', tone: 'error' };
+      this.render();
+      return;
+    }
+    this.selectedTab = engine;
+    this.selectedEngine = engine;
+    this.notice = undefined;
+    this.render();
+    try {
+      const res = await this.options.client.installCockpitEngine(engine);
+      if (this.destroyed) return;
+      this.installsByEngine.set(engine, res.install);
+      this.render();
+      if (res.install.status === 'running' || res.install.status === 'verifying') {
+        this.scheduleInstallPoll(engine, res.install.installId, 600);
+      }
+    } catch (error) {
+      if (this.destroyed) return;
+      this.notice = { text: `启动安装失败：${formatErrorText(error)}`, tone: 'error' };
+      this.render();
+    }
+  }
+
+  private async pollInstall(engine: string, installId: string): Promise<void> {
+    if (this.destroyed || typeof this.options.client.getCockpitInstall !== 'function') return;
+    try {
+      const res = await this.options.client.getCockpitInstall(installId);
+      if (this.destroyed) return;
+      this.installsByEngine.set(engine, res.install);
+      if (res.install.status === 'running' || res.install.status === 'verifying') {
+        this.render();
+        this.scheduleInstallPoll(engine, installId, 700);
+        return;
+      }
+      this.clearInstallPoll(engine);
+      if (res.install.status === 'succeeded') {
+        if (res.engines) {
+          this.engines = res.engines;
+        }
+        const catItem = this.catalogEntries.find(c => c.engine === engine);
+        if (catItem) {
+          catItem.installed = true;
+          catItem.enabled = true;
+          catItem.registered = true;
+          if (res.install.installedVersion) catItem.version = res.install.installedVersion;
+          delete catItem.activeInstall;
+        }
+        this.syncDraftsFromCurrent();
+        const authSuffix = res.install.authHint?.command ? `；如需登录可运行 ${res.install.authHint.command}` : '';
+        this.notice = { text: `已下载并启用 ${res.install.displayName}${res.install.installedVersion ? ` (v${res.install.installedVersion})` : ''}${authSuffix}` };
+        this.options.onMutated();
+        void this.refreshCatalog();
+      } else if (res.install.status === 'failed') {
+        this.notice = { text: res.install.error || `${res.install.displayName} 安装失败`, tone: 'error' };
+      }
+      this.render();
+    } catch (error) {
+      this.clearInstallPoll(engine);
+      this.notice = { text: `查询安装进度失败：${formatErrorText(error)}`, tone: 'error' };
+      this.render();
+    }
+  }
+
+  private async cancelInstallEngine(installId: string): Promise<void> {
+    if (typeof this.options.client.cancelCockpitInstall !== 'function') return;
+    try {
+      const res = await this.options.client.cancelCockpitInstall(installId);
+      this.clearInstallPoll(res.install.engine);
+      this.installsByEngine.set(res.install.engine, res.install);
+      this.notice = { text: `已取消 ${res.install.displayName} 安装` };
+    } catch (error) {
+      this.notice = { text: `取消安装失败：${formatErrorText(error)}`, tone: 'error' };
     }
     this.render();
   }

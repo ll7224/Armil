@@ -1,0 +1,1989 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Armil · Agent 接入中心 · 3 版 UI 方案比选</title>
+<style>
+/* impeccable-disable overused-font -- desktop/DESIGN.md mandates global Geist and Geist Mono (already user-confirmed in .impeccable/config.json) */
+@font-face { font-family: "Geist"; font-weight: 400; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-400.woff2") format("woff2"); }
+@font-face { font-family: "Geist"; font-weight: 500; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-500.woff2") format("woff2"); }
+@font-face { font-family: "Geist"; font-weight: 600; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-600.woff2") format("woff2"); }
+@font-face { font-family: "Geist"; font-weight: 700; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-700.woff2") format("woff2"); }
+@font-face { font-family: "Geist Mono"; font-weight: 400; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-mono-400.woff2") format("woff2"); }
+@font-face { font-family: "Geist Mono"; font-weight: 500; font-style: normal; src: url("../../../../../desktop/src/fonts/geist-mono-500.woff2") format("woff2"); }
+
+:root {
+  --ui: "Geist", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif;
+  --mono: "Geist Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+
+  --canvas: #ffffff;
+  --chrome: #f2f2f3;
+  --surface: #f5f5f7;
+  --surface-hover: #ececef;
+  --border: #e5e5e7;
+  --border-strong: #d4d4d8;
+  --text-primary: #181818;
+  --text-secondary: #6a6a6a;
+  --text-muted: #8e8e93;
+  --text-inverse: #ffffff;
+  --accent: #1f5fae;
+  --accent-soft: rgba(31, 95, 174, 0.09);
+  --accent-border: rgba(31, 95, 174, 0.34);
+  --on-accent: #ffffff;
+  --ok: #0d8a5e;
+  --ok-soft: rgba(13, 138, 94, 0.10);
+  --ok-border: rgba(13, 138, 94, 0.30);
+  --warn: #b45d06;
+  --warn-soft: rgba(180, 93, 6, 0.10);
+  --warn-border: rgba(180, 93, 6, 0.32);
+  --stop: #c9362c;
+  --stop-soft: rgba(201, 54, 44, 0.08);
+  --stop-border: rgba(201, 54, 44, 0.32);
+  --gold: #9a6700;
+  --tok: #2563eb;
+  --brand-claude: #c96442;
+  --brand-codex: #5b5bd6;
+  --brand-agy: #1f5fae;
+  --rail-bg: #1b1c1f;
+  --rail-active: #2e3036;
+  --rail-ink: rgba(245, 245, 247, 0.56);
+  --rail-ink-active: #ffffff;
+  --stage-bg: #e9e9ec;
+  --seg-active: #ffffff;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.06);
+  --shadow-popover: 0 12px 32px rgba(24, 24, 24, 0.12);
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --canvas: #111112;
+  --chrome: #161618;
+  --surface: #1c1c1e;
+  --surface-hover: #252528;
+  --border: #2c2c2e;
+  --border-strong: #3c3c40;
+  --text-primary: #f5f5f7;
+  --text-secondary: #a1a1a6;
+  --text-muted: #71717a;
+  --text-inverse: #111112;
+  --accent: #6eb2ff;
+  --accent-soft: rgba(110, 178, 255, 0.12);
+  --accent-border: rgba(110, 178, 255, 0.38);
+  --on-accent: #111112;
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, 0.12);
+  --ok-border: rgba(52, 211, 153, 0.30);
+  --warn: #f5a54a;
+  --warn-soft: rgba(245, 165, 74, 0.14);
+  --warn-border: rgba(245, 165, 74, 0.34);
+  --stop: #ff7866;
+  --stop-soft: rgba(255, 120, 102, 0.12);
+  --stop-border: rgba(255, 120, 102, 0.36);
+  --gold: #f0b44c;
+  --tok: #7cc4ff;
+  --brand-claude: #e28766;
+  --brand-codex: #8f93ff;
+  --brand-agy: #6eb2ff;
+  --rail-bg: #0c0c0e;
+  --rail-active: #24252b;
+  --rail-ink: rgba(245, 245, 247, 0.48);
+  --rail-ink-active: #f5f5f7;
+  --stage-bg: #08080a;
+  --seg-active: #2a2a2e;
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.35);
+  --shadow-popover: 0 16px 40px rgba(0, 0, 0, 0.52);
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  min-height: 100%;
+  font-family: var(--ui);
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  background: var(--stage-bg);
+  -webkit-font-smoothing: antialiased;
+  font-variant-numeric: tabular-nums;
+}
+::selection { background: var(--accent-soft); color: var(--text-primary); }
+button, input, select { font-family: inherit; color: inherit; }
+button { cursor: pointer; border: 0; background: transparent; }
+button:focus-visible, input:focus-visible, select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
+
+/* Showcase Shell */
+.showcase { height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+.showcase-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  height: 54px;
+  padding: 0 24px;
+  background: var(--canvas);
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+.showcase-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.showcase-tag {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  padding: 2px 8px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.seg-btn {
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  transition: background-color 150ms var(--ease), color 150ms var(--ease);
+}
+.seg-btn:hover { color: var(--text-primary); }
+.seg-btn.is-active {
+  background: var(--seg-active);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-sm);
+}
+.showcase-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  justify-content: center;
+  align-items: stretch;
+  padding: 16px 24px 20px;
+}
+
+/* Armil macOS Desktop Frame */
+.app-frame {
+  width: 100%;
+  max-width: 1392px;
+  height: 100%;
+  max-height: 810px;
+  display: grid;
+  grid-template-columns: 60px minmax(0, 1fr);
+  background: var(--canvas);
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  overflow: hidden;
+  position: relative;
+}
+
+/* Deep-ink anchor rail (60px) */
+.ink-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin: 8px 4px 8px 8px;
+  padding: 12px 0 8px;
+  border-radius: 12px;
+  background: var(--rail-bg);
+  color: var(--rail-ink);
+  gap: 8px;
+}
+.rail-mark {
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  margin-bottom: 8px;
+  color: #f5f5f7;
+}
+.rail-btn {
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  color: var(--rail-ink);
+  transition: background-color 140ms var(--ease), color 140ms var(--ease);
+}
+.rail-btn:hover { background: rgba(255,255,255,0.08); color: #f5f5f7; }
+.rail-btn.is-active { background: var(--rail-active); color: var(--rail-ink-active); }
+.rail-spacer { flex: 1; }
+
+/* Main page shell inside desktop frame */
+.page {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--canvas);
+  position: relative;
+}
+
+.page-header {
+  height: 60px;
+  padding: 0 24px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex: none;
+}
+.page-header-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.page-title {
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.page-header-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+}
+.stat-summary {
+  font-family: var(--mono);
+  font-size: 13px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.stat-summary b { color: var(--gold); font-weight: 600; }
+
+/* Shared Controls */
+.icon-box {
+  width: 24px;
+  height: 24px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+.icon-box svg { width: 18px; height: 18px; display: block; }
+.brand-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 8px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+}
+.brand-icon.is-lg { width: 36px; height: 36px; border-radius: 10px; }
+.brand-icon.is-sm { width: 20px; height: 20px; border-radius: 6px; border: 0; background: transparent; }
+.brand-icon svg { width: 16px; height: 16px; display: block; }
+.brand-icon.is-lg svg { width: 20px; height: 20px; }
+.brand-icon.is-claude { color: var(--brand-claude); }
+.brand-icon.is-codex { color: var(--brand-codex); }
+.brand-icon.is-agy { color: var(--brand-agy); }
+
+.btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: opacity 140ms var(--ease);
+}
+.btn-primary:hover { opacity: 0.9; }
+.btn-subtle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 140ms var(--ease), border-color 140ms var(--ease);
+}
+.btn-subtle:hover { background: var(--surface-hover); border-color: var(--border-strong); }
+.btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 140ms var(--ease), color 140ms var(--ease);
+}
+.btn-ghost:hover { background: var(--surface-hover); color: var(--text-primary); }
+.btn-xs { height: 26px; padding: 0 10px; font-size: 12px; border-radius: 8px; }
+.btn-icon { width: 28px; height: 28px; padding: 0; border-radius: 8px; display: inline-grid; place-items: center; color: var(--text-secondary); }
+.btn-icon:hover { background: var(--surface-hover); color: var(--text-primary); }
+
+/* Switch Control */
+.switch {
+  position: relative;
+  width: 34px;
+  height: 20px;
+  border-radius: 99px;
+  background: var(--border-strong);
+  border: 1px solid transparent;
+  transition: background-color 160ms var(--ease), border-color 160ms var(--ease);
+  flex: none;
+  display: inline-block;
+}
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 99px;
+  background: var(--text-secondary);
+  transition: transform 160ms var(--ease), background-color 160ms var(--ease);
+}
+.switch.is-on { background: var(--accent); }
+.switch.is-on::after { transform: translateX(14px); background: var(--on-accent); }
+.switch.is-sm { width: 30px; height: 18px; }
+.switch.is-sm::after { width: 12px; height: 12px; }
+.switch.is-sm.is-on::after { transform: translateX(12px); }
+
+/* Chips & Badges */
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.chip.is-ok { border-color: var(--ok-border); background: var(--ok-soft); color: var(--ok); }
+.chip.is-warn { border-color: var(--warn-border); background: var(--warn-soft); color: var(--warn); }
+.chip.is-stop { border-color: var(--stop-border); background: var(--stop-soft); color: var(--stop); }
+.chip.is-accent { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); }
+.chip.is-mono { font-family: var(--mono); font-size: 11px; }
+
+.dot { width: 6px; height: 6px; border-radius: 99px; background: var(--text-muted); flex: none; display: inline-block; }
+.dot.is-ok { background: var(--ok); }
+.dot.is-warn { background: var(--warn); }
+.dot.is-stop { background: var(--stop); }
+.dot.is-accent { background: var(--accent); }
+
+/* Mini Progress Bar */
+.mini-bars { display: inline-flex; align-items: center; gap: 12px; font-family: var(--mono); font-size: 12px; }
+.mini-bar-item { display: inline-flex; align-items: center; gap: 6px; color: var(--text-secondary); }
+.mini-track { display: inline-block; width: 44px; height: 6px; border-radius: 99px; background: var(--border); overflow: hidden; flex: none; vertical-align: middle; }
+.mini-fill { display: block; height: 100%; border-radius: 99px; background: var(--ok); }
+.mini-fill.is-mid { background: var(--accent); }
+.mini-fill.is-warn { background: var(--warn); }
+.mini-fill.is-stop { background: var(--stop); }
+.cost-num { font-family: var(--mono); font-weight: 600; color: var(--gold); font-size: 13px; white-space: nowrap; }
+.tok-num { font-family: var(--mono); color: var(--tok); font-size: 12px; white-space: nowrap; }
+.mono-dim { font-family: var(--mono); color: var(--text-secondary); font-size: 12px; }
+
+.search-input {
+  width: 100%;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+.search-input::placeholder { color: var(--text-muted); }
+
+/* =========================================================
+   PROPOSAL A: LINEAR PRECISION (Switch Rail + Accordion Ledger)
+   ========================================================= */
+.pa-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+}
+.pa-rail {
+  border-right: 1px solid var(--border);
+  padding: 12px 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  min-height: 0;
+}
+.pa-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.pa-sec-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 6px 8px 2px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  border-radius: 8px;
+}
+.pa-sec-toggle:hover { color: var(--text-primary); background: var(--surface); }
+.pa-list { display: flex; flex-direction: column; gap: 2px; }
+
+.pa-nav-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  transition: background-color 140ms var(--ease), border-color 140ms var(--ease);
+  cursor: pointer;
+}
+.pa-nav-row:hover { background: var(--surface); }
+.pa-nav-row.is-active { background: var(--surface); border-color: var(--border-strong); }
+.pa-nav-row.is-off .pa-nav-name { color: var(--text-secondary); }
+.pa-nav-row.is-off .brand-icon { opacity: 0.52; }
+.pa-nav-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+.pa-nav-text { min-width: 0; display: flex; flex-direction: column; }
+.pa-nav-name { font-size: 13px; font-weight: 600; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pa-nav-sub { font-size: 11px; font-family: var(--mono); color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.pa-dl-btn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  transition: border-color 140ms var(--ease), color 140ms var(--ease), background-color 140ms var(--ease);
+}
+.pa-dl-btn:hover { border-color: var(--accent-border); color: var(--accent); background: var(--accent-soft); }
+.pa-dl-btn.is-installing { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); font-family: var(--mono); }
+
+.pa-rail-foot {
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  gap: 8px;
+}
+.pa-rail-foot .btn-ghost { flex: 1; font-size: 12px; height: 30px; padding: 0 8px; }
+
+.pa-detail {
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px 28px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.pa-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.pa-toolbar-left { display: flex; align-items: center; gap: 12px; }
+.pa-toolbar-title { font-size: 15px; font-weight: 600; }
+.pa-toolbar-right { display: flex; align-items: center; gap: 8px; }
+
+/* Accordion Account Ledger */
+.ledger-group { display: flex; flex-direction: column; gap: 8px; }
+.ledger-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 4px;
+}
+.ledger-group-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.ledger-group-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.ledger-table {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.ledger-item + .ledger-item { border-top: 1px solid var(--border); }
+.ledger-row {
+  display: grid;
+  grid-template-columns: 28px minmax(144px, 1.1fr) 108px minmax(200px, 1.25fr) 84px 56px 112px;
+  align-items: center;
+  gap: 12px;
+  height: 50px;
+  padding: 0 16px;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease);
+}
+.ledger-row:hover { background: var(--surface-hover); }
+.ledger-item.is-open .ledger-row { background: var(--canvas); }
+.ledger-rank { font-family: var(--mono); font-size: 12px; color: var(--text-muted); }
+.ledger-ident { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ledger-name { font-size: 14px; font-weight: 600; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ledger-route { font-size: 12px; color: var(--text-secondary); white-space: nowrap; }
+.ledger-sessions { font-family: var(--mono); font-size: 12px; color: var(--text-secondary); text-align: right; white-space: nowrap; }
+.ledger-sessions b { color: var(--ok); }
+.ledger-controls { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.ledger-chev { transition: transform 160ms var(--ease); color: var(--text-muted); display: inline-grid; place-items: center; }
+.ledger-item.is-open .ledger-chev { transform: rotate(180deg); color: var(--text-primary); }
+
+.ledger-expand {
+  display: none;
+  padding: 16px 20px 18px 56px;
+  background: var(--canvas);
+  border-top: 1px solid var(--border);
+}
+.ledger-item.is-open .ledger-expand { display: block; }
+.expand-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) 1px minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+.expand-sep { background: var(--border); align-self: stretch; }
+.q-list { display: grid; gap: 8px; }
+.q-row {
+  display: grid;
+  grid-template-columns: 40px minmax(60px, 1fr) 36px 52px;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.q-track { height: 6px; border-radius: 99px; background: var(--surface-hover); overflow: hidden; }
+.q-fill { height: 100%; border-radius: 99px; background: var(--ok); }
+.q-fill.is-mid { background: var(--accent); }
+.q-fill.is-warn { background: var(--warn); }
+.q-fill.is-stop { background: var(--stop); }
+.spend-list { display: grid; gap: 8px; font-family: var(--mono); font-size: 12px; }
+.spend-row { display: grid; grid-template-columns: 36px 1fr auto; gap: 12px; align-items: baseline; }
+.spend-row.is-total { padding-top: 8px; border-top: 1px solid var(--border); }
+.expand-foot {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.expand-foot-left { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--text-secondary); }
+.expand-foot-right { display: flex; align-items: center; gap: 8px; }
+
+/* Embedded Installer Card (for uninstalled agent detail) */
+.install-hero {
+  padding: 20px 24px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.install-hero-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.install-cmd-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  font-family: var(--mono);
+  font-size: 13px;
+}
+.install-log {
+  padding: 12px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.progress-bar {
+  width: 100%;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--border);
+  overflow: hidden;
+}
+.progress-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--accent);
+  transition: width 240ms var(--ease);
+}
+
+/* =========================================================
+   PROPOSAL B: SPATIAL COMPACT (Segmented Rail + Compact Cards + Slide-over Inspector)
+   ========================================================= */
+.pb-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 276px minmax(0, 1fr);
+  position: relative;
+}
+.pb-rail {
+  border-right: 1px solid var(--border);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  min-height: 0;
+}
+.pb-seg {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.pb-seg-btn {
+  height: 26px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.pb-seg-btn.is-active {
+  background: var(--seg-active);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-sm);
+}
+.pb-main-wrap {
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 328px;
+  position: relative;
+}
+.pb-main-wrap.no-inspector { grid-template-columns: minmax(0, 1fr); }
+.pb-canvas {
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px 24px 72px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.pb-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(244px, 1fr));
+  gap: 12px;
+}
+.compact-tile {
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  cursor: pointer;
+  transition: border-color 140ms var(--ease), background-color 140ms var(--ease);
+}
+.compact-tile:hover { border-color: var(--border-strong); background: var(--surface-hover); }
+.compact-tile.is-selected { border-color: var(--accent); background: var(--canvas); }
+.compact-tile.is-warn:not(.is-selected) { border-color: var(--warn-border); }
+.ct-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ct-ident { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ct-name { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ct-mid { display: flex; flex-direction: column; gap: 6px; min-height: 36px; justify-content: center; }
+.ct-bar-row { display: grid; grid-template-columns: 32px 1fr 32px; align-items: center; gap: 8px; font-family: var(--mono); font-size: 11px; color: var(--text-secondary); }
+.ct-foot {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* Slide-over Inspector */
+.pb-inspector {
+  border-left: 1px solid var(--border);
+  background: var(--surface);
+  padding: 18px 20px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+  min-height: 0;
+}
+.insp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.insp-sec { display: flex; flex-direction: column; gap: 8px; padding-top: 12px; border-top: 1px solid var(--border); }
+.insp-label { font-size: 12px; font-weight: 600; color: var(--text-secondary); }
+.insp-kv { display: flex; align-items: center; justify-content: space-between; font-size: 13px; }
+.insp-actions { margin-top: auto; padding-top: 14px; border-top: 1px solid var(--border); display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+
+/* Bottom non-blocking Install Tray (Proposal B) */
+.pb-install-tray {
+  position: absolute;
+  left: 20px;
+  right: 20px;
+  bottom: 16px;
+  z-index: 20;
+  padding: 10px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--accent-border);
+  background: var(--canvas);
+  box-shadow: var(--shadow-popover);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+/* =========================================================
+   PROPOSAL C: FULL-WIDTH COMMAND MATRIX (Zero Narrow Rail)
+   ========================================================= */
+.pc-topbar {
+  padding: 12px 28px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex: none;
+}
+.pc-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 28px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.pc-body > * { flex: none; }
+.pc-engine-list {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.pc-engine-block + .pc-engine-block { border-top: 1px solid var(--border); }
+.pc-engine-row {
+  display: grid;
+  grid-template-columns: minmax(210px, 1.4fr) 150px 140px 130px 88px 88px;
+  align-items: center;
+  gap: 16px;
+  height: 48px;
+  padding: 0 20px;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease);
+}
+.pc-engine-row:hover { background: var(--surface-hover); }
+.pc-engine-block.is-open .pc-engine-row { background: var(--canvas); }
+.pc-engine-block.is-off .pc-eng-name { color: var(--text-secondary); }
+.pc-engine-block.is-off .brand-icon { opacity: 0.5; }
+.pc-eng-ident { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.pc-eng-name { font-size: 14px; font-weight: 600; color: var(--text-primary); white-space: nowrap; }
+.pc-eng-ver { font-family: var(--mono); font-size: 12px; color: var(--text-secondary); white-space: nowrap; }
+.pc-eng-right { display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
+
+.pc-sub-panel {
+  display: none;
+  background: var(--canvas);
+  border-top: 1px solid var(--border);
+  padding: 12px 20px 16px 56px;
+}
+.pc-engine-block.is-open .pc-sub-panel { display: flex; flex-direction: column; gap: 10px; }
+.pc-sub-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.pc-sub-accounts {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--surface);
+}
+.pc-acct-row {
+  display: grid;
+  grid-template-columns: 28px minmax(144px, 1.1fr) 104px minmax(204px, 1.25fr) 88px 60px 96px;
+  align-items: center;
+  gap: 12px;
+  height: 40px;
+  padding: 0 14px;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease);
+}
+.pc-acct-row:hover { background: var(--surface-hover); }
+.pc-acct-item + .pc-acct-item { border-top: 1px solid var(--border); }
+.pc-acct-detail {
+  display: none;
+  padding: 12px 16px 14px 42px;
+  background: var(--canvas);
+  border-top: 1px solid var(--border);
+}
+.pc-acct-item.is-open .pc-acct-detail { display: block; }
+
+/* Proposal C Storefront Grid */
+.pc-store-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.pc-store-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.store-card {
+  padding: 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.store-card-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.store-cmd {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--canvas);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.store-card-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+/* Inline Confirm Banner */
+.confirm-bar {
+  padding: 12px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.confirm-bar-left { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.confirm-bar-title { font-size: 13px; font-weight: 600; color: var(--text-primary); }
+.confirm-bar-cmd { font-family: var(--mono); font-size: 12px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+</style>
+</head>
+<body>
+<div class="showcase">
+  <header class="showcase-bar">
+    <div class="showcase-brand">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="3" y="3" width="18" height="18" rx="5" stroke="currentColor" stroke-width="1.6"/>
+        <path d="M12 7v10M7 12h10" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round"/>
+      </svg>
+      <span>Armil · Agent 接入中心</span>
+      <span class="showcase-tag">3 版交互方案比选</span>
+    </div>
+    <div class="seg" role="tablist" aria-label="切换方案">
+      <button type="button" class="seg-btn is-active" data-proposal="a">方案 A · 线性折叠表</button>
+      <button type="button" class="seg-btn" data-proposal="b">方案 B · 瘦身卡 + 侧滑检视</button>
+      <button type="button" class="seg-btn" data-proposal="c">方案 C · 宽画布矩阵</button>
+    </div>
+    <div class="seg" role="group" aria-label="主题切换">
+      <button type="button" class="seg-btn is-active" data-theme-set="dark">暗色</button>
+      <button type="button" class="seg-btn" data-theme-set="light">亮色</button>
+    </div>
+  </header>
+
+  <main class="showcase-stage">
+    <div class="app-frame" id="app-frame"></div>
+  </main>
+</div>
+
+<script>
+const BRAND_PATHS = {
+  claude: '<path d="M11.45 11.96L11.39 3.54A1.2 1.2 0 0 1 13.78 3.7L12.55 12.04ZM11.54 11.69L14.98 5.44A1.2 1.2 0 0 1 16.97 6.78L12.46 12.31ZM11.76 11.51L18.75 7.37A1.2 1.2 0 0 1 19.81 9.53L12.24 12.49ZM12.04 11.45L18.87 11.28A1.2 1.2 0 0 1 18.7 13.67L11.96 12.55ZM12.31 11.54L19.8 15.81A1.2 1.2 0 0 1 18.46 17.8L11.69 12.46ZM12.49 11.76L16.28 18.04A1.2 1.2 0 0 1 14.12 19.09L11.51 12.24ZM12.55 12.04L12.63 20.26A1.2 1.2 0 0 1 10.23 20.1L11.45 11.96ZM12.46 12.31L9.14 18.39A1.2 1.2 0 0 1 7.15 17.05L11.54 11.69ZM12.24 12.49L4.98 16.76A1.2 1.2 0 0 1 3.92 14.6L11.76 11.51ZM11.96 12.55L4.43 12.67A1.2 1.2 0 0 1 4.6 10.28L12.04 11.45ZM11.69 12.46L4.78 8.58A1.2 1.2 0 0 1 6.12 6.59L12.31 11.54ZM11.51 12.24L7.81 6.14A1.2 1.2 0 0 1 9.97 5.09L12.49 11.76Z" fill="currentColor"/><circle cx="12" cy="12" r="1.9" fill="currentColor"/>',
+  codex: '<g fill="currentColor"><circle cx="12" cy="12" r="6.4"/><circle cx="12" cy="6.70" r="4.2"/><circle cx="16.59" cy="9.35" r="4.2"/><circle cx="16.59" cy="14.65" r="4.2"/><circle cx="12" cy="17.30" r="4.2"/><circle cx="7.41" cy="14.65" r="4.2"/><circle cx="7.41" cy="9.35" r="4.2"/></g><path d="M8.4 9.5 10.8 12l-2.4 2.5M12.6 14.7h3.3" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>',
+  agy: '<path d="M3.9 20.2C6 11.6 9 3.6 12 3.6s6 8 8.1 16.6c-2.7-3.7-5.3-5.5-8.1-5.5s-5.4 1.8-8.1 5.5Z" fill="currentColor"/><path d="M12 3.6c1.6 0 3.3 2.4 4.8 6-1.6-1-3.1-1.4-4.8-1.4s-3.2.4-4.8 1.4c1.5-3.6 3.2-6 4.8-6Z" fill="#fff" opacity=".28"/>',
+  gemini: '<path d="M12 3.5c.8 4.6 3.9 7.7 8.5 8.5-4.6.8-7.7 3.9-8.5 8.5-.8-4.6-3.9-7.7-8.5-8.5 4.6-.8 7.7-3.9 8.5-8.5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>',
+  opencode: '<path d="M8.5 7 4 12l4.5 5M15.5 7 20 12l-4.5 5M13.2 6l-2.4 12" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>',
+  omp: '<path d="M5 7h14M9 7v11M15 7v8.5c0 1.4.8 2.5 2.2 2.5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>',
+  dsh: '<path d="M4.5 14.5c2.2-5 5.4-8 10.5-8.5-1.2 3.2-1 5.8 1.5 7.5-2.8 3.2-7.4 4.4-12 1Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><circle cx="12.5" cy="11" r="1.35" fill="currentColor"/>',
+  codebuddy: '<circle cx="9" cy="12" r="4.5" stroke="currentColor" stroke-width="1.65"/><circle cx="15" cy="12" r="4.5" stroke="currentColor" stroke-width="1.65"/>',
+  kimi: '<path d="M15.5 5.2a7 7 0 1 0 3.3 12.2A5.8 5.8 0 0 1 15.5 5.2Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>',
+  cursor: '<path d="M5.5 4.5 19 10.2l-6.2 2.2-2.2 6.2L5.5 4.5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>',
+  qwen: '<path d="M12 4 19.5 12 12 20 4.5 12 12 4Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><circle cx="12" cy="12" r="2" fill="currentColor"/>',
+  goose: '<path d="M7 16.5c0-4 2.5-6.5 6-6.5h2.5a2 2 0 0 0 0-4h-1.8a3.5 3.5 0 0 0-3.5 3.5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/><path d="M5.5 18h12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>',
+  pi: '<path d="M5 7.5h14M9.5 7.5v10.5M14.5 7.5v8c0 1.4.8 2.5 2 2.5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>',
+  custom: '<path d="M9 4v4M15 4v4M6 8h12v3.5a6 6 0 0 1-12 0V8ZM12 17.5V20" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>'
+};
+
+const REICON = {
+  back: '<path d="M15 6l-6 6 6 6"/>',
+  scan: '<path d="M20 11a8 8 0 0 0-14.5-4.6M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.5 4.6M20 20v-4h-4"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  grid: '<rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/>',
+  chev: '<path d="M6 9l6 6 6-6"/>',
+  dl: '<path d="M12 4v11M8 11l4 4 4-4M5 19h14"/>',
+  close: '<path d="M6 6l12 12M18 6L6 18"/>',
+  more: '<circle cx="6" cy="12" r="1.2" fill="currentColor"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/><circle cx="18" cy="12" r="1.2" fill="currentColor"/>',
+  chat: '<path d="M5 6.5h14v9.5H9.5L6 19v-3H5V6.5Z"/>',
+  star: '<path d="m12 4 2.4 5 5.4.8-3.9 3.8.9 5.4-4.8-2.6-4.8 2.6.9-5.4-3.9-3.8 5.4-.8L12 4Z"/>',
+  phone: '<rect x="7" y="3.5" width="10" height="17" rx="2"/><path d="M10.5 17.5h3"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M3 12h2M19 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  check: '<path d="M5 12.5 9.5 17 19 7.5"/>'
+};
+
+const icon = (name, size = 16) =>
+  `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${REICON[name]}</svg>`;
+
+const brandIcon = (key, cls = '') => {
+  const tone = key === 'claude' ? ' is-claude' : key === 'codex' ? ' is-codex' : key === 'agy' ? ' is-agy' : '';
+  return `<span class="brand-icon${tone}${cls ? ' ' + cls : ''}"><svg viewBox="0 0 24 24" fill="none">${BRAND_PATHS[key] || BRAND_PATHS.custom}</svg></span>`;
+};
+
+const STATE = {
+  proposal: 'a',
+  theme: 'dark',
+  // Shared mock engine & account data matching user's screenshots
+  engines: [
+    {
+      id: 'claude-code', name: 'Claude Code', icon: 'claude', installed: true, enabled: true,
+      version: 'v2.1.332', protocol: '原生流式', safety: 'L1 沙箱', poolMode: 'full',
+      cost7d: '$162.76', tok7d: '333.1M', rotation: false,
+      installCmd: 'npm install -g @anthropic-ai/claude-code', prereq: 'npm 10.9 已就绪', prereqOk: true, category: 'native'
+    },
+    {
+      id: 'codex', name: 'Codex', icon: 'codex', installed: true, enabled: true,
+      version: 'v0.176.0-alpha.10', protocol: 'Codex RPC', safety: 'L1 沙箱', poolMode: 'full',
+      cost7d: '$130.66+', tok7d: '121M', rotation: false,
+      installCmd: 'npm install -g @openai/codex', prereq: 'npm 10.9 已就绪', prereqOk: true, category: 'native'
+    },
+    {
+      id: 'agy', name: 'Antigravity', icon: 'agy', installed: true, enabled: true,
+      version: 'v1.5.29', protocol: 'ACP 原生', safety: 'L2 审批', poolMode: 'full',
+      cost7d: '$470.54+', tok7d: '1.12B', rotation: true, failover: '#1 工作主号 → #2 个人号 → #4 本地兜底',
+      installCmd: 'curl -fsSL https://antigravity.google/install.sh | sh', prereq: 'curl 已就绪', prereqOk: true, category: 'native'
+    },
+    {
+      id: 'gemini-cli', name: 'Gemini CLI', icon: 'gemini', installed: true, enabled: false,
+      version: 'v0.19.4', protocol: 'ACP', safety: 'L2 审批', poolMode: 'env',
+      cost7d: '—', tok7d: '', installCmd: 'npm install -g @google/gemini-cli', prereq: 'npm 10.9 已就绪', prereqOk: true, category: 'global'
+    },
+    {
+      id: 'opencode', name: 'OpenCode', icon: 'opencode', installed: true, enabled: false,
+      version: 'v0.4.12', protocol: 'ACP', safety: 'L2 审批', poolMode: 'env',
+      cost7d: '—', tok7d: '', installCmd: 'brew install opencode', prereq: 'brew 4.4 已就绪', prereqOk: true, category: 'oss'
+    },
+    {
+      id: 'omp', name: 'OMP', icon: 'omp', installed: true, enabled: false,
+      version: 'v1.8.2', protocol: 'Pi-RPC', safety: 'L3 快照', poolMode: 'env',
+      cost7d: '—', tok7d: '', installCmd: 'npm install -g @oh-my-pi/omp', prereq: 'npm 10.9 已就绪', prereqOk: true, category: 'oss'
+    },
+    // Uninstalled catalog entries
+    {
+      id: 'dsh', name: 'DeepSeek DSH', icon: 'dsh', installed: false, enabled: false,
+      vendor: 'DeepSeek', protocol: 'ACP', safety: 'L2 审批', poolMode: 'env', manager: 'npm',
+      installCmd: 'npm install -g @deepseek-ai/dsh', prereq: 'npm 10.9 已就绪', prereqOk: true, category: 'cn',
+      authCmd: 'dsh auth login'
+    },
+    {
+      id: 'codebuddy', name: 'CodeBuddy', icon: 'codebuddy', installed: false, enabled: false,
+      vendor: '腾讯', protocol: 'ACP', safety: 'L2 审批', poolMode: 'env', manager: 'npm',
+      installCmd: 'npm install -g @tencent-ai/codebuddy-code', prereq: 'npm 10.9 已就绪', prereqOk: true, category: 'cn',
+      authCmd: 'codebuddy login'
+    },
+    {
+      id: 'kimi', name: 'Kimi CLI', icon: 'kimi', installed: false, enabled: false,
+      vendor: 'Moonshot', protocol: 'ACP', safety: 'L2 审批', poolMode: 'env', manager: 'uv',
+      installCmd: 'uv tool install kimi-cli', prereq: '需本机 uv 工具', prereqOk: false, category: 'cn',
+      authCmd: 'kimi login'
+    },
+    {
+      id: 'cursor', name: 'Cursor Agent', icon: 'cursor', installed: false, enabled: false,
+      vendor: 'Cursor', protocol: 'ACP', safety: 'L2 审批', poolMode: 'env', manager: 'sh',
+      installCmd: 'curl https://cursor.com/install -fsS | bash', prereq: 'curl 已就绪', prereqOk: true, category: 'global',
+      authCmd: 'agent login'
+    },
+    {
+      id: 'qwen-code', name: 'Qwen Code', icon: 'qwen', installed: false, enabled: false,
+      vendor: '阿里通义', protocol: 'ACP', safety: 'L2 审批', poolMode: 'env', manager: 'npm',
+      installCmd: 'npm install -g @qwen-code/qwen-code', prereq: 'npm 10.9 已就绪', prereqOk: true, category: 'cn'
+    },
+    {
+      id: 'goose', name: 'Goose', icon: 'goose', installed: false, enabled: false,
+      vendor: 'Block', protocol: 'ACP', safety: 'L2 审批', poolMode: 'env', manager: 'brew',
+      installCmd: 'brew install block/tap/goose', prereq: 'brew 4.4 已就绪', prereqOk: true, category: 'oss'
+    },
+    {
+      id: 'pi', name: 'Pi Coding', icon: 'pi', installed: false, enabled: false,
+      vendor: '开源', protocol: 'Pi-RPC', safety: 'L3 快照', poolMode: 'env', manager: 'npm',
+      installCmd: 'npm install -g @mariozechner/pi-coding-agent', prereq: 'npm 10.9 已就绪', prereqOk: true, category: 'oss'
+    }
+  ],
+  accounts: [
+    {
+      id: 'claude-host', engine: 'claude-code', rank: 1, name: '本机默认', route: '宿主共享', status: 'active', statusText: '当前激活',
+      enabled: true, sessions: 0, cache: 97, updated: '2m 前更新',
+      quotaText: '服务端管理 · 兜底', windows: [],
+      spend: { w5h: ['$0.00', '0 tok'], w7d: ['$162.76', '333.1M tok'], total: ['$2,895.38', '6.49B tok'] }
+    },
+    {
+      id: 'codex-host', engine: 'codex', rank: 1, name: '本机默认', route: '宿主共享', status: 'active', statusText: '当前激活',
+      enabled: true, sessions: 0, cache: 87, updated: '2m 前更新',
+      quotaText: '服务端管理 · 兜底', windows: [],
+      spend: { w5h: ['$0.00', '0 tok'], w7d: ['$130.66+', '121M tok'], total: ['$551.41+', '487.9M tok'] }
+    },
+    {
+      id: 'agy-1', engine: 'agy', rank: 1, name: '工作主号', route: 'OAuth · Pro', status: 'active', statusText: '当前激活',
+      enabled: true, sessions: 2, cache: 94, updated: '1m 前更新',
+      windows: [
+        { label: 'G·5H', pct: 28, reset: '3h12m' },
+        { label: 'C·5H', pct: 41, reset: '3h12m' },
+        { label: 'G·7D', pct: 52, reset: '4d06h' },
+        { label: 'C·7D', pct: 38, reset: '4d06h' }
+      ],
+      spend: { w5h: ['$18.40', '42.6M tok'], w7d: ['$218.40', '512M tok'], total: ['$1,420.10', '3.2B tok'] }
+    },
+    {
+      id: 'agy-2', engine: 'agy', rank: 2, name: '个人号', route: 'OAuth · Ultra', status: 'ready', statusText: '就绪待命',
+      enabled: true, sessions: 0, cache: 91, updated: '3m 前更新',
+      windows: [
+        { label: 'G·5H', pct: 12, reset: '4h40m' },
+        { label: 'C·5H', pct: 6, reset: '4h40m' },
+        { label: 'G·7D', pct: 19, reset: '5d11h' },
+        { label: 'C·7D', pct: 14, reset: '5d11h' }
+      ],
+      spend: { w5h: ['$3.10', '8.2M tok'], w7d: ['$142.10', '326M tok'], total: ['$892.50', '1.9B tok'] }
+    },
+    {
+      id: 'agy-3', engine: 'agy', rank: 3, name: '备用号', route: 'OAuth · Plus', status: 'cooling', statusText: '冷却至 02:15',
+      enabled: true, sessions: 0, cache: 88, updated: '5m 前更新',
+      windows: [
+        { label: 'G·5H', pct: 100, reset: '1h12m' },
+        { label: 'C·5H', pct: 92, reset: '1h12m' },
+        { label: 'G·7D', pct: 86, reset: '2d04h' },
+        { label: 'C·7D', pct: 74, reset: '2d04h' }
+      ],
+      spend: { w5h: ['$14.20', '31.4M tok'], w7d: ['$86.24', '210M tok'], total: ['$410.80', '980M tok'] }
+    },
+    {
+      id: 'agy-4', engine: 'agy', rank: 4, name: '本地中转', route: 'Relay · 127.0.0.1', status: 'ready', statusText: '兜底待命',
+      enabled: true, sessions: 0, cache: 79, updated: '2m 前更新',
+      quotaText: '中转兜底 · 无上限', windows: [],
+      spend: { w5h: ['$0.00', '0 tok'], w7d: ['$23.80+', '74.2M tok'], total: ['$118.40+', '320M tok'] }
+    }
+  ],
+  // Per-proposal UI state
+  paSelected: 'all',
+  paUninstalledOpen: true,
+  paExpandedAccounts: new Set(['agy-1']),
+  paSearch: '',
+
+  pbFilter: 'all', // 'all' | 'installed' | 'uninstalled'
+  pbSelectedEngine: 'all',
+  pbInspectedAccount: 'agy-1',
+  pbConfirmDownload: null,
+
+  pcTab: 'mine', // 'mine' | 'store' | 'accounts'
+  pcOpenEngines: new Set(['agy']),
+  pcOpenAccounts: new Set([]),
+  pcStoreFilter: 'all',
+
+  // Active simulated downloads: { [engineId]: { pct, log, stage } }
+  downloads: {}
+};
+
+function toneForPct(pct) {
+  if (pct >= 100) return ' is-stop';
+  if (pct >= 85) return ' is-warn';
+  if (pct >= 55) return ' is-mid';
+  return '';
+}
+
+function statusChip(acct) {
+  if (!acct.enabled) return `<span class="chip">已停用</span>`;
+  if (acct.status === 'active') return `<span class="chip is-ok"><i class="dot is-ok"></i>${acct.statusText}</span>`;
+  if (acct.status === 'cooling') return `<span class="chip is-warn"><i class="dot is-warn"></i>${acct.statusText}</span>`;
+  return `<span class="chip">${acct.statusText}</span>`;
+}
+
+function renderMiniQuota(acct) {
+  if (!acct.windows.length) {
+    return `<span class="mono-dim">${acct.quotaText}</span>`;
+  }
+  const w1 = acct.windows[0];
+  const w2 = acct.windows[1] || acct.windows[0];
+  return `<div class="mini-bars">
+    <span class="mini-bar-item"><span>${w1.label}</span><span class="mini-track"><span class="mini-fill${toneForPct(w1.pct)}" style="width:${w1.pct}%"></span></span><span style="min-width:28px;text-align:right;color:var(--text-primary)">${w1.pct}%</span></span>
+    <span class="mini-bar-item"><span>${w2.label}</span><span class="mini-track"><span class="mini-fill${toneForPct(w2.pct)}" style="width:${w2.pct}%"></span></span><span style="min-width:28px;text-align:right;color:var(--text-primary)">${w2.pct}%</span></span>
+  </div>`;
+}
+
+function renderExpandedTelemetry(acct) {
+  const left = acct.windows.length
+    ? `<div class="q-list">${acct.windows.map(w => `
+        <div class="q-row">
+          <span style="color:var(--text-secondary)">${w.label}</span>
+          <div class="q-track"><div class="q-fill${toneForPct(w.pct)}" style="width:${w.pct}%"></div></div>
+          <span style="text-align:right;font-weight:600">${w.pct}%</span>
+          <span style="text-align:right;color:var(--text-secondary)">${w.reset}</span>
+        </div>`).join('')}
+      </div>`
+    : `<div style="display:grid;gap:4px">
+        <div style="font-size:13px;font-weight:600">服务端管理额度</div>
+        <div style="font-size:12px;color:var(--text-secondary)">${acct.quotaText} · 触发 429 时自动顺位切号</div>
+      </div>`;
+
+  const right = `<div class="spend-list">
+    <div class="spend-row"><span style="color:var(--text-secondary)">5H</span><span class="cost-num" style="text-align:right">${acct.spend.w5h[0]}</span><span class="tok-num">${acct.spend.w5h[1]}</span></div>
+    <div class="spend-row"><span style="color:var(--text-secondary)">7D</span><span class="cost-num" style="text-align:right">${acct.spend.w7d[0]}</span><span class="tok-num">${acct.spend.w7d[1]}</span></div>
+    <div class="spend-row is-total"><span style="color:var(--text-secondary)">累计</span><span class="cost-num" style="text-align:right;font-weight:700">${acct.spend.total[0]}</span><span class="tok-num">${acct.spend.total[1]}</span></div>
+  </div>`;
+
+  return `<div class="expand-grid">${left}<div class="expand-sep"></div>${right}</div>
+    <div class="expand-foot">
+      <div class="expand-foot-left">
+        <span>${acct.updated}</span>
+        <span class="chip is-ok is-mono">Cache ${acct.cache}%</span>
+        <span>顺位 #${acct.rank}</span>
+      </div>
+      <div class="expand-foot-right">
+        ${acct.status === 'cooling' ? `<button type="button" class="btn-subtle btn-xs" data-clear-cool="${acct.id}">解除冷却</button>` : ''}
+        ${acct.status === 'ready' ? `<button type="button" class="btn-primary btn-xs" data-activate-acct="${acct.id}">设为当前</button>` : ''}
+        <button type="button" class="btn-subtle btn-xs">刷新额度</button>
+        <button type="button" class="btn-ghost btn-xs">调整顺位</button>
+      </div>
+    </div>`;
+}
+
+function renderInkRail() {
+  return `<aside class="ink-rail" aria-label="主导航">
+    <div class="rail-mark">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+        <rect x="3" y="3" width="18" height="18" rx="5" stroke="currentColor" stroke-width="1.6"/>
+        <path d="M12 7v10M7 12h10" stroke="#6eb2ff" stroke-width="1.8" stroke-linecap="round"/>
+      </svg>
+    </div>
+    <button type="button" class="rail-btn" title="会话">${icon('chat', 18)}</button>
+    <button type="button" class="rail-btn" title="等我">${icon('star', 18)}</button>
+    <button type="button" class="rail-btn is-active" title="Agent 接入">${icon('grid', 18)}</button>
+    <div class="rail-spacer"></div>
+    <button type="button" class="rail-btn" title="移动端">${icon('phone', 18)}</button>
+    <button type="button" class="rail-btn" data-toggle-theme title="切换亮暗">${icon('sun', 18)}</button>
+  </aside>`;
+}
+
+function renderPageHeader(rightExtra = '') {
+  const installedCount = STATE.engines.filter(e => e.installed).length;
+  const enabledCount = STATE.engines.filter(e => e.installed && e.enabled).length;
+  return `<header class="page-header">
+    <div class="page-header-left">
+      <button type="button" class="btn-ghost" style="padding:0 8px 0 4px">${icon('back', 16)}<span>返回</span></button>
+      <h1 class="page-title">Agent 接入中心</h1>
+    </div>
+    <div class="page-header-right">
+      <span class="stat-summary">已装 ${installedCount} · 已启 ${enabledCount} · 7D <b>$763.96+</b></span>
+      <button type="button" class="btn-subtle">${icon('scan', 14)}<span>扫描本机</span></button>
+      ${rightExtra}
+    </div>
+  </header>`;
+}
+
+/* =========================================================
+   RENDER PROPOSAL A
+   ========================================================= */
+function renderProposalA() {
+  const q = STATE.paSearch.trim().toLowerCase();
+  const installed = STATE.engines.filter(e => e.installed && (!q || e.name.toLowerCase().includes(q)));
+  const uninstalled = STATE.engines.filter(e => !e.installed && (!q || e.name.toLowerCase().includes(q)));
+  const selectedEngine = STATE.engines.find(e => e.id === STATE.paSelected);
+
+  const railHtml = `<aside class="pa-rail">
+    <input type="search" class="search-input" placeholder="筛选 Agent…" value="${STATE.paSearch}" data-pa-search />
+    <div class="pa-list">
+      <div class="pa-nav-row${STATE.paSelected === 'all' ? ' is-active' : ''}" data-pa-select="all">
+        <div class="pa-nav-left">
+          <span class="brand-icon">${icon('grid', 14)}</span>
+          <div class="pa-nav-text">
+            <span class="pa-nav-name">全部总览</span>
+            <span class="pa-nav-sub">6 账号 · 7D $763.96+</span>
+          </div>
+        </div>
+        <span class="chip is-mono">6/6</span>
+      </div>
+    </div>
+
+    <div class="pa-sec-head"><span>本机已安装</span><span>${installed.length}</span></div>
+    <div class="pa-list">
+      ${installed.map(eng => {
+        const accts = STATE.accounts.filter(a => a.engine === eng.id);
+        const sub = eng.enabled
+          ? (accts.length ? `${eng.version} · ${accts.length}/${accts.length}` : `${eng.version} · ${eng.protocol}`)
+          : `${eng.version} · 未启用`;
+        return `<div class="pa-nav-row${STATE.paSelected === eng.id ? ' is-active' : ''}${eng.enabled ? '' : ' is-off'}" data-pa-select="${eng.id}">
+          <div class="pa-nav-left">
+            ${brandIcon(eng.icon)}
+            <div class="pa-nav-text">
+              <span class="pa-nav-name">${eng.name}</span>
+              <span class="pa-nav-sub">${sub}</span>
+            </div>
+          </div>
+          <button type="button" class="switch is-sm${eng.enabled ? ' is-on' : ''}" role="switch" aria-checked="${eng.enabled}" data-toggle-engine="${eng.id}" title="${eng.enabled ? '点击关闭' : '点击启用'}"></button>
+        </div>`;
+      }).join('')}
+    </div>
+
+    <button type="button" class="pa-sec-toggle" data-pa-toggle-uninstalled>
+      <span>未下载 · 可安装 (${uninstalled.length + 20})</span>
+      <span style="display:inline-flex;transform:${STATE.paUninstalledOpen ? 'rotate(180deg)' : 'none'}">${icon('chev', 14)}</span>
+    </button>
+    ${STATE.paUninstalledOpen ? `<div class="pa-list">
+      ${uninstalled.slice(0, 5).map(eng => {
+        const dl = STATE.downloads[eng.id];
+        return `<div class="pa-nav-row is-off${STATE.paSelected === eng.id ? ' is-active' : ''}" data-pa-select="${eng.id}">
+          <div class="pa-nav-left">
+            ${brandIcon(eng.icon)}
+            <div class="pa-nav-text">
+              <span class="pa-nav-name">${eng.name}</span>
+              <span class="pa-nav-sub">${eng.manager} · ${eng.protocol}</span>
+            </div>
+          </div>
+          ${dl
+            ? `<span class="pa-dl-btn is-installing">${dl.pct}%</span>`
+            : `<button type="button" class="pa-dl-btn" data-start-dl="${eng.id}">${icon('dl', 12)}<span>下载</span></button>`}
+        </div>`;
+      }).join('')}
+    </div>` : ''}
+
+    <div class="pa-rail-foot">
+      <button type="button" class="btn-ghost">${icon('plus', 14)}<span>自定义 ACP</span></button>
+      <button type="button" class="btn-ghost">Registry</button>
+    </div>
+  </aside>`;
+
+  let detailHtml = '';
+  if (selectedEngine && !selectedEngine.installed) {
+    const dl = STATE.downloads[selectedEngine.id];
+    detailHtml = `<div class="install-hero">
+      <div class="install-hero-top">
+        <div style="display:flex;align-items:center;gap:14px">
+          ${brandIcon(selectedEngine.icon, 'is-lg')}
+          <div>
+            <div style="font-size:16px;font-weight:600">${selectedEngine.name}</div>
+            <div style="display:flex;align-items:center;gap:8px;margin-top:4px">
+              <span class="chip">${selectedEngine.protocol}</span>
+              <span class="chip">${selectedEngine.safety}</span>
+              <span class="chip ${selectedEngine.prereqOk ? 'is-ok' : 'is-warn'}">${selectedEngine.prereqOk ? '✓ ' : '⚠ '}${selectedEngine.prereq}</span>
+            </div>
+          </div>
+        </div>
+        ${dl
+          ? `<button type="button" class="btn-subtle" data-cancel-dl="${selectedEngine.id}">取消安装</button>`
+          : `<button type="button" class="btn-primary" data-start-dl="${selectedEngine.id}">${icon('dl', 15)}<span>下载并启用</span></button>`}
+      </div>
+      <div class="install-cmd-box">
+        <span><code>${selectedEngine.installCmd}</code></span>
+        <span class="chip is-mono">官方安装命令</span>
+      </div>
+      ${dl ? `
+        <div style="display:grid;gap:8px">
+          <div style="display:flex;justify-content:space-between;font-size:12px">
+            <span>${dl.stage}</span>
+            <span class="mono-dim">${dl.pct}%</span>
+          </div>
+          <div class="progress-bar"><div class="progress-bar-fill" style="width:${dl.pct}%"></div></div>
+          <pre class="install-log">${dl.log}</pre>
+        </div>` : `
+        <div style="font-size:13px;color:var(--text-secondary)">
+          确认后将在本机受控终端中执行上述官方安装命令；安装完成自动探测版本并开启 Switch${selectedEngine.authCmd ? `，随后可一键引导 <code>${selectedEngine.authCmd}</code> 登录` : ''}。
+        </div>`}
+    </div>`;
+  } else {
+    const groups = STATE.paSelected === 'all'
+      ? STATE.engines.filter(e => e.installed && e.poolMode === 'full')
+      : [selectedEngine].filter(Boolean);
+
+    const allOpen = STATE.accounts.every(a => STATE.paExpandedAccounts.has(a.id));
+
+    detailHtml = `<div class="pa-toolbar">
+        <div class="pa-toolbar-left">
+          <span class="pa-toolbar-title">${STATE.paSelected === 'all' ? '跨引擎账号池' : selectedEngine.name + ' · 账号池'}</span>
+        </div>
+        <div class="pa-toolbar-right">
+          <button type="button" class="btn-ghost btn-xs" data-pa-toggle-all>${allOpen ? '全部收起' : '全部展开'}</button>
+          <button type="button" class="btn-subtle btn-xs">刷新池额度</button>
+          <button type="button" class="btn-primary btn-xs">${icon('plus', 13)}<span>添加账号</span></button>
+        </div>
+      </div>
+      ${groups.map(eng => {
+        const accts = STATE.accounts.filter(a => a.engine === eng.id);
+        if (!accts.length) {
+          return `<section class="ledger-group">
+            <div class="ledger-group-head">
+              <div class="ledger-group-title">${brandIcon(eng.icon, 'is-sm')}<span>${eng.name}</span><span class="chip">${eng.protocol}</span><span class="chip">${eng.safety}</span></div>
+              <div class="ledger-group-meta"><span>${eng.enabled ? '已启用' : '未启用（右侧开关可随时开启）'}</span></div>
+            </div>
+            <div class="ledger-table" style="padding:16px 20px;display:flex;align-items:center;justify-content:space-between">
+              <div>
+                <div style="font-weight:600;font-size:13px">本机默认环境</div>
+                <div class="mono-dim" style="margin-top:2px">复用本机 CLI 登录态与环境变量 · 支持追加自定义环境 Profile</div>
+              </div>
+              <button type="button" class="btn-subtle btn-xs">${icon('plus', 12)}<span>新增 Profile</span></button>
+            </div>
+          </section>`;
+        }
+        return `<section class="ledger-group">
+          <div class="ledger-group-head">
+            <div class="ledger-group-title">
+              ${brandIcon(eng.icon, 'is-sm')}
+              <span>${eng.name}</span>
+              <span class="mono-dim">${eng.version}</span>
+              ${eng.rotation ? `<span class="chip is-accent">自动轮换 · ${eng.failover}</span>` : ''}
+            </div>
+            <div class="ledger-group-meta">
+              <span>7D <b class="cost-num">${eng.cost7d}</b></span>
+              <span>${accts.filter(a => a.status !== 'cooling').length}/${accts.length} 就绪</span>
+            </div>
+          </div>
+          <div class="ledger-table">
+            ${accts.map(acct => {
+              const isOpen = STATE.paExpandedAccounts.has(acct.id);
+              return `<div class="ledger-item${isOpen ? ' is-open' : ''}">
+                <div class="ledger-row" data-pa-expand="${acct.id}">
+                  <span class="ledger-rank">#${acct.rank}</span>
+                  <div class="ledger-ident">
+                    <span class="ledger-name">${acct.name}</span>
+                    <span class="ledger-route">${acct.route}</span>
+                  </div>
+                  <div>${statusChip(acct)}</div>
+                  <div>${renderMiniQuota(acct)}</div>
+                  <span class="cost-num" style="text-align:right">${acct.spend.w7d[0]}</span>
+                  <span class="ledger-sessions">${acct.sessions > 0 ? `<b>${acct.sessions}</b> 会话` : '0 会话'}</span>
+                  <div class="ledger-controls">
+                    <button type="button" class="switch is-sm${acct.enabled ? ' is-on' : ''}" role="switch" aria-checked="${acct.enabled}" data-toggle-acct="${acct.id}"></button>
+                    <span class="btn-icon">${icon('more', 15)}</span>
+                    <span class="ledger-chev">${icon('chev', 15)}</span>
+                  </div>
+                </div>
+                <div class="ledger-expand">${renderExpandedTelemetry(acct)}</div>
+              </div>`;
+            }).join('')}
+          </div>
+        </section>`;
+      }).join('')}`;
+  }
+
+  return `${renderInkRail()}
+    <section class="page">
+      ${renderPageHeader()}
+      <div class="pa-body">
+        ${railHtml}
+        <div class="pa-detail">${detailHtml}</div>
+      </div>
+    </section>`;
+}
+
+/* =========================================================
+   RENDER PROPOSAL B
+   ========================================================= */
+function renderProposalB() {
+  const installedCount = STATE.engines.filter(e => e.installed).length;
+  const uninstalledCount = STATE.engines.filter(e => !e.installed).length + 20;
+  const visibleEngines = STATE.engines.filter(e => {
+    if (STATE.pbFilter === 'installed') return e.installed;
+    if (STATE.pbFilter === 'uninstalled') return !e.installed;
+    return true;
+  });
+
+  const inspected = STATE.accounts.find(a => a.id === STATE.pbInspectedAccount);
+  const inspectedEngine = inspected ? STATE.engines.find(e => e.id === inspected.engine) : null;
+  const activeDlIds = Object.keys(STATE.downloads);
+  const confirmEng = STATE.pbConfirmDownload ? STATE.engines.find(e => e.id === STATE.pbConfirmDownload) : null;
+
+  const railHtml = `<aside class="pb-rail">
+    <div class="pb-seg" role="tablist">
+      <button type="button" class="pb-seg-btn${STATE.pbFilter === 'all' ? ' is-active' : ''}" data-pb-filter="all">全部 33</button>
+      <button type="button" class="pb-seg-btn${STATE.pbFilter === 'installed' ? ' is-active' : ''}" data-pb-filter="installed">本机 ${installedCount}</button>
+      <button type="button" class="pb-seg-btn${STATE.pbFilter === 'uninstalled' ? ' is-active' : ''}" data-pb-filter="uninstalled">未下载 ${uninstalledCount}</button>
+    </div>
+    <div class="pa-list">
+      <div class="pa-nav-row${STATE.pbSelectedEngine === 'all' ? ' is-active' : ''}" data-pb-select="all">
+        <div class="pa-nav-left">
+          <span class="brand-icon">${icon('grid', 14)}</span>
+          <div class="pa-nav-text"><span class="pa-nav-name">全部账号池</span><span class="pa-nav-sub">6 账号 · $763.96+</span></div>
+        </div>
+      </div>
+      ${visibleEngines.map(eng => {
+        const dl = STATE.downloads[eng.id];
+        return `<div class="pa-nav-row${STATE.pbSelectedEngine === eng.id ? ' is-active' : ''}${(!eng.installed || !eng.enabled) ? ' is-off' : ''}" data-pb-select="${eng.id}">
+          <div class="pa-nav-left">
+            ${brandIcon(eng.icon)}
+            <div class="pa-nav-text">
+              <span class="pa-nav-name">${eng.name}</span>
+              <span class="pa-nav-sub">${eng.installed ? (eng.enabled ? eng.version : `${eng.version} · 关闭`) : `未下载 · ${eng.manager}`}</span>
+            </div>
+          </div>
+          ${eng.installed
+            ? `<button type="button" class="switch is-sm${eng.enabled ? ' is-on' : ''}" role="switch" aria-checked="${eng.enabled}" data-toggle-engine="${eng.id}"></button>`
+            : dl
+              ? `<span class="pa-dl-btn is-installing">${dl.pct}%</span>`
+              : `<button type="button" class="pa-dl-btn" data-pb-ask-dl="${eng.id}">${icon('dl', 12)}<span>下载</span></button>`}
+        </div>`;
+      }).join('')}
+    </div>
+  </aside>`;
+
+  const shownAccounts = STATE.pbSelectedEngine === 'all'
+    ? STATE.accounts
+    : STATE.accounts.filter(a => a.engine === STATE.pbSelectedEngine);
+
+  const cardsHtml = shownAccounts.map(acct => {
+    const eng = STATE.engines.find(e => e.id === acct.engine);
+    const isSel = STATE.pbInspectedAccount === acct.id;
+    const mid = acct.windows.length
+      ? acct.windows.slice(0, 2).map(w => `
+          <div class="ct-bar-row">
+            <span>${w.label}</span>
+            <div class="q-track"><div class="q-fill${toneForPct(w.pct)}" style="width:${w.pct}%"></div></div>
+            <span style="text-align:right;font-weight:600;color:var(--text-primary)">${w.pct}%</span>
+          </div>`).join('')
+      : `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+          <span class="mono-dim">${acct.quotaText}</span>
+          <span class="chip is-ok is-mono">Cache ${acct.cache}%</span>
+        </div>`;
+
+    return `<article class="compact-tile${isSel ? ' is-selected' : ''}${acct.status === 'cooling' ? ' is-warn' : ''}" data-pb-inspect="${acct.id}">
+      <div class="ct-head">
+        <div class="ct-ident">
+          ${brandIcon(eng.icon, 'is-sm')}
+          <span class="ct-name">${acct.name}</span>
+          <i class="dot ${acct.status === 'active' ? 'is-ok' : acct.status === 'cooling' ? 'is-warn' : ''}" title="${acct.statusText}"></i>
+        </div>
+        <button type="button" class="switch is-sm${acct.enabled ? ' is-on' : ''}" role="switch" aria-checked="${acct.enabled}" data-toggle-acct="${acct.id}"></button>
+      </div>
+      <div class="ct-mid">${mid}</div>
+      <div class="ct-foot">
+        <span class="cost-num">${acct.spend.w7d[0]} <span style="font-weight:400;color:var(--text-muted)">7D</span></span>
+        <span>${acct.status === 'cooling' ? `<span style="color:var(--warn)">${acct.statusText}</span>` : `${acct.sessions} 会话 · #${acct.rank}`}</span>
+      </div>
+    </article>`;
+  }).join('');
+
+  const inspectorHtml = inspected ? `<aside class="pb-inspector">
+    <div class="insp-head">
+      <div style="display:flex;align-items:center;gap:10px;min-width:0">
+        ${brandIcon(inspectedEngine.icon, 'is-lg')}
+        <div style="min-width:0">
+          <div style="font-size:15px;font-weight:600">${inspected.name}</div>
+          <div class="mono-dim" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${inspectedEngine.name} · ${inspected.route} · #${inspected.rank}</div>
+        </div>
+      </div>
+      <button type="button" class="btn-icon" data-pb-close-insp title="收起检视抽屉">${icon('close', 16)}</button>
+    </div>
+
+    <div style="display:flex;align-items:center;justify-content:space-between">
+      ${statusChip(inspected)}
+      <span class="chip is-ok is-mono">Cache ${inspected.cache}%</span>
+    </div>
+
+    <div class="insp-sec">
+      <span class="insp-label">额度窗口与倒计时</span>
+      ${inspected.windows.length ? `<div class="q-list">${inspected.windows.map(w => `
+        <div class="q-row">
+          <span style="color:var(--text-secondary)">${w.label}</span>
+          <div class="q-track"><div class="q-fill${toneForPct(w.pct)}" style="width:${w.pct}%"></div></div>
+          <span style="text-align:right;font-weight:600">${w.pct}%</span>
+          <span style="text-align:right;color:var(--text-secondary)">${w.reset}</span>
+        </div>`).join('')}</div>` : `<div class="mono-dim">${inspected.quotaText}</div>`}
+    </div>
+
+    <div class="insp-sec">
+      <span class="insp-label">等价 API 金额与 Token</span>
+      <div class="spend-list">
+        <div class="spend-row"><span style="color:var(--text-secondary)">5H</span><span class="cost-num" style="text-align:right">${inspected.spend.w5h[0]}</span><span class="tok-num">${inspected.spend.w5h[1]}</span></div>
+        <div class="spend-row"><span style="color:var(--text-secondary)">7D</span><span class="cost-num" style="text-align:right">${inspected.spend.w7d[0]}</span><span class="tok-num">${inspected.spend.w7d[1]}</span></div>
+        <div class="spend-row is-total"><span style="color:var(--text-secondary)">累计</span><span class="cost-num" style="text-align:right;font-weight:700">${inspected.spend.total[0]}</span><span class="tok-num">${inspected.spend.total[1]}</span></div>
+      </div>
+    </div>
+
+    <div class="insp-sec">
+      <div class="insp-kv"><span style="color:var(--text-secondary)">活跃会话</span><span class="mono-dim">${inspected.sessions} 个</span></div>
+      <div class="insp-kv"><span style="color:var(--text-secondary)">上次探测</span><span class="mono-dim">${inspected.updated}</span></div>
+    </div>
+
+    <div class="insp-actions">
+      ${inspected.status === 'ready'
+        ? `<button type="button" class="btn-primary" data-activate-acct="${inspected.id}">设为当前</button>`
+        : `<button type="button" class="btn-subtle">刷新额度</button>`}
+      <button type="button" class="btn-subtle">调整顺位</button>
+    </div>
+  </aside>` : '';
+
+  const trayHtml = activeDlIds.length ? (() => {
+    const id = activeDlIds[0];
+    const eng = STATE.engines.find(e => e.id === id);
+    const dl = STATE.downloads[id];
+    return `<div class="pb-install-tray">
+      <div style="display:flex;align-items:center;gap:12px;min-width:0;flex:1">
+        ${brandIcon(eng.icon, 'is-sm')}
+        <div style="min-width:0;flex:1">
+          <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px">
+            <strong>正在后台下载并启用 ${eng.name}</strong>
+            <span class="mono-dim">${dl.stage} · ${dl.pct}%</span>
+          </div>
+          <div class="progress-bar"><div class="progress-bar-fill" style="width:${dl.pct}%"></div></div>
+        </div>
+      </div>
+      <button type="button" class="btn-subtle btn-xs" data-cancel-dl="${id}">取消</button>
+    </div>`;
+  })() : '';
+
+  return `${renderInkRail()}
+    <section class="page">
+      ${renderPageHeader(`<button type="button" class="btn-primary">${icon('plus', 14)}<span>添加账号</span></button>`)}
+      <div class="pb-body">
+        ${railHtml}
+        <div class="pb-main-wrap${inspected ? '' : ' no-inspector'}">
+          <div class="pb-canvas">
+            ${confirmEng ? `<div class="confirm-bar">
+              <div class="confirm-bar-left">
+                <span class="confirm-bar-title">确认安装并启用 ${confirmEng.name}（${confirmEng.prereq}）</span>
+                <span class="confirm-bar-cmd">${confirmEng.installCmd}</span>
+              </div>
+              <div style="display:flex;gap:8px;flex:none">
+                <button type="button" class="btn-ghost btn-xs" data-pb-cancel-confirm>取消</button>
+                <button type="button" class="btn-primary btn-xs" data-start-dl="${confirmEng.id}">开始后台安装</button>
+              </div>
+            </div>` : ''}
+            <div class="pa-toolbar">
+              <div class="pa-toolbar-left">
+                <span class="pa-toolbar-title">账号池</span>
+              </div>
+              <div class="pa-toolbar-right">
+                <button type="button" class="btn-subtle btn-xs">刷新全部额度</button>
+              </div>
+            </div>
+            <div class="pb-grid">${cardsHtml}</div>
+          </div>
+          ${inspectorHtml}
+          ${trayHtml}
+        </div>
+      </div>
+    </section>`;
+}
+
+/* =========================================================
+   RENDER PROPOSAL C
+   ========================================================= */
+function renderProposalC() {
+  const installed = STATE.engines.filter(e => e.installed);
+  const uninstalled = STATE.engines.filter(e => !e.installed);
+
+  const topbar = `<div class="pc-topbar">
+    <div class="seg" role="tablist">
+      <button type="button" class="seg-btn${STATE.pcTab === 'mine' ? ' is-active' : ''}" data-pc-tab="mine">我的 Agent (${installed.length})</button>
+      <button type="button" class="seg-btn${STATE.pcTab === 'store' ? ' is-active' : ''}" data-pc-tab="store">未下载目录 (${uninstalled.length + 20})</button>
+      <button type="button" class="seg-btn${STATE.pcTab === 'accounts' ? ' is-active' : ''}" data-pc-tab="accounts">全部账号 (${STATE.accounts.length})</button>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px">
+      <input type="search" class="search-input" style="width:220px" placeholder="搜索 Agent 或账号…" />
+      <button type="button" class="btn-subtle">${icon('plus', 14)}<span>自定义 ACP</span></button>
+    </div>
+  </div>`;
+
+  let bodyHtml = '';
+  if (STATE.pcTab === 'mine') {
+    bodyHtml = `
+      <div class="pc-engine-list">
+        ${installed.map(eng => {
+          const accts = STATE.accounts.filter(a => a.engine === eng.id);
+          const isOpen = STATE.pcOpenEngines.has(eng.id);
+          const cooling = accts.filter(a => a.status === 'cooling').length;
+          const poolStatus = accts.length
+            ? (cooling ? `<span class="chip is-warn">${accts.length - cooling}/${accts.length} · ${cooling} 冷却</span>` : `<span class="chip is-ok">${accts.length}/${accts.length} 就绪</span>`)
+            : `<span class="chip">本机默认环境</span>`;
+
+          return `<div class="pc-engine-block${isOpen ? ' is-open' : ''}${eng.enabled ? '' : ' is-off'}">
+            <div class="pc-engine-row" data-pc-toggle-eng="${eng.id}">
+              <div class="pc-eng-ident">
+                ${brandIcon(eng.icon)}
+                <span class="pc-eng-name">${eng.name}</span>
+                <span class="pc-eng-ver">${eng.version}</span>
+              </div>
+              <div style="display:flex;gap:6px"><span class="chip">${eng.protocol}</span><span class="chip">${eng.safety}</span></div>
+              <div>${poolStatus}</div>
+              <div class="cost-num" style="text-align:right">${eng.cost7d === '—' ? '<span class="mono-dim">—</span>' : `7D ${eng.cost7d}`}</div>
+              <div style="text-align:right"><span class="mono-dim">${eng.enabled ? '已启用' : '已关闭'}</span></div>
+              <div class="pc-eng-right">
+                <button type="button" class="switch${eng.enabled ? ' is-on' : ''}" role="switch" aria-checked="${eng.enabled}" data-toggle-engine="${eng.id}"></button>
+                <span class="ledger-chev" style="transform:${isOpen ? 'rotate(180deg)' : 'none'}">${icon('chev', 16)}</span>
+              </div>
+            </div>
+            <div class="pc-sub-panel">
+              <div class="pc-sub-toolbar">
+                <div style="display:flex;align-items:center;gap:10px">
+                  ${eng.poolMode === 'full' ? `
+                    <span class="chip ${eng.rotation ? 'is-accent' : ''}">${eng.rotation ? '自动轮换已开' : '手动切号'}</span>
+                    ${eng.failover ? `<span class="mono-dim">接力序：${eng.failover}</span>` : ''}
+                  ` : `<span>复用本机 CLI 登录态，支持新增环境变量 Profile</span>`}
+                </div>
+                <div style="display:flex;gap:8px">
+                  <button type="button" class="btn-ghost btn-xs">命令与模型偏好</button>
+                  <button type="button" class="btn-subtle btn-xs">${icon('plus', 12)}<span>${eng.poolMode === 'full' ? '添加账号' : '新增 Profile'}</span></button>
+                </div>
+              </div>
+              ${accts.length ? `<div class="pc-sub-accounts">
+                ${accts.map(acct => {
+                  const acctOpen = STATE.pcOpenAccounts.has(acct.id);
+                  return `<div class="pc-acct-item${acctOpen ? ' is-open' : ''}">
+                    <div class="pc-acct-row" data-pc-toggle-acct="${acct.id}">
+                      <span class="ledger-rank">#${acct.rank}</span>
+                      <div class="ledger-ident"><span class="ledger-name" style="font-size:13px">${acct.name}</span><span class="ledger-route">${acct.route}</span></div>
+                      <div>${statusChip(acct)}</div>
+                      <div>${renderMiniQuota(acct)}</div>
+                      <span class="cost-num" style="text-align:right">${acct.spend.w7d[0]}</span>
+                      <span class="ledger-sessions">${acct.sessions} 会话</span>
+                      <div class="ledger-controls">
+                        <button type="button" class="switch is-sm${acct.enabled ? ' is-on' : ''}" data-toggle-acct="${acct.id}"></button>
+                        <span class="ledger-chev" style="transform:${acctOpen ? 'rotate(180deg)' : 'none'}">${icon('chev', 14)}</span>
+                      </div>
+                    </div>
+                    <div class="pc-acct-detail">${renderExpandedTelemetry(acct)}</div>
+                  </div>`;
+                }).join('')}
+              </div>` : ''}
+            </div>
+          </div>`;
+        }).join('')}
+      </div>
+
+      <section style="display:flex;flex-direction:column;gap:10px">
+        <div class="pc-store-head">
+          <div style="display:flex;align-items:center;gap:10px">
+            <span style="font-size:14px;font-weight:600">未下载 · 快速安装</span>
+          </div>
+          <button type="button" class="btn-ghost btn-xs" data-pc-tab="store">查看全部 ${uninstalled.length + 20} 个 →</button>
+        </div>
+        <div class="pc-store-grid">
+          ${uninstalled.slice(0, 3).map(renderStoreCard).join('')}
+        </div>
+      </section>`;
+  } else if (STATE.pcTab === 'store') {
+    const filtered = uninstalled.filter(e => STATE.pcStoreFilter === 'all' || e.category === STATE.pcStoreFilter);
+    bodyHtml = `
+      <div class="pc-store-head">
+        <div class="seg">
+          <button type="button" class="seg-btn${STATE.pcStoreFilter === 'all' ? ' is-active' : ''}" data-pc-store-filter="all">全部 (${uninstalled.length})</button>
+          <button type="button" class="seg-btn${STATE.pcStoreFilter === 'cn' ? ' is-active' : ''}" data-pc-store-filter="cn">国内主流</button>
+          <button type="button" class="seg-btn${STATE.pcStoreFilter === 'global' ? ' is-active' : ''}" data-pc-store-filter="global">海外大厂</button>
+          <button type="button" class="seg-btn${STATE.pcStoreFilter === 'oss' ? ' is-active' : ''}" data-pc-store-filter="oss">开源极客</button>
+        </div>
+        <button type="button" class="btn-subtle btn-xs">同步官方 ACP Registry</button>
+      </div>
+      <div class="pc-store-grid">
+        ${filtered.map(renderStoreCard).join('')}
+      </div>`;
+  } else {
+    bodyHtml = `<div class="ledger-table">
+      ${STATE.accounts.map(acct => {
+        const eng = STATE.engines.find(e => e.id === acct.engine);
+        const acctOpen = STATE.pcOpenAccounts.has(acct.id);
+        return `<div class="ledger-item${acctOpen ? ' is-open' : ''}">
+          <div class="ledger-row" data-pc-toggle-acct="${acct.id}">
+            <span class="ledger-rank">#${acct.rank}</span>
+            <div class="ledger-ident">${brandIcon(eng.icon, 'is-sm')}<span class="ledger-name">${acct.name}</span><span class="ledger-route">${eng.name} · ${acct.route}</span></div>
+            <div>${statusChip(acct)}</div>
+            <div>${renderMiniQuota(acct)}</div>
+            <span class="cost-num" style="text-align:right">${acct.spend.w7d[0]}</span>
+            <span class="ledger-sessions">${acct.sessions} 会话</span>
+            <div class="ledger-controls">
+              <button type="button" class="switch is-sm${acct.enabled ? ' is-on' : ''}" data-toggle-acct="${acct.id}"></button>
+              <span class="ledger-chev">${icon('chev', 15)}</span>
+            </div>
+          </div>
+          <div class="ledger-expand">${renderExpandedTelemetry(acct)}</div>
+        </div>`;
+      }).join('')}
+    </div>`;
+  }
+
+  return `${renderInkRail()}
+    <section class="page">
+      ${renderPageHeader()}
+      ${topbar}
+      <div class="pc-body">${bodyHtml}</div>
+    </section>`;
+}
+
+function renderStoreCard(eng) {
+  const dl = STATE.downloads[eng.id];
+  return `<article class="store-card">
+    <div class="store-card-top">
+      <div style="display:flex;align-items:center;gap:10px;min-width:0">
+        ${brandIcon(eng.icon)}
+        <div style="min-width:0">
+          <div style="font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${eng.name}</div>
+          <div class="mono-dim">${eng.vendor || ''} · ${eng.protocol} · ${eng.safety}</div>
+        </div>
+      </div>
+      <span class="chip ${eng.prereqOk ? 'is-ok' : 'is-warn'}">${eng.prereqOk ? '✓ ' + eng.manager : '⚠ ' + eng.manager}</span>
+    </div>
+    <div class="store-cmd" title="${eng.installCmd}">${eng.installCmd}</div>
+    ${dl ? `
+      <div style="display:grid;gap:6px">
+        <div style="display:flex;justify-content:space-between;font-size:12px"><span>${dl.stage}</span><span class="mono-dim">${dl.pct}%</span></div>
+        <div class="progress-bar"><div class="progress-bar-fill" style="width:${dl.pct}%"></div></div>
+      </div>` : ''}
+    <div class="store-card-foot">
+      <span class="mono-dim">${eng.prereq}</span>
+      ${dl
+        ? `<button type="button" class="btn-subtle btn-xs" data-cancel-dl="${eng.id}">取消</button>`
+        : eng.prereqOk
+          ? `<button type="button" class="btn-primary btn-xs" data-start-dl="${eng.id}">${icon('dl', 12)}<span>下载并启用</span></button>`
+          : `<button type="button" class="btn-subtle btn-xs" data-start-dl="${eng.id}">${icon('dl', 12)}<span>查看前置并安装</span></button>`}
+    </div>
+  </article>`;
+}
+
+function startSimulatedDownload(engineId) {
+  const eng = STATE.engines.find(e => e.id === engineId);
+  if (!eng || eng.installed || STATE.downloads[engineId]) return;
+  STATE.pbConfirmDownload = null;
+  STATE.downloads[engineId] = {
+    pct: 18,
+    stage: '拉取官方包元数据…',
+    log: `$ ${eng.installCmd}\n[armil] 正在受控 PTY 中执行官方安装命令…\n[1/3] Resolving package registry…`
+  };
+  if (STATE.proposal === 'a') STATE.paSelected = engineId;
+  render();
+
+  setTimeout(() => {
+    if (!STATE.downloads[engineId]) return;
+    STATE.downloads[engineId] = {
+      pct: 64,
+      stage: '下载并校验依赖…',
+      log: `$ ${eng.installCmd}\n[1/3] Resolving package registry… done\n[2/3] Fetching & installing binary… (64%)`
+    };
+    render();
+  }, 900);
+
+  setTimeout(() => {
+    if (!STATE.downloads[engineId]) return;
+    delete STATE.downloads[engineId];
+    eng.installed = true;
+    eng.enabled = true;
+    eng.version = 'v1.0.4';
+    eng.cost7d = '—';
+    render();
+  }, 1900);
+}
+
+function render() {
+  document.documentElement.dataset.theme = STATE.theme;
+  document.querySelectorAll('[data-proposal]').forEach(b => b.classList.toggle('is-active', b.dataset.proposal === STATE.proposal));
+  document.querySelectorAll('[data-theme-set]').forEach(b => b.classList.toggle('is-active', b.dataset.themeSet === STATE.theme));
+
+  const frame = document.getElementById('app-frame');
+  if (STATE.proposal === 'a') frame.innerHTML = renderProposalA();
+  else if (STATE.proposal === 'b') frame.innerHTML = renderProposalB();
+  else frame.innerHTML = renderProposalC();
+}
+
+document.addEventListener('click', e => {
+  const btn = e.target.closest('[data-proposal],[data-theme-set],[data-toggle-theme],[data-toggle-engine],[data-toggle-acct],[data-pa-select],[data-pa-toggle-uninstalled],[data-pa-expand],[data-pa-toggle-all],[data-start-dl],[data-cancel-dl],[data-pb-filter],[data-pb-select],[data-pb-inspect],[data-pb-close-insp],[data-pb-ask-dl],[data-pb-cancel-confirm],[data-pc-tab],[data-pc-toggle-eng],[data-pc-toggle-acct],[data-pc-store-filter],[data-activate-acct],[data-clear-cool]');
+  if (!btn) return;
+
+  if (btn.dataset.proposal) { STATE.proposal = btn.dataset.proposal; render(); return; }
+  if (btn.dataset.themeSet) { STATE.theme = btn.dataset.themeSet; render(); return; }
+  if (btn.hasAttribute('data-toggle-theme')) { STATE.theme = STATE.theme === 'dark' ? 'light' : 'dark'; render(); return; }
+
+  if (btn.dataset.toggleEngine) {
+    e.stopPropagation();
+    const eng = STATE.engines.find(x => x.id === btn.dataset.toggleEngine);
+    if (eng && eng.installed) eng.enabled = !eng.enabled;
+    render(); return;
+  }
+  if (btn.dataset.toggleAcct) {
+    e.stopPropagation();
+    const acct = STATE.accounts.find(x => x.id === btn.dataset.toggleAcct);
+    if (acct) acct.enabled = !acct.enabled;
+    render(); return;
+  }
+  if (btn.dataset.activateAcct) {
+    e.stopPropagation();
+    const acct = STATE.accounts.find(x => x.id === btn.dataset.activateAcct);
+    if (acct) {
+      STATE.accounts.filter(a => a.engine === acct.engine && a.status === 'active').forEach(a => { a.status = 'ready'; a.statusText = '就绪待命'; });
+      acct.status = 'active'; acct.statusText = '当前激活';
+    }
+    render(); return;
+  }
+  if (btn.dataset.clearCool) {
+    e.stopPropagation();
+    const acct = STATE.accounts.find(x => x.id === btn.dataset.clearCool);
+    if (acct) { acct.status = 'ready'; acct.statusText = '就绪待命'; }
+    render(); return;
+  }
+
+  if (btn.dataset.startDl) { e.stopPropagation(); startSimulatedDownload(btn.dataset.startDl); return; }
+  if (btn.dataset.cancelDl) { e.stopPropagation(); delete STATE.downloads[btn.dataset.cancelDl]; render(); return; }
+
+  if (btn.dataset.paSelect) { STATE.paSelected = btn.dataset.paSelect; render(); return; }
+  if (btn.hasAttribute('data-pa-toggle-uninstalled')) { STATE.paUninstalledOpen = !STATE.paUninstalledOpen; render(); return; }
+  if (btn.dataset.paExpand) {
+    const id = btn.dataset.paExpand;
+    if (STATE.paExpandedAccounts.has(id)) STATE.paExpandedAccounts.delete(id);
+    else STATE.paExpandedAccounts.add(id);
+    render(); return;
+  }
+  if (btn.hasAttribute('data-pa-toggle-all')) {
+    const allOpen = STATE.accounts.every(a => STATE.paExpandedAccounts.has(a.id));
+    STATE.paExpandedAccounts = allOpen ? new Set() : new Set(STATE.accounts.map(a => a.id));
+    render(); return;
+  }
+
+  if (btn.dataset.pbFilter) { STATE.pbFilter = btn.dataset.pbFilter; render(); return; }
+  if (btn.dataset.pbSelect) { STATE.pbSelectedEngine = btn.dataset.pbSelect; render(); return; }
+  if (btn.dataset.pbInspect) { STATE.pbInspectedAccount = btn.dataset.pbInspect; render(); return; }
+  if (btn.hasAttribute('data-pb-close-insp')) { STATE.pbInspectedAccount = null; render(); return; }
+  if (btn.dataset.pbAskDl) { e.stopPropagation(); STATE.pbConfirmDownload = btn.dataset.pbAskDl; render(); return; }
+  if (btn.hasAttribute('data-pb-cancel-confirm')) { STATE.pbConfirmDownload = null; render(); return; }
+
+  if (btn.dataset.pcTab) { STATE.pcTab = btn.dataset.pcTab; render(); return; }
+  if (btn.dataset.pcToggleEng) {
+    const id = btn.dataset.pcToggleEng;
+    if (STATE.pcOpenEngines.has(id)) STATE.pcOpenEngines.delete(id);
+    else STATE.pcOpenEngines.add(id);
+    render(); return;
+  }
+  if (btn.dataset.pcToggleAcct) {
+    const id = btn.dataset.pcToggleAcct;
+    if (STATE.pcOpenAccounts.has(id)) STATE.pcOpenAccounts.delete(id);
+    else STATE.pcOpenAccounts.add(id);
+    render(); return;
+  }
+  if (btn.dataset.pcStoreFilter) { STATE.pcStoreFilter = btn.dataset.pcStoreFilter; render(); return; }
+});
+
+document.addEventListener('input', e => {
+  if (e.target.matches('[data-pa-search]')) {
+    STATE.paSearch = e.target.value;
+    render();
+    const el = document.querySelector('[data-pa-search]');
+    if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+  }
+});
+
+// Support query params for deterministic headless screenshots: ?proposal=a|b|c&theme=dark|light&demo=install
+const params = new URLSearchParams(location.search);
+if (['a', 'b', 'c'].includes(params.get('proposal'))) STATE.proposal = params.get('proposal');
+if (['dark', 'light'].includes(params.get('theme'))) STATE.theme = params.get('theme');
+if (params.get('demo') === 'install-a') {
+  STATE.proposal = 'a';
+  STATE.paSelected = 'dsh';
+  STATE.downloads.dsh = {
+    pct: 64,
+    stage: '下载并校验依赖…',
+    log: '$ npm install -g @deepseek-ai/dsh\n[armil] 正在受控终端执行官方安装命令…\n[1/3] Resolving @deepseek-ai/dsh@latest… done\n[2/3] Fetching packages & linking binary… (64%)'
+  };
+}
+if (params.get('demo') === 'install-b') {
+  STATE.proposal = 'b';
+  STATE.pbConfirmDownload = 'dsh';
+}
+if (params.get('demo') === 'store-c') {
+  STATE.proposal = 'c';
+  STATE.pcTab = 'store';
+  STATE.downloads.dsh = { pct: 64, stage: '下载并校验依赖…', log: '' };
+}
+
+render();
+</script>
+</body>
+</html>

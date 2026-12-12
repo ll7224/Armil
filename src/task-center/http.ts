@@ -51,6 +51,7 @@ import {
   type EngineAccountRegistry,
 } from './engine-account-registry.js';
 import type { CliScanner } from './cli-scanner.js';
+import { CliInstallManager } from './cli-installer.js';
 import type { AccountAuthManager } from './account-auth.js';
 import type { AccountPoolSelector } from './account-pool.js';
 import { collectAccountUsageSummaries } from './account-usage.js';
@@ -226,6 +227,7 @@ export interface TaskCenterApiDeps {
     worktreeDefaults?: Partial<WorktreePolicySettings>;
     delegationCoordinator?: DelegationCoordinator;
     registrySync?: AcpRegistrySyncService;
+    cliInstaller?: CliInstallManager;
     collaborationPresets?: CollaborationPresetStore;
   };
   /** 驾驶舱会话的附件存储；没有时上传接口返回 409，发布与发消息不接受附件 */
@@ -604,6 +606,9 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
   const { store, tokens, ledger, projectRegistry } = deps;
   const registrySync = deps.cockpit
     ? (deps.cockpit.registrySync ?? new AcpRegistrySyncService({ dataDir: deps.cockpit.dataDir ?? deps.cockpit.executor?.dataDir }))
+    : undefined;
+  const cliInstaller = deps.cockpit
+    ? (deps.cockpit.cliInstaller ?? new CliInstallManager({ catalog: deps.cockpit.engineAccounts?.catalog }))
     : undefined;
   const collaborationPresets = deps.cockpit
     ? (deps.cockpit.collaborationPresets ?? new CollaborationPresetStore(store.getDatabase()))
@@ -2345,6 +2350,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         modelCatalog: deps.cockpit.modelCatalog,
         skillCatalog: deps.cockpit.skillCatalog,
         registrySync,
+        cliInstaller,
         collaborationPresets,
         pricing: deps.cockpit.pricing,
         defaultProject: () => cockpitProjectConfig(getCockpitDefaultProjectId()),
@@ -4788,26 +4794,30 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       else console.error('[task-center] 请求处理失败', error);
       send(res, 500, { error: '内部错误' });
     });
-  }) as ((req: IncomingMessage, res: ServerResponse) => void) & { __disposeDelegation?: () => void; __disposeKeepAwake?: () => void };
+  }) as ((req: IncomingMessage, res: ServerResponse) => void) & { __disposeDelegation?: () => void; __disposeKeepAwake?: () => void; __disposeCliInstaller?: () => void };
   if (delegationCoordinator && !deps.cockpit?.delegationCoordinator) {
     handler.__disposeDelegation = () => delegationCoordinator.stop();
   }
   if (ownedKeepAwake) {
     handler.__disposeKeepAwake = () => hostKeepAwake.stop();
   }
+  if (cliInstaller && !deps.cockpit?.cliInstaller) {
+    handler.__disposeCliInstaller = () => cliInstaller.stopAll();
+  }
   return handler;
 }
 
 /** 创建管理 API 服务器；配置了 TLS 时使用 HTTPS */
 export function createTaskCenterServer(deps: TaskCenterApiDeps, tls?: TaskCenterConfig['listen']['tls']): Server {
-  const handler = createTaskCenterHandler(deps) as ((req: IncomingMessage, res: ServerResponse) => void) & { __disposeDelegation?: () => void; __disposeKeepAwake?: () => void };
+  const handler = createTaskCenterHandler(deps) as ((req: IncomingMessage, res: ServerResponse) => void) & { __disposeDelegation?: () => void; __disposeKeepAwake?: () => void; __disposeCliInstaller?: () => void };
   const server = tls
     ? createHttpsServer({ cert: readFileSync(tls.certPath), key: readFileSync(tls.keyPath) }, handler)
     : createServer(handler);
-  if (handler.__disposeDelegation || handler.__disposeKeepAwake) {
+  if (handler.__disposeDelegation || handler.__disposeKeepAwake || handler.__disposeCliInstaller) {
     server.once('close', () => {
       handler.__disposeDelegation?.();
       handler.__disposeKeepAwake?.();
+      handler.__disposeCliInstaller?.();
     });
   }
   return server;

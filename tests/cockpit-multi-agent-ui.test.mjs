@@ -137,6 +137,7 @@ test('MA-04 View 1: Master-Detail Agents Center adapts between full-isolated and
           engine: 'zcode', displayName: 'ZCode', shortName: 'ZCode', iconKey: 'zcode', category: 'cn', protocol: 'acp',
           safetyTier: 'L2-host-gate', capabilities: dshCaps,
           installHint: { command: 'npm i -g @zhipu-ai/zcode', docsUrl: 'https://open.bigmodel.cn', note: '' },
+          installPrereq: { manager: 'npm', binary: 'npm', available: true, detail: 'npm 已就绪' },
           installed: false, enabled: false,
         },
       ],
@@ -151,6 +152,52 @@ test('MA-04 View 1: Master-Detail Agents Center adapts between full-isolated and
       const target = engines.find(e => e.engine === eng);
       if (target && patch.enabled !== undefined) target.enabled = patch.enabled;
       return { engine: target, engines };
+    },
+    installCockpitEngine: async eng => {
+      calls.push({ op: 'installEngine', eng });
+      return {
+        install: {
+          installId: 'inst_zcode',
+          engine: eng,
+          displayName: 'ZCode',
+          command: 'npm i -g @zhipu-ai/zcode',
+          manager: 'npm',
+          status: 'running',
+          stage: '正在安装 ZCode…',
+          outputTail: '$ npm i -g @zhipu-ai/zcode',
+          startedAt: '2026-12-12T00:00:00Z',
+        },
+      };
+    },
+    getCockpitInstall: async installId => {
+      calls.push({ op: 'pollInstall', installId });
+      const created = {
+        engine: 'zcode', kind: 'preset-acp', displayName: 'ZCode', shortName: 'ZCode', iconKey: 'zcode',
+        protocol: 'acp', category: 'cn', safetyTier: 'L2-host-gate', capabilities: dshCaps,
+        enabled: true, installed: true, selectedPath: '/usr/local/bin/zcode', version: '1.2.0',
+        rotationEnabled: false, rotationStrategy: 'priority', candidates: [],
+        installHint: { command: 'npm i -g @zhipu-ai/zcode', docsUrl: 'https://open.bigmodel.cn', note: '' },
+        poolSummary: { total: 0, enabled: 0, ready: 0, cooling: 0, authExpired: 0, unauthenticated: 0, rotationEnabled: false, rotationStrategy: 'priority' },
+        accounts: [],
+      };
+      if (!engines.some(e => e.engine === 'zcode')) engines.push(created);
+      return {
+        install: {
+          installId,
+          engine: 'zcode',
+          displayName: 'ZCode',
+          command: 'npm i -g @zhipu-ai/zcode',
+          manager: 'npm',
+          status: 'succeeded',
+          stage: '已安装 v1.2.0 并自动启用',
+          outputTail: '$ npm i -g @zhipu-ai/zcode\nadded 1 package',
+          installedVersion: '1.2.0',
+          selectedPath: '/usr/local/bin/zcode',
+          startedAt: '2026-12-12T00:00:00Z',
+          finishedAt: '2026-12-12T00:00:05Z',
+        },
+        engines,
+      };
     },
     syncAcpRegistry: async () => {
       calls.push({ op: 'syncRegistry' });
@@ -194,6 +241,8 @@ test('MA-04 View 1: Master-Detail Agents Center adapts between full-isolated and
   };
 
   const host = dom.window.document.getElementById('host');
+  const openedSkills = [];
+  let openedProcesses = 0;
   const ctrl = new EnginesAccountsController({
     host: () => host,
     client: fakeClient,
@@ -201,21 +250,45 @@ test('MA-04 View 1: Master-Detail Agents Center adapts between full-isolated and
     isOnline: () => true,
     onClose: () => {},
     onMutated: () => {},
+    onOpenSkills: eng => openedSkills.push(eng),
+    onOpenProcesses: () => { openedProcesses++; },
+    getProcessSummary: () => '无常驻 · 已休眠 4',
   });
 
   await ctrl.open('dsh');
   assert.ok(host.querySelector('.ea-master-detail'), 'Master-Detail 2-column layout rendered');
   assert.ok(host.querySelector('[data-ea-engine-hero="dsh"]'), 'DSH hero rendered');
   assert.ok(host.querySelector('[data-ea-env-profiles]'), 'DSH renders env-profiles section');
-  assert.equal(host.querySelector('.ea-acct-card'), null, 'env-profiles engine must not render empty 5H/7D quota cards');
+  assert.equal(host.querySelector('.ea-ledger-table'), null, 'env-profiles engine must not render empty 5H/7D quota table');
   assert.match(host.textContent, /L2 审批拦截/);
   assert.match(host.textContent, /deepseek-reasoner/);
   assert.match(host.textContent, /复制 dsh login/);
+  assert.match(host.textContent, /无常驻 · 已休眠 4/);
 
-  assert.ok(host.querySelector('[data-ea-discovered="omp"]'), 'discovered OMP listed in rail');
-  host.querySelector('[data-ea-quick-enable="omp"]').click();
+  // Process governance entry merged into Agent Center rail footer
+  host.querySelector('[data-ea-open-processes]').click();
+  assert.equal(openedProcesses, 1);
+
+  // Disabled installed engine (OMP) stays visible in unified Installed list with OFF switch
+  const ompRow = host.querySelector('[data-ea-rail-engine="omp"]');
+  assert.ok(ompRow, 'disabled installed OMP listed in unified rail');
+  assert.equal(ompRow.classList.contains('is-off'), true);
+  const ompSwitch = host.querySelector('[data-ea-toggle-engine="omp"]');
+  assert.equal(ompSwitch.getAttribute('aria-checked'), 'false');
+  ompSwitch.click();
   await new Promise(r => setTimeout(r, 10));
   assert.ok(calls.some(c => c.op === 'updateEngine' && c.eng === 'omp' && c.patch.enabled === true));
+
+  // Uninstalled agent (ZCode) appears in collapsible rail section & opens embedded install panel
+  assert.ok(host.querySelector('[data-ea-uninstalled-row="zcode"]'), 'uninstalled ZCode listed in rail');
+  host.querySelector('[data-ea-uninstalled-row="zcode"] [data-ea-open-install="zcode"]').click();
+  assert.ok(host.querySelector('[data-ea-install-panel="zcode"]'), 'clicking download opens embedded install panel');
+  assert.match(host.textContent, /npm i -g @zhipu-ai\/zcode/);
+  assert.match(host.textContent, /npm 已就绪/);
+  host.querySelector('[data-ea-start-install="zcode"]').click();
+  await new Promise(r => setTimeout(r, 20));
+  assert.ok(calls.some(c => c.op === 'installEngine' && c.eng === 'zcode'));
+  ctrl.destroy();
 
   host.querySelector('[data-ea-open-discovery="catalog"]').click();
   assert.ok(host.querySelector('[data-ea-discovery-tab-panel="catalog"]'));
@@ -310,6 +383,8 @@ test('MA-04 standalone renderEnginesAccountsView preserves full-isolated renderi
     refreshingAccounts: false,
     online: true,
   });
-  assert.match(html, /ea-acct-card/);
+  assert.match(html, /ea-ledger-table/);
+  assert.match(html, /ea-ledger-item/);
+  assert.match(html, /aria-expanded="false"/);
   assert.match(html, /限额自动轮换/);
 });

@@ -250,6 +250,45 @@ test('cockpit DOM: left icon rail hosts popovers, collapses nav, displays relay/
     }), { headers: { 'content-type': 'text/event-stream' } });
     if (path === '/api/v1/snapshot') return Response.json({ seq: 0, workItems: [] });
     if (path === '/api/v1/cockpit') return Response.json(snapshot);
+    if (path === '/api/v1/cockpit/engines') {
+      return Response.json({
+        engines: snapshot.engines.map(e => ({
+          engine: e.engine,
+          kind: 'native',
+          displayName: e.engine === 'agy' ? 'Antigravity' : e.engine === 'codex' ? 'Codex' : 'Claude Code',
+          enabled: true,
+          installed: true,
+          version: e.version,
+          rotationEnabled: false,
+          rotationStrategy: 'priority',
+          candidates: [],
+          installHint: { command: e.engine, docsUrl: 'https://example.com', note: '' },
+          poolSummary: { total: 1, enabled: 1, ready: 1, cooling: 0, authExpired: 0, unauthenticated: 0, rotationEnabled: false, rotationStrategy: 'priority' },
+          accounts: [{
+            id: `host_${e.engine}`,
+            engine: e.engine,
+            kind: 'host_default',
+            label: '本机默认',
+            accountLabel: e.accountLabel,
+            sortOrder: 0,
+            enabled: true,
+            active: true,
+            routeKind: e.routeKind,
+            routeLabel: e.routeLabel,
+            secretConfigured: false,
+            status: 'ready',
+            quota: e.quota,
+            usageSummary: e.usageSummary,
+            createdAt: '2026-12-01T00:00:00Z',
+            updatedAt: '2026-12-01T00:00:00Z',
+          }],
+          status: e,
+        })),
+      });
+    }
+    if (path === '/api/v1/cockpit/catalog') {
+      return Response.json({ items: [], scannedAt: new Date().toISOString() });
+    }
     if (path === '/api/v1/cockpit/engines/refresh') {
       refreshedCount++;
       delete snapshot.engines[2].lastRuntimeAlert;
@@ -284,41 +323,29 @@ test('cockpit DOM: left icon rail hosts popovers, collapses nav, displays relay/
   navToggle.click();
   assert.equal(document.querySelector('[data-cockpit-body]').classList.contains('is-nav-collapsed'), false);
 
-  // Engine badge shows alert for Claude relay expiry
-  const enginesToggle = document.querySelector('[data-rail-popover-toggle="engines"]');
-  assert.equal(enginesToggle.classList.contains('has-alert'), true);
-  enginesToggle.click();
-  const enginesPopover = document.querySelector('[data-rail-popover="engines"]');
-  assert.equal(enginesPopover.hidden, false);
-  assert.match(enginesPopover.textContent, /ChatGPT Plus/);
-  assert.match(enginesPopover.textContent, /5h 窗口/);
-  assert.match(enginesPopover.textContent, /已用 24%/);
-  assert.match(enginesPopover.textContent, /Google AI Ultra/);
-  assert.match(enginesPopover.textContent, /Gemini · 5h/);
-  assert.match(enginesPopover.textContent, /Gemini · 7d/);
-  assert.match(enginesPopover.textContent, /Claude\/GPT · 5h/);
-  assert.match(enginesPopover.textContent, /Claude\/GPT · 7d/);
-  assert.match(enginesPopover.textContent, /AI Credits 余额 50/);
-  assert.doesNotMatch(enginesPopover.textContent, /即将重置/, 'epoch 0 reset_time must not display as resetting soon');
-  assert.match(enginesPopover.textContent, /中转 · vm2api/);
-  assert.match(enginesPopover.textContent, /403 vm2api: api_key_expired/);
-  // Unified brand icons, clean probe copy (no legacy auto-sense label), and spend/token telemetry matching full account page
-  assert.doesNotMatch(enginesPopover.textContent, /刚刚前检查/);
-  assert.doesNotMatch(enginesPopover.textContent, /换号自动感知/);
-  assert.match(enginesPopover.textContent, /刚刚检查 · 按需刷新/);
-  assert.equal(refreshedCount, 0, 'opening popover when all engines are fresh must NOT trigger refresh');
-  const engineCards = enginesPopover.querySelectorAll('.cockpit-engine-card');
-  assert.equal(engineCards.length, 3);
-  for (const card of engineCards) {
-    assert.ok(card.querySelector('.ea-brand-glyph svg'), 'engine status card must render brand SVG icon');
-  }
-  assert.match(enginesPopover.textContent, /Antigravity/);
-  assert.match(enginesPopover.textContent, /\$3\.18/);
-  assert.match(enginesPopover.textContent, /9\.6M tok/);
-  assert.match(enginesPopover.textContent, /\$42\.80\+/);
-  assert.match(enginesPopover.textContent, /Cache 94%/);
-  assert.match(enginesPopover.textContent, /费用未知/);
-  assert.match(enginesPopover.textContent, /缺少明细/);
+  // Engine icon lives in the TOP rail group (alongside sessions/skills/factory) and opens Agent Center directly (no giant popover)
+  const topGroup = document.querySelector('aside.cockpit-rail .cockpit-rail-group');
+  const enginesBtn = document.querySelector('[data-rail-engines]');
+  assert.ok(enginesBtn, 'top rail must expose direct Agent Center button');
+  assert.ok(topGroup.contains(enginesBtn), 'Agent Center icon must reside in the upper rail group');
+  assert.equal(document.querySelector('[data-rail-popover="engines"]'), null, 'legacy engine status popover must be retired');
+  assert.equal(enginesBtn.classList.contains('has-alert'), true);
+
+  // Clicking engine icon directly enters Agent Center full-page view
+  enginesBtn.click();
+  await until(() => !document.querySelector('[data-cockpit-engines-host]').hidden && document.querySelector('[data-ea-view]'));
+  assert.equal(enginesBtn.classList.contains('is-active'), true);
+  assert.equal(refreshedCount, 0, 'opening Agent Center when all engines are fresh must NOT trigger refresh');
+  const enginesHost = document.querySelector('[data-cockpit-engines-host]');
+  assert.match(enginesHost.textContent, /Antigravity/);
+  assert.match(enginesHost.textContent, /\$42\.80\+/);
+  assert.match(enginesHost.textContent, /Cache 94%/);
+  assert.match(enginesHost.textContent, /403 vm2api: api_key_expired/);
+  assert.match(enginesHost.textContent, /进程治理/);
+
+  // Clicking engine icon again returns to sessions view
+  enginesBtn.click();
+  await until(() => document.querySelector('[data-cockpit-engines-host]').hidden);
 
   // New session strip hides engine summary line while keeping refresh action
   const strip = document.querySelector('[data-new-engine-strip]');
@@ -334,14 +361,12 @@ test('cockpit DOM: left icon rail hosts popovers, collapses nav, displays relay/
   pickAgent('agy');
   assert.doesNotMatch(strip.textContent, /Google AI Ultra/);
 
-  // Click refresh inside engine popover -> calls endpoint and clears alert
-  enginesPopover.querySelector('[data-cockpit-engines-refresh]').click();
-  await until(() => refreshedCount === 1 && !enginesToggle.classList.contains('has-alert'));
-  assert.doesNotMatch(enginesPopover.textContent, /api_key_expired/);
+  // Clicking refresh button in new session strip clears alert on rail badge
+  strip.querySelector('[data-cockpit-engines-refresh]').click();
+  await until(() => refreshedCount === 1 && !enginesBtn.classList.contains('has-alert'));
 
   // Theme popover updates document theme
   document.querySelector('[data-rail-popover-toggle="theme"]').click();
-  assert.equal(enginesPopover.hidden, true);
   assert.equal(document.querySelector('[data-rail-popover="theme"]').hidden, false);
   document.querySelector('[data-theme-choice="dark"]').click();
   assert.equal(document.documentElement.dataset.theme, 'dark');
@@ -354,7 +379,7 @@ test('cockpit DOM: left icon rail hosts popovers, collapses nav, displays relay/
   assert.equal(document.querySelector('[data-rail-popover="core"]').hidden, true);
 });
 
-test('cockpit DOM: engine popover lazily refreshes stale engines on open without clobbering cards or focused account select, and enforces cooldown', async t => {
+test('cockpit DOM: entering Agent Center lazily refreshes stale engines with cooldown', async t => {
   const dom = new JSDOM('<div id="app"></div>', { url: 'http://cockpit-lazy.invalid/' });
   const originals = new Map(['window', 'document', 'FormData', 'AbortController', 'fetch'].map(key => [key, globalThis[key]]));
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, FormData: dom.window.FormData, AbortController: dom.window.AbortController });
@@ -410,6 +435,8 @@ test('cockpit DOM: engine popover lazily refreshes stale engines on open without
     }), { headers: { 'content-type': 'text/event-stream' } });
     if (path === '/api/v1/snapshot') return Response.json({ seq: 0, workItems: [] });
     if (path === '/api/v1/cockpit') return Response.json(snapshot);
+    if (path === '/api/v1/cockpit/engines') return Response.json({ engines: [] });
+    if (path === '/api/v1/cockpit/catalog') return Response.json({ items: [], scannedAt: new Date().toISOString() });
     if (path === '/api/v1/cockpit/engines/refresh') {
       const body = options.body ? JSON.parse(options.body) : {};
       refreshCalls.push(body);
@@ -448,47 +475,24 @@ test('cockpit DOM: engine popover lazily refreshes stale engines on open without
   await app.start();
   await until(() => document.querySelector('[data-cockpit-connection]').textContent === '核心已连接');
 
-  // Popover closed -> no cards rendered yet and zero refresh calls
-  const enginesToggle = document.querySelector('[data-rail-popover-toggle="engines"]');
-  const enginesPopover = document.querySelector('[data-rail-popover="engines"]');
-  assert.equal(enginesPopover.hidden, true);
-  assert.equal(enginesPopover.querySelector('.cockpit-engine-card'), null, 'closed popover skips initial DOM build');
+  // Before clicking engine rail icon -> zero lazy refresh calls
+  const enginesBtn = document.querySelector('[data-rail-engines]');
+  assert.equal(document.querySelector('[data-cockpit-engines-host]').hidden, true);
   assert.equal(refreshCalls.length, 0);
 
-  // Opening popover triggers lazy refresh for ONLY the stale engine ('agy')
-  enginesToggle.click();
+  // Clicking engine icon opens Agent Center and triggers lazy refresh for ONLY the stale engine ('agy')
+  enginesBtn.click();
   await until(() => refreshCalls.length === 1 && typeof gate === 'function');
   assert.deepEqual(refreshCalls[0], { engine: 'agy', maxAgeMs: 5 * 60_000 });
-  const cardBefore = enginesPopover.querySelector('[data-engine-card="agy"]');
-  assert.ok(cardBefore);
-  assert.equal(enginesPopover.querySelector('[data-cockpit-engines-refresh]').classList.contains('is-spinning'), true);
-  assert.match(enginesPopover.querySelector('[data-engine-popover-sub]').textContent, /刷新中…/);
-
-  // Complete lazy refresh with unchanged card data -> spinner stops, subtitle updates, card DOM node NOT recreated
   gate();
-  await until(() => !enginesPopover.querySelector('[data-cockpit-engines-refresh]').classList.contains('is-spinning'));
-  assert.equal(enginesPopover.querySelector('[data-engine-card="agy"]'), cardBefore, 'lazy refresh with unchanged data must preserve card DOM node');
-  assert.match(enginesPopover.querySelector('[data-engine-popover-sub]').textContent, /按需刷新/);
+  await until(() => !document.querySelector('[data-cockpit-engines-host]').hidden);
 
-  // Focusing quick-switch <select> protects DOM from background poll replacement until focusout
-  const selectEl = enginesPopover.querySelector('[data-quick-switch-account="agy"]');
-  assert.ok(selectEl);
-  selectEl.dispatchEvent(new dom.window.FocusEvent('focusin', { bubbles: true }));
-  snapshot.engines[1].quota = { windows: [{ label: 'Gemini · 5h', windowMinutes: 300, usedPercent: 55 }] };
-  await new Promise(r => setTimeout(r, 120));
-  assert.equal(enginesPopover.querySelector('[data-quick-switch-account="agy"]'), selectEl, 'focused select must not be clobbered by background poll');
-  assert.match(enginesPopover.textContent, /已用 20%/);
-
-  // Blurring <select> immediately flushes the deferred update
-  selectEl.dispatchEvent(new dom.window.FocusEvent('focusout', { bubbles: true }));
-  await until(() => enginesPopover.textContent.includes('已用 55%'));
-
-  // Closing and immediately reopening popover respects cooldown (even if an engine turns stale again)
+  // Leaving and immediately re-entering Agent Center respects cooldown
   snapshot.engines[1].probedAt = staleAt;
-  enginesToggle.click();
-  assert.equal(enginesPopover.hidden, true);
-  enginesToggle.click();
-  assert.equal(enginesPopover.hidden, false);
+  enginesBtn.click();
+  assert.equal(document.querySelector('[data-cockpit-engines-host]').hidden, true);
+  enginesBtn.click();
+  assert.equal(document.querySelector('[data-cockpit-engines-host]').hidden, false);
   await new Promise(r => setTimeout(r, 80));
-  assert.equal(refreshCalls.length, 1, 'reopening popover within cooldown must not trigger another lazy refresh');
+  assert.equal(refreshCalls.length, 1, 're-entering Agent Center within cooldown must not trigger another lazy refresh');
 });

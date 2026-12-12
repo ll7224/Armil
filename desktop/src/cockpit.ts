@@ -287,6 +287,34 @@ export interface EngineModelPrefs {
   modelOrder?: string[];
 }
 
+export type InstallManagerKind = 'npm' | 'brew' | 'uv' | 'sh' | 'cli';
+
+export interface InstallPrereqStatus {
+  manager: InstallManagerKind;
+  binary: string;
+  available: boolean;
+  binaryPath?: string;
+  detail: string;
+}
+
+export interface CockpitInstallSessionView {
+  installId: string;
+  engine: CockpitEngineId;
+  displayName: string;
+  command: string;
+  manager: InstallManagerKind;
+  status: 'running' | 'verifying' | 'succeeded' | 'failed' | 'cancelled';
+  stage: string;
+  outputTail: string;
+  exitCode?: number;
+  error?: string;
+  installedVersion?: string;
+  selectedPath?: string;
+  authHint?: { command?: string; note: string };
+  startedAt: string;
+  finishedAt?: string;
+}
+
 export interface CockpitCatalogEntry {
   engine: string;
   source?: string;
@@ -300,6 +328,7 @@ export interface CockpitCatalogEntry {
   capabilities: EngineCapabilities;
   docsUrl?: string;
   installHint: { command: string; docsUrl: string; note: string };
+  installPrereq?: InstallPrereqStatus;
   authHint?: { command?: string; note: string };
   registered?: boolean;
   installed: boolean;
@@ -308,6 +337,7 @@ export interface CockpitCatalogEntry {
   suggestedCommand?: string[];
   hostAuthDetected?: string;
   version?: string;
+  activeInstall?: CockpitInstallSessionView;
 }
 
 export interface AcpRegistryEntryView {
