@@ -1093,9 +1093,8 @@ export interface SessionRoundsRenderOptions {
 const interventionLabels: Record<InterventionCategory, string> = { called: '被叫', proactive: '主动', acceptance: '验收', handoff: '转交', escape: '逃生', auto_delegation: '自动协作' };
 const interventionCategories: InterventionCategory[] = ['called', 'proactive', 'acceptance', 'handoff', 'escape'];
 
-function goalContinuationLabel(round: SessionRound): string {
-  const idx = round.goalContinuationIndex ?? round.number;
-  return `目标续跑 #${idx}`;
+function goalContinuationLabel(_round: SessionRound): string {
+  return '目标执行';
 }
 
 function mobileInputSourceTag(actor: string | undefined, deviceNames?: ReadonlyMap<string, string>): string {
@@ -1281,7 +1280,7 @@ function roundArticleHtml(
     </article>`;
   }
   const collapseBtn = canCollapseGoalCont
-    ? `<button type="button" class="session-goal-cont-collapse" data-goal-cont-toggle="${round.number}" aria-expanded="true">收起续跑 ${FLOW_ICONS.chevUp}</button>`
+    ? `<button type="button" class="session-goal-cont-collapse" data-goal-cont-toggle="${round.number}" aria-expanded="true">收起 ${FLOW_ICONS.chevUp}</button>`
     : '';
   const inputsHtml = round.goalContinuation && !round.inputs.length
     ? `<div class="session-goal-cont-head" data-goal-continuation="${round.goalContinuationIndex ?? round.number}"><span class="session-goal-cont-pill"><span class="session-goal-cont-icon" aria-hidden="true">${GOAL_ICONS.goalSmall}</span><span>${esc(goalContinuationLabel(round))}</span></span>${collapseBtn}</div>`

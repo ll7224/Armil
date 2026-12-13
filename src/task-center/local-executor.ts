@@ -3895,6 +3895,23 @@ export class LocalStageExecutor implements StageExecutor {
         }
         let event;
         try { event = JSON.parse(line); } catch { continue; }
+        const codexPrimaryThreadId = record.engine === 'codex'
+          ? (codexDriver?.threadId() ?? record.sessionId)
+          : undefined;
+        const codexEventThreadId = record.engine === 'codex' && event?.params && typeof event.params === 'object'
+          ? (typeof (event.params as { threadId?: unknown }).threadId === 'string' && (event.params as { threadId?: string }).threadId
+            ? (event.params as { threadId: string }).threadId
+            : typeof (event.params as { thread?: { id?: unknown } }).thread?.id === 'string'
+              ? String((event.params as { thread?: { id?: unknown } }).thread!.id)
+              : undefined)
+          : undefined;
+        const isForeignCodexEvent = Boolean(
+          record.engine === 'codex'
+          && event?.method
+          && codexPrimaryThreadId
+          && codexEventThreadId
+          && codexEventThreadId !== codexPrimaryThreadId,
+        );
         if (record.engine === 'codex' && event.method === 'account/rateLimits/updated' && event.params) {
           this.options.modelCatalog?.recordCodexRateLimits(event.params, record.accountId);
         }
@@ -3924,7 +3941,7 @@ export class LocalStageExecutor implements StageExecutor {
               }
             }
           }
-          if (event.method === 'turn/completed') {
+          if (event.method === 'turn/completed' && !isForeignCodexEvent) {
             const isFreshLine = processedOffset > (this.record(stage)?.lastResultOffset ?? 0);
             const turn = event.params?.turn as { status?: unknown; error?: { message?: unknown } } | undefined;
             if (turn?.status === 'completed') {
@@ -3990,7 +4007,7 @@ export class LocalStageExecutor implements StageExecutor {
           ))
           : followProto === 'pi-rpc'
             ? Boolean(event.type === 'agent_end' || (event.type === 'response' && event.command === 'prompt' && event.success === false))
-          : record.engine === 'codex' ? event.method === 'turn/completed' : event.type === 'result';
+          : record.engine === 'codex' ? (event.method === 'turn/completed' && !isForeignCodexEvent) : event.type === 'result';
         // 仅在真正正常落定轮次时写 lastTurnEndedAt；首轮报错早退（is_error / RPC error）只推进 lastResultOffset，
         // 避免无原生会话的零副作用失败轮被误判为“已有历史对话”而锁死透明重启
         const turnSettledCleanly = followProto === 'acp'
@@ -3998,7 +4015,7 @@ export class LocalStageExecutor implements StageExecutor {
           : followProto === 'pi-rpc'
             ? Boolean(event.type === 'agent_end')
           : record.engine === 'codex'
-            ? Boolean(event.method === 'turn/completed' && !(event.params?.turn as { error?: unknown } | undefined)?.error)
+            ? Boolean(event.method === 'turn/completed' && !isForeignCodexEvent && !(event.params?.turn as { error?: unknown } | undefined)?.error)
             : Boolean(event.type === 'result' && !event.is_error);
         if (turnEnded) {
           const latest = this.record(stage)!;
@@ -7040,9 +7057,12 @@ export class LocalStageExecutor implements StageExecutor {
         this.terminalDataCache.set(cacheKey, cached);
       }
       contextUsage = mergeSessionContextUsage(contextUsage, cached.contextUsage);
-      for (const round of cached.rounds) {
+      for (let rIdx = 0; rIdx < cached.rounds.length; rIdx++) {
+        const round = cached.rounds[rIdx];
         const input = round.inputs[0];
-        const key = record.engine === 'agy' || record.engine === 'codex' ? `${record.sessionId}:${input?.seq}` : `${input?.at ?? ''}\n${input?.text ?? ''}`;
+        const key = record.engine === 'agy' || record.engine === 'codex'
+          ? (input?.seq !== undefined ? `${record.sessionId}:${input.seq}` : `${record.sessionId}:anon:${round.number}:${rIdx}`)
+          : `${input?.at ?? ''}\n${input?.text ?? ''}`;
         if (seen.has(key)) continue;
         seen.add(key); rounds.push(round);
       }
@@ -8623,6 +8643,7 @@ export class LocalStageExecutor implements StageExecutor {
     };
     let seq: number;
     let goalPendingSeq: number | undefined;
+    let dismissedCompletedGoalSeq: number | undefined;
     const sendProto = record ? this.protocolFor(record.engine, record.protocol) : 'claude-stream';
     if (record?.engine === 'codex') {
       const codexTurn = codexTurnSettings(coerceStoredPermissionMode(record.permissionMode), {
@@ -8655,6 +8676,15 @@ export class LocalStageExecutor implements StageExecutor {
           });
         }
       } else {
+        if (!/^\s*\/goal(?=$|\s)/i.test(text)) {
+          const curGoal = this.session(stage).goal ?? record.goal ?? readCodexState(this.dir(stage)).goal;
+          if (curGoal?.status === 'complete' && !curGoal.needsCancelMarker) {
+            // 同步清除 Codex 线程上已完成的旧目标，避免休眠/重连 thread/goal/get 复活旧目标
+            try {
+              dismissedCompletedGoalSeq = codexClearGoal(this.inbox(stage), this.dir(stage), actor);
+            } catch { /* best-effort clear before normal turn */ }
+          }
+        }
         seq = codexSendText(this.inbox(stage), this.dir(stage), record.statusInThread ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered, record.requestedEffort, skills, clientMessageId, deliveryKey, record.requestedServiceTier, false, this.codexTurnDefaults(record));
       }
     } else if (sendProto === 'acp') {
@@ -8691,8 +8721,12 @@ export class LocalStageExecutor implements StageExecutor {
     } else if (record && !/^\s*\/goal(?=$|\s)/i.test(text)) {
       // 规格 §4.2：目标已完成（complete）后，用户发送下一条普通指令时自动收起目标条
       const curGoal = this.session(stage).goal ?? record.goal;
-      if (curGoal?.status === 'complete' && !curGoal.needsCancelMarker) {
-        const nextRecord: LocalRecord = { ...record, goalCleared: true };
+      if (dismissedCompletedGoalSeq !== undefined || (curGoal?.status === 'complete' && !curGoal.needsCancelMarker)) {
+        const nextRecord: LocalRecord = {
+          ...record,
+          goalCleared: true,
+          ...(dismissedCompletedGoalSeq !== undefined ? { goalPendingSeq: dismissedCompletedGoalSeq } : {}),
+        };
         delete nextRecord.goal;
         writeJson(join(this.dir(stage), 'local.json'), nextRecord);
         this.sessionCache.delete(stage.id);
@@ -8811,6 +8845,7 @@ export class LocalStageExecutor implements StageExecutor {
 
     if (record.engine === 'codex') {
       const codexState = readCodexState(this.dir(stage));
+      let syncedTierWithTurn = false;
       if (!busy && codexNeedsServiceTierSync(record.requestedServiceTier, codexState)) {
         const codexTurn = codexTurnSettings(coerceStoredPermissionMode(record.permissionMode), {
           readonly: record.delegationMode === 'readonly',
@@ -8823,6 +8858,7 @@ export class LocalStageExecutor implements StageExecutor {
           actor, codexTurn.approvalPolicy, `/goal ${objective}`, codexTurn.sandboxPolicy,
           record.requestedModel, [], record.requestedEffort, [], undefined, undefined, record.requestedServiceTier, true,
         );
+        syncedTierWithTurn = true;
       }
       const seq = codexSetGoal(this.inbox(stage), this.dir(stage), actor, {
         objective,
@@ -9625,7 +9661,29 @@ export class LocalStageExecutor implements StageExecutor {
     const record = this.record(stage);
     const proto = record ? this.protocolFor(record.engine, record.protocol) : 'claude-stream';
     const seq = proto === 'codex-rpc'
-      ? codexInterrupt(this.inbox(stage), this.dir(stage), actor)
+      ? (() => {
+          const codexState = readCodexState(this.dir(stage));
+          const curGoal = this.session(stage).goal ?? record?.goal ?? codexState.goal;
+          const shouldClearGoal = Boolean(
+            curGoal && (curGoal.status === 'active' || curGoal.status === 'cancelling'),
+          );
+          let clearSeq: number | undefined;
+          if (shouldClearGoal && codexState.threadId) {
+            // Codex 0.177.3 实测：仅发 turn/interrupt 后目标仍为 active，下一条普通对话会重新触发自主续跑；打断时一并解除目标
+            clearSeq = codexClearGoal(this.inbox(stage), this.dir(stage), actor);
+            if (record) {
+              const nextRecord: LocalRecord = { ...record, goalCleared: true, goalPendingSeq: clearSeq };
+              delete nextRecord.goal;
+              writeJson(join(this.dir(stage), 'local.json'), nextRecord);
+              this.sessionCache.delete(stage.id);
+            }
+          }
+          if (codexState.turnId) {
+            return codexInterrupt(this.inbox(stage), this.dir(stage), actor);
+          }
+          if (clearSeq !== undefined) return clearSeq;
+          return codexInterrupt(this.inbox(stage), this.dir(stage), actor);
+        })()
       : proto === 'acp'
         ? (() => {
             const sid = record?.sessionId ?? (record ? this.acpState(record.controlDir, record.engine)?.sessionId : undefined);

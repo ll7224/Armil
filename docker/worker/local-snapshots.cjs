@@ -113,10 +113,16 @@ function recordRound(dir, worktree, key, offset) {
   ledger.rounds.push({ key, offset, at: new Date().toISOString(), ...snapshot });
   saveLedger(dir, ledger);
 }
-function refreshLastRound(dir, worktree, offset) {
+function refreshLastRound(dir, worktree, offset, nextKey) {
   const ledger = readLedger(dir);
   if (!ledger || !ledger.rounds.length) return false;
   const last = ledger.rounds[ledger.rounds.length - 1];
+  const resolvedKey = typeof nextKey === 'string' && nextKey ? nextKey : last.key;
+  if (ledger.nonGit) {
+    ledger.rounds[ledger.rounds.length - 1] = { key: resolvedKey, offset, at: new Date().toISOString(), files: [] };
+    saveLedger(dir, ledger);
+    return true;
+  }
   const ref = refFor(dir, `round-${ledger.rounds.length}`);
   const base = last.base ?? (ledger.rounds.length === 1 ? ledger.initialTree : ledger.rounds[ledger.rounds.length - 2]?.tree);
   let snapshot;
@@ -134,7 +140,7 @@ function refreshLastRound(dir, worktree, offset) {
   } catch (error) {
     snapshot = { files: [], error: `无法更新本轮快照：${error.message}` };
   }
-  ledger.rounds[ledger.rounds.length - 1] = { key: last.key, offset, at: new Date().toISOString(), ...snapshot };
+  ledger.rounds[ledger.rounds.length - 1] = { key: resolvedKey, offset, at: new Date().toISOString(), ...snapshot };
   saveLedger(dir, ledger);
   return true;
 }

@@ -418,10 +418,11 @@ test('Goal Dock Bar DOM: Codex / Claude / agy capabilities, inline confirm, defa
   await until(() => !root.querySelector('[data-goal-perm-hint]'), 3000, 'permission hint disappears after switching to auto');
   assert.ok(calls.some(c => c.path === '/api/v1/stages/st-wi-codex/permission-mode' && c.body?.mode === 'auto'));
 
-  // Historical goalContinuation round #2 is collapsed by default while keeping Diff card accessible
+  // Historical goalContinuation round #2 is collapsed by default while keeping Diff card accessible (no #N numbering)
   const contRound = root.querySelector('article[data-round="2"]');
   assert.equal(contRound.dataset.goalContCollapsed, 'true');
-  assert.match(contRound.textContent, /目标续跑 #1/);
+  assert.match(contRound.textContent, /目标执行/);
+  assert.doesNotMatch(contRound.textContent, /目标续跑 #/);
   assert.ok(contRound.querySelector('[data-diff-card="2"]'), 'diff card stays accessible on collapsed continuation round');
   contRound.querySelector('[data-goal-cont-toggle="2"]').click();
   await until(() => !root.querySelector('article[data-round="2"]').hasAttribute('data-goal-cont-collapsed'), 3000, 'continuation round expanded');
@@ -430,7 +431,8 @@ test('Goal Dock Bar DOM: Codex / Claude / agy capabilities, inline confirm, defa
   // Latest continuation round #3 stays expanded
   const latestContRound = root.querySelector('article[data-round="3"]');
   assert.equal(latestContRound.hasAttribute('data-goal-cont-collapsed'), false);
-  assert.match(latestContRound.textContent, /目标续跑 #2/);
+  assert.match(latestContRound.textContent, /目标执行/);
+  assert.doesNotMatch(latestContRound.textContent, /目标续跑 #/);
 
   // Expand drawer & edit Codex goal + budget
   root.querySelector('.goal-dock-actions [data-goal-expand]').click();

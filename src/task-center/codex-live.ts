@@ -790,6 +790,22 @@ export class CodexDriver {
     return this.failure;
   }
 
+  /** 当前主线程 id（收到 thread/start 或 thread/resume 回包后就绪） */
+  threadId(): string | undefined {
+    return this.state.threadId;
+  }
+
+  /** 判断通知是否属于非主线程（如 multi_agent_v1 子智能体线程），防止覆盖主线程轮次/目标状态 */
+  private isForeignThread(message: RpcMessage): boolean {
+    if (!this.state.threadId || !message.params) return false;
+    const rawThreadId = typeof message.params.threadId === 'string' && message.params.threadId
+      ? message.params.threadId
+      : typeof (message.params.thread as { id?: unknown } | undefined)?.id === 'string' && (message.params.thread as { id?: unknown }).id
+        ? String((message.params.thread as { id?: unknown }).id)
+        : undefined;
+    return Boolean(rawThreadId && rawThreadId !== this.state.threadId);
+  }
+
   /**
    * 处理一行输出。
    * @returns 这一行结束了一轮、且现在可以关闭输入时为 true
@@ -798,6 +814,12 @@ export class CodexDriver {
     const message = parseRpc(text);
     if (!message) return false;
     if (message.id !== undefined && !message.method) { this.response(message); return false; }
+    if (message.method === 'item/started' && message.params?.item?.type === 'fileChange') {
+      const { id, changes } = message.params.item as { id?: unknown; changes?: Array<{ path?: unknown }> };
+      if (typeof id === 'string' && Array.isArray(changes)) this.fileChanges.set(id, changes.flatMap(change => (typeof change.path === 'string' ? [change.path] : [])));
+      return false;
+    }
+    if (this.isForeignThread(message)) return false;
     if (message.method === 'skills/changed') {
       this.options.onSkillsChanged?.();
       return false;
@@ -838,9 +860,6 @@ export class CodexDriver {
     }
     if (message.method === 'turn/started') {
       this.save({ ...this.state, turnId: String(message.params?.turn?.id ?? '') || undefined });
-    } else if (message.method === 'item/started' && message.params?.item?.type === 'fileChange') {
-      const { id, changes } = message.params.item as { id?: unknown; changes?: Array<{ path?: unknown }> };
-      if (typeof id === 'string' && Array.isArray(changes)) this.fileChanges.set(id, changes.flatMap(change => (typeof change.path === 'string' ? [change.path] : [])));
     } else if (message.method === 'turn/completed') {
       const turnId = String(message.params?.turn?.id ?? '');
       const started = this.startOf.get(turnId) ?? 0;
