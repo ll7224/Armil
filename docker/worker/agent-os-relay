@@ -154,6 +154,14 @@ let claudeReqRound = 0;
 let claudeRoundReqCount = 0;
 let claudePendingMsg = null;
 let codexTurnId = '';
+let codexPrimaryThreadId = localRecord?.engine === 'codex' && typeof localRecord.sessionId === 'string' && localRecord.sessionId ? localRecord.sessionId : '';
+const codexUserTurnRequestIds = new Set();
+const codexUserTurnIds = new Set();
+let codexGoalActive = false;
+let codexGoalCompleted = false;
+let codexGoalObjective = '';
+let codexGoalAnchorActive = false;
+let codexGoalNeedsFreshAnchor = false;
 let codexLastTotalOut;
 const codexOpenTools = new Set();
 let agyReqIdx = 0;
@@ -260,43 +268,87 @@ if (snapshots) {
           reqStartMs = now;
         }
       }
-    } else if (engine === 'codex' && event?.method) {
-      const params = event.params && typeof event.params === 'object' ? event.params : {};
-      if (event.method === 'turn/started') {
-        codexTurnId = String(params.turn?.id ?? params.turnId ?? '');
-        reqStartMs = now;
-        codexOpenTools.clear();
-      } else if (event.method === 'item/started' && params.item && isCodexToolItemType(params.item.type)) {
-        const itemId = String(params.item.id ?? '');
-        if (itemId) codexOpenTools.add(itemId);
-      } else if (event.method === 'item/completed' && params.item && isCodexToolItemType(params.item.type)) {
-        const itemId = String(params.item.id ?? '');
-        if (itemId) codexOpenTools.delete(itemId);
-        if (codexOpenTools.size === 0) reqStartMs = now;
-      } else if (event.method === 'thread/tokenUsage/updated' && params.tokenUsage && typeof params.tokenUsage === 'object') {
-        const tu = params.tokenUsage;
-        const totalObj = tu.total ?? tu.total_token_usage;
-        const lastObj = tu.last ?? tu.last_token_usage;
-        const rawTotal = Number(totalObj?.outputTokens ?? totalObj?.output_tokens);
-        const rawLast = Number(lastObj?.outputTokens ?? lastObj?.output_tokens);
-        const totalOut = Number.isFinite(rawTotal) && rawTotal >= 0 ? Math.round(rawTotal) : undefined;
-        const lastOut = Number.isFinite(rawLast) && rawLast > 0 ? Math.round(rawLast) : undefined;
-        const turnId = String(params.turnId ?? params.turn?.id ?? codexTurnId);
-        let reqOut;
-        if (totalOut !== undefined) {
-          const delta = codexLastTotalOut !== undefined ? totalOut - codexLastTotalOut : lastOut;
-          if (delta !== undefined && delta > 0) reqOut = lastOut ?? delta;
-          codexLastTotalOut = totalOut;
-        } else if (lastOut !== undefined) {
-          reqOut = lastOut;
+    } else if (engine === 'codex' && event && typeof event === 'object') {
+      if (event.id !== undefined && !event.method) {
+        const respThreadId = event.result?.thread?.id;
+        if (typeof respThreadId === 'string' && respThreadId) codexPrimaryThreadId = respThreadId;
+        const reqId = Number(event.id);
+        if (codexUserTurnRequestIds.has(reqId)) {
+          codexUserTurnRequestIds.delete(reqId);
+          const respTurnId = event.result?.turn?.id ?? event.result?.turnId;
+          if (typeof respTurnId === 'string' && respTurnId) codexUserTurnIds.add(respTurnId);
         }
-        if (reqOut > 0 && reqStartMs !== null && now > reqStartMs && turnId) {
-          appendRequestMetric({ engine: 'codex', turnId, outputTokens: reqOut, durationMs: Math.round(now - reqStartMs), at: now });
-          reqStartMs = now;
+        const respGoalStatus = event.result?.goal?.status;
+        if (typeof respGoalStatus === 'string') {
+          codexGoalActive = respGoalStatus === 'active';
+          codexGoalCompleted = respGoalStatus === 'complete';
+          if (typeof event.result?.goal?.objective === 'string' && event.result.goal.objective.trim()) {
+            codexGoalObjective = event.result.goal.objective.trim();
+          }
+          if (!codexGoalActive) codexGoalNeedsFreshAnchor = false;
         }
-      } else if (event.method === 'turn/completed') {
-        reqStartMs = null;
-        codexOpenTools.clear();
+      } else if (event.method) {
+        const params = event.params && typeof event.params === 'object' ? event.params : {};
+        const notifThreadId = typeof params.threadId === 'string' && params.threadId
+          ? params.threadId
+          : typeof params.thread?.id === 'string' && params.thread.id
+            ? params.thread.id
+            : '';
+        if (event.method === 'thread/started' && !codexPrimaryThreadId && notifThreadId) {
+          codexPrimaryThreadId = notifThreadId;
+        }
+        const foreignCodexThread = Boolean(codexPrimaryThreadId && notifThreadId && notifThreadId !== codexPrimaryThreadId);
+        if (!foreignCodexThread) {
+          if (event.method === 'thread/goal/updated') {
+            codexGoalActive = params.goal?.status === 'active';
+            codexGoalCompleted = params.goal?.status === 'complete';
+            if (typeof params.goal?.objective === 'string' && params.goal.objective.trim()) {
+              codexGoalObjective = params.goal.objective.trim();
+            }
+            if (!codexGoalActive) codexGoalNeedsFreshAnchor = false;
+          } else if (event.method === 'thread/goal/cleared') {
+            codexGoalActive = false;
+            codexGoalCompleted = false;
+            codexGoalObjective = '';
+            codexGoalAnchorActive = false;
+            codexGoalNeedsFreshAnchor = false;
+          } else if (event.method === 'turn/started') {
+            codexTurnId = String(params.turn?.id ?? params.turnId ?? '');
+            reqStartMs = now;
+            codexOpenTools.clear();
+          } else if (event.method === 'item/started' && params.item && isCodexToolItemType(params.item.type)) {
+            const itemId = String(params.item.id ?? '');
+            if (itemId) codexOpenTools.add(itemId);
+          } else if (event.method === 'item/completed' && params.item && isCodexToolItemType(params.item.type)) {
+            const itemId = String(params.item.id ?? '');
+            if (itemId) codexOpenTools.delete(itemId);
+            if (codexOpenTools.size === 0) reqStartMs = now;
+          } else if (event.method === 'thread/tokenUsage/updated' && params.tokenUsage && typeof params.tokenUsage === 'object') {
+            const tu = params.tokenUsage;
+            const totalObj = tu.total ?? tu.total_token_usage;
+            const lastObj = tu.last ?? tu.last_token_usage;
+            const rawTotal = Number(totalObj?.outputTokens ?? totalObj?.output_tokens);
+            const rawLast = Number(lastObj?.outputTokens ?? lastObj?.output_tokens);
+            const totalOut = Number.isFinite(rawTotal) && rawTotal >= 0 ? Math.round(rawTotal) : undefined;
+            const lastOut = Number.isFinite(rawLast) && rawLast > 0 ? Math.round(rawLast) : undefined;
+            const turnId = String(params.turnId ?? params.turn?.id ?? codexTurnId);
+            let reqOut;
+            if (totalOut !== undefined) {
+              const delta = codexLastTotalOut !== undefined ? totalOut - codexLastTotalOut : lastOut;
+              if (delta !== undefined && delta > 0) reqOut = lastOut ?? delta;
+              codexLastTotalOut = totalOut;
+            } else if (lastOut !== undefined) {
+              reqOut = lastOut;
+            }
+            if (reqOut > 0 && reqStartMs !== null && now > reqStartMs && turnId) {
+              appendRequestMetric({ engine: 'codex', turnId, outputTokens: reqOut, durationMs: Math.round(now - reqStartMs), at: now });
+              reqStartMs = now;
+            }
+          } else if (event.method === 'turn/completed') {
+            reqStartMs = null;
+            codexOpenTools.clear();
+          }
+        }
       }
     } else if (isAcpProtocol && event?.method === 'session/update') {
       const update = event.params?.update;
@@ -325,8 +377,22 @@ if (snapshots) {
         }
       }
     }
+    const codexCompletedThreadId = engine === 'codex' && event?.method === 'turn/completed'
+      ? (typeof event.params?.threadId === 'string' && event.params.threadId
+        ? event.params.threadId
+        : typeof event.params?.thread?.id === 'string' && event.params.thread.id
+          ? event.params.thread.id
+          : '')
+      : '';
+    const isForeignCodexCompletion = Boolean(
+      engine === 'codex'
+      && event?.method === 'turn/completed'
+      && codexPrimaryThreadId
+      && codexCompletedThreadId
+      && codexCompletedThreadId !== codexPrimaryThreadId,
+    );
     const ended = engine === 'claude-code' ? event?.type === 'result' && !event.parent_tool_use_id
-      : engine === 'codex' ? event?.method === 'turn/completed'
+      : engine === 'codex' ? event?.method === 'turn/completed' && !isForeignCodexCompletion
       : isPiRpcProtocol
         ? Boolean(piPromptSeq !== undefined && (event?.type === 'agent_end' || (event?.type === 'response' && event?.command === 'prompt' && event?.success === false)))
       : isAcpProtocol && promptId !== undefined && event?.id === promptId && !event.method && (event.result || event.error);
@@ -360,7 +426,28 @@ if (snapshots) {
         : isPiRpcProtocol ? `pi:${piPromptSeq}`
         : isAcpProtocol ? (engine === 'agy' ? `agy:${promptId}` : `acp:${promptId}`)
         : `claude:${++roundNumber}`;
-      snapshots.recordRound(dir, localRecord.worktree, key, outputOffset);
+      if (engine === 'codex') {
+        const completedTurnId = typeof event.params?.turn?.id === 'string' ? event.params.turn.id : '';
+        const isUserTurn = Boolean(completedTurnId && codexUserTurnIds.has(completedTurnId));
+        if (isUserTurn) {
+          codexUserTurnIds.delete(completedTurnId);
+          snapshots.recordRound(dir, localRecord.worktree, key, outputOffset);
+          codexGoalAnchorActive = codexGoalActive;
+          codexGoalNeedsFreshAnchor = false;
+        } else if (codexGoalAnchorActive && !codexGoalNeedsFreshAnchor && snapshots.refreshLastRound(dir, localRecord.worktree, outputOffset, key)) {
+          // 同一次目标的自主续跑刷新同一条轮次快照，保留目标开始前基线并汇总本目标全部改动
+        } else {
+          snapshots.recordRound(dir, localRecord.worktree, key, outputOffset);
+          codexGoalAnchorActive = true;
+          codexGoalNeedsFreshAnchor = false;
+        }
+        if (codexGoalCompleted) {
+          codexGoalAnchorActive = false;
+          codexGoalCompleted = false;
+        }
+      } else {
+        snapshots.recordRound(dir, localRecord.worktree, key, outputOffset);
+      }
       if (isAcpProtocol) promptId = undefined;
       if (isPiRpcProtocol) piPromptSeq = undefined;
     }
@@ -410,6 +497,35 @@ function pump() {
       piPromptSeq = message.seq;
       promptOffsets[String(message.seq)] = outputOffset;
       reqStartMs = Date.now();
+    } else if (snapshots && localRecord?.engine === 'codex' && protocol && typeof protocol === 'object') {
+      const reqThreadId = protocol.params?.threadId;
+      if (!codexPrimaryThreadId && typeof reqThreadId === 'string' && reqThreadId) {
+        codexPrimaryThreadId = reqThreadId;
+      }
+      if (protocol.method === 'turn/start' || protocol.method === 'review/start') {
+        if (protocol.id !== undefined) codexUserTurnRequestIds.add(Number(protocol.id));
+        promptOffsets[String(message.seq)] = outputOffset;
+      } else if (protocol.method === 'thread/goal/set') {
+        promptOffsets[String(message.seq)] = outputOffset;
+        if (protocol.params?.status === 'active') {
+          const wasActive = codexGoalActive;
+          const nextObjective = typeof protocol.params?.objective === 'string' ? protocol.params.objective.trim() : '';
+          codexGoalActive = true;
+          codexGoalCompleted = false;
+          if (nextObjective && (!wasActive || (codexGoalObjective && nextObjective !== codexGoalObjective))) {
+            codexGoalNeedsFreshAnchor = true;
+          }
+          if (nextObjective) codexGoalObjective = nextObjective;
+        } else if (protocol.params?.status === 'paused') {
+          codexGoalActive = false;
+        }
+      } else if (protocol.method === 'thread/goal/clear') {
+        codexGoalActive = false;
+        codexGoalCompleted = false;
+        codexGoalObjective = '';
+        codexGoalAnchorActive = false;
+        codexGoalNeedsFreshAnchor = false;
+      }
     }
     // 写入回调表示数据已交给 CLI 的 stdin 管道，这时才记回执
     cli.stdin.write(message.line.endsWith('\n') ? message.line : `${message.line}\n`, error => {

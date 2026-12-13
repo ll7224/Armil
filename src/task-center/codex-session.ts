@@ -378,9 +378,101 @@ export interface CodexReplayParser extends IncrementalReplayParser {
   clone(): CodexReplayParser;
 }
 
+function mergeGoalRounds(
+  group: Array<{ turnId: string; round: SessionRound; snapshotKey?: string; seqKey?: number }>,
+): { round: SessionRound; snapshotKey?: string; seqKey?: number } {
+  if (group.length === 1) {
+    const only = group[0];
+    const round = only.round.goalContinuation
+      ? { ...only.round, goalContinuationIndex: undefined }
+      : only.round;
+    if (round.goalContinuationIndex === undefined && 'goalContinuationIndex' in round) {
+      delete (round as SessionRound).goalContinuationIndex;
+    }
+    return {
+      round,
+      snapshotKey: only.snapshotKey,
+      ...(only.seqKey !== undefined ? { seqKey: only.seqKey } : {}),
+    };
+  }
+  const first = group[0];
+  const last = group[group.length - 1];
+  const mergedSteps: SessionStep[] = [];
+  const seenStepIds = new Set<string>();
+  const pushUniqueStep = (step: SessionStep, subIdx: number) => {
+    let id = step.id;
+    if (seenStepIds.has(id)) {
+      let n = subIdx + 1;
+      while (seenStepIds.has(`${step.id}#${n}`)) n++;
+      id = `${step.id}#${n}`;
+    }
+    seenStepIds.add(id);
+    mergedSteps.push(id === step.id ? { ...step } : { ...step, id });
+  };
+
+  let totalDurationMs = 0;
+  let hasDuration = false;
+  let totalOutputTokens = 0;
+  let hasOutputTokens = false;
+  let lastReqOut: number | undefined;
+  let lastReqMs: number | undefined;
+  let latestSnapshotKey: string | undefined;
+
+  for (let i = 0; i < group.length; i++) {
+    const item = group[i];
+    const r = item.round;
+    for (const step of r.steps) pushUniqueStep(step, i);
+    if (i < group.length - 1) {
+      if (r.conclusion?.trim()) {
+        pushUniqueStep({ kind: 'text', id: `codex-goal-conclusion-${item.turnId}`, name: '说明', text: r.conclusion }, i);
+      }
+      pushUniqueStep({ kind: 'goal_check', id: `codex-goal-cont-${group[i + 1].turnId}`, name: '目标继续推进', status: 'ok' }, i);
+    }
+    if (r.durationMs !== undefined) {
+      totalDurationMs += r.durationMs;
+      hasDuration = true;
+    }
+    if (r.outputTokens !== undefined) {
+      totalOutputTokens += r.outputTokens;
+      hasOutputTokens = true;
+    }
+    if (r.lastRequestOutputTokens !== undefined && r.lastRequestDurationMs !== undefined) {
+      lastReqOut = r.lastRequestOutputTokens;
+      lastReqMs = r.lastRequestDurationMs;
+    }
+    if (r.state !== 'running' && item.snapshotKey) {
+      latestSnapshotKey = item.snapshotKey;
+    }
+  }
+  if (!latestSnapshotKey) latestSnapshotKey = last.snapshotKey ?? first.snapshotKey;
+
+  const mergedRound: SessionRound = {
+    number: first.round.number,
+    inputs: first.round.inputs.map(inp => ({ ...inp })),
+    steps: mergedSteps,
+    state: last.round.state,
+    ...(last.round.conclusion !== undefined ? { conclusion: last.round.conclusion } : {}),
+    ...(hasDuration ? { durationMs: totalDurationMs } : {}),
+    ...(hasOutputTokens ? { outputTokens: totalOutputTokens } : {}),
+    ...(lastReqOut !== undefined ? { lastRequestOutputTokens: lastReqOut } : {}),
+    ...(lastReqMs !== undefined ? { lastRequestDurationMs: lastReqMs } : {}),
+    ...(last.round.thinkingTokens !== undefined ? { thinkingTokens: last.round.thinkingTokens } : {}),
+    ...(first.round.source ? { source: first.round.source } : {}),
+    // 已有用户输入锚定（如首轮/斜杠 /goal）时呈现为正常单轮执行流；仅无用户输入兜底时保留无编号目标头
+    ...(first.round.inputs.length === 0 && first.round.goalContinuation ? { goalContinuation: true } : {}),
+    ...(last.round.error ? { error: { ...last.round.error } } : {}),
+  };
+  return {
+    round: mergedRound,
+    snapshotKey: latestSnapshotKey,
+    ...(first.seqKey !== undefined ? { seqKey: first.seqKey } : {}),
+  };
+}
+
 class CodexAppServerReplayParser implements CodexReplayParser {
   private _stableOffset = 0;
   private _consumedBytes = 0;
+  private primaryThreadId?: string;
   private _liveContextUsage?: SessionContextUsage;
   private _rolloutContextUsage?: SessionContextUsage;
   private _goalState?: SessionGoalState;
@@ -388,6 +480,11 @@ class CodexAppServerReplayParser implements CodexReplayParser {
   private goalTurnIds = new Set<string>();
   private goalContinuationCount = 0;
   private settledGoalResponseSeqs = new Set<number>();
+  private maxSettledGoalSeq = 0;
+  private nextGoalGroupId = 0;
+  private currentGoalGroupId?: number;
+  private goalGroupNeedsNew = false;
+  private turnGoalGroup = new Map<string, number>();
   private roundOrder = new Map<string, number>();
   private nextRoundOrder = 0;
   private _reconciledRolloutVersion?: string;
@@ -463,6 +560,7 @@ class CodexAppServerReplayParser implements CodexReplayParser {
     const copy = new CodexAppServerReplayParser();
     copy._stableOffset = this._stableOffset;
     copy._consumedBytes = this._consumedBytes;
+    copy.primaryThreadId = this.primaryThreadId;
     copy._liveContextUsage = this._liveContextUsage ? { ...this._liveContextUsage } : undefined;
     copy._rolloutContextUsage = this._rolloutContextUsage ? { ...this._rolloutContextUsage } : undefined;
     copy._goalState = cloneSessionGoalState(this._goalState);
@@ -470,6 +568,11 @@ class CodexAppServerReplayParser implements CodexReplayParser {
     copy.goalTurnIds = new Set(this.goalTurnIds);
     copy.goalContinuationCount = this.goalContinuationCount;
     copy.settledGoalResponseSeqs = new Set(this.settledGoalResponseSeqs);
+    copy.maxSettledGoalSeq = this.maxSettledGoalSeq;
+    copy.nextGoalGroupId = this.nextGoalGroupId;
+    copy.currentGoalGroupId = this.currentGoalGroupId;
+    copy.goalGroupNeedsNew = this.goalGroupNeedsNew;
+    copy.turnGoalGroup = new Map(this.turnGoalGroup);
     copy.roundOrder = new Map(this.roundOrder);
     copy.nextRoundOrder = this.nextRoundOrder;
     copy._reconciledRolloutVersion = this._reconciledRolloutVersion;
@@ -495,6 +598,32 @@ class CodexAppServerReplayParser implements CodexReplayParser {
     return copy;
   }
 
+  private seedPrimaryThreadId(allEntries: Map<number, InboxEntry>): void {
+    if (this.primaryThreadId) return;
+    for (const entry of allEntries.values()) {
+      const req = parseRecord(entry.line ?? '');
+      const tid = req?.params?.threadId;
+      if (typeof tid === 'string' && tid) {
+        this.primaryThreadId = tid;
+        return;
+      }
+    }
+  }
+
+  private runningTurnId(): string | undefined {
+    let latestTurnId: string | undefined;
+    let latestOrder = -1;
+    for (const [turnId, round] of this.rounds.entries()) {
+      if (round.state !== 'running') continue;
+      const ord = this.roundOrder.get(turnId) ?? 0;
+      if (ord >= latestOrder) {
+        latestOrder = ord;
+        latestTurnId = turnId;
+      }
+    }
+    return latestTurnId;
+  }
+
   private assignTurnInput(turnId: string, entry: InboxEntry, originOf: (e: InboxEntry) => InboxEntry, acked: number, fromResponse: boolean): void {
     const origin = originOf(entry);
     if (fromResponse) {
@@ -503,6 +632,9 @@ class CodexAppServerReplayParser implements CodexReplayParser {
         this.forceReparse = true;
       }
       if (this.unassignedTurnIds.has(turnId) && !this.rounds.has(turnId)) {
+        this.forceReparse = true;
+      }
+      if (this.rounds.get(turnId)?.goalContinuation) {
         this.forceReparse = true;
       }
     }
@@ -526,9 +658,17 @@ class CodexAppServerReplayParser implements CodexReplayParser {
     }
   }
 
-  private hasPendingActiveGoalSet(allEntries: Map<number, InboxEntry>): boolean {
+  private hasPendingActiveGoalSet(allEntries: Map<number, InboxEntry>, currentByteOffset?: number): boolean {
     for (const entry of allEntries.values()) {
-      if (entry.method !== 'thread/goal/set' || this.settledGoalResponseSeqs.has(entry.seq) || this.rejected.has(entry.seq)) {
+      if (
+        entry.method !== 'thread/goal/set'
+        || entry.seq <= this.maxSettledGoalSeq
+        || this.settledGoalResponseSeqs.has(entry.seq)
+        || this.rejected.has(entry.seq)
+      ) {
+        continue;
+      }
+      if (currentByteOffset !== undefined && entry.logOffset !== undefined && entry.logOffset > currentByteOffset) {
         continue;
       }
       const req = parseRecord(entry.line ?? '');
@@ -548,6 +688,15 @@ class CodexAppServerReplayParser implements CodexReplayParser {
     const id = Number(message.id);
     if (!Number.isSafeInteger(id)) return;
     const rawEntry = allEntries.get(id);
+    if (rawEntry?.method === 'thread/start' || rawEntry?.method === 'thread/resume') {
+      if (!message.error && typeof message.result?.thread?.id === 'string' && message.result.thread.id) {
+        this.primaryThreadId = message.result.thread.id;
+      }
+      return;
+    }
+    if (!rawEntry && !message.error && typeof message.result?.thread?.id === 'string' && message.result.thread.id && !this.primaryThreadId) {
+      this.primaryThreadId = message.result.thread.id;
+    }
     if (rawEntry?.method === 'thread/goal/set' || rawEntry?.method === 'thread/goal/get') {
       if (mode === 'turn_binding') {
         if (message.error && requests.has(id)) {
@@ -560,7 +709,10 @@ class CodexAppServerReplayParser implements CodexReplayParser {
         return;
       }
       this.settledGoalResponseSeqs.add(id);
+      this.maxSettledGoalSeq = Math.max(this.maxSettledGoalSeq, id);
       if (!message.error) {
+        const prevObjective = this._goalState?.objective;
+        const prevStatus = this._goalState?.status;
         const parsed = parseCodexGoalPayload(
           message.result?.goal,
           this._goalState,
@@ -568,8 +720,27 @@ class CodexAppServerReplayParser implements CodexReplayParser {
         );
         this._goalState = parsed;
         this._goalCleared = !parsed;
-        if (parsed?.status === 'active' && this.unassignedTurnIds.size > 0) {
-          this.forceReparse = true;
+        if (parsed?.status === 'active') {
+          const req = parseRecord(rawEntry.line ?? '');
+          const hasExplicitObjective = typeof req?.params?.objective === 'string' && req.params.objective.trim().length > 0;
+          const startedFreshGoal = rawEntry.method === 'thread/goal/set'
+            && hasExplicitObjective
+            && (prevStatus === undefined || prevStatus === 'complete' || (prevObjective !== undefined && prevObjective !== parsed.objective));
+          const runningTurn = this.runningTurnId();
+          if (runningTurn && rawEntry.kind !== 'prompt' && !this.turnGoalGroup.has(runningTurn)) {
+            // withInitialPrompt：首轮 turn/start 已在跑，随后紧跟 protocol 型 thread/goal/set -> 归入同一目标轮
+            const gid = ++this.nextGoalGroupId;
+            this.currentGoalGroupId = gid;
+            this.goalGroupNeedsNew = false;
+            this.turnGoalGroup.set(runningTurn, gid);
+          } else if (startedFreshGoal || !this.currentGoalGroupId) {
+            this.goalGroupNeedsNew = true;
+          }
+          if (this.unassignedTurnIds.size > 0) {
+            this.forceReparse = true;
+          }
+        } else if (!parsed || parsed.status === 'complete') {
+          this.goalGroupNeedsNew = true;
         }
       } else if (requests.has(id)) {
         this.rejected.add(rawEntry.seq);
@@ -583,10 +754,13 @@ class CodexAppServerReplayParser implements CodexReplayParser {
     if (rawEntry?.method === 'thread/goal/clear') {
       if (mode === 'turn_binding') return;
       this.settledGoalResponseSeqs.add(id);
+      this.maxSettledGoalSeq = Math.max(this.maxSettledGoalSeq, id);
       if (!message.error) {
         this._goalState = undefined;
         this._goalCleared = true;
         this.goalTurnIds.clear();
+        this.currentGoalGroupId = undefined;
+        this.goalGroupNeedsNew = true;
       }
       return;
     }
@@ -646,6 +820,11 @@ class CodexAppServerReplayParser implements CodexReplayParser {
     }
     if (!allowGoalContinuation) return undefined;
     const continuationIndex = ++this.goalContinuationCount;
+    if (!this.currentGoalGroupId || this.goalGroupNeedsNew) {
+      this.currentGoalGroupId = ++this.nextGoalGroupId;
+      this.goalGroupNeedsNew = false;
+    }
+    this.turnGoalGroup.set(turnId, this.currentGoalGroupId);
     const round: SessionRound = {
       number: this.rounds.size + 1,
       inputs: [],
@@ -665,8 +844,22 @@ class CodexAppServerReplayParser implements CodexReplayParser {
     allEntries: Map<number, InboxEntry>,
     originOf: (e: InboxEntry) => InboxEntry,
     acked: number,
+    currentByteOffset?: number,
   ): void {
     const params = object(message.params) ? message.params : {};
+    const notifThreadId = typeof params.threadId === 'string' && params.threadId
+      ? params.threadId
+      : typeof params.thread?.id === 'string' && params.thread.id
+        ? params.thread.id
+        : undefined;
+    if (message.method === 'thread/started') {
+      if (!this.primaryThreadId && notifThreadId) this.primaryThreadId = notifThreadId;
+      return;
+    }
+    // 严格隔离非主线程通知（如 Codex multi_agent_v1 子智能体线程），防止子智能体对话误入主会话或被标成目标续跑
+    if (this.primaryThreadId && notifThreadId && notifThreadId !== this.primaryThreadId) {
+      return;
+    }
     if (message.method === 'thread/goal/updated') {
       const goalTurnId = typeof params.turnId === 'string' && params.turnId ? params.turnId : undefined;
       if (goalTurnId) this.goalTurnIds.add(goalTurnId);
@@ -675,6 +868,9 @@ class CodexAppServerReplayParser implements CodexReplayParser {
         if (this.goalTurnIds.size > 0) parsed.iterations = Math.max(parsed.iterations ?? 0, this.goalTurnIds.size);
         this._goalState = parsed;
         this._goalCleared = false;
+        if (parsed.status === 'complete') {
+          this.goalGroupNeedsNew = true;
+        }
         if (parsed.status === 'active' && ((goalTurnId && this.unassignedTurnIds.has(goalTurnId)) || this.unassignedTurnIds.size > 0)) {
           this.forceReparse = true;
         }
@@ -685,6 +881,16 @@ class CodexAppServerReplayParser implements CodexReplayParser {
       this._goalState = undefined;
       this._goalCleared = true;
       this.goalTurnIds.clear();
+      this.currentGoalGroupId = undefined;
+      this.goalGroupNeedsNew = true;
+      for (const entry of allEntries.values()) {
+        if (
+          entry.method === 'thread/goal/set'
+          && (currentByteOffset === undefined || entry.logOffset === undefined || entry.logOffset <= currentByteOffset)
+        ) {
+          this.maxSettledGoalSeq = Math.max(this.maxSettledGoalSeq, entry.seq);
+        }
+      }
       return;
     }
     if (message.method === 'thread/tokenUsage/updated') {
@@ -714,43 +920,61 @@ class CodexAppServerReplayParser implements CodexReplayParser {
       return;
     }
     const turnId = String(params.turnId ?? params.turn?.id ?? '');
+    const pendingActiveGoal = !this.hasRunningTurn() && this.hasPendingActiveGoalSet(allEntries, currentByteOffset);
     if (message.method === 'turn/started' && turnId) {
       if (this.turnInputs.has(turnId)) {
-        if (
-          this._goalState?.status === 'complete'
-          && this.turnInputs.get(turnId)?.some(candidate => candidate.method === 'turn/start' || candidate.method === 'review/start')
-        ) {
-          this._goalState = undefined;
-          this._goalCleared = true;
+        const bound = this.turnInputs.get(turnId) ?? [];
+        const isNormalTurn = bound.some(candidate => candidate.method === 'turn/start' || candidate.method === 'review/start');
+        if (isNormalTurn) {
+          this.currentGoalGroupId = undefined;
+          this.goalGroupNeedsNew = true;
+          if (this._goalState?.status === 'complete') {
+            this._goalState = undefined;
+            this._goalCleared = true;
+          }
         }
       } else {
-        const entry = [...requests.values()].find(candidate =>
-          (candidate.method === 'turn/start' || candidate.method === 'review/start')
-          && !this.rejected.has(candidate.seq)
-          && !this.assigned.has(originOf(candidate).seq),
-        ) ?? [...requests.values()].find(candidate =>
-          candidate.method === 'thread/goal/set'
-          && candidate.kind === 'prompt'
-          && !this.rejected.has(candidate.seq)
-          && !this.assigned.has(originOf(candidate).seq),
-        );
+        const goalActiveNow = this._goalState?.status === 'active' || this.goalTurnIds.has(turnId) || pendingActiveGoal;
+        const candidates = [...requests.values()]
+          .filter(candidate =>
+            !this.rejected.has(candidate.seq)
+            && !this.assigned.has(originOf(candidate).seq)
+            && (currentByteOffset === undefined || candidate.logOffset === undefined || candidate.logOffset <= currentByteOffset),
+          )
+          .sort((a, b) => a.seq - b.seq);
+        // 活跃目标期间仅绑定对应 prompt 型 thread/goal/set，防止自主续跑轮抢占后续排队的普通 turn/start
+        const entry = goalActiveNow
+          ? candidates.find(candidate => candidate.method === 'thread/goal/set' && candidate.kind === 'prompt')
+          : candidates.find(candidate =>
+              candidate.method === 'turn/start'
+              || candidate.method === 'review/start'
+              || (candidate.method === 'thread/goal/set' && candidate.kind === 'prompt'),
+            );
         if (entry) {
           this.fallbackAssigned.set(originOf(entry).seq, turnId);
           this.assignTurnInput(turnId, entry, originOf, acked, false);
           if (entry.method === 'thread/goal/set') {
             this.goalTurnIds.add(turnId);
-          } else if (this._goalState?.status === 'complete') {
-            this._goalState = undefined;
-            this._goalCleared = true;
+            const gid = ++this.nextGoalGroupId;
+            this.currentGoalGroupId = gid;
+            this.goalGroupNeedsNew = false;
+            this.turnGoalGroup.set(turnId, gid);
+          } else {
+            this.currentGoalGroupId = undefined;
+            this.goalGroupNeedsNew = true;
+            if (this._goalState?.status === 'complete') {
+              this._goalState = undefined;
+              this._goalCleared = true;
+            }
           }
-        } else if (this._goalState?.status === 'active' || this.goalTurnIds.has(turnId) || this.hasPendingActiveGoalSet(allEntries)) {
+        } else if (goalActiveNow) {
           this.goalTurnIds.add(turnId);
           this.ensureRound(turnId, acked, true);
         }
       }
     }
     if (!message.method || !turnId) return;
-    const allowContinuation = this.goalTurnIds.has(turnId) || this._goalState?.status === 'active' || this.hasPendingActiveGoalSet(allEntries);
+    const allowContinuation = this.goalTurnIds.has(turnId) || this._goalState?.status === 'active' || pendingActiveGoal;
     let round = this.ensureRound(turnId, acked, allowContinuation);
     if (!round) {
       this.unassignedTurnIds.add(turnId);
@@ -853,6 +1077,7 @@ class CodexAppServerReplayParser implements CodexReplayParser {
   feedFullLines(lines: string[], entries: InboxEntry[], acked: number): void {
     const { requests, originOf } = buildRequestMaps(entries);
     const allEntries = buildEntryBySeq(entries);
+    this.seedPrimaryThreadId(allEntries);
     const parsed: Array<{ message: Value; bytes: number }> = [];
     for (const line of lines) {
       const bytes = Buffer.byteLength(`${line}\n`);
@@ -860,7 +1085,7 @@ class CodexAppServerReplayParser implements CodexReplayParser {
       if (message) parsed.push({ message, bytes });
       else this._consumedBytes += bytes;
     }
-    // Pass 1: resolve turn-binding JSON-RPC responses first (never mutate chronological goal state here).
+    // Pass 1: resolve turn-binding JSON-RPC responses and primaryThreadId first (never mutate chronological goal state here).
     for (const { message } of parsed) {
       if (!message.method && message.id !== undefined) {
         this.handleResponse(message, requests, allEntries, originOf, acked, 'turn_binding');
@@ -872,7 +1097,7 @@ class CodexAppServerReplayParser implements CodexReplayParser {
       if (!message.method && message.id !== undefined) {
         this.handleResponse(message, requests, allEntries, originOf, acked, 'goal_state');
       } else if (message.method) {
-        this.handleNotification(message, requests, allEntries, originOf, acked);
+        this.handleNotification(message, requests, allEntries, originOf, acked, this._consumedBytes);
       }
     }
     // Full two-pass already resolved any out-of-order responses cleanly.
@@ -882,6 +1107,7 @@ class CodexAppServerReplayParser implements CodexReplayParser {
   feedLines(lines: string[], entries: InboxEntry[], acked: number): void {
     const { requests, originOf } = buildRequestMaps(entries);
     const allEntries = buildEntryBySeq(entries);
+    this.seedPrimaryThreadId(allEntries);
     for (const line of lines) {
       this._consumedBytes += Buffer.byteLength(`${line}\n`);
       const message = parseRecord(line);
@@ -889,7 +1115,7 @@ class CodexAppServerReplayParser implements CodexReplayParser {
       if (!message.method && message.id !== undefined) {
         this.handleResponse(message, requests, allEntries, originOf, acked, 'all');
       } else if (message.method) {
-        this.handleNotification(message, requests, allEntries, originOf, acked);
+        this.handleNotification(message, requests, allEntries, originOf, acked, this._consumedBytes);
       }
     }
   }
@@ -927,7 +1153,7 @@ class CodexAppServerReplayParser implements CodexReplayParser {
     const deliveredBySeq = new Map<number, boolean>();
     for (const entry of entries) deliveredBySeq.set(entry.seq, entryDelivered(entry, acked));
 
-    const activeEntries: Array<{ round: SessionRound; snapshotKey?: string; orderKey: number; seqKey?: number }> = [];
+    const activeEntries: Array<{ turnId: string; round: SessionRound; snapshotKey?: string; orderKey: number; seqKey?: number; goalGroupId?: number }> = [];
     for (const [turnId, round] of this.rounds.entries()) {
       let snapRound: SessionRound;
       if (round.state !== 'running') {
@@ -960,11 +1186,14 @@ class CodexAppServerReplayParser implements CodexReplayParser {
         }
         snapRound = cloned;
       }
+      const goalGroupId = this.turnGoalGroup.get(turnId);
       activeEntries.push({
+        turnId,
         round: snapRound,
         snapshotKey: `codex:${turnId}`,
         orderKey: this.roundOrder.get(turnId) ?? Number.MAX_SAFE_INTEGER,
         ...(snapRound.inputs[0]?.seq !== undefined ? { seqKey: snapRound.inputs[0].seq } : {}),
+        ...(goalGroupId !== undefined ? { goalGroupId } : {}),
       });
     }
 
@@ -991,13 +1220,30 @@ class CodexAppServerReplayParser implements CodexReplayParser {
       rejectedRounds.push(rejectedRound);
     }
 
-    // 自主续跑轮没有用户输入 seq，按实际创建顺序保序；拒绝轮按输入 seq 精准插回对应位置
+    // 按实际创建顺序保序，并将同一次目标的连续自主续跑合并进同一条单目标轮次（与 Claude / agy 统一）；拒绝轮按输入 seq 精准插回对应位置
     activeEntries.sort((a, b) => a.orderKey - b.orderKey);
-    const combined: Array<{ round: SessionRound; snapshotKey?: string; seqKey?: number }> = activeEntries.map(({ round, snapshotKey, seqKey }) => ({
-      round,
-      snapshotKey,
-      ...(seqKey !== undefined ? { seqKey } : {}),
-    }));
+    const combined: Array<{ round: SessionRound; snapshotKey?: string; seqKey?: number }> = [];
+    let i = 0;
+    while (i < activeEntries.length) {
+      const current = activeEntries[i];
+      if (current.goalGroupId !== undefined) {
+        const group = [current];
+        let j = i + 1;
+        while (j < activeEntries.length && activeEntries[j].goalGroupId === current.goalGroupId) {
+          group.push(activeEntries[j]);
+          j++;
+        }
+        combined.push(mergeGoalRounds(group));
+        i = j;
+      } else {
+        combined.push({
+          round: current.round,
+          snapshotKey: current.snapshotKey,
+          ...(current.seqKey !== undefined ? { seqKey: current.seqKey } : {}),
+        });
+        i++;
+      }
+    }
     const sortedRejected = [...rejectedRounds].sort((a, b) => (a.inputs[0]?.seq ?? 0) - (b.inputs[0]?.seq ?? 0));
     for (const rejectedRound of sortedRejected) {
       const rejSeq = rejectedRound.inputs[0]?.seq ?? Number.MAX_SAFE_INTEGER;
@@ -1199,7 +1445,27 @@ function parseRollout(log: string, after?: string, before?: string): RolloutRoun
 }
 
 export function parseCodexRolloutRounds(log: string, after?: string, before?: string): SessionRound[] {
-  return parseRollout(log, after, before).map(({ codexTurnId: _id, settled: _settled, ...round }) => round);
+  const raw = parseRollout(log, after, before);
+  const merged: SessionRound[] = [];
+  let i = 0;
+  while (i < raw.length) {
+    const start = raw[i];
+    const group: Array<{ turnId: string; round: SessionRound }> = [{
+      turnId: start.codexTurnId || `rollout-${i}`,
+      round: (({ codexTurnId: _id, settled: _settled, ...r }) => r)(start),
+    }];
+    let j = i + 1;
+    while (j < raw.length && raw[j].goalContinuation) {
+      group.push({
+        turnId: raw[j].codexTurnId || `rollout-${j}`,
+        round: (({ codexTurnId: _id, settled: _settled, ...r }) => r)(raw[j]),
+      });
+      j++;
+    }
+    merged.push(mergeGoalRounds(group).round);
+    i = j;
+  }
+  return merged.map((round, idx) => ({ ...round, number: idx + 1 }));
 }
 
 /** 从 Codex rollout-*.jsonl 读取指定时间窗口内最近一次 token_count 的上下文占用。 */

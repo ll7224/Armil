@@ -61,13 +61,17 @@ let goal = null;
 let turnCounter = 0;
 let activeTimer = null;
 
+let activeTurnId = null;
+
 function runGoalTurn() {
   if (!goal || goal.status !== 'active') return;
   const turnId = 't-' + (++turnCounter);
+  activeTurnId = turnId;
   emit({ method: 'turn/started', params: { threadId, turn: { id: turnId, status: 'inProgress' } } });
   const holdMs = Number(process.env.FAKE_CODEX_TURN_MS || 80);
   activeTimer = setTimeout(() => {
     activeTimer = null;
+    activeTurnId = null;
     if (goal && goal.objective.includes('TRIGGER_429')) {
       emit({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'failed', error: { message: 'HTTP 429 rate_limit_exceeded' } } } });
       return;
@@ -118,6 +122,23 @@ rl.on('line', line => {
     goal = null;
     emit({ id: msg.id, result: {} });
     emit({ method: 'thread/goal/cleared', params: { threadId } });
+  } else if (msg.method === 'turn/interrupt') {
+    if (activeTimer) {
+      clearTimeout(activeTimer);
+      activeTimer = null;
+      const tid = activeTurnId || (msg.params && msg.params.turnId) || ('t-' + turnCounter);
+      activeTurnId = null;
+      emit({ id: msg.id, result: {} });
+      emit({ method: 'turn/completed', params: { threadId, turn: { id: tid, status: 'interrupted' } } });
+    } else {
+      emit({ id: msg.id, result: {} });
+    }
+  } else if (msg.method === 'turn/steer') {
+    if (!activeTurnId || activeTurnId !== (msg.params && msg.params.expectedTurnId)) {
+      emit({ id: msg.id, error: { code: -32600, message: 'Turn is not active' } });
+    } else {
+      emit({ id: msg.id, result: { turnId: activeTurnId } });
+    }
   } else if (msg.method === 'turn/start') {
     const turnId = 't-' + (++turnCounter);
     emit({ id: msg.id, result: { turn: { id: turnId, status: 'inProgress' } } });
@@ -125,6 +146,10 @@ rl.on('line', line => {
     setTimeout(() => {
       emit({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: 'm-' + turnCounter, text: '普通轮完成。\\n\\n状态：完成' } } });
       emit({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
+      // 模拟真实 Codex 0.177.3：如果 goal 仍为 active，普通轮结束后会立刻重启目标自主续跑
+      if (goal && goal.status === 'active') {
+        setTimeout(runGoalTurn, 40);
+      }
     }, 30);
   }
 });
@@ -394,16 +419,17 @@ test('SQLite v60 persists work_items.goalMode and Codex goalMode launches autono
   assert.deepEqual(created.body.goalMode, { enabled: true, objective: 'AUTO_TWO_TURNS 优化性能', tokenBudget: 5000 });
   const stageId = created.body.stages[0].id;
 
-  // Wait for both autonomous turns to finish and goal to become complete
+  // Wait for both autonomous turns to finish and merge into a single goal round
   const completedSnap = await until(async () => {
     const res = await h.req('GET', `/cockpit/sessions/${stageId}`);
-    if (res.body?.session?.goal?.status === 'complete' && res.body.session.rounds.length >= 2) return res.body;
+    if (res.body?.session?.goal?.status === 'complete' && res.body.session.rounds.length >= 1 && res.body.session.state === 'review') return res.body;
     return null;
   }, 15_000, 'codex 2-turn goal complete');
 
-  assert.equal(completedSnap.session.rounds.length, 2);
-  assert.equal(completedSnap.session.rounds[1].goalContinuation, true);
-  assert.equal(completedSnap.session.rounds[1].goalContinuationIndex, 1);
+  assert.equal(completedSnap.session.rounds.length, 1);
+  assert.equal(completedSnap.session.rounds[0].goalContinuation, undefined);
+  assert.equal(completedSnap.session.rounds[0].steps.some(s => s.kind === 'goal_check'), true);
+  assert.equal(completedSnap.session.rounds[0].conclusion, '第 2 轮推进完成。');
   assert.equal(completedSnap.session.goal.tokensUsed, 1000);
   assert.equal(completedSnap.session.goal.tokenBudget, 5000);
 
@@ -584,21 +610,23 @@ test('parked Codex clearGoal wakeup settles to idle (never stuck in running) and
     return res.body?.session?.goal?.status === 'complete' && res.body?.session?.state === 'review';
   }, 15_000, 'codex goal completed');
 
-  // Sending next normal prompt MUST auto-dismiss completed goal (Spec §4.2)
+  // Sending next normal prompt MUST auto-dismiss completed goal (and clear it on Codex) without goal records displacing the latest round
   const nextInputRes = await h.req('POST', `/stages/${stageId}/input`, { body: '顺便再整理一下注释' });
   assert.equal(nextInputRes.status, 202);
   const afterNormal = await until(async () => {
     const res = await h.req('GET', `/cockpit/sessions/${stageId}`);
-    return res.body?.session?.rounds?.length >= 3 && res.body?.session?.state === 'review' ? res.body : null;
+    return res.body?.session?.rounds?.length >= 2 && res.body?.session?.state === 'review' ? res.body : null;
   }, 10_000, 'normal round settled after completed goal');
   assert.equal(afterNormal.session.goal, undefined, 'completed goal MUST auto-dismiss when user sends next normal prompt');
+  assert.equal(afterNormal.session.rounds.at(-1).inputs[0]?.text, '顺便再整理一下注释');
+  assert.equal(afterNormal.session.rounds.at(-1).conclusion, '普通轮完成。');
 
   // Now set a paused goal, park the session, then wake via DELETE /goal and verify it settles cleanly (NOT stuck in running)
   const setRes = await h.req('POST', `/stages/${stageId}/goal?attempt=1`, { objective: 'SINGLE_TURN_HOLD 休眠后解除' });
   assert.equal(setRes.status, 202);
   await until(async () => {
     const res = await h.req('GET', `/cockpit/sessions/${stageId}`);
-    return res.body?.session?.rounds?.length >= 4 && res.body?.session?.state === 'review';
+    return res.body?.session?.rounds?.length >= 3 && res.body?.session?.state === 'review';
   }, 10_000, 'hold goal round settled');
 
   const pauseRes = await h.req('POST', `/stages/${stageId}/goal/pause?attempt=1`);
@@ -626,4 +654,50 @@ test('parked Codex clearGoal wakeup settles to idle (never stuck in running) and
   assert.equal(wokenSettled.session.goal, undefined);
   assert.equal(wokenSettled.session.pendingInputs.length, 0);
   assert.notEqual(wokenSettled.session.state, 'running');
+});
+
+test('interrupting an active Codex goal clears goal so subsequent normal conversation never triggers autonomous continuations', async t => {
+  const h = await createGoalHarness(t, { env: { FAKE_CODEX_TURN_MS: '600' } });
+  const created = await h.req('POST', '/work-items', {
+    projectId: 'p-goal',
+    template: 'session',
+    title: 'Codex 打断同步清除目标',
+    goal: '持续排查问题直到完成',
+    agents: { develop: 'local-codex' },
+    workspaceMode: 'local',
+    goalMode: { enabled: true, objective: '持续排查问题直到完成' },
+  });
+  assert.equal(created.status, 201);
+  const stageId = created.body.stages[0].id;
+
+  await until(async () => {
+    const res = await h.req('GET', `/cockpit/sessions/${stageId}`);
+    return res.body?.session?.rounds?.length >= 1
+      && res.body?.session?.rounds?.[0]?.state === 'running'
+      && res.body?.session?.goal?.status === 'active';
+  }, 10_000, 'codex goal running');
+
+  const intr = await h.req('POST', `/stages/${stageId}/interrupt?attempt=1`);
+  assert.equal(intr.status, 202);
+
+  await until(async () => {
+    const res = await h.req('GET', `/cockpit/sessions/${stageId}`);
+    return res.body?.session?.state === 'interrupted' && !res.body?.session?.goal;
+  }, 10_000, 'codex goal cleared on interrupt');
+
+  const nextInput = await h.req('POST', `/stages/${stageId}/input`, { body: '改做普通对话' });
+  assert.equal(nextInput.status, 202);
+
+  const settled = await until(async () => {
+    const res = await h.req('GET', `/cockpit/sessions/${stageId}`);
+    return res.body?.session?.rounds?.length >= 2 && res.body?.session?.state === 'review' ? res.body : null;
+  }, 10_000, 'normal turn settled after interrupt');
+
+  // Wait briefly to confirm no stray autonomous continuation spawns after normal turn
+  await new Promise(r => setTimeout(r, 250));
+  const afterWait = await h.req('GET', `/cockpit/sessions/${stageId}`);
+  assert.equal(afterWait.body.session.rounds.length, 2, 'no goal continuation rounds after interrupted goal + normal input');
+  assert.equal(afterWait.body.session.rounds[1].inputs[0]?.text, '改做普通对话');
+  assert.equal(afterWait.body.session.rounds[1].conclusion, '普通轮完成。');
+  assert.equal(afterWait.body.session.goal, undefined);
 });
