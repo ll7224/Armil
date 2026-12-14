@@ -21,9 +21,11 @@ import type { CockpitPermissionMode } from './permission.js';
 import { publicAttachment, type DeliveredAttachment } from './attachments.js';
 import { classifySessionFault } from './session-model.js';
 import {
+  classifyProviderFault,
   cloneSessionGoalState,
   goalCapabilitiesForEngine,
   redactSessionSecrets,
+  rpcErrorText,
   type SessionGoalState,
   type SessionGoalStatus,
 } from './session.js';
@@ -174,7 +176,7 @@ export function codexHandshake(inbox: AttemptInbox, thread: { cwd: string; sandb
 interface RpcMessage {
   id?: string | number;
   method?: string;
-  params?: Record<string, unknown> & { turn?: { id?: unknown; status?: unknown }; item?: Record<string, unknown> };
+  params?: Record<string, unknown> & { turn?: { id?: unknown; status?: unknown; error?: unknown }; item?: Record<string, unknown> };
   result?: Record<string, unknown> & { thread?: { id?: unknown }; turn?: { id?: unknown } };
   error?: { message?: unknown };
 }
@@ -192,6 +194,7 @@ export function codexTurnSignal(line: string): TurnSignal | undefined {
   const message = parseRpc(line);
   if (message?.method === 'turn/started') return 'turn-start';
   if (message?.method !== 'turn/completed') return undefined;
+  if (message.params?.turn?.error) return 'turn-error';
   const status = message.params?.turn?.status;
   return status === 'completed' ? 'turn-ok' : status === 'interrupted' ? 'turn-interrupted' : 'turn-error';
 }
@@ -884,7 +887,7 @@ export class CodexDriver {
     if (entry.method === 'thread/start' || entry.method === 'thread/resume') {
       const threadId = message.result?.thread?.id;
       if (message.error || typeof threadId !== 'string') {
-        this.failure = `Codex 没能${entry.method === 'thread/start' ? '开始' : '接上'}会话：${String(message.error?.message ?? '回复里没有线程 id')}`;
+        this.failure = `Codex 没能${entry.method === 'thread/start' ? '开始' : '接上'}会话：${rpcErrorText(message.error, '回复里没有线程 id')}`;
         this.inbox.close();
         return;
       }
@@ -980,8 +983,8 @@ export class CodexDriver {
         if (mergedRejected.length) nextRejectedState.rejectedStartSeqs = mergedRejected;
         else delete nextRejectedState.rejectedStartSeqs;
         this.save(nextRejectedState);
+        const rawErr = rpcErrorText(message.error, 'turn/start 失败');
         if (entry.kind === 'prompt') {
-          const rawErr = String(message.error.message ?? 'turn/start 失败');
           const fault = classifySessionFault(rawErr);
           // 线程已建立且属于断网 / 账号 / 限额类可恢复报错：不关闭进程，留给用户在原会话直接重试或切号继续
           if (this.state.threadId && fault?.recoverable) {
@@ -989,7 +992,7 @@ export class CodexDriver {
           }
           this.failure = `Codex 拒绝开始任务：${rawErr}`;
           this.inbox.close();
-        } else this.retry(entry);
+        } else if (!classifyProviderFault(rawErr)) this.retry(entry);
         return;
       }
       const turnId = message.result?.turn?.id;

@@ -7,7 +7,7 @@ export const SESSION_STATUS_PROMPT = '停下来时最后一行写 `状态：完�
 export const CODEX_THREAD_STATUS_PROMPT = `${SESSION_STATUS_PROMPT} 若当前线程处于活跃目标模式（Goal Mode），仅在目标完成、暂停或受阻停下时输出状态行，不要因单轮结束而提前放弃目标。`;
 export type SessionState = 'running' | 'question' | 'review' | 'waiting' | 'interrupted' | 'elsewhere' | 'accepted';
 export type SessionStepKind = 'text' | 'reasoning' | 'read' | 'search' | 'edit' | 'command' | 'compact' | 'goal_check' | 'other';
-export type SessionFaultKind = 'network' | 'auth' | 'quota' | 'user_cancelled' | 'process_fatal';
+export type SessionFaultKind = 'network' | 'auth' | 'quota' | 'client_not_allowed' | 'forbidden' | 'model_unavailable' | 'user_cancelled' | 'process_fatal';
 
 export interface SessionRoundRetrySource {
   attempt: number;
@@ -389,11 +389,18 @@ export function selectSingleRequestMetric(samples: readonly SingleRequestMetric[
 
 export interface SessionRound {
   number: number;
+  /** 只取本轮引擎事件里的回执；不从请求、线程默认值或上一轮推断。 */
+  reportedModel?: string;
+  reportedEffort?: string;
+  /** CLI 明确说明由用户终止；仅 interrupted 不足以推断取消。 */
+  cancelledByUser?: boolean;
   inputs: SessionInput[];
   steps: SessionStep[];
   state: SessionState;
   conclusion?: string;
   durationMs?: number;
+  /** 本轮模型累计输入 token 数（含缓存读写，按各引擎上报口径） */
+  inputTokens?: number;
   /** 本轮模型累计输出 token 数（按各引擎上报口径） */
   outputTokens?: number;
   /** 本轮模型输出/生成有效耗时（毫秒，优先取模型 API 耗时；缺省时前端回退 durationMs） */
@@ -436,8 +443,9 @@ export interface ClassifiedSessionFault {
   recoverable: boolean;
 }
 
-const SESSION_ALERT_AUTH_RE = /\b401\b|\b403\b|api[_ -]?key[_ -]?expired|invalid[_ -]?api[_ -]?key|authentication[_ -]?error|unauthorized|unauthenticated|forbidden|token[_ -]?expired|oauth.*expired|authenticate\s*失败|no browser is available|agy\s+acp\s+--login|sign-in redirect|invalid[_ -]?credentials|account.*expired|未登录|凭据已失效|凭据或额度曾报错|没有处于就绪状态的账号|暂无可用账号|已停用|认证失败|鉴权失败|登录失效|密钥无效|api\s*key\s*(?:无效|错误|缺失)/i;
-const SESSION_ALERT_QUOTA_RE = /\b429\b|rate[_ -]?limit|too many requests|insufficient[_ -]?quota|quota[_ -]?exceeded|individual\s+quota\s+reached|quota\s+reached|billing|credit\s+balance|spend[_ -]?limit|usage[_ -]?limit|限额冷却|余额不足|额度不足|额度已用尽|欠费/i;
+const EXPLICIT_AUTH_RE = /api[_ -]?key[_ -]?(?:has )?expired|invalid[_ -]?api[_ -]?key|authentication[_ -]?error|token[_ -]?expired|oauth.*expired|invalid[_ -]?credentials|凭据已失效|密钥无效|api\s*key\s*(?:无效|错误|缺失)/i;
+const SESSION_ALERT_AUTH_RE = /\b401\b|\bunauthorized\b|\bunauthenticated\b|authenticate\s*失败|no browser is available|agy\s+acp\s+--login|sign-in redirect|account.*expired|未登录|凭据或额度曾报错|没有处于就绪状态的账号|暂无可用账号|已停用|认证失败|鉴权失败|登录失效/i;
+const EXPLICIT_QUOTA_RE = /\b429\b|rate[_ -]?limit|too many requests|insufficient[_ -]?quota|quota[_ -]?exceeded|quota\s+reached|billing[_ -]?(?:hard[_ -]?limit|limit[_ -]?reached)|credit\s+balance\s+(?:is\s+)?(?:too low|insufficient)|spend[_ -]?limit|usage[_ -]?limit|余额不足|额度不足|额度已用尽|欠费/i;
 const SESSION_STRUCTURED_STATUS_RE = /\b[A-Z][A-Z_]+\s*\(\s*code\s*(\d{3})\s*\)|transport error\s*\(\s*[A-Za-z]+\s*,\s*HTTP\s*(\d{3})\s*\)/i;
 const SESSION_ALERT_NETWORK_RE = /\b(?:econnreset|etimedout|enotfound|eai_again|econnrefused|enetunreach|ehostunreach|epipe|esockettimedout|err_network|err_connection_\w+|err_socket_\w+|und_err_\w+|abort_err)\b|\b(?:502|503|504|529)\b|fetch failed|network\s*(?:error|is unreachable|unreachable|lost|down|timeout|disconnected)|socket\s*(?:hang up|closed|ended|disconnected|timeout)|stream\s*(?:disconnected|interrupted|closed|error|ended unexpectedly)|connection\s*(?:reset|refused|closed|lost|error|timed?\s*out|terminated|dropped|failed)|timed?\s*out|request timeout|bad gateway|service unavailable|gateway timeout|overloaded|upstream\s*(?:connect|error|timeout|reset|closed)|broken pipe|tls\s*handshake|ssl\s*error|unable to verify|proxy\s*(?:error|connection)|disconnected from|lost connection|网络(?:中断|异常|错误|不可用|超时|断开)|连接(?:断开|超时|失败|重置|中断|被拒绝)|无法连接|上游响应超时/i;
 
@@ -464,38 +472,95 @@ export function redactSessionSecrets(raw: string): string {
 }
 
 export function redactSessionErrorDetail(raw: string): string {
-  const cleaned = redactSessionSecrets(raw)
+  const cleaned = redactErrorPayload(raw)
     .replace(/\s+/g, ' ')
     .trim();
   return cleaned.length > 160 ? `${cleaned.slice(0, 159)}…` : cleaned;
 }
 
-/**
- * 将运行时 / 退出报错归类为驾驶舱统一的会话故障类别：
- * - auth / quota / network 均视为可恢复故障（会话保持存在、不走「接回会话」、输入框继续开放）；
- * - 其他未知/环境/锁冲突类错误返回 undefined，由上层按 process_fatal 处理。
- */
+function redactErrorPayload(raw: string): string {
+  return redactSessionSecrets(raw).replace(/https?:\/\/[^\s，。)]+/gi, '[地址已隐藏]');
+}
+
+/** 回执是外部输入，不能把端点、凭据、合成消息或默认占位符作为模型 ID 下发。 */
+export function publicModelField(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const text = value.trim();
+  if (!text || text.length > 160 || /^(default|<synthetic>|unknown)$/i.test(text)
+    || /[\x00-\x1f\x7f@]|:\/\/|\b(?:localhost|(?:\d{1,3}\.){3}\d{1,3})\b/i.test(text)) return undefined;
+  return redactSessionSecrets(text) === text ? text : undefined;
+}
+
+export function recordModelReport(round: SessionRound, model: unknown, effort?: unknown): void {
+  const id = publicModelField(model);
+  const level = publicModelField(effort);
+  if (id) {
+    if (round.reportedModel && round.reportedModel !== id) delete round.reportedEffort;
+    round.reportedModel = id;
+  }
+  if (level) round.reportedEffort = level;
+}
+
+/** RPC 的 message 可能只有 Forbidden，真正的拒绝原因在 code 或 data.error.code。只取错误字段。 */
+export function rpcErrorText(error: unknown, fallback = '请求被拒绝'): string {
+  if (typeof error === 'string') return error || fallback;
+  if (!error || typeof error !== 'object') return fallback;
+  const obj = error as Record<string, unknown>;
+  const data = obj.data as Record<string, unknown> | undefined;
+  const nested = (data?.error ?? obj.error) as Record<string, unknown> | undefined;
+  const fields = [nested, data, obj];
+  const code = fields.map(v => v?.code).find(v => typeof v === 'string' && /^[a-z][a-z0-9_]{1,80}$/i.test(v));
+  const status = fields.flatMap(v => [v?.httpStatusCode, v?.status, v?.code]).find(v => /^[45]\d\d$/.test(String(v)));
+  const message = [obj.message, nested?.message, data?.message].find(v => typeof v === 'string' && v.trim());
+  return [status ? `HTTP ${status}` : '', code, message].filter(Boolean).join(' ') || fallback;
+}
+
+function upstreamStatus(text: string): number | undefined {
+  const match = /\b(?:unexpected status|HTTP(?: error)?|API error:)\s*(\d{3})\b/i.exec(text);
+  return extractStructuredUpstreamHttpCode(text) ?? (match ? Number(match[1]) : undefined);
+}
+
+/** 渠道/模型拒绝不表示账号失效。错误码可能在很长的客户端名单之后，先判别，再生成安全摘要。 */
+export function classifyProviderFault(text: string, status = upstreamStatus(text)): ClassifiedSessionFault | undefined {
+  const denied = status === 403 || (status === undefined && /\b403\b/.test(text));
+  if ((status === undefined || denied) && /\bclient_not_allowed\b/i.test(text)) {
+    const detail = denied ? 'HTTP 403 · client_not_allowed' : 'client_not_allowed';
+    return { kind: 'client_not_allowed', summary: '当前渠道不接受此客户端的请求', detail, recoverable: true };
+  }
+  if (denied || (status === undefined && /\bforbidden\b/i.test(text))) {
+    if (EXPLICIT_AUTH_RE.test(text) || EXPLICIT_QUOTA_RE.test(text)) return undefined;
+    return { kind: 'forbidden', summary: '服务拒绝了请求，请检查访问权限', detail: denied ? 'HTTP 403 · Forbidden' : 'Forbidden', recoverable: true };
+  }
+  if ((status === undefined || status === 404 || status === 400) && /\bmodel_(?:not_found|unavailable|not_served)\b|is switched off\b[^\n]+\bis not served|当前服务未提供所选模型/i.test(text)) {
+    const code = /\bmodel_(?:not_found|unavailable|not_served)\b/i.exec(text)?.[0] ?? '模型不可用';
+    return { kind: 'model_unavailable', summary: '当前服务未提供所选模型', detail: status ? `HTTP ${status} · ${code}` : code, recoverable: true };
+  }
+  return undefined;
+}
+
+/** 仅用于错误载荷，不扫描正常对话里的示例或用户引用。 */
+export function publicSessionError(raw: string): string {
+  const provider = classifyProviderFault(raw);
+  return provider ? `${provider.summary}（${provider.detail}）` : redactErrorPayload(raw);
+}
+
+/** 可恢复指会话可以继续交互，不等于可以自动重放同一请求。 */
 export function classifySessionFault(rawText?: string | null): ClassifiedSessionFault | undefined {
   if (typeof rawText !== 'string' || !rawText.trim()) return undefined;
+  const structuredCode = upstreamStatus(rawText);
+  const provider = classifyProviderFault(rawText, structuredCode);
+  if (provider) return provider;
   const detail = redactSessionErrorDetail(rawText);
   // 优先按结构化上游状态码分类（如 `NOT_FOUND (code 404)`、`UNIMPLEMENTED (code 501)`、`transport error (..., HTTP 404)`），
   // 避免报错正文里的普通词语（如 billing/token）反客为主覆盖真实状态码。
-  const structuredCode = extractStructuredUpstreamHttpCode(rawText);
   if (structuredCode !== undefined) {
-    if (structuredCode === 401) {
+    if (structuredCode === 401 || ((structuredCode === 403 || structuredCode === 400) && EXPLICIT_AUTH_RE.test(rawText))) {
       return { kind: 'auth', summary: '账号认证失败或凭据已失效', detail, recoverable: true };
     }
-    if (structuredCode === 403) {
-      const explicitAuth = /api[_ -]?key[_ -]?expired|invalid[_ -]?api[_ -]?key|authentication[_ -]?error|unauthorized|unauthenticated|token[_ -]?expired|oauth.*expired|invalid[_ -]?credentials/i.test(rawText);
-      if (!explicitAuth && SESSION_ALERT_QUOTA_RE.test(rawText)) {
-        return { kind: 'quota', summary: '触发模型限额或频率限制', detail, recoverable: true };
-      }
-      return { kind: 'auth', summary: '账号认证失败或凭据已失效', detail, recoverable: true };
-    }
-    if (structuredCode === 429) {
+    if (structuredCode === 429 || ((structuredCode === 403 || structuredCode === 400) && EXPLICIT_QUOTA_RE.test(rawText))) {
       return { kind: 'quota', summary: '触发模型限额或频率限制', detail, recoverable: true };
     }
-    if (structuredCode === 404) {
+    if (structuredCode === 404 && extractStructuredUpstreamHttpCode(rawText) === 404) {
       return { kind: 'network', summary: '上游接口返回 404（实体未找到）', detail, recoverable: true };
     }
     if (structuredCode >= 500 && structuredCode <= 599) {
@@ -506,10 +571,10 @@ export function classifySessionFault(rawText?: string | null): ClassifiedSession
     }
     return undefined;
   }
-  if (SESSION_ALERT_AUTH_RE.test(rawText)) {
+  if (EXPLICIT_AUTH_RE.test(rawText) || SESSION_ALERT_AUTH_RE.test(rawText)) {
     return { kind: 'auth', summary: '账号认证失败或凭据已失效', detail, recoverable: true };
   }
-  if (SESSION_ALERT_QUOTA_RE.test(rawText)) {
+  if (EXPLICIT_QUOTA_RE.test(rawText) || /billing|credit\s+balance|限额冷却/i.test(rawText)) {
     return { kind: 'quota', summary: '触发模型限额或频率限制', detail, recoverable: true };
   }
   if (SESSION_ALERT_NETWORK_RE.test(rawText)) {
@@ -937,6 +1002,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
   private contextWindow?: number;
   private modelWindows = new Map<string, number>();
   private turnSawAssistantUsage = false;
+  private turnInputByMsgId = new Map<string, number>();
   private turnOutputByMsgId = new Map<string, number>();
   private turnAnonymousOutputSeq = 0;
   private activeCommandName?: string;
@@ -1030,6 +1096,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
     copy.contextWindow = this.contextWindow;
     copy.modelWindows = new Map(this.modelWindows);
     copy.turnSawAssistantUsage = this.turnSawAssistantUsage;
+    copy.turnInputByMsgId = new Map(this.turnInputByMsgId);
     copy.turnOutputByMsgId = new Map(this.turnOutputByMsgId);
     copy.turnAnonymousOutputSeq = this.turnAnonymousOutputSeq;
     copy.activeCommandName = this.activeCommandName;
@@ -1354,22 +1421,33 @@ class ClaudeReplayParser implements IncrementalReplayParser {
           this.turnSawAssistantUsage = true;
         }
         const round = ensure();
+        if (!isSynthetic && !event.error) recordModelReport(round, event.message.model);
+        const assistantIn = positiveInt(assistantUsage?.cache.inputTokens);
         const assistantOut = positiveInt((event.message?.usage as { output_tokens?: unknown } | undefined)?.output_tokens);
-        if (assistantOut !== undefined) {
+        if (assistantIn !== undefined || assistantOut !== undefined) {
           const msgKey = typeof event.message?.id === 'string' && event.message.id
             ? event.message.id
             : `__anon_${++this.turnAnonymousOutputSeq}`;
-          const prevOut = this.turnOutputByMsgId.get(msgKey) ?? 0;
-          if (assistantOut > prevOut) this.turnOutputByMsgId.set(msgKey, assistantOut);
-          let trackedOut = 0;
-          for (const v of this.turnOutputByMsgId.values()) trackedOut += v;
-          if (trackedOut > 0) round.outputTokens = trackedOut;
+          if (assistantIn !== undefined) {
+            const prevIn = this.turnInputByMsgId.get(msgKey) ?? 0;
+            if (assistantIn > prevIn) this.turnInputByMsgId.set(msgKey, assistantIn);
+            let trackedIn = 0;
+            for (const v of this.turnInputByMsgId.values()) trackedIn += v;
+            if (trackedIn > 0) round.inputTokens = trackedIn;
+          }
+          if (assistantOut !== undefined) {
+            const prevOut = this.turnOutputByMsgId.get(msgKey) ?? 0;
+            if (assistantOut > prevOut) this.turnOutputByMsgId.set(msgKey, assistantOut);
+            let trackedOut = 0;
+            for (const v of this.turnOutputByMsgId.values()) trackedOut += v;
+            if (trackedOut > 0) round.outputTokens = trackedOut;
+          }
         }
         let sawVisibleBlock = false;
         for (const [index, block] of event.message.content.entries()) {
           if (block.type === 'text' && block.text) {
             sawVisibleBlock = true;
-            const safeText = isSynthetic ? redactSessionSecrets(block.text) : block.text;
+            const safeText = isSynthetic ? publicSessionError(block.text) : block.text;
             round.steps.push({ kind: 'text', id: `${event.message.id ?? round.steps.length}-${index}`, name: '说明', text: safeText });
           }
           if (block.type === 'tool_use') {
@@ -1396,6 +1474,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
             this._contextUsage = { ...this._contextUsage, contextWindowTokens: this.contextWindow };
           }
           this.turnSawAssistantUsage = false;
+          this.turnInputByMsgId.clear();
           this.turnOutputByMsgId.clear();
           this.turnAnonymousOutputSeq = 0;
           this.turnSawBoundaryOrOutput = false;
@@ -1415,6 +1494,7 @@ class ClaudeReplayParser implements IncrementalReplayParser {
         const round = ensure();
         delete round.thinkingTokens;
         const isUserInterrupted = Boolean(ended?.interrupted) || /^aborted/.test(String(event.terminal_reason ?? ''));
+        if (event.terminal_reason === 'aborted_by_user') round.cancelledByUser = true;
         // 首轮前置错误（无 UserPromptSubmit 与 user 回显）：把最早一条已送达（或唯一未消费）的输入挂回该失败轮，
         // 避免原输入滞留 pendingInputs 导致会话停在 running 且缺失重试来源
         if (event.is_error && !isUserInterrupted && round.inputs.length === 0) {
@@ -1435,11 +1515,16 @@ class ClaudeReplayParser implements IncrementalReplayParser {
           }
         }
         const answer = claudeResultText(event, isUserInterrupted);
-        const safeAnswer = event.is_error && !isUserInterrupted ? redactSessionSecrets(answer) : answer;
+        const safeAnswer = event.is_error && !isUserInterrupted ? publicSessionError(answer) : answer;
         const conclusion = sessionConclusion(safeAnswer);
         round.state = isUserInterrupted || event.is_error ? 'interrupted' : conclusion.state;
         round.conclusion = conclusion.text;
         round.durationMs = event.duration_ms;
+        const resultIn = positiveInt(claudeUsage(event.usage)?.cache.inputTokens);
+        let trackedIn = 0;
+        for (const v of this.turnInputByMsgId.values()) trackedIn += v;
+        const finalIn = resultIn ?? (trackedIn > 0 ? trackedIn : undefined);
+        if (finalIn !== undefined) round.inputTokens = finalIn;
         const resultOut = positiveInt((event.usage as { output_tokens?: unknown } | undefined)?.output_tokens);
         let trackedOut = 0;
         for (const v of this.turnOutputByMsgId.values()) trackedOut += v;
@@ -1451,13 +1536,14 @@ class ClaudeReplayParser implements IncrementalReplayParser {
           round.lastRequestOutputTokens = finalOut;
           round.lastRequestDurationMs = apiDurationMs;
         }
+        this.turnInputByMsgId.clear();
         this.turnOutputByMsgId.clear();
         this.turnAnonymousOutputSeq = 0;
         // CLI 的最后一条 assistant 文字就是结论，不在折叠过程里重复一遍。
-        if (round.steps.at(-1)?.kind === 'text' && round.steps.at(-1)?.text === answer) round.steps.pop();
+        if (round.steps.at(-1)?.kind === 'text' && round.steps.at(-1)?.text === safeAnswer) round.steps.pop();
         for (const step of round.steps) if (step.status === 'running') step.status = 'failed';
         if (event.is_error && !isUserInterrupted) {
-          const rawErr = answer || (typeof event.error === 'string' ? event.error : undefined);
+          const rawErr = answer || (event.error ? rpcErrorText(event.error) : undefined);
           round.error = buildRoundError(round, rawErr);
         }
         // 与 agent-os-relay 同口径：既无 UserPromptSubmit 边界又无模型输出的早退 is_error 不写快照，不能占用后续轮次的 diff 槽位

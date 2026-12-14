@@ -45,20 +45,25 @@ import {
 } from './local-processes.js';
 import {
   isSafeYanshiCollabCommand,
+  type DelegationExecution,
   type DelegationMode,
   type SessionCollaborationState,
 } from './delegation.js';
+import { isRelayAccount } from './account-pool.js';
+import type { Route } from './collaboration-v3.js';
+import { childExecution, childTurnOutcome, publicExecutionLabel, type ChildTurnSettlement } from './delegation-outcome.js';
 import { evaluateChildSafetyRedlines } from './delegation-safety.js';
 import { buildAcpCollabMcpServerSpec, ensureCollabMcpScript } from './collab-mcp-server.js';
 import { createCodexReplayParser, parseCodexRolloutContextUsage, parseCodexRolloutRounds, type CodexReplayParser } from './codex-session.js';
 import { AgyNativeSubagentTracker, ClaudeNativeSubagentTracker, extractAgyNativeSubagents, extractCodexNativeSubagents, type AgyNativeSubagentsResult } from './native-subagents.js';
 import { withSystemProxyEnv } from './system-proxy.js';
-import { buildRoundError, buildSessionSystemEventsState, classifySessionFault, cloneSessionGoalState, CODEX_THREAD_STATUS_PROMPT, createClaudeReplayParser, goalCapabilitiesForEngine, inputActor, inputAttachments, inputClientId, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, redactSessionSecrets, roundHasSideEffects, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type NativeSubagentRecord, type SessionContextUsage, type SessionFault, type SessionGoalState, type SessionInput, type SessionRound, type SessionRoundError, type SessionRoundHandoff, type SessionRoundRetrySource, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
+import { buildRoundError, buildSessionSystemEventsState, classifyProviderFault, classifySessionFault, claudeResultText, cloneSessionGoalState, CODEX_THREAD_STATUS_PROMPT, createClaudeReplayParser, goalCapabilitiesForEngine, inputActor, inputAttachments, inputClientId, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, publicSessionError, redactSessionSecrets, rpcErrorText, roundHasSideEffects, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type NativeSubagentRecord, type SessionContextUsage, type SessionFault, type SessionGoalState, type SessionInput, type SessionRound, type SessionRoundError, type SessionRoundHandoff, type SessionRoundRetrySource, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode, type UnifiedCockpitPermissionMode } from './permission.js';
 import { adaptEffortForModel, adaptServiceTierForModel, classifyRuntimeAlert, codexConfigFingerprint, codexConfigWatchFiles, isSessionModelEngine, normalizeRequestedEffort, normalizeRequestedModel, normalizeRequestedServiceTier, readCodexConfiguredDefault, readCodexConfiguredEffort, validateSessionEffort, validateSessionModel, validateSessionServiceTier, type LocalModelCatalog, type SessionModelEngine, type SessionModelOption, type SessionServiceTierOption } from './session-model.js';
 import type { EngineAccountRegistry } from './engine-account-registry.js';
 import type { AccountPoolSelector } from './account-pool.js';
 import { applyAccountEnvironment, prepareAccountEnvironment } from './account-isolation.js';
+import { captureFsSnapshot, diffFsSnapshotsStrict, formatFsSnapshotStat, hasGitAncestor, isFsSnapshotRef } from './fs-snapshot.js';
 import type { LocalSkillCatalog, RuntimeCommandInfo, SkillRef, SkillScope } from './session-skills.js';
 import type { AgentConfig, AgentEngine, ProjectConfig } from './config.js';
 import type { SessionHandoffSource, StageTask, TakeoverSnapshot, TaskStore, WorkItem } from './store.js';
@@ -110,6 +115,8 @@ interface PendingWakeupPayload {
   clientMessageId?: string;
   rotationAccountId?: string;
   automatic?: boolean;
+  /** 失败消息重试沿用原指令链，不能重置故障记忆、额度或点名。 */
+  replay?: boolean;
   /** 首轮尚未建立原生会话时，由用户新发消息触发的透明重启提示词 */
   restartPrompt?: boolean;
   kind: 'prompt' | 'command' | 'goal';
@@ -276,13 +283,22 @@ interface LocalRecord {
   /** 进程退出或失败时的脱敏错误原因（跨尝试、跨重启保留故障分类） */
   exitError?: string;
   exitAt?: string;
+  managedDelegation?: boolean;
   isDelegationChild?: boolean;
   delegationMode?: DelegationMode;
   delegationParentWorkItemId?: string;
 }
 
+function roundAccountMeta(record: LocalRecord): Pick<SessionRoundError, 'accountId' | 'accountLabel'> {
+  if (!record.accountId) return {};
+  const label = record.accountName ?? record.authAccountLabel;
+  return { accountId: record.accountId, accountLabel: record.isDelegationChild ? publicExecutionLabel(label) : label ?? record.accountId };
+}
+
 export interface LocalDelegationHooks {
+  validateChild?(stageId: string, agentId: string): void;
   resolveChildWorkspace(childWorkItem: WorkItem): {
+    managed?: boolean;
     worktree: string;
     sessionCwd?: string;
     relativeSubdir?: string;
@@ -300,7 +316,7 @@ export interface LocalDelegationHooks {
     policySignature?: string;
   };
   detachParentSession?(parentStageId: string, attempt?: number): void;
-  bindCollaborationTurn?(parentWorkItemId: string, attempt: number, roundNumber: number): void;
+  onParentPromptQueued?(parentWorkItemId: string, text: string, attempt: number, roundNumber: number, initial: boolean): void;
   prepareTurnCollaborationDirective?(
     parentWorkItemId: string,
     ctx: { attempt: number; roundNumber: number; lastSignature?: string; alreadyInjectedHint?: boolean },
@@ -315,11 +331,8 @@ export interface LocalDelegationHooks {
   };
   onChildApprovalChanged(childStageId: string, hasPending: boolean): void;
   onChildRateLimited(childStageId: string, detail: string): void;
-  onChildRoundSettled(childStageId: string, outcome: {
-    sessionState: 'review' | 'question' | 'waiting' | 'interrupted' | 'failed';
-    conclusion?: string;
-    error?: string;
-  }): void;
+  onChildExecution?(childStageId: string, execution: DelegationExecution): void;
+  onChildRoundSettled(childStageId: string, outcome: ChildTurnSettlement): void;
   onParentRoundSettled(parentWorkItemId: string): void;
   isWaitingForDelegations?(parentWorkItemId: string): boolean;
   formatDelegationHandoffSections?(parentWorkItemId: string): Array<{ title: string; body: string }>;
@@ -938,18 +951,56 @@ export class LocalStageExecutor implements StageExecutor {
     this.delegationHooks = hooks;
   }
 
+  /** 使用本轮输入对应的请求行，而非运行时模型选择器上的“下一轮”设置。 */
+  private childRoundExecution(stage: StageTask, round: SessionRound | undefined, entries: readonly InboxEntry[]): DelegationExecution | undefined {
+    const first = round?.inputs[0];
+    if (!first?.delivered || (first.attempt !== undefined && first.attempt !== stage.attempts)) return undefined;
+    const input = entries.find(e => e.seq === first.seq);
+    const record = this.record(stage);
+    return record && input ? childExecution(stage.attempts, record, input, round) : undefined;
+  }
+
+  delegationSettlement(stage: StageTask, view: LocalCockpitSession, exitError?: string): ChildTurnSettlement {
+    const inbox = this.inbox(stage);
+    const entries = inbox.entries();
+    return {
+      ...childTurnOutcome(view, entries, inbox.acked(), exitError),
+      effectsClear: !!view.rounds.at(-1) && !roundHasSideEffects(view.rounds.at(-1)!) && !view.pendingInputs.length,
+      pendingApproval: view.approvals.some(a => a.status === 'pending'),
+      execution: this.childRoundExecution(stage, view.rounds.at(-1), entries),
+    };
+  }
+
+  /** 仅在重启核对待停任务时使用。空闲、IPC 断开和 PID 无法核实都不是停止证明。 */
+  delegationStopConfirmed(stage: StageTask): boolean {
+    const record = this.record(stage);
+    if (!record) return false;
+    const states = this.processStates(record, this.dir(stage));
+    return states.relay === 'dead' && states.cli === 'dead';
+  }
+
   /** 确保 <dataDir>/local-bin/yanshi-collab 可执行脚本就绪，供开启协作的父会话调用 */
   private ensureCollabBinDir(): string {
     return ensureCollabBinDir(this.options.dataDir);
   }
 
-  /** 采集指定工作区当前的 Git tree 快照（非 Git 目录返回 undefined） */
+  private fsSnapshotStoreDir(): string {
+    return join(this.options.dataDir, 'local-control', '_fs-snaps');
+  }
+
+  /** 采集指定工作区当前的版本快照：Git 目录使用 Git tree OID，纯非 Git 目录使用内容摘要 `fs:<sha256>`（受损 Git 或超限时失败关闭返回 undefined） */
   captureWorktreeTree(worktree: string): string | undefined {
     try {
       if (!existsSync(worktree)) return undefined;
-      const scratch = join(this.options.dataDir, 'local-control', '_collab-snap');
-      mkdirSync(scratch, { recursive: true, mode: 0o700 });
-      return snapshots.captureTree(worktree, scratch).tree;
+      const inGit = hasGitAncestor(worktree) || (() => {
+        try { return hasGitAncestor(realpathSync(worktree)); } catch { return true; }
+      })();
+      if (inGit) {
+        const scratch = join(this.options.dataDir, 'local-control', '_collab-snap');
+        mkdirSync(scratch, { recursive: true, mode: 0o700 });
+        return snapshots.captureTree(worktree, scratch).tree;
+      }
+      return captureFsSnapshot(worktree, this.fsSnapshotStoreDir());
     } catch {
       return undefined;
     }
@@ -960,10 +1011,15 @@ export class LocalStageExecutor implements StageExecutor {
     return this.diffWorktreeTreesStrict(worktree, fromRef, toTree) ?? [];
   }
 
-  /** 严格版 tree diff：快照缺失或 git diff 异常时返回 undefined，避免把失败静默当作零改动 */
+  /** 严格版 tree diff：快照缺失、跨类型混用或 diff 异常时返回 undefined，避免把失败静默当作零改动 */
   diffWorktreeTreesStrict(worktree: string, fromRef: string, toTree: string): LocalDiffFile[] | undefined {
     try {
-      if (!existsSync(worktree) || !fromRef || !toTree) return undefined;
+      if (!fromRef || !toTree) return undefined;
+      if (isFsSnapshotRef(fromRef) || isFsSnapshotRef(toTree)) {
+        const fsDiff = diffFsSnapshotsStrict(this.fsSnapshotStoreDir(), fromRef, toTree);
+        return fsDiff?.map(f => ({ status: f.status, path: f.path, additions: f.additions, deletions: f.deletions }));
+      }
+      if (!existsSync(worktree)) return undefined;
       if (fromRef === toTree) return [];
       return snapshots.diffFiles(worktree, fromRef, toTree);
     } catch {
@@ -975,6 +1031,37 @@ export class LocalStageExecutor implements StageExecutor {
   delegationDiff(worktree: string, fromRef: string, toTree: string, selectedFile?: string): { rounds: LocalRoundDiffSummary[]; current?: LocalRoundDiff; reason?: string } {
     if (!existsSync(worktree)) return { rounds: [], reason: '工作区目录已不存在' };
     if (!fromRef || !toTree) return { rounds: [], reason: '该子任务没有可比对的快照' };
+    if (isFsSnapshotRef(fromRef) || isFsSnapshotRef(toTree)) {
+      const fsDiff = diffFsSnapshotsStrict(this.fsSnapshotStoreDir(), fromRef, toTree);
+      if (!fsDiff) return { rounds: [], reason: '非 Git 目录快照清单已过期或不可用，无法比对' };
+      const files: LocalDiffFile[] = fsDiff.map(f => ({ status: f.status, path: f.path, additions: f.additions, deletions: f.deletions }));
+      const shown = selectedFile ? fsDiff.filter(f => f.path === selectedFile) : fsDiff;
+      const stat = formatFsSnapshotStat(shown);
+      const patch = fsDiff.length === 0
+        ? '非 Git 目录内容摘要比对：本次快照区间内无文件变动。'
+        : selectedFile && shown.length === 0
+          ? `非 Git 目录内容摘要比对：文件 ${selectedFile} 在此快照区间内无变动。`
+          : `非 Git 目录内容摘要比对（按内容哈希记录文件级变更，不含逐行补丁）：\n\n${stat}`;
+      const summary: LocalRoundDiffSummary = {
+        attempt: 1,
+        round: 1,
+        base: fromRef,
+        head: toTree,
+        tree: toTree,
+        files,
+        recordedAt: new Date().toISOString(),
+      };
+      return {
+        rounds: [summary],
+        current: {
+          ...summary,
+          scope: 'round',
+          stat,
+          patch,
+          ...(selectedFile ? { selectedFile } : {}),
+        },
+      };
+    }
     const files = this.diffWorktreeTrees(worktree, fromRef, toTree);
     const args = selectedFile
       ? ['-C', worktree, '--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--binary', fromRef, toTree, '--', selectedFile]
@@ -2590,6 +2677,7 @@ export class LocalStageExecutor implements StageExecutor {
     // 先按续接 / 交接核对仍挂载的目录，没做完的 git 操作报出具体操作；已卸载的会在 prepareForRun 里原样复水
     const isDelegationChild = Boolean(workItem.parentWorkItemId);
     const childSharedWorkspace = isDelegationChild ? this.delegationHooks?.resolveChildWorkspace(workItem) : undefined;
+    if (isDelegationChild && !childSharedWorkspace) throw new Error('协作任务已换线或共享工作区不可用');
     const delegationMode: DelegationMode | undefined = childSharedWorkspace?.mode;
     if (previous && !isDelegationChild && existsSync(previous.worktree)) this.assertWorktree(previous, { purpose: switching ? 'switch' : 'resume', projectWorkspaceDir: project.workspaceDir });
     const previousWorkspaceDir = previous?.controlDir ?? previousDir;
@@ -2735,6 +2823,7 @@ export class LocalStageExecutor implements StageExecutor {
     const registryCommand = engineKey ? this.options.engineAccounts?.effectiveCommand(engineKey) : undefined;
     const command = this.resolveLaunchCommand(agent.engine, registryCommand, resolveEnv);
 
+    if (isDelegationChild) this.delegationHooks?.validateChild?.(stage.id, agent.id);
     // AP-04：从多账号池选号并准备隔离环境（若配置了 engineAccounts + accountPool）
     let pickedAccount: import('./engine-account-registry.js').LocalAccountRecord | undefined;
     let accountMergedEnv: NodeJS.ProcessEnv = resolveEnv;
@@ -2752,7 +2841,7 @@ export class LocalStageExecutor implements StageExecutor {
           sessionAccountPinned: Boolean(exactTarget || workItem.accountPinned),
           preferSessionAccount: Boolean(workItem.accountId),
           modelHint: requestedModel !== 'default' ? requestedModel : undefined,
-          allowAuthExpiredRetry: workItem.template === 'session',
+          allowAuthExpiredRetry: workItem.template === 'session' && !childSharedWorkspace?.managed,
         })
         : undefined;
       if (poolPick?.kind === 'picked') {
@@ -2854,7 +2943,7 @@ export class LocalStageExecutor implements StageExecutor {
     const wakeupInjectsCollabHint = needsResumeCollabHint
       && Boolean(pendingWakeup && pendingWakeup.kind === 'prompt')
       && !(agent.engine === 'agy' && wakeupIsGoalPrompt);
-    // 休眠唤醒发送用户消息时，同步消费单轮协作指令并绑定 turnBinding（CD2-01）
+    // 这里只准备提示。直到用户输入成功写入收件箱后，才绑定单轮策略。
     const wakeupRoundNumber = Math.max(1, (this.session(stage).rounds.at(-1)?.number ?? 0) + 1);
     const wakeupCollabTurn = Boolean(
       parentCollabAttachment
@@ -2872,9 +2961,6 @@ export class LocalStageExecutor implements StageExecutor {
         alreadyInjectedHint: Boolean(previous?.collabHintInjected && !needsResumeCollabHint),
       })
       : undefined;
-    if (parentCollabAttachment && !resuming && !switching) {
-      this.delegationHooks?.bindCollaborationTurn?.(workItem.id, stage.attempts, 1);
-    }
     const effectiveWakeupCollabPrefix = wakeupCollabTurn?.directive
       ? `${wakeupCollabTurn.directive}\n\n`
       : (wakeupInjectsCollabHint && parentCollabAttachment ? `${parentCollabAttachment.hintText}\n\n` : '');
@@ -2977,7 +3063,7 @@ export class LocalStageExecutor implements StageExecutor {
         ...(collabHintInjected && effectiveCollabPolicySignature ? { collabPolicySignature: effectiveCollabPolicySignature } : {}),
       } : {}),
       ...(isDelegationChild ? {
-        isDelegationChild: true,
+        isDelegationChild: true, managedDelegation: childSharedWorkspace?.managed,
         ...(delegationMode ? { delegationMode } : {}),
         ...(workItem.parentWorkItemId ? { delegationParentWorkItemId: workItem.parentWorkItemId } : {}),
       } : {}),
@@ -2997,6 +3083,7 @@ export class LocalStageExecutor implements StageExecutor {
           ? { skills: initialSkills.map(s => ({ name: s.name, ...(s.displayName ? { displayName: s.displayName } : {}), ...(s.scope ? { scope: s.scope } : {}) })) }
           : {};
       const shown = { ...(delivered.length ? { attachments: delivered.map(publicAttachment) } : {}), ...shownSkills };
+      const childRequest = isDelegationChild ? { requestedModel, requestedEffort } : {};
       const switchStage = switching ? { ...stage, resumedFrom: effectiveResumedFrom } : stage;
       const agyCollabPrefix = (engineProtocol === 'acp' || engineProtocol === 'pi-rpc') && parentCollabAttachment && !resuming && !switching
         ? `${parentCollabAttachment.hintText}\n\n`
@@ -3020,6 +3107,7 @@ export class LocalStageExecutor implements StageExecutor {
           kind: 'prompt',
           actor: 'admin',
           text: promptLabel,
+          ...childRequest,
           ...(restartWakeupPrompt && pendingWakeup?.clientMessageId ? { clientMessageId: pendingWakeup.clientMessageId } : {}),
           ...shown,
         });
@@ -3034,6 +3122,7 @@ export class LocalStageExecutor implements StageExecutor {
           ? `${effectiveWakeupCollabPrefix}${pendingWakeup.promptText}`
           : pendingWakeup.promptText;
         inbox.send(claudeUserLine(claudeWakePromptText, inlineImages(wakeAttachments)), {
+          ...childRequest,
           kind: pendingWakeup.kind === 'command' && pendingWakeup.isMaintenanceCommand ? 'command' : 'prompt',
           ...(pendingWakeup.commandName && pendingWakeup.isMaintenanceCommand ? { commandName: pendingWakeup.commandName } : {}),
           actor: pendingWakeup.actor,
@@ -3141,6 +3230,7 @@ export class LocalStageExecutor implements StageExecutor {
       agyDriver?.start();
       const piDriver = engineProtocol === 'pi-rpc' ? new PiRpcDriver(inbox, dir, {
         engine: agent.engine,
+        ...(isDelegationChild ? { isDelegationChild: true } : {}),
         cwd: execCwd,
         permissionMode: permissionMode as UnifiedCockpitPermissionMode,
         ...(requestedModel !== 'default' ? { requestedModel } : {}),
@@ -3176,6 +3266,14 @@ export class LocalStageExecutor implements StageExecutor {
         } : {}),
       }) : undefined;
       piDriver?.start();
+      // 各驱动已持久化首条输入，relay 尚未启动。先落地约束，避免首次 CLI 委派抢先到达。
+      if (parentCollabAttachment && !switching && !pendingWakeup?.automatic && !pendingWakeup?.replay) {
+        if (sendsPrompt && !restartWakeupPrompt) {
+          this.delegationHooks?.onParentPromptQueued?.(workItem.id, workItem.goal, stage.attempts, 1, true);
+        } else if (pendingWakeup?.kind === 'prompt' && pendingWakeup.actor !== 'core' && !wakeupIsGoalPrompt) {
+          this.delegationHooks?.onParentPromptQueued?.(workItem.id, pendingWakeup.label, stage.attempts, wakeupRoundNumber, false);
+        }
+      }
       if (pendingWakeupPath && pendingWakeup) {
         try { unlinkSync(pendingWakeupPath); } catch { /* already consumed */ }
       }
@@ -3566,6 +3664,7 @@ export class LocalStageExecutor implements StageExecutor {
     }) : undefined;
     const piDriver = followProto === 'pi-rpc' ? new PiRpcDriver(inbox, this.dir(stage), {
       engine: record.engine,
+      ...(record.isDelegationChild ? { isDelegationChild: true } : {}),
       cwd: record.sessionCwd ?? record.worktree,
       permissionMode: coerceStoredPermissionMode(record.permissionMode),
       ...(record.requestedModel && record.requestedModel !== 'default' ? { requestedModel: record.requestedModel } : {}),
@@ -3608,9 +3707,21 @@ export class LocalStageExecutor implements StageExecutor {
     let lastLongRunCheckedAt = 0;
     let lastSubagentCheckAt = 0;
     let lastSubagentSig = '';
-    const handleAccountFailure = (engine: SessionModelEngine, errText: string, isFreshLine = true) => {
+    // relay 确认实际交付后，主卡才从「拟用」变为「请求」。每次输入仅发布一次。
+    let publishedInputSeq = 0;
+    const publishChildRequest = (acked: number) => {
+      if (!record.isDelegationChild || !this.delegationHooks?.onChildExecution || acked <= publishedInputSeq) return;
+      const input = inbox.entries().reverse().find(e => e.seq <= acked && e.seq > publishedInputSeq
+        && (e.kind === 'prompt' || !e.kind) && (record.engine !== 'codex' || e.method === 'turn/start'));
+      if (!input) return;
+      publishedInputSeq = input.seq;
+      this.delegationHooks.onChildExecution(stage.id, childExecution(stage.attempts, this.record(stage) ?? record, input));
+    };
+    const handleAccountFailure = (engine: SessionModelEngine, errText: string, isFreshLine = true, evidence?: SessionRoundError) => {
       if (!isFreshLine || !record.accountId || !this.options.accountPool || !this.options.engineAccounts) return;
-      const outcome = this.options.accountPool.recordRuntimeFailure(engine, record.accountId, errText);
+      const outcome = this.options.accountPool.recordRuntimeFailure(engine, record.accountId, errText, evidence);
+      // v3 账号池只更新健康事实；恢复预算、停机和重放由协调器独占。
+      if (record.isDelegationChild && record.managedDelegation) return;
       if (outcome.transitioned !== 'cooling' && outcome.transitioned !== 'auth_expired') return;
       const isAuthFailure = outcome.transitioned === 'auth_expired';
       // 目标模式执行期间遇到限额/认证异常：保守暂停并提示，绝不跨账号自动轮换（GM-02）
@@ -3678,6 +3789,7 @@ export class LocalStageExecutor implements StageExecutor {
       if (totalSize <= offset) return;
       let linesProcessed = 0;
       let turnSettledInBatch = false;
+      let modelReceiptInBatch = false;
       const fd = openSync(logPath, 'r');
       const chunkBuf = Buffer.allocUnsafe(Math.min(FOLLOW_LOG_CHUNK_BYTES, totalSize - offset));
       try {
@@ -3912,6 +4024,14 @@ export class LocalStageExecutor implements StageExecutor {
           && codexEventThreadId
           && codexEventThreadId !== codexPrimaryThreadId,
         );
+        if (record.isDelegationChild && (
+          (!isForeignCodexEvent && (event.method === 'model/rerouted' || (event.method === 'turn/started' && event.params?.turn?.model)))
+          || ((event.type === 'assistant' || event.type === 'message_end') && event.message?.model)
+        )) {
+          modelReceiptInBatch = true;
+        }
+        const rejectedStart = followProto === 'codex-rpc' && event.error && !event.method && event.id !== undefined
+          ? inbox.entries().find(e => e.seq === Number(event.id) && e.method === 'turn/start') : undefined;
         if (record.engine === 'codex' && event.method === 'account/rateLimits/updated' && event.params) {
           this.options.modelCatalog?.recordCodexRateLimits(event.params, record.accountId);
         }
@@ -3919,7 +4039,7 @@ export class LocalStageExecutor implements StageExecutor {
           if (event.type === 'result') {
             const isFreshLine = processedOffset > (this.record(stage)?.lastResultOffset ?? 0);
             if (event.is_error) {
-              const errText = typeof event.result === 'string' ? event.result : typeof event.error === 'string' ? event.error : JSON.stringify(event.error ?? '');
+              const errText = claudeResultText(event) || rpcErrorText(event.error);
               this.options.modelCatalog?.recordRuntimeAlert('claude-code', errText);
               handleAccountFailure('claude-code', errText, isFreshLine);
             } else {
@@ -3927,7 +4047,7 @@ export class LocalStageExecutor implements StageExecutor {
               if (isFreshLine && record.accountId) this.options.engineAccounts?.markAccountReady(record.accountId);
             }
           } else if (event.type === 'assistant' && event.error) {
-            const errText = typeof event.error === 'string' ? event.error : JSON.stringify(event.error);
+            const errText = rpcErrorText(event.error);
             this.options.modelCatalog?.recordRuntimeAlert('claude-code', errText);
           }
         } else if (record.engine === 'codex') {
@@ -3944,30 +4064,38 @@ export class LocalStageExecutor implements StageExecutor {
           if (event.method === 'turn/completed' && !isForeignCodexEvent) {
             const isFreshLine = processedOffset > (this.record(stage)?.lastResultOffset ?? 0);
             const turn = event.params?.turn as { status?: unknown; error?: { message?: unknown } } | undefined;
-            if (turn?.status === 'completed') {
-              this.options.modelCatalog?.recordRuntimeHealthy('codex');
-              if (isFreshLine && record.accountId) this.options.engineAccounts?.markAccountReady(record.accountId);
-            } else if (turn?.error) {
-              const errText = String(turn.error.message ?? JSON.stringify(turn.error));
+            if (turn?.error) {
+              const errText = rpcErrorText(turn.error);
               this.options.modelCatalog?.recordRuntimeAlert('codex', errText);
               handleAccountFailure('codex', errText, isFreshLine);
+            } else if (turn?.status === 'completed') {
+              this.options.modelCatalog?.recordRuntimeHealthy('codex');
+              if (isFreshLine && record.accountId) this.options.engineAccounts?.markAccountReady(record.accountId);
             }
-          } else if (event.error?.message) {
-            const errText = String(event.error.message);
+          } else if (event.error) {
+            const errText = rpcErrorText(event.error);
             this.options.modelCatalog?.recordRuntimeAlert('codex', errText);
-            if (inbox.entries().some(e => e.seq === Number(event.id) && e.method === 'turn/start')) handleAccountFailure('codex', errText, processedOffset > (this.record(stage)?.lastResultOffset ?? 0));
+            if (rejectedStart) handleAccountFailure('codex', errText, processedOffset > (this.record(stage)?.lastResultOffset ?? 0));
           }
         } else if (followProto === 'acp') {
           if (event.id !== undefined && !event.method && event.result && Object.hasOwn(event.result, 'stopReason')) {
             const isFreshLine = processedOffset > (this.record(stage)?.lastResultOffset ?? 0);
-            this.options.modelCatalog?.recordRuntimeHealthy(record.engine);
-            if (isFreshLine && record.accountId) this.options.engineAccounts?.markAccountReady(record.accountId);
+            // ACP 的 end_turn 也可能带有终态告警；只用回放器识别出的结构化故障，不能扫描回答正文。
+            const terminal = isFreshLine ? this.session(stage).rounds.at(-1) : undefined;
+            if (terminal?.error && terminal.inputs.some(i => i.seq === Number(event.id))) {
+              const errText = terminal.error.detail ?? terminal.error.summary;
+              this.options.modelCatalog?.recordRuntimeAlert(record.engine, errText, terminal.error);
+              handleAccountFailure(record.engine, errText, true, terminal.error);
+            } else if (isFreshLine && event.result.stopReason !== 'cancelled') {
+              this.options.modelCatalog?.recordRuntimeHealthy(record.engine);
+              if (record.accountId) this.options.engineAccounts?.markAccountReady(record.accountId);
+            }
             if (record.engine === 'agy' && isFreshLine && this.shouldAutoRefreshAgyQuota()) {
               void this.options.modelCatalog?.scheduleAgyQuotaRefresh({ accountId: record.accountId });
             }
-          } else if (event.error?.message) {
+          } else if (event.error) {
             const isFreshLine = processedOffset > (this.record(stage)?.lastResultOffset ?? 0);
-            const errText = String(event.error.message);
+            const errText = rpcErrorText(event.error);
             this.options.modelCatalog?.recordRuntimeAlert(record.engine, errText);
             if (inbox.entries().some(e => e.seq === Number(event.id) && e.method === 'session/prompt')) handleAccountFailure(record.engine, errText, isFreshLine);
             const classified = classifyRuntimeAlert(errText);
@@ -3989,13 +4117,13 @@ export class LocalStageExecutor implements StageExecutor {
               const errText = errMsg ?? `${record.engine} 本轮执行报错`;
               this.options.modelCatalog?.recordRuntimeAlert(record.engine, errText);
               handleAccountFailure(record.engine, errText, isFreshLine);
-            } else {
+            } else if (lastAssistant && lastAssistant.stopReason !== 'aborted' && lastAssistant.stopReason !== 'cancelled') {
               this.options.modelCatalog?.recordRuntimeHealthy(record.engine);
               if (isFreshLine && record.accountId) this.options.engineAccounts?.markAccountReady(record.accountId);
             }
           } else if (event.type === 'response' && event.command === 'prompt' && event.success === false) {
             const isFreshLine = processedOffset > (this.record(stage)?.lastResultOffset ?? 0);
-            const errText = String(event.error ?? `${record.engine} 提示词执行失败`);
+            const errText = rpcErrorText(event.error, `${record.engine} 提示词执行失败`);
             this.options.modelCatalog?.recordRuntimeAlert(record.engine, errText);
             handleAccountFailure(record.engine, errText, isFreshLine);
           }
@@ -4007,7 +4135,9 @@ export class LocalStageExecutor implements StageExecutor {
           ))
           : followProto === 'pi-rpc'
             ? Boolean(event.type === 'agent_end' || (event.type === 'response' && event.command === 'prompt' && event.success === false))
-          : record.engine === 'codex' ? (event.method === 'turn/completed' && !isForeignCodexEvent) : event.type === 'result';
+          : record.engine === 'codex' ? (event.method === 'turn/completed' && !isForeignCodexEvent) || Boolean(rejectedStart && (
+            rejectedStart.kind === 'prompt' || rejectedStart.kind === 'retry' || classifyProviderFault(rpcErrorText(event.error))
+          )) : event.type === 'result';
         // 仅在真正正常落定轮次时写 lastTurnEndedAt；首轮报错早退（is_error / RPC error）只推进 lastResultOffset，
         // 避免无原生会话的零副作用失败轮被误判为“已有历史对话”而锁死透明重启
         const turnSettledCleanly = followProto === 'acp'
@@ -4272,24 +4402,32 @@ export class LocalStageExecutor implements StageExecutor {
       if (turnSettledInBatch) {
         void this.enforceHotProcessLru().catch(() => {});
         notifyDelegationTurnSettled();
+      } else if (modelReceiptInBatch) {
+        const lastRound = this.session(stage).rounds.at(-1);
+        if (lastRound?.state === 'running' && lastRound.reportedModel) {
+          const execution = this.childRoundExecution(stage, lastRound, inbox.entries());
+          if (execution) this.delegationHooks?.onChildExecution?.(stage.id, execution);
+        }
       }
     };
     const notifyDelegationTurnSettled = () => {
       if (record.isDelegationChild) {
+        const rotation = this.record(stage)?.rotationNotice;
+        if (rotation && !rotation.hadSideEffects) return;
         const settledView = this.session(stage);
-        const lastRound = settledView.rounds.at(-1);
-        const state = lastRound?.state ?? settledView.state;
-        const sessionState = state === 'review' ? 'review'
-          : state === 'question' ? 'question'
-            : state === 'interrupted' ? 'interrupted'
-              : 'waiting';
-        this.delegationHooks?.onChildRoundSettled(stage.id, {
-          sessionState,
-          conclusion: lastRound?.conclusion,
-        });
+        if (settledView.rounds.at(-1)?.state === 'running') return;
+        this.delegationHooks?.onChildRoundSettled(stage.id, this.delegationSettlement(stage, settledView));
       } else if (record.collaborationEnabled || this.delegationHooks?.isWaitingForDelegations?.(stage.workItemId)) {
         this.delegationHooks?.onParentRoundSettled(stage.workItemId);
       }
+    };
+    const finishRotation = (latest: LocalRecord, stopped: StageResult) => {
+      const result = this.afterRotationStop(stage, execution, latest, stopped);
+      // 仅在原消息确实会重发时延后回传；轮换开关关闭或原消息不可安全重建时仍需结算。
+      if (record.isDelegationChild && !result.switchTo) {
+        this.delegationHooks?.onChildRoundSettled(stage.id, this.delegationSettlement(stage, this.session(stage), result.needsAttention));
+      }
+      return result;
     };
     try {
       let lastInboxDirSig = '';
@@ -4311,6 +4449,7 @@ export class LocalStageExecutor implements StageExecutor {
           lastInboxFallbackAt = Date.now();
           lastInboxCount = inbox.countEntries();
           lastAcked = inbox.acked();
+          publishChildRequest(lastAcked);
         } else {
           const nowMs = Date.now();
           const curInboxDirSig = inbox.inboxDirSig();
@@ -4331,6 +4470,7 @@ export class LocalStageExecutor implements StageExecutor {
             const curAcked = inbox.acked();
             if (curAcked !== lastAcked) {
               lastAcked = curAcked;
+              publishChildRequest(curAcked);
               inboxChanged = true;
             }
           }
@@ -4486,7 +4626,7 @@ export class LocalStageExecutor implements StageExecutor {
         lastActivityAt = idleCheck.lastActivityAt;
         if (idleCheck.result) {
           const parked = this.record(stage);
-          if (parked?.parkedAt && parked.rotationNotice) return this.afterRotationStop(stage, execution, parked, idleCheck.result);
+          if (parked?.parkedAt && parked.rotationNotice) return finishRotation(parked, idleCheck.result);
           return idleCheck.result;
         }
         const state = readJson<{ exitedAt?: string; exitCode?: number; error?: string }>(join(this.dir(stage), 'receipts', 'state.json'));
@@ -4511,12 +4651,14 @@ export class LocalStageExecutor implements StageExecutor {
             writeJson(join(this.dir(stage), 'local.json'), { ...latest, switchedAt: request.requestedAt });
             return { output: '', switchTo: request };
           }
-          const safeExitError = redactSessionSecrets(exitReason);
+          const safeExitError = publicSessionError(exitReason);
           if (latest.rotationNotice) {
             await this.stopRecord(latest, this.dir(stage));
-            return this.afterRotationStop(stage, execution, latest, { output: '', needsAttention: safeExitError });
+            return finishRotation(latest, { output: '', needsAttention: safeExitError });
           }
-          if (isSessionModelEngine(record.engine)) {
+          // 已收到本轮具体的拒绝回执时，后续的泛化退出文案不能再次修改账号状态。
+          const terminalFault = view.rounds.at(-1)?.error;
+          if (isSessionModelEngine(record.engine) && (!terminalFault || terminalFault.kind === 'process_fatal')) {
             this.options.modelCatalog?.recordRuntimeAlert(record.engine, exitReason);
             if (latest.accountId) {
               this.options.accountPool?.recordRuntimeFailure(record.engine, latest.accountId, exitReason);
@@ -4527,10 +4669,7 @@ export class LocalStageExecutor implements StageExecutor {
             this.sessionCache.delete(stage.id);
           }
           if (record.isDelegationChild) {
-            this.delegationHooks?.onChildRoundSettled(stage.id, {
-              sessionState: 'failed',
-              error: safeExitError,
-            });
+            this.delegationHooks?.onChildRoundSettled(stage.id, this.delegationSettlement(stage, view, exitReason));
           }
           return { output: view.rounds.at(-1)?.conclusion ?? '', needsAttention: safeExitError };
         }
@@ -5766,9 +5905,7 @@ export class LocalStageExecutor implements StageExecutor {
           const retrySource: SessionRoundRetrySource | undefined = firstInput
             ? { attempt: item.attempt, seq: firstInput.seq, kind: 'inbox' }
             : undefined;
-          const acctMeta = item.record.accountId
-            ? { accountId: item.record.accountId, accountLabel: item.record.accountName ?? item.record.authAccountLabel ?? item.record.accountId }
-            : {};
+          const acctMeta = roundAccountMeta(item.record);
           if (finalRound.error && finalRound.error.kind !== 'user_cancelled') {
             const baseErr: SessionRoundError = {
               ...finalRound.error,
@@ -5803,9 +5940,7 @@ export class LocalStageExecutor implements StageExecutor {
         const attemptErrText = item.record.exitError
           ?? itemReceipt?.error
           ?? (item === latestChainItem ? (stage.attentionReason ?? stage.error) : undefined);
-        const acctMeta = item.record.accountId
-          ? { accountId: item.record.accountId, accountLabel: item.record.accountName ?? item.record.authAccountLabel ?? item.record.accountId }
-          : {};
+        const acctMeta = roundAccountMeta(item.record);
         const orphans: Array<{ input: SessionInput; source: SessionRoundRetrySource }> = [];
         for (const p of replay.pendingInputs) {
           orphans.push({ input: p, source: { attempt: item.attempt, seq: p.seq, kind: 'inbox' } });
@@ -6394,13 +6529,8 @@ export class LocalStageExecutor implements StageExecutor {
       const blockedRoundErr = blocked && last?.error && last.error.kind !== 'user_cancelled'
         ? last.error
         : undefined;
-      const picked = liveRoundErr
-        ? { kind: liveRoundErr.kind, summary: liveRoundErr.summary, detail: liveRoundErr.detail, at: last?.inputs.at(-1)?.at ?? stage.updatedAt }
-        : blockedClassified
-          ? { kind: blockedClassified.kind, summary: blockedClassified.summary, detail: blockedClassified.detail, at: record?.exitAt ?? stage.updatedAt }
-          : blockedRoundErr
-            ? { kind: blockedRoundErr.kind, summary: blockedRoundErr.summary, detail: blockedRoundErr.detail, at: record?.exitAt ?? stage.updatedAt }
-            : undefined;
+      const picked = liveRoundErr ?? (blockedRoundErr && blockedRoundErr.kind !== 'process_fatal'
+        ? blockedRoundErr : blockedClassified ?? blockedRoundErr);
       if (picked) {
         const recoveryMode: SessionFault['recoveryMode'] = stage.status === 'claimed'
           ? 'live'
@@ -6409,15 +6539,16 @@ export class LocalStageExecutor implements StageExecutor {
             : restart?.available && restart.kind === 'start'
               ? 'restart'
               : 'none';
-        const recoverable = (picked.kind === 'network' || picked.kind === 'auth' || picked.kind === 'quota') && recoveryMode !== 'none';
+        const recoverable = picked.kind !== 'process_fatal' && picked.kind !== 'user_cancelled' && recoveryMode !== 'none';
         const acctId = liveRoundErr?.accountId ?? blockedRoundErr?.accountId ?? record?.accountId;
         const acctRec = acctId ? this.options.engineAccounts?.getAccount(acctId) : undefined;
-        const acctLabel = acctRec?.label ?? record?.accountName ?? record?.authAccountLabel;
+        const acctLabel = record?.isDelegationChild ? publicExecutionLabel(record.accountName ?? record.authAccountLabel)
+          : acctRec?.label ?? record?.accountName ?? record?.authAccountLabel;
         fault = {
           kind: picked.kind,
           summary: picked.summary,
           ...(picked.detail ? { detail: picked.detail } : {}),
-          at: picked.at,
+          at: (liveRoundErr ? last?.inputs.at(-1)?.at : record?.exitAt) ?? stage.updatedAt,
           recoverable,
           recoveryMode,
           ...(acctId ? { accountId: acctId } : {}),
@@ -6454,9 +6585,10 @@ export class LocalStageExecutor implements StageExecutor {
         ...(record?.accountId ? {
           account: {
             id: record.accountId,
-            label: record.accountName ?? record.authAccountLabel ?? record.accountId,
-            ...(record.authAccountLabel ? { accountLabel: record.authAccountLabel } : {}),
-            ...(record.accountRouteLabel ? { routeLabel: record.accountRouteLabel } : {}),
+            label: record.isDelegationChild ? publicExecutionLabel(record.accountName ?? record.authAccountLabel) ?? '账号未确认'
+              : record.accountName ?? record.authAccountLabel ?? record.accountId,
+            ...(record.authAccountLabel ? { accountLabel: record.isDelegationChild ? publicExecutionLabel(record.authAccountLabel) : record.authAccountLabel } : {}),
+            ...(record.accountRouteLabel ? { routeLabel: record.isDelegationChild ? publicExecutionLabel(record.accountRouteLabel) : record.accountRouteLabel } : {}),
             ...(record.accountPinned ? { pinned: true } : {}),
           },
         } : {}),
@@ -6713,6 +6845,55 @@ export class LocalStageExecutor implements StageExecutor {
 
   private sessionFileExists(sessionId: string): boolean {
     return claudeSessionExists(this.claudeHome(), sessionId);
+  }
+
+  /** 只读取已接入账号与已知目录，不做网络探测，不将连接配置交给桌面。 */
+  collaborationRoutes(agent: AgentConfig, projectId: string): Route[] {
+    const { engine } = agent;
+    const capabilities = this.engineCatalog().get(engine)?.capabilities;
+    if (!isSessionModelEngine(engine) || !capabilities?.collaboration.asChild) return [];
+    const tier = capabilities.collaboration.safetyTier === 'L1-sandbox' ? 1 : capabilities.collaboration.safetyTier === 'L2-host-gate' ? 2 : 3;
+    const registry = this.options.engineAccounts;
+    const eng = registry?.hasEngine(engine) ? registry.getEngine(engine) : undefined;
+    if (eng && !eng.enabled) return [];
+    const accounts = eng ? registry!.listAccounts(engine) : [];
+    const policy = eng ? registry!.getProjectPolicy(projectId, engine) : undefined;
+    const catalog = this.options.modelCatalog?.catalogForAgent({ engine, model: agent.model, models: agent.models, modelPrefs: eng?.modelPrefs });
+    const order = this.options.accountPool && eng ? this.options.accountPool.failoverOrder(engine, agent.model) : [];
+    const pool = [...new Set([...order.map(a => a.id), ...accounts.map(a => a.id)])].map(id => accounts.find(a => a.id === id));
+    if (!accounts.length && (!policy || (!policy.blockRelays && policy.mode === 'inherit'))) pool.push(undefined);
+    const routes: Route[] = [];
+    for (const a of pool) {
+      if (a && (!a.enabled || (policy && policy.mode !== 'inherit' && !policy.allowedAccountIds.includes(a.id))
+        || (policy?.blockRelays && isRelayAccount(a)))) continue;
+      const acct = a && this.options.modelCatalog?.accountCatalog(engine, a.id);
+      const explicit = a?.config?.models?.length ? a.config.models : acct?.options.map(o => o.value);
+      const configured = a?.config?.defaultModel ?? acct?.detectedDefault;
+      const preferred = configured ?? (agent.model && agent.model !== 'default' ? agent.model : catalog?.resolvedDefaultModel);
+      const models = explicit?.length ? [...explicit] : a && isRelayAccount(a) ? [configured ?? 'default']
+        : [...(catalog?.options.map(o => o.value) ?? agent.models ?? [])];
+      if (preferred && (!explicit?.length && (!a || !isRelayAccount(a) || configured) || models.includes(preferred))) models.unshift(preferred);
+      const known = [...new Set(models.filter(m => m && m !== 'default'))];
+      const routeLabel = publicExecutionLabel(a?.routeLabel ?? acct?.routeLabel) ?? (a && isRelayAccount(a) ? '中转渠道' : a ? '官方渠道' : '本机配置');
+      const accountLabel = publicExecutionLabel(a?.label) ?? '本机默认';
+      const group = a?.baseUrl ? accounts.filter(b => b.baseUrl?.replace(/\/+$/, '') === a.baseUrl!.replace(/\/+$/, '')).map(b => b.id).sort()[0] : undefined;
+      const channel = a && isRelayAccount(a) ? `relay:${group ?? routeLabel}` : 'native';
+      for (const model of capabilities.modelSwitch === 'none' || !known.length ? ['default'] : known) {
+        const opt = acct?.options.find(o => o.value === model) ?? catalog?.options.find(o => o.value === model);
+        const efforts = capabilities.effort ? [...new Set([opt?.defaultEffort, ...(opt?.supportedEfforts ?? [])])] : [undefined];
+        for (const effort of efforts) {
+          const id = [agent.id, engine, model, effort ?? '', a?.id ?? '', channel].map(encodeURIComponent).join('|');
+          const unavailable = a && a.status !== 'ready' ? (a.status === 'cooling' ? `冷却中${a.cooldownUntil ? ` · ${a.cooldownUntil}` : ''}`
+            : a.status === 'auth_expired' ? '认证失效' : '未登录') : undefined;
+          const displayName = engine === 'agy' && agent.role.trim().toLowerCase() === 'agy' ? 'Antigravity' : (agent.role || agent.id);
+          routes.push({ id, agentId: agent.id, name: displayName, engine, tier, model, effort, accountId: a?.id,
+            accountLabel, channel, routeLabel, unavailable, unverified: !acct?.probedAt || !!acct?.error,
+            ...(capabilities.modelSwitch === 'none' ? { cannotPinModel: true } : {}),
+            fixedAccount: !!eng && !eng.rotationEnabled });
+        }
+      }
+    }
+    return routes;
   }
 
   private engineCatalog() {
@@ -8108,6 +8289,7 @@ export class LocalStageExecutor implements StageExecutor {
     skills: SkillRef[] = [],
     clientMessageId?: string,
     goalAction?: CodexWakeupGoalAction,
+    replay = false,
   ): string {
     if (!this.canRestartWithInput(stage)) throw new Error('会话当前不可通过发消息自动重启');
     const file = this.restartInputFilePath(stage.id);
@@ -8140,6 +8322,7 @@ export class LocalStageExecutor implements StageExecutor {
       queuedForAttempt: stage.attempts,
       ...(clientMessageId ? { clientMessageId } : {}),
       restartPrompt: true,
+      ...(replay ? { replay } : {}),
       kind: 'prompt',
       actor,
       at: new Date().toISOString(),
@@ -8371,6 +8554,7 @@ export class LocalStageExecutor implements StageExecutor {
     clientMessageId?: string,
     goalAction?: CodexWakeupGoalAction,
     deliveryKey?: string,
+    replay = false,
   ): string {
     if (deliveryKey && this.hasDeliveryKey(stage, deliveryKey)) {
       const effective = this.effectiveAttempt(stage);
@@ -8411,6 +8595,7 @@ export class LocalStageExecutor implements StageExecutor {
         ? body
         : `${body}\n\n${SESSION_STATUS_PROMPT}`;
     return this.writePendingWakeupAtomic(stage, {
+      ...(replay ? { replay } : {}),
       ...(clientMessageId ? { clientMessageId } : {}),
       kind: 'prompt',
       actor,
@@ -8566,6 +8751,7 @@ export class LocalStageExecutor implements StageExecutor {
     clientMessageId?: string,
     goalAction?: CodexWakeupGoalAction,
     deliveryKey?: string,
+    replay = false,
   ): Promise<number> {
     if (deliveryKey) {
       const existing = this.inbox(stage).findByDeliveryKey(deliveryKey);
@@ -8579,7 +8765,8 @@ export class LocalStageExecutor implements StageExecutor {
     let body = hasGoalSet && record?.engine !== 'codex' && !/^\s*\/goal\s+/i.test(text)
       ? withAttachmentNote(`/goal ${goalObjective}`, delivered)
       : withAttachmentNote(text, delivered);
-    if (record?.collaborationEnabled && !record.isDelegationChild && actor !== 'core' && !hasGoalSet) {
+    let queuedCollabRound: number | undefined;
+    if (record?.collaborationEnabled && !record.isDelegationChild && actor !== 'core' && !hasGoalSet && !replay) {
       const currentSession = this.session(stage);
       const lastRound = currentSession.rounds.at(-1);
       const nextRoundNumber = lastRound
@@ -8595,6 +8782,7 @@ export class LocalStageExecutor implements StageExecutor {
           lastSignature: record.collabPolicySignature,
           alreadyInjectedHint: Boolean(record.collabHintInjected),
         });
+        if (turnInfo.enabled) queuedCollabRound = nextRoundNumber;
         if (turnInfo.directive) {
           body = `${turnInfo.directive}\n\n${body}`;
         }
@@ -8637,6 +8825,9 @@ export class LocalStageExecutor implements StageExecutor {
       : {};
     const shown = {
       ...(delivered.length ? { attachments: delivered.map(publicAttachment) } : {}),
+      ...(record?.isDelegationChild && record.engine !== 'codex' ? {
+        requestedModel: record.requestedModel, requestedEffort: record.requestedEffort,
+      } : {}),
       ...publicSkills,
       ...(clientMessageId ? { clientMessageId } : {}),
       ...(deliveryKey ? { deliveryKey } : {}),
@@ -8698,6 +8889,9 @@ export class LocalStageExecutor implements StageExecutor {
       seq = this.inbox(stage).send(nextSeq => piPromptLine(nextSeq, piBody, inlineImages(delivered)), { text, actor, method: 'prompt', ...shown });
     } else {
       seq = this.inbox(stage).send(claudeUserLine(body, inlineImages(delivered)), { text, actor, ...shown });
+    }
+    if (queuedCollabRound !== undefined) {
+      this.delegationHooks?.onParentPromptQueued?.(stage.workItemId, text, stage.attempts, queuedCollabRound, false);
     }
     if (record && hasGoalSet && goalAction) {
       const nowIso = new Date().toISOString();

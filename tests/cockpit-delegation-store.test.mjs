@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { LATEST_SCHEMA_VERSION, openDatabase } from '../src/task-center/db.ts';
+import { LATEST_SCHEMA_VERSION, MIGRATIONS, openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import {
   capDelegationPermission,
@@ -28,6 +29,8 @@ test('CD-01: capDelegationPermission enforces child <= parent permission ceiling
 
 test('CD-01: isSafeYanshiCollabCommand strictly accepts single yanshi-collab calls and rejects shell chaining', () => {
   assert.equal(isSafeYanshiCollabCommand('yanshi-collab agents'), true);
+  assert.equal(isSafeYanshiCollabCommand('yanshi-collab receipt --id d_01 --revision 2 --run 1 --attempt 1 --decision adopted --reason 已应用 --evidence README:2'), true);
+  assert.equal(isSafeYanshiCollabCommand('yanshi-collab receipt --reason x; echo ignored'), false);
   assert.equal(isSafeYanshiCollabCommand('yanshi-collab status --id d_01'), true);
   assert.equal(isSafeYanshiCollabCommand('yanshi-collab delegate --to codex --title "校验导出" --task "检查边界条件" --mode readonly'), true);
   assert.equal(isSafeYanshiCollabCommand('/tmp/local-bin/yanshi-collab delegate --to claude --task \'audit\''), true);
@@ -44,6 +47,34 @@ test('CD-01: isSafeYanshiCollabCommand strictly accepts single yanshi-collab cal
   assert.equal(isSafeYanshiCollabCommand('yanshi-collab unknown-sub'), false);
   assert.equal(isSafeYanshiCollabCommand('bash -lc "yanshi-collab agents"'), false);
   assert.equal(isSafeYanshiCollabCommand('yanshi-collab delegate --task "unclosed quote'), false);
+});
+
+test('AC-01: v67 → v68 preserves the old target without inventing a runtime confirmation or replaying it', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'armil-ac01-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'center.db');
+  const legacy = new DatabaseSync(file);
+  legacy.exec('PRAGMA foreign_keys=OFF');
+  for (const step of MIGRATIONS.filter(m => m.version <= 67)) legacy.exec(step.sql);
+  legacy.exec(`PRAGMA user_version=67;
+    INSERT INTO work_items(id,project_id,template,title,goal,status,created_at,updated_at) VALUES
+    ('p','p1','session','父会话','测试','pending','2026-12-12','2026-12-12'),
+    ('c','p1','session','子会话','测试','completed','2026-12-12','2026-12-12');
+    INSERT INTO session_delegations(id,parent_work_item_id,parent_stage_id,parent_attempt,parent_round_number,chain_id,chain_seq,
+      child_work_item_id,child_stage_id,target_agent_id,target_engine,target_model,effective_permission_mode,mode,title,instruction,
+      status,delivered_to_parent,client_request_id,created_at)
+    VALUES ('old','p','ps',1,1,'chain',1,'c','cs','reviewer','codex','old-model','auto','readonly','检查','检查','completed',1,'r','2026-12-12');`);
+  legacy.close();
+  const { db, backupPath } = openDatabase(file);
+  t.after(() => db.close());
+  assert.ok(backupPath);
+  const store = new TaskStore(db);
+  const old = store.getDelegation('old');
+  assert.equal(old.targetModel, 'old-model');
+  assert.equal(old.execution, undefined);
+  assert.equal(old.faultKind, undefined);
+  assert.deepEqual(store.listUndeliveredDelegations('p'), []);
+  assert.deepEqual(store.listActiveDelegations('p'), []);
 });
 
 test('CD-01: SQLite v61 migration, atomic delegation limits, continue, cascade archive/delete & auto_delegation accounting', () => {
@@ -140,7 +171,10 @@ test('CD-01: SQLite v61 migration, atomic delegation limits, continue, cascade a
     }), /WRITE_LOCKED/);
 
     // 3. Complete d_001 and mark delivered atomically (idempotent)
-    store.updateDelegation('d_001', { status: 'completed', conclusion: '发现 2 个边界问题' });
+    assert.equal(store.getDelegation('d_001').execution, undefined);
+    const execution = { stageAttempt: 1, inputSeq: 4, requestedModel: 'review', reportedModel: 'review-2026', accountLabel: '开发号' };
+    store.updateDelegation('d_001', { status: 'completed', conclusion: '发现 2 个边界问题', execution });
+    assert.deepEqual(store.getDelegation('d_001').execution, execution);
     const claimed1 = store.claimUndeliveredDelegationsForWakeup(parent.id, ['d_001']);
     assert.equal(claimed1.length, 1);
     const claimed2 = store.claimUndeliveredDelegationsForWakeup(parent.id, ['d_001']);
@@ -161,6 +195,7 @@ test('CD-01: SQLite v61 migration, atomic delegation limits, continue, cascade a
       actor: 'agent:local-agy',
     });
     assert.equal(cont.continued, true);
+    assert.equal(cont.delegation.execution, undefined, '复检不能继承上一轮的模型确认');
     assert.equal(cont.delegation.continuedFromRun, 1);
     assert.equal(cont.chain.usedCount, 2);
 

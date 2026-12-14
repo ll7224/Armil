@@ -11,7 +11,8 @@ import { openDatabase } from '../src/task-center/db.js';
 import { EngineAccountRegistry } from '../src/task-center/engine-account-registry.js';
 import { createTaskCenterHandler } from '../src/task-center/http.js';
 import { AttemptInbox } from '../src/task-center/live-input.js';
-import { AgyDriver, parseAgyGoalPrompt, parseAgySessionRounds } from '../src/task-center/agy-live.js';
+import { AgyDriver, agyPromptLine, parseAgyGoalPrompt, parseAgySessionRounds } from '../src/task-center/agy-live.js';
+import { createPiRpcReplayParser, piPromptLine } from '../src/task-center/engines/drivers/pi-rpc-driver.js';
 import { codexBusy, CodexDriver, readCodexState, saveCodexPrompt } from '../src/task-center/codex-live.js';
 import { parseCodexSessionRounds } from '../src/task-center/codex-session.js';
 import { classifyRuntimeAlert } from '../src/task-center/session-model.js';
@@ -40,6 +41,12 @@ function makeStage(overrides = {}) {
 
 test('classifySessionFault distinguishes auth, quota, and network faults cleanly', () => {
   assert.equal(classifySessionFault('HTTP 401 Unauthorized: invalid_api_key')?.kind, 'auth');
+  assert.equal(classifySessionFault('HTTP 403 Forbidden: check your billing permissions')?.kind, 'forbidden');
+  assert.equal(classifySessionFault('forbidden')?.detail, 'Forbidden');
+  assert.equal(classifySessionFault('PERMISSION_DENIED (code 403): api_key_expired')?.kind, 'auth');
+  assert.equal(classifySessionFault('PERMISSION_DENIED (code 403): insufficient_quota')?.kind, 'quota');
+  assert.equal(classifySessionFault('HTTP 404: model_not_found')?.kind, 'model_unavailable');
+  assert.equal(classifySessionFault('HTTP 503: billing upstream unavailable')?.kind, 'network');
   assert.equal(classifySessionFault('authenticate 失败: token_expired')?.kind, 'auth');
   assert.equal(classifySessionFault('没有处于就绪状态的账号，请先完成登录')?.kind, 'auth');
   assert.equal(classifySessionFault('429 Too Many Requests: rate_limit exceeded')?.kind, 'quota');
@@ -62,6 +69,45 @@ test('classifySessionFault distinguishes auth, quota, and network faults cleanly
   assert.equal(classifySessionFault('PR #404 不存在'), undefined);
   assert.equal(classifySessionFault('HTTP 404 Not Found on localhost:3000/foo'), undefined);
   assert.equal(classifySessionFault('everything looks fine'), undefined);
+});
+
+const rejectedClient = 'unexpected status 403 Forbidden: xingchi: 本站仅支持编程客户端使用：'
+  + 'Codex、Claude Code、OpenCode、ZCode、DeepSeek Harness、Hermes Agent、Minis、WorkBuddy、Cursor、pi/omp、Qoder、Kilo、Cline、Roo、Trae、GitHub Copilot、Grok CLI。脚本、SDK 直连和第三方聊天客户端暂不支持 '
+  + '(HTTP 403, client_not_allowed, request id: abc), url: http://127.0.0.1:3425/v1/responses';
+
+test('AC-01: client rejection after the display cutoff is a channel fault, not expired credentials or a cancellation', () => {
+  assert.ok(rejectedClient.indexOf('client_not_allowed') > 160);
+  const entries = [{ seq: 1, kind: 'prompt', method: 'turn/start', actor: 'core', text: '核对状态', at: '2026-12-13T13:18:05Z' }];
+  const log = [
+    { id: 1, result: { turn: { id: 't1' } } },
+    { method: 'turn/started', params: { turn: { id: 't1' } } },
+    { method: 'turn/completed', params: { turn: { id: 't1', status: 'failed', error: { message: rejectedClient } } } },
+  ].map(line => JSON.stringify(line)).join('\n');
+  const [round] = parseCodexSessionRounds(log, entries, 1).rounds;
+  assert.equal(round.error?.kind, 'client_not_allowed');
+  assert.match(round.error.summary, /渠道.*客户端/);
+  assert.match(round.error.detail, /403.*client_not_allowed/);
+  assert.doesNotMatch(JSON.stringify(round), /127\.0\.0\.1|认证失败|凭据已失效/);
+  assert.deepEqual(classifyRuntimeAlert(rejectedClient), { code: 'provider_error', summary: round.error.summary });
+  const rpc = { code: -32000, data: { status: 403, error: { code: 'client_not_allowed' } }, message: 'Forbidden' };
+  const late = parseCodexSessionRounds(JSON.stringify({ id: 1, error: rpc }), [{ ...entries[0], kind: undefined }], 1);
+  assert.equal(late.rounds[0].error.kind, 'client_not_allowed');
+  assert.deepEqual(late.pendingInputs, []);
+  const completedLog = log.split('\n').slice(0, 2).concat(JSON.stringify({
+    method: 'turn/completed', params: { turn: { id: 't1', status: 'completed', error: rpc } },
+  })).join('\n');
+  assert.equal(parseCodexSessionRounds(completedLog, entries, 1).rounds[0].error.kind, 'client_not_allowed');
+  const acpEntries = [{ ...entries[0], method: 'session/prompt', line: agyPromptLine(1, 's1', '核对状态') }];
+  const acp = parseAgySessionRounds(JSON.stringify({ id: 1, error: rpc }), acpEntries, 1);
+  assert.equal(acp.rounds[0].error.kind, 'client_not_allowed');
+  const acpReply = parseAgySessionRounds(JSON.stringify({ id: 1, result: { stopReason: 'end_turn', modelId: 'reported-by-acp' } }), acpEntries, 1);
+  assert.equal(acpReply.rounds[0].reportedModel, 'reported-by-acp');
+  const pi = createPiRpcReplayParser();
+  pi.feedLines([JSON.stringify({ type: 'response', id: 'pi-1', command: 'prompt', success: false, error: rpc })],
+    [{ ...entries[0], method: 'prompt', line: piPromptLine(1, '核对状态') }], 1);
+  assert.equal(pi.stableRounds[0].error.kind, 'client_not_allowed');
+  const claude = parseSessionRounds(JSON.stringify({ type: 'result', is_error: true, errors: [rejectedClient] }), [{ ...entries[0], method: undefined }], 1);
+  assert.equal(claude.rounds[0].error.kind, 'client_not_allowed');
 });
 
 test('parseAgySessionRounds records structured round.error on NOT_FOUND (code 404) and other terminal warnings without prose poisoning', () => {
@@ -237,6 +283,7 @@ test('ClaudeReplayParser classifies network/auth errors vs user cancellation and
   assert.equal(parsed.rounds[0].error?.hadSideEffects, true);
   assert.equal(parsed.rounds[0].error?.retryable, false);
   assert.equal(parsed.rounds[1].state, 'interrupted');
+  assert.equal(parsed.rounds[1].cancelledByUser, true);
   assert.equal(parsed.rounds[1].error, undefined, 'manual user cancellation should not emit a fault alert');
 });
 
@@ -716,6 +763,8 @@ test('P1 #5: Claude synthetic assistant error does not steal claude:1 snapshot a
     JSON.stringify({ type: 'result', is_error: false, result: '完成', duration_ms: 200 }),
   ], entries, 2);
   assert.equal(parser.stableRounds.length, 2);
+  assert.equal(parser.stableRounds[0].reportedModel, undefined);
+  assert.equal(parser.stableRounds[1].reportedModel, 'claude-opus-4-6');
   assert.equal(parser.stableSnapshotKeys[0], undefined, 'synthetic assistant error must NOT consume claude:1');
   assert.equal(parser.stableSnapshotKeys[1], 'claude:1', 'real round 2 must align with relay snapshot claude:1');
 

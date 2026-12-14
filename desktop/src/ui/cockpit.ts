@@ -1,3 +1,5 @@
+import { CollaborationPanel, newPolicy, settingsButtons, type Scope } from './collaboration-settings.js';
+import type { TaskCommand } from '../../../src/task-center/collaboration-v3.js';
 import { Marked } from 'marked';
 import DOMPurify from 'dompurify';
 import { CoreClient, type HealthCapabilitiesResponse } from '../api.js';
@@ -775,7 +777,7 @@ export function sessionLogKey(
     contentSignature(round.conclusion),
     round.diff ? [round.diff.attempt, round.diff.index, round.diff.files, round.diff.additions, round.diff.deletions, round.diff.error, round.diff.fileList?.length ?? 0] : undefined,
     round.intervention && [round.intervention.id, round.intervention.category, round.intervention.subtype, contentSignature(round.intervention.reason)],
-    round.error && [round.error.kind, round.error.summary, round.error.detail, round.error.retryable, round.error.hadSideEffects, round.error.retrySource?.attempt, round.error.retrySource?.seq, round.error.retrySource?.kind, round.error.retrySource?.inputId, round.error.accountId],
+    round.error && [round.error.kind, round.error.summary, round.error.detail, round.error.retryable, round.error.hadSideEffects, round.error.retrySource?.attempt, round.error.retrySource?.seq, round.error.retrySource?.kind, round.error.retrySource?.inputId, round.error.accountId, round.error.accountLabel],
     round.agent?.id, round.handoff?.at,
   ]);
   const pending = pendingInputs.map(input => [input.seq, input.at, input.delivered, contentSignature(input.text), input.attachments?.map(item => item.id), input.skills?.map(item => item.name), (input as SessionInput & { failedError?: string }).failedError]);
@@ -1114,13 +1116,17 @@ function roundFaultAttrs(src: { attempt: number; seq: number; kind: 'inbox' | 'w
   return `data-round-retry data-retry-attempt="${src.attempt}" data-retry-seq="${src.seq}" data-retry-kind="${esc(src.kind)}"${src.inputId ? ` data-retry-input-id="${esc(src.inputId)}"` : ''} data-retry-mode="${mode}"`;
 }
 
+function isProviderRejection(kind?: string): boolean {
+  return kind === 'client_not_allowed' || kind === 'model_unavailable' || kind === 'forbidden';
+}
+
 function roundFaultHtml(round: SessionRound, ctx?: RoundFaultRenderContext): string {
   const err = round.error;
   if (!err || err.kind === 'user_cancelled') {
     return round.state === 'interrupted' ? '<p class="session-interrupted">这一轮已中断，等你继续。</p>' : '';
   }
   if (round.state === 'running') return '';
-  const kindCls = err.kind === 'network' ? 'is-network' : err.kind === 'auth' ? 'is-auth' : err.kind === 'quota' ? 'is-quota' : 'is-fatal';
+  const kindCls = isProviderRejection(err.kind) ? 'is-provider' : err.kind === 'network' ? 'is-network' : err.kind === 'auth' ? 'is-auth' : err.kind === 'quota' ? 'is-quota' : 'is-fatal';
   const hasProgress = round.steps.length > 0 || Boolean(round.conclusion);
   const summaryBase = err.kind === 'auth' && err.accountLabel
     ? `账号「${err.accountLabel}」认证失败或凭据已失效`
@@ -1132,7 +1138,10 @@ function roundFaultHtml(round: SessionRound, ctx?: RoundFaultRenderContext): str
   const canInPlaceRetry = Boolean(err.retryable && !err.hadSideEffects);
   const actions: string[] = [];
   if (ctx?.canAct) {
-    if (src) {
+    if (err.kind === 'client_not_allowed' || err.kind === 'model_unavailable') {
+      actions.push(`<button type="button" class="session-fault-btn is-primary" data-open-engines-view="${esc(ctx.engine)}">${err.kind === 'client_not_allowed' ? '检查渠道' : '检查模型'}</button>`);
+    }
+    if (src && !isProviderRejection(err.kind)) {
       if (canInPlaceRetry) {
         actions.push(`<button type="button" class="session-fault-btn is-primary" ${roundFaultAttrs(src, 'retry')}>${hasProgress ? '重试本轮' : '重试'}</button>`);
       } else {
@@ -1191,7 +1200,7 @@ function roundInputsHtml(round: SessionRound, expandedUserMsgs: ReadonlySet<stri
       ? '<span class="session-user-source">终端</span>'
       : mobileInputSourceTag(input.actor, mobileDeviceNames);
     const alertBtn = showBubbleAlert && idx === round.inputs.length - 1
-      ? (faultCtx?.canAct && round.error?.retryable && round.error.retrySource
+      ? (faultCtx?.canAct && round.error?.retryable && !isProviderRejection(round.error.kind) && round.error.retrySource
         ? `<button type="button" class="session-user-fault-dot is-${esc(round.error.kind)}" ${roundFaultAttrs(round.error.retrySource, 'retry')} aria-label="${esc(`${round.error.summary}，点击重试`)}" title="${esc(`${round.error.summary} · 点击重试`)}">${SVG_FAULT_ALERT}</button>`
         : `<span class="session-user-fault-dot is-${esc(round.error!.kind)}" aria-label="${esc(round.error!.summary)}" title="${esc(round.error!.summary)}">${SVG_FAULT_ALERT}</span>`)
       : '';
@@ -1200,6 +1209,10 @@ function roundInputsHtml(round: SessionRound, expandedUserMsgs: ReadonlySet<stri
 }
 
 function roundAnswerHtml(round: SessionRound, showSpeaker: boolean, roundSpeaker: string): string {
+  if (round.error && isProviderRejection(round.error.kind)) {
+    const message = `${round.error.summary}（${round.error.detail}）`;
+    if (round.conclusion === message || round.conclusion === `Codex 拒绝执行：${message}`) return '';
+  }
   return round.conclusion
     ? `<div class="session-answer">${showSpeaker ? `<p class="session-speaker">${esc(roundSpeaker)}</p>` : ''}<div class="session-markdown">${sessionMarkdown(round.conclusion)}</div>${round.intervention ? `<label class="session-intervention">介入 <select data-intervention-category="${round.intervention.id}" data-intervention-subtype="${esc(round.intervention.subtype)}" aria-label="本轮介入分类">${interventionCategories.map(category => `<option value="${category}"${category === round.intervention!.category ? ' selected' : ''}>${interventionLabels[category]}</option>`).join('')}</select></label>` : ''}</div>`
     : '';
@@ -1257,12 +1270,13 @@ function roundArticleHtml(
     worktree?: string;
     runningStartMs?: number;
     hideRoundDiff?: boolean;
+    faultShownInHeader?: boolean;
     mobileDeviceNames?: ReadonlyMap<string, string>;
     faultCtx?: RoundFaultRenderContext;
   },
 ): string {
   const diffHtml = opts.hideRoundDiff ? '' : sessionRoundDiffHtml(round, opts.isLatestRound, opts.expandedDiffCards, opts.showAllDiffCards);
-  const hasError = round.state === 'interrupted' || Boolean(round.diff?.error) || round.steps.some(step => step.status === 'failed');
+  const hasError = Boolean(round.error) || round.state === 'interrupted' || Boolean(round.diff?.error) || round.steps.some(step => step.status === 'failed');
   const canCollapseGoalCont = Boolean(round.goalContinuation && !opts.isLatestRound && round.state !== 'running' && !hasError);
   const goalContExpanded = !canCollapseGoalCont || Boolean(opts.expandedGoalContRounds?.has(round.number));
   if (canCollapseGoalCont && !goalContExpanded) {
@@ -1287,7 +1301,7 @@ function roundArticleHtml(
     : roundInputsHtml(round, opts.expandedUserMsgs, opts.mobileDeviceNames, opts.faultCtx);
   const processHtml = roundProcessHtml(round, opts.processOpen, opts.expandedOutputs, opts.openSteps, opts.openGroups, opts.closedImageGroups, opts.worktree, opts.runningStartMs);
   const answerHtml = roundAnswerHtml(round, opts.showSpeaker, opts.roundSpeaker);
-  const faultHtml = roundFaultHtml(round, opts.faultCtx);
+  const faultHtml = opts.faultShownInHeader ? '' : roundFaultHtml(round, opts.faultCtx);
   return `<article class="session-round${round.goalContinuation ? ' is-goal-cont' : ''}" data-round="${round.number}" data-state="${round.state}">
       ${inputsHtml}
       ${processHtml}
@@ -1382,7 +1396,7 @@ function roundRenderKey(
     contentSignature(round.conclusion),
     round.diff ? [round.diff.attempt, round.diff.index, round.diff.files, round.diff.additions, round.diff.deletions, round.diff.error, round.diff.fileList?.length ?? 0, expandedDiffCards.has(round.number), showAllDiffCards.has(round.number)] : undefined,
     round.intervention && [round.intervention.id, round.intervention.category, round.intervention.subtype, contentSignature(round.intervention.reason)],
-    round.error && [round.error.kind, round.error.summary, round.error.detail, round.error.retryable, round.error.hadSideEffects, round.error.retrySource?.attempt, round.error.retrySource?.seq, round.error.retrySource?.kind, round.error.retrySource?.inputId, round.error.accountId],
+    round.error && [round.error.kind, round.error.summary, round.error.detail, round.error.retryable, round.error.hadSideEffects, round.error.retrySource?.attempt, round.error.retrySource?.seq, round.error.retrySource?.kind, round.error.retrySource?.inputId, round.error.accountId, round.error.accountLabel],
     round.agent?.id, round.handoff?.at,
   ]);
 }
@@ -1969,6 +1983,11 @@ export class CockpitApp {
   private childDelegationStreamStageId?: string;
   private delegationRequest = 0;
   /** CD-05 / CD2-02：自主协作开关、生效范围、气泡、侧栏子任务折叠态与 409 活跃子任务行内确认 */
+  private collabPanel?: CollaborationPanel;
+  private readonly newCollabPolicies = new Map<string, SessionCollaborationPolicyInput>();
+  private collabIntervention?: { id: string; selected?: string };
+  private collabRequest?: { key: string; requestId: string };
+  private readonly childMessageIds = new Map<string,{ text: string; id: string }>();
   private newCollabEnabled = false;
   private newCollabStrategy: CollaborationStrategy = 'auto';
   private newCollabStrategyScope: CollaborationStrategyScope = 'turn';
@@ -2015,6 +2034,7 @@ export class CockpitApp {
   private readonly expandedDelegationConclusions = new Set<string>();
   private readonly childOpenSteps = new Set<string>();
   private readonly childOpenGroups = new Set<string>();
+  private readonly childDrafts = new Map<string, string>();
   private pendingActiveDelegationsGuard?: {
     workItemId: string;
     actionLabel: string;
@@ -3101,6 +3121,8 @@ export class CockpitApp {
       this.worktreeNotice = undefined;
     }
     this.resetWorkbench();
+    this.collabIntervention = undefined;
+    this.collabPanel = undefined;
     this.childOpenSteps.clear();
     this.childOpenGroups.clear();
     // 从某个会话回到新建页：新会话默认开在同一个项目
@@ -3476,7 +3498,7 @@ export class CockpitApp {
           sessionLabel(item),
           isEnded ? '' : JSON.stringify([
             this.expandedSidebarChildren.has(item.workItem.id),
-            (item.session.collaboration?.delegations ?? []).map(d => [d.id, d.status, d.title, d.targetAgentId, d.readonlyBreachFiles?.length ?? 0]),
+            (item.session.collaboration?.delegations ?? []).map(d => [d.id, d.task?.revision, d.deliveredToParent, d.status, d.title, d.targetAgentId, d.readonlyBreachFiles?.length ?? 0]),
           ]),
         ];
       };
@@ -3840,13 +3862,14 @@ export class CockpitApp {
       this.lastCoreHealthAt = Date.now();
       if (health) {
         const prevLegacy = this.isLegacyCollabCore();
+        const prevV3 = this.supportsCollaborationV3();
         this.coreHealth = health;
         if (health.capabilities?.collaborationV2 === true && health.runtime) {
           this.legacyCollabFallbackHit = false;
         }
         this.renderRailState();
         this.renderCoreSyncBanner();
-        if (prevLegacy !== this.isLegacyCollabCore()) {
+        if (prevLegacy !== this.isLegacyCollabCore() || prevV3 !== this.supportsCollaborationV3()) {
           if (this.current) this.renderSession(this.current);
           else this.syncNewCollabControl();
         }
@@ -5555,6 +5578,10 @@ export class CockpitApp {
           : session.restart?.available
             ? `会话已归档，可取消归档或点上方「${restartActionLabel}」继续`
             : '会话已归档，可先取消归档查看记录')
+        : session.fault?.recoverable && isProviderRejection(session.fault.kind)
+          ? session.fault.kind === 'model_unavailable' ? '换用可用模型后，发消息继续…'
+            : session.fault.kind === 'client_not_allowed' ? '选择支持当前客户端的渠道后，发消息继续…'
+              : '请先检查访问权限，再发消息继续…'
         : session.state === 'review'
           ? '验收不通过？写下要它再做什么'
           : session.state === 'question' || session.state === 'waiting'
@@ -5740,11 +5767,221 @@ export class CockpitApp {
     this.focusComposerEditorEnd('session');
   }
 
+  private supportsCollaborationV3(): boolean {
+    return this.coreHealth?.capabilities?.collaborationV3 === true;
+  }
+
+  private panelFor(scope: Scope): CollaborationPanel {
+    const key = (scope === 'session' ? this.current?.stage.id : this.newProject()?.id) ?? '';
+    if (this.collabPanel?.key !== key || this.collabPanel.scope !== scope) this.collabPanel = new CollaborationPanel(scope, key);
+    return this.collabPanel;
+  }
+
+  private v3Policy(scope: Scope): SessionCollaborationPolicyInput {
+    if (scope === 'session') return this.current?.session.collaboration?.policy ?? { enabled: false };
+    const key = this.newProject()?.id ?? '';
+    if (!this.newCollabPolicies.has(key)) {
+      const defaults = loadPreference<Record<string,SessionCollaborationPolicyInput>>('collaborationDefaults', {});
+      this.newCollabPolicies.set(key, newPolicy(defaults[`${this.client.baseUrl}:${key}`] ?? { enabled: false }));
+    }
+    return this.newCollabPolicies.get(key)!;
+  }
+
+  private saveCollabDefault(projectId: string, policy: SessionCollaborationPolicyInput): void {
+    const defaults = loadPreference<Record<string,SessionCollaborationPolicyInput>>('collaborationDefaults', {});
+    const next = newPolicy(policy);
+    savePreference('collaborationDefaults', { ...defaults, [`${this.client.baseUrl}:${projectId}`]: next });
+    this.newCollabPolicies.set(projectId, next);
+  }
+
+  private renderV3Panel(slot: HTMLElement, panel: CollaborationPanel, sheet = false): void {
+    const open = this.collabPopoverScope === panel.scope;
+    const p = this.v3Policy(panel.scope);
+    const html = sheet ? panel.html(p, this.collaborationPresets, true)
+      : settingsButtons(p,panel.scope,open,panel,this.collaborationPresets,this.busy || !this.online);
+    const selector = sheet ? '.cv-sheet' : '.cv-popover';
+    const old = slot.querySelector<HTMLElement>(selector);
+    const current = slot.querySelector<HTMLElement>('[data-cv-settings]')?.dataset.cvSettings;
+    const sig = contentSignature(html);
+    if (slot.dataset.cvKey === sig && slot.querySelector(sheet ? '.cv-sheet' : '.cv-buttons')) return;
+    const focused = document.activeElement as HTMLInputElement | null;
+    const restore = focused && slot.contains(focused) && focused.dataset.cvEdit ? focused : undefined;
+    slot.dataset.cvKey = sig;
+    slot.innerHTML = html;
+    const el = slot.querySelector<HTMLElement>(selector);
+    if (!sheet && open) this.positionCollabPopover(panel.scope);
+    if (el && current === slot.querySelector<HTMLElement>('[data-cv-settings]')?.dataset.cvSettings) {
+      el.scrollTop = old?.scrollTop ?? 0;
+      if (restore) [...el.querySelectorAll<HTMLInputElement>('[data-cv-edit]')].find(e => e.dataset.cvEdit === restore.dataset.cvEdit && (e.tagName === 'SELECT' || e.value === restore.value))?.focus({ preventScroll: true });
+    }
+  }
+
+  private refreshPanel(panel: CollaborationPanel): void {
+    if (panel !== this.collabPanel) return;
+    if (panel.scope === 'new') this.syncNewCollabControl();
+    else if (this.current?.stage.id === panel.key) {
+      const slot = this.root.querySelector<HTMLElement>('[data-session-collab]');
+      if (slot) this.renderSessionCollabControl(this.current, slot);
+      const tab = activeWorkbenchTab(this.workbench);
+      if (tab?.kind === 'collab_timeline' && tab.settings || tab?.kind === 'delegation') this.renderWorkbench();
+    }
+  }
+
+  private async loadCollabRoutes(panel: CollaborationPanel): Promise<void> {
+    if (panel.loading || !panel.key) return;
+    panel.loading = true;
+    panel.error = '';
+    this.refreshPanel(panel);
+    try {
+      const query = panel.scope === 'new' ? { projectId: panel.key } : { stageId: panel.key };
+      const { routes } = await this.client.collaborationRoutes(query);
+      panel.routes = routes;
+    } catch (err) { panel.error = (err as Error).message; panel.routes = []; }
+    finally { panel.loading = false; this.refreshPanel(panel); }
+  }
+
+  private openCollabSettings(scope: Scope, page: 'root' | 'review' | 'all'): void {
+    const panel = this.panelFor(scope);
+    const openingSheet = page === 'all' && scope === 'session' && this.current;
+    const same = this.collabPopoverScope === scope && panel.page === page;
+    this.closeComposerAddPopover();
+    panel.page = page;
+    this.collabPopoverScope = openingSheet || same ? null : scope;
+    if (openingSheet) {
+      this.setWorkbenchState(upsertWorkbenchTab(this.workbench, { id: 'collab:settings', kind: 'collab_timeline', settings: true, parentWorkItemId: openingSheet.workItem.id }));
+    } else if (scope === 'session') this.forceCloseTab('collab:settings');
+    if (!same) {
+      void this.ensureCollabPresetsLoaded();
+      void this.loadCollabRoutes(panel);
+    }
+    this.refreshPanel(panel);
+    if (!same) this.root.querySelector<HTMLElement>('[data-cv-settings] .cv-title button')?.focus({ preventScroll: true });
+  }
+
+  private leaveCollabPage(panel: CollaborationPanel, close = false): void {
+    const from = panel.page;
+    if (close || from === 'root' || from === 'review') {
+      this.collabPopoverScope = null;
+      this.refreshPanel(panel);
+      this.root.querySelector<HTMLElement>(`[data-collab-control="${panel.scope}"] [data-cv-open="${from === 'review' ? 'review' : 'root'}"]`)?.focus({ preventScroll: true });
+      return;
+    }
+    panel.back();
+    this.refreshPanel(panel);
+    const backTo = [...this.root.querySelectorAll<HTMLElement>('.cv-popover [data-cv-agent], .cv-popover [data-cv-page]')]
+      .find(el => from === 'agent' ? el.dataset.cvAgent === panel.agent : el.dataset.cvPage === from);
+    backTo?.focus();
+  }
+
+  private async editCollabSettings(el: HTMLInputElement | HTMLButtonElement | HTMLSelectElement): Promise<void> {
+    const panel = this.collabPanel;
+    const key = el.dataset.cvEdit;
+    if (!panel || panel.saving || !key || !this.online || this.busy) return;
+    const project = panel.scope === 'new' ? panel.key : this.current?.workItem.projectId;
+    if (!project) return;
+    const policy = this.v3Policy(panel.scope);
+    if (key === 'defaults') {
+      panel.alsoDefault = (el as HTMLInputElement).checked;
+      if (panel.alsoDefault) this.saveCollabDefault(project, policy);
+      this.refreshPanel(panel); return;
+    }
+    if (el.type === 'number' && !el.checkValidity()) { el.reportValidity(); return; }
+    const patch = panel.edit(policy, key, el.value, this.collaborationPresets);
+    if (!patch) { this.refreshPanel(panel); return; }
+    if (panel.scope === 'new') {
+      const next = newPolicy(policy, patch);
+      this.newCollabPolicies.set(project, next);
+      if (panel.alsoDefault) this.saveCollabDefault(project, next);
+      this.refreshPanel(panel); return;
+    }
+    if (panel.key !== this.current?.stage.id) return;
+    panel.error = '';
+    panel.saving = true;
+    const update = (collaboration: SessionCollaborationState) => {
+      const item = this.current;
+      if (item?.stage.id !== panel.key || (item.session.collaboration?.policy.revision ?? 0) > (collaboration.policy.revision ?? 0)) return;
+      this.replaceSessionItem({ ...item, session: { ...item.session, collaboration } });
+    };
+    try {
+      const { collaboration } = await this.client.patchStageCollaboration(panel.key, { ...patch, version: 3, revision: policy.revision ?? 0 });
+      if (panel.alsoDefault) this.saveCollabDefault(project, collaboration.policy);
+      update(collaboration);
+    } catch (err) {
+      panel.error = (err as Error).message;
+      try { update((await this.client.stageDelegations(panel.key)).collaboration); } catch { /* 保留错误，不能把未保存的输入当成已授权 */ }
+    } finally { panel.saving = false; this.refreshPanel(panel); }
+  }
+
+  private handleCollabNavigation(target: HTMLButtonElement): boolean {
+    const data = target.dataset;
+    if (data.cvOpen) {
+      const scope = target.closest('[data-collab-control="new"]') ? 'new' : 'session';
+      this.openCollabSettings(scope,data.cvOpen as 'root' | 'review' | 'all'); return true;
+    }
+    if (data.cvEdit) { void this.editCollabSettings(target); return true; }
+    const panel = this.collabPanel;
+    if (panel && (data.cvPage || data.cvAgent)) {
+      if (data.cvPage === 'all') this.openCollabSettings(panel.scope,'all');
+      else if (data.cvPage === 'reload') { void this.loadCollabRoutes(panel); void this.refresh(); }
+      else if (data.cvPage === 'close' || data.cvPage === 'back') { this.leaveCollabPage(panel, data.cvPage === 'close'); return true; }
+      else if (data.cvAgent) panel.openAgent(data.cvAgent);
+      else panel.page = data.cvPage as CollaborationPanel['page'];
+      this.refreshPanel(panel);
+      if (data.cvPage !== 'reload') this.root.querySelector<HTMLElement>('[data-cv-settings] button:not([disabled]), [data-cv-settings] select:not([disabled])')?.focus({ preventScroll: true });
+      return true;
+    }
+    const active = activeWorkbenchTab(this.workbench);
+    if (data.cvTab && active?.kind === 'delegation') {
+      const page = data.cvTab as WorkbenchDelegationTab['page'];
+      this.updateDelegationTab(active.delegationId, tab => ({ ...tab, page }));
+      this.root.querySelector<HTMLElement>(`[data-cv-tab="${page}"]`)?.focus({ preventScroll: true });
+      return true;
+    }
+    if (data.cvTools || target.hasAttribute('data-cv-intervene')) {
+      const id = data.cvTools || data.dlgOpen!;
+      this.collabIntervention = data.cvTools && this.collabIntervention?.id === id ? undefined : { id };
+      if (data.dlgOpen) void this.openDelegationTab(id, target);
+      if (this.collabIntervention) void this.loadCollabRoutes(this.panelFor('session'));
+      this.renderWorkbench(); return true;
+    }
+    if (data.cvCommand) { void this.runCollabCommand(target); return true; }
+    return false;
+  }
+
+  private async runCollabCommand(target: HTMLButtonElement): Promise<void> {
+    const id = target.dataset.dlgId!;
+    const action = target.dataset.cvCommand as TaskCommand['action'];
+    const [revision, runNo, attemptNo] = target.dataset.cvVersion!.split(':').map(Number);
+    const panel = target.closest('.cv-tools');
+    const reasonInput = panel?.querySelector<HTMLInputElement>('[data-cv-reason]');
+    const reason = reasonInput?.value.trim();
+    if (action === 'waive' && !reason) { reasonInput?.reportValidity(); return; }
+    const routeId = panel?.querySelector<HTMLSelectElement>('[data-cv-replace]')?.value;
+    if (action === 'reassign' && !routeId) return;
+    const command = { action, revision, runNo, attemptNo, ...(action === 'reassign' ? { routeId } : {}), ...(reason ? { reason } : {}) };
+    const key = JSON.stringify([id,command]);
+    if (this.collabRequest?.key !== key) this.collabRequest = { key, requestId: globalThis.crypto.randomUUID() };
+    const requestId = this.collabRequest.requestId;
+    await this.action(async () => {
+      const res = await this.client.controlDelegation(id,{ requestId, ...command });
+      this.collabRequest = undefined;
+      this.collabIntervention = undefined;
+      if (res.collaboration && this.current?.workItem.id === res.delegation.parentWorkItemId) {
+        this.replaceSessionItem({ ...this.current, session: { ...this.current.session, collaboration: res.collaboration } });
+      }
+    });
+  }
+
   private syncNewCollabControl(): void {
     const wrap = this.root.querySelector<HTMLElement>('[data-new-collab-wrap]');
     const nudge = this.root.querySelector<HTMLElement>('[data-new-collab-nudge]');
     const agents = this.newAgents();
     const disabled = !this.online || this.busy || !this.data?.available || !agents.length;
+    if (wrap && this.supportsCollaborationV3()) {
+      this.renderV3Panel(wrap, this.panelFor('new'));
+      if (nudge) nudge.hidden = true;
+      return;
+    }
     const popoverOpen = this.collabPopoverScope === 'new';
     const focusedReviewerSlot = popoverOpen ? this.collabFocusedReviewerSlot : null;
     const policy: SessionCollaborationPolicyInput = {
@@ -6171,13 +6408,13 @@ export class CockpitApp {
         session.collaboration.activeChainLimit,
         session.collaboration.blockedReason ?? '',
         session.collaboration.pendingApprovals?.length ?? 0,
-        session.collaboration.delegations.map(d => [d.id, d.parentRoundNumber, d.status, d.title, d.targetAgentId, d.targetEngine, d.continuedFromRun, d.deliveredToParent, d.readonlyBreachFiles?.join(',') ?? '', d.startedAt ?? '', d.finishedAt ?? '', contentSignature(d.conclusion)]),
+        session.collaboration.delegations.map(d => [d.id, d.task?.revision, d.deliveredToParent, d.parentRoundNumber, d.status, d.title, d.targetAgentId, d.targetEngine, d.continuedFromRun, d.deliveredToParent, d.readonlyBreachFiles?.join(',') ?? '', d.startedAt ?? '', d.finishedAt ?? '', contentSignature(d.conclusion)]),
       ]
       : null;
     const nativeSubHeaderSig = session.nativeSubagents?.length
       ? session.nativeSubagents.map(s => [s.id, s.status, s.role, s.liveActivity ?? '', s.toolCallCount ?? 0, s.completedAt ?? ''])
       : null;
-    const headerKey = JSON.stringify([item.workItem.title, archived, origin, originExists, session.state, session.rounds.length, session.pendingInputs.length, session.approvals.some(a => a.status === 'pending'), wsMode, isGitRepo, unloaded, pinned, changeStatus, session.workspace?.appliedAt, session.workspace?.hasArchivedSnapshot, session.workspace?.archiveDirty, session.workspace?.archiveUnmergedCommits, noticeText, hookError, displayBranch, session.worktree, hasSessionId, session.canAccept, session.resume, session.restart, session.handoff, session.hibernated, session.fault, session.retireAfterTurn, session.account, session.rotationNotice, engineAccountsPreview, activeSessionAccountId, projectPolicy, item.workItem.accountPinned, session.changes, resume, this.online, this.busy, this.escapeOptions, this.sessionMoreMenuOpen, this.sessionOverviewOpen, wbDiffOpen, wbFileOpen, wbCollabOpen, collabHeaderSig, nativeSubHeaderSig, item.stage.status, item.stage.attempts, sessionLabel(item)]);
+    const headerKey = JSON.stringify([this.supportsCollaborationV3(), item.workItem.title, archived, origin, originExists, session.state, session.rounds.length, session.pendingInputs.length, session.approvals.some(a => a.status === 'pending'), wsMode, isGitRepo, unloaded, pinned, changeStatus, session.workspace?.appliedAt, session.workspace?.hasArchivedSnapshot, session.workspace?.archiveDirty, session.workspace?.archiveUnmergedCommits, noticeText, hookError, displayBranch, session.worktree, hasSessionId, session.canAccept, session.resume, session.restart, session.handoff, session.hibernated, session.fault, session.retireAfterTurn, session.account, session.rotationNotice, engineAccountsPreview, activeSessionAccountId, projectPolicy, item.workItem.accountPinned, session.changes, resume, this.online, this.busy, this.escapeOptions, this.sessionMoreMenuOpen, this.sessionOverviewOpen, wbDiffOpen, wbFileOpen, wbCollabOpen, collabHeaderSig, nativeSubHeaderSig, item.stage.status, item.stage.attempts, sessionLabel(item)]);
     if (head.dataset.headerKey !== headerKey) {
       head.dataset.headerKey = headerKey;
       const wsBadge = wsMode === 'local'
@@ -6286,7 +6523,9 @@ export class CockpitApp {
         wbCollabOpen,
         busy: !this.online || this.busy,
       });
-      head.innerHTML = `<div class="session-title-row"><h1 class="session-head-title" title="${esc(item.workItem.title)}">${esc(item.workItem.title)}</h1><span class="session-head-actions">${overviewAnchorHtml}${accountBadgeHtml}${acceptButton}${moreMenuHtml}${filesButton}</span></div>`;
+      const settings = this.supportsCollaborationV3() && !item.workItem.parentWorkItemId && !archived && session.state !== 'accepted'
+        ? `<button type="button" class="session-head-icon-btn" data-cv-open="all" aria-label="协作设置" title="协作设置">${ICONS.collab}</button>` : '';
+      head.innerHTML = `<div class="session-title-row"><h1 class="session-head-title" title="${esc(item.workItem.title)}">${esc(item.workItem.title)}</h1><span class="session-head-actions">${overviewAnchorHtml}${settings}${accountBadgeHtml}${acceptButton}${moreMenuHtml}${filesButton}</span></div>`;
       if (bannersEl) {
         const bannersHtml = `${originHtml}${rotationBannerHtml}${noticeHtml}${hookErrorHtml}${unloadedBanner}${resume}`;
         bannersEl.innerHTML = bannersHtml;
@@ -6368,7 +6607,7 @@ export class CockpitApp {
         latestMissedDismissed,
         item.stage.agentId ?? item.workItem.requestedAgents?.develop ?? '',
         activeWbTab?.kind === 'delegation' ? activeWbTab.delegationId : '',
-        session.collaboration.delegations.map(d => [d.id, d.parentAttempt, d.parentRoundNumber, d.chainId, d.chainSeq, d.status, d.title, d.mode, d.targetAgentId, d.targetModel ?? '', d.targetEffort ?? '', d.continuedFromRun, d.changedFilesCount, d.readonlyBreachFiles?.join(',') ?? '', contentSignature(d.livePreview), contentSignature(d.conclusion), contentSignature(d.error), d.startedAt ?? '', d.finishedAt ?? '']),
+        session.collaboration.delegations.map(d => [d.id, d.task?.revision, d.deliveredToParent, d.parentAttempt, d.parentRoundNumber, d.chainId, d.chainSeq, d.status, d.title, d.mode, d.targetAgentId, d.execution, d.faultKind, d.targetModel ?? '', d.targetEffort ?? '', d.continuedFromRun, d.changedFilesCount, d.readonlyBreachFiles?.join(',') ?? '', contentSignature(d.livePreview), contentSignature(d.conclusion), contentSignature(d.error), d.startedAt ?? '', d.finishedAt ?? '']),
       ])
       : '';
     const faultLogKey = JSON.stringify([
@@ -6447,7 +6686,10 @@ export class CockpitApp {
     if (composeFoot) composeFoot.hidden = !inputNoteText && hintsEl.hidden;
     const approvals = (refs?.approvals ?? content.querySelector<HTMLElement>('[data-session-approvals]'))!;
     const pendingApprovals = session.approvals.filter(approval => approval.status === 'pending');
-    const childPendingApprovals = session.collaboration?.pendingApprovals ?? [];
+    const childPendingApprovals = (session.collaboration?.pendingApprovals ?? []).filter(a => {
+      const d = session.collaboration?.delegations.find(d => d.id === a.delegationId);
+      return !d?.task || (d.startApprovalStatus !== 'pending' && !(activeWbTab?.kind === 'delegation' && activeWbTab.delegationId === d.id && activeWbTab.item));
+    });
     const approvalKey = JSON.stringify([engine, currentPermissionMode, item.stage.status, pendingApprovals, childPendingApprovals, this.online, this.busy]);
     if (approvals.dataset.renderKey !== approvalKey) {
       const drafts = new Map([...approvals.querySelectorAll<HTMLElement>('[data-approval-card]')].map(card => [card.dataset.approvalCard!, card.querySelector<HTMLTextAreaElement>('textarea')?.value ?? '']));
@@ -6665,7 +6907,7 @@ export class CockpitApp {
     const collab = item.session.collaboration;
     const guard = this.pendingActiveDelegationsGuard?.workItemId === item.workItem.id ? this.pendingActiveDelegationsGuard : undefined;
     const draft = this.drafts.get(item.workItem.id) ?? '';
-    const showSkillNudge = /\/collab-(?:verify|dual-review)\b/i.test(draft) && !collab?.policy.enabled && !item.workItem.archivedAt && item.session.state !== 'accepted';
+    const showSkillNudge = !this.supportsCollaborationV3() && /\/collab-(?:verify|dual-review)\b/i.test(draft) && !collab?.policy.enabled && !item.workItem.archivedAt && item.session.state !== 'accepted';
     const busy = !this.online || this.busy;
     const collabKey = collab
       ? [
@@ -6676,11 +6918,12 @@ export class CockpitApp {
         collab.activeChainLimit,
         collab.waitingForDelegations,
         collab.autoResumePaused,
+        collab.deliveryGap,
         collab.blockedReason ?? '',
         collab.blockedDetail ?? '',
         collab.pendingRestartNotice ?? '',
         collab.pendingApprovals?.map(a => [a.delegationId, a.approvalId, a.tool, contentSignature(a.detail), a.kind ?? '', a.questions?.length ?? 0]) ?? [],
-        collab.delegations.map(d => [d.id, d.status, d.title, d.targetAgentId, d.mode, d.changedFilesCount, d.readonlyBreachFiles?.length ?? 0, contentSignature(d.livePreview), contentSignature(d.error), d.finishedAt ?? '']),
+        collab.delegations.map(d => [d.id, d.task?.revision, d.deliveredToParent, d.status, d.title, d.targetAgentId, d.mode, d.changedFilesCount, d.readonlyBreachFiles?.length ?? 0, contentSignature(d.livePreview), contentSignature(d.error), d.finishedAt ?? '']),
       ]
       : null;
     const key = JSON.stringify([collabKey, guard?.actionLabel ?? '', guard?.activeDelegations.length ?? 0, showSkillNudge, busy]);
@@ -6692,7 +6935,9 @@ export class CockpitApp {
     const nudgeHtml = showSkillNudge
       ? `<div class="collab-skill-nudge" data-collab-skill-nudge="session" role="status"><span>检测到协作技能模板，但本会话未开启自主协作。</span><button type="button" class="btn-line" data-collab-nudge-enable="session"${busy ? ' disabled' : ''}>一键开启 ⇄ 协作</button></div>`
       : '';
-    const html = `${guardHtml}${nudgeHtml}${dockHtml}`;
+    const gap = collab?.deliveryGap && !collab.delegations.some(d => isActiveDelegationStatus(d.status))
+      ? `<div class="cv-gap" role="status">${esc(collab.deliveryGap)} <button type="button" data-collab-timeline-open>查看协作</button></div>` : '';
+    const html = `${guardHtml}${nudgeHtml}${gap}${dockHtml}`;
     slot.hidden = !html;
     slot.innerHTML = html;
   }
@@ -6978,6 +7223,11 @@ export class CockpitApp {
     const policy: SessionCollaborationPolicyInput = collab?.policy ?? { enabled: false, strategy: 'auto' as CollaborationStrategy, reviewers: undefined, maxDelegationsPerChain: 6 };
     const activeCount = collab?.delegations.filter(d => isActiveDelegationStatus(d.status)).length ?? 0;
     const disabled = !this.online || this.busy;
+    if (this.supportsCollaborationV3()) {
+      slot.hidden = false;
+      this.renderV3Panel(slot, this.panelFor('session'));
+      return;
+    }
     const popoverOpen = this.collabPopoverScope === 'session';
     const focusedSlot = popoverOpen ? this.collabFocusedReviewerSlot : null;
     const legacyCollabMode = this.isLegacyCollabCore();
@@ -7446,7 +7696,7 @@ export class CockpitApp {
         activeDlgId ?? '',
         !this.online || this.busy,
         contentSignature(stepperHtml),
-        list.map(d => [d.id, d.status, d.title, d.targetAgentId, d.targetModel, d.targetEffort, d.mode, d.continuedFromRun, d.changedFilesCount, d.readonlyBreachFiles, contentSignature(d.livePreview), contentSignature(d.conclusion), contentSignature(d.error), d.finishedAt, this.expandedDelegationConclusions.has(d.id)]),
+        list.map(d => [d.id, d.task?.revision, d.deliveredToParent, d.status, d.title, d.targetAgentId, d.execution, d.faultKind, d.targetModel, d.targetEffort, d.mode, d.continuedFromRun, d.changedFilesCount, d.readonlyBreachFiles, contentSignature(d.livePreview), contentSignature(d.conclusion), contentSignature(d.error), d.finishedAt, this.expandedDelegationConclusions.has(d.id)]),
       ]);
       const prev = existingDelegationSlots.get(slotKey);
       if (prev && prev.dataset.delegationsKey === dKey) {
@@ -9464,11 +9714,30 @@ export class CockpitApp {
 
   private setWorkbenchState(next: WorkbenchState): void {
     const wasOpen = this.workbench.open;
+    const previous = activeWorkbenchTab(this.workbench);
+    if (previous?.kind === 'delegation' && next.activeTabId !== previous.id && this.collabIntervention?.id === previous.delegationId) this.collabIntervention = undefined;
     this.workbench = next;
     this.syncWorkbenchResponsiveNav(wasOpen, next.open);
     this.renderWorkbench();
     if (this.hasOpenPositionedPopover()) this.schedulePopoverReposition();
     const nextActive = activeWorkbenchTab(next);
+    // 切换透视不重建主对话。只同步前后两张卡，保留阅读位置、主输入和键盘焦点。
+    if (previous?.id !== nextActive?.id && (previous?.kind === 'delegation' || nextActive?.kind === 'delegation')) {
+      const selectedId = nextActive?.kind === 'delegation' ? nextActive.delegationId : undefined;
+      for (const card of this.root.querySelectorAll<HTMLElement>('[data-dlg-card]')) {
+        const selected = card.dataset.dlgCard === selectedId;
+        if (!selected && !card.classList.contains('is-selected')) continue;
+        card.classList.toggle('is-selected', selected);
+        const button = card.querySelector<HTMLButtonElement>('.dlg-inspect-btn');
+        if (button) {
+          button.setAttribute('aria-expanded', String(selected));
+          button.title = selected ? '收起透视' : '在右侧透视子任务详情';
+          button.querySelector('span')!.textContent = selected ? '收起透视' : '透视';
+          if (!next.open) button.focus({ preventScroll: true });
+        }
+      }
+    }
+    if (previous?.id !== nextActive?.id && this.current?.session.collaboration?.pendingApprovals?.length && this.supportsCollaborationV3()) this.renderSession(this.current);
     const treeEligible = nextActive?.kind === 'file' || nextActive?.kind === 'diff';
     if (next.open && treeEligible && this.wbTreeOpen && !this.wbTreeData && !this.wbTreeLoading) {
       void this.loadWorkbenchTree();
@@ -9562,7 +9831,11 @@ export class CockpitApp {
         changed = true;
         return {
           ...tab,
-          ...(latest ? { delegation: latest, title: latest.title, targetModel: latest.targetModel } : {}),
+          ...(latest ? {
+            delegation: latest, title: latest.title, targetModel: latest.targetModel, targetAgentId: latest.targetAgentId, targetEngine: latest.targetEngine,
+            childStageId: latest.childStageId, childWorkItemId: latest.childWorkItemId,
+            ...(latest.childStageId !== tab.childStageId ? { item: undefined, loading: true } : {}),
+          } : {}),
           targetAgentName: resolvedName,
         };
       });
@@ -9570,7 +9843,23 @@ export class CockpitApp {
     }
 
     const activeAfterSync = activeWorkbenchTab(this.workbench);
+    if (activeAfterSync?.kind === 'delegation' && activeAfterSync.delegation?.task) {
+      const tab = activeAfterSync;
+      const revision = tab.delegation!.task!.revision;
+      if (tab.detailRevision !== revision && !tab.fetchingRevision && (!tab.loading || !!tab.detailRevision)) {
+        tab.fetchingRevision = revision;
+        void this.client.delegationDetail(tab.delegationId).then(detail => {
+          this.updateDelegationTab(tab.delegationId, current => {
+            if (current.childStageId !== detail.stage.id || (detail.delegation.task?.revision ?? 0) < revision) return { ...current, fetchingRevision: undefined };
+            return { ...current, detailRevision: revision, fetchingRevision: undefined, loading: false, error: undefined,
+              attempts: detail.attempts, controls: detail.controls, chainSummary: detail.chainSummary,
+              item: current.item ?? { workItem: detail.workItem, stage: detail.stage, session: detail.session } };
+          });
+        }).catch(error => this.updateDelegationTab(tab.delegationId, current => ({ ...current, error: (error as Error).message, fetchingRevision: undefined, detailRevision: revision })));
+      }
+    }
     workspace.classList.toggle('is-wb-open', isOpen);
+    workspace.classList.toggle('is-delegation-open', activeAfterSync?.kind === 'delegation');
     workspace.classList.toggle('is-wb-maximized', isOpen && this.workbench.maximized);
     workspace.style.setProperty('--workbench-w', `${this.workbenchWidthPct}%`);
     if (handle) handle.hidden = !isOpen || this.workbench.maximized;
@@ -9681,7 +9970,8 @@ export class CockpitApp {
       fileDrawer.hidden = true;
       if (delegationDrawer) {
         delegationDrawer.hidden = false;
-        this.renderCollabTimelineWorkbench(delegationDrawer);
+        if (activeTab.settings) this.renderV3Panel(delegationDrawer, this.panelFor('session'), true);
+        else this.renderCollabTimelineWorkbench(delegationDrawer);
       }
     } else if (activeTab.kind === 'native_subagent') {
       this.destroyEditorHost();
@@ -10404,7 +10694,7 @@ export class CockpitApp {
                     if (abort.signal.aborted) return;
                     this.updateDelegationTab(delegationId, tab => ({
                       ...tab,
-                      delegation: detail.delegation,
+                      delegation: detail.delegation, attempts: detail.attempts, controls: detail.controls, chainSummary: detail.chainSummary,
                       item: { workItem: detail.workItem, stage: detail.stage, session: detail.session },
                       loading: false,
                       error: undefined,
@@ -10459,11 +10749,11 @@ export class CockpitApp {
       return;
     }
     const pad = 12;
-    const preferredWidth = vw <= 680 ? 328 : 384;
+    const preferredWidth = popover.classList.contains('cv-popover') ? 424 : vw <= 680 ? 328 : 384;
     const width = Math.min(preferredWidth, Math.max(240, vw - pad * 2));
     const left = Math.max(pad, Math.min(anchorRect.left, vw - width - pad));
     const bottom = Math.max(pad, vh - anchorRect.top + 8);
-    const maxHeight = Math.min(560, Math.max(220, anchorRect.top - pad * 2));
+    const maxHeight = Math.min(popover.classList.contains('cv-popover') ? 660 : 560, Math.max(180, anchorRect.top - pad * 2));
     popover.classList.add('is-fixed-pos');
     popover.style.width = `${Math.round(width)}px`;
     popover.style.maxHeight = `${Math.round(maxHeight)}px`;
@@ -10505,7 +10795,7 @@ export class CockpitApp {
       collab?.activeChainUsed ?? 0,
       collab?.activeChainLimit ?? 0,
       effectiveAgents.map(a => [a.id, a.name, a.engine]),
-      (collab?.delegations ?? []).map(d => [d.id, d.parentAttempt, d.parentRoundNumber, d.chainId, d.chainSeq, d.status, d.title, d.targetAgentId, d.targetModel ?? '', d.targetEffort ?? '', d.mode, d.continuedFromRun, d.changedFilesCount, d.readonlyBreachFiles?.join(',') ?? '', d.livePreview ?? '', d.conclusion ?? '', d.error ?? '', d.startedAt ?? '', d.finishedAt ?? '']),
+      (collab?.delegations ?? []).map(d => [d.id, d.task?.revision, d.deliveredToParent, d.parentAttempt, d.parentRoundNumber, d.chainId, d.chainSeq, d.status, d.title, d.targetAgentId, d.execution, d.faultKind, d.targetModel ?? '', d.targetEffort ?? '', d.mode, d.continuedFromRun, d.changedFilesCount, d.readonlyBreachFiles?.join(',') ?? '', d.livePreview ?? '', d.conclusion ?? '', d.error ?? '', d.startedAt ?? '', d.finishedAt ?? '']),
     ]);
     if (!drawer.querySelector('[data-wb-collab-timeline]') || drawer.dataset.collabTimelineKey !== structuralKey) {
       const prevScrollTop = drawer.querySelector<HTMLElement>('.wb-tl-scroll')?.scrollTop ?? 0;
@@ -10888,6 +11178,7 @@ export class CockpitApp {
       this.collaborationPresets = res.presets ?? [];
       if (this.collabPopoverScope === 'new') this.syncNewCollabControl();
       else if (this.collabPopoverScope === 'session' && this.current) this.renderSession(this.current);
+      if (this.collabPanel) this.refreshPanel(this.collabPanel);
     } catch {
       this.collabPresetsLoaded = false;
     }
@@ -11111,7 +11402,7 @@ export class CockpitApp {
       const existingLastRound = existingItem?.session.rounds.at(-1);
       const detailLastRound = detail.session.rounds.at(-1);
       const preferStreamedItem = Boolean(
-        existingItem
+        existingItem && existingItem.stage.id === detail.stage.id
         && (existingItem.stage.attempts > detail.stage.attempts
           || (existingItem.stage.attempts === detail.stage.attempts
             && ((existingLastRound?.number ?? 0) > (detailLastRound?.number ?? 0)
@@ -11119,7 +11410,9 @@ export class CockpitApp {
                 && existingItem.session.rounds.length >= detail.session.rounds.length
                 && (existingLastRound?.steps.length ?? 0) > (detailLastRound?.steps.length ?? 0))))),
       );
+      if (stillOpen.delegation?.task && (stillOpen.delegation.task.revision > (detail.delegation.task?.revision ?? 0))) return;
       const loadedTab: WorkbenchDelegationTab = {
+        page: stillOpen.page, detailRevision: detail.delegation.task?.revision,
         kind: 'delegation',
         id,
         delegationId: detail.delegation.id,
@@ -11132,11 +11425,12 @@ export class CockpitApp {
         targetEngine: detail.delegation.targetEngine,
         targetModel: detail.delegation.targetModel,
         mode: detail.delegation.mode,
-        delegation: detail.delegation,
+        delegation: detail.delegation, attempts: detail.attempts, controls: detail.controls, chainSummary: detail.chainSummary,
         item: preferStreamedItem ? existingItem! : { workItem: detail.workItem, stage: detail.stage, session: detail.session },
         loading: false,
       };
-      this.setWorkbenchState(upsertWorkbenchTab(this.workbench, loadedTab));
+      this.updateDelegationTab(delegationId, () => loadedTab);
+      if (activeWorkbenchTab(this.workbench)?.id === id) this.syncChildDelegationStream();
     } catch (error) {
       if (this.current?.workItem.id !== parent.workItem.id || reqId !== this.delegationRequest) return;
       this.updateDelegationTab(delegationId, tab => ({ ...tab, loading: false, error: `加载子会话失败：${(error as Error).message}` }));
@@ -11195,7 +11489,10 @@ export class CockpitApp {
         : [],
     );
 
+    const faultShownInHeader = Boolean(!tab.error && tab.delegation?.status === 'failed' && tab.delegation.error
+      && tab.delegation.faultKind && tab.delegation.faultKind === rounds.at(-1)?.error?.kind);
     const childRoundsCacheKey = JSON.stringify([
+      faultShownInHeader,
       tab.delegationId,
       tab.mode,
       speaker,
@@ -11223,6 +11520,7 @@ export class CockpitApp {
         worktree,
         // 只读子任务共用父工作区，绝不把父会话的未提交改动误显示为“子任务已编辑 N 个文件”
         hideRoundDiff: tab.mode === 'readonly',
+        faultShownInHeader: idx === rounds.length - 1 && faultShownInHeader,
       })).join('');
       this.delegationRoundsCache = { key: childRoundsCacheKey, html: roundsHtml };
     }
@@ -11269,6 +11567,12 @@ export class CockpitApp {
       parentPermissionMode,
       worktree,
       briefExpanded: prevBriefOpen,
+      inspector: tab.delegation?.task ? {
+        policy: this.v3Policy('session'), routes: this.collabPanel?.routes ?? [], error: this.collabPanel?.error,
+        loading: this.collabPanel?.loading, intervening: this.collabIntervention?.id === tab.delegationId,
+        selected: this.collabIntervention?.id === tab.delegationId ? this.collabIntervention.selected : undefined,
+        chainSummary: this.current?.session.collaboration?.activeChainSummary,
+      } : undefined,
     };
     const parts = buildDelegationWorkbenchParts(renderOpts);
     const pendingApprovals = tab.item?.session.approvals.filter(a => a.status === 'pending') ?? [];
@@ -11285,6 +11589,11 @@ export class CockpitApp {
       tab.delegation?.status ?? 'running',
       tab.delegation?.targetModel ?? '',
       tab.delegation?.targetEffort ?? '',
+      tab.page, tab.delegation?.task?.revision, tab.delegation?.deliveredToParent,
+      tab.delegation?.execution,
+      tab.delegation?.faultKind,
+      tab.delegation?.error,
+      tab.error,
       tab.delegation?.continuedFromRun ?? 0,
       tab.delegation?.changedFilesCount ?? 0,
       tab.delegation?.readonlyBreachFiles?.join(',') ?? '',
@@ -11301,6 +11610,9 @@ export class CockpitApp {
       agents.map(a => [a.id, a.name]),
     ]);
 
+    const isConversationPage = !tab.delegation?.task || tab.page === 'conversation';
+    const currentScrollPage = isConversationPage ? 'conversation' : (tab.page ?? 'history');
+
     if (!sameDelegation || !prevShell) {
       drawer.innerHTML = delegationWorkbenchHtml(renderOpts);
       const mountedShell = drawer.querySelector<HTMLElement>('[data-wb-delegation]');
@@ -11312,11 +11624,14 @@ export class CockpitApp {
       if (headSlotMounted) headSlotMounted.dataset.headKey = headKey;
       if (approvalsSlot) approvalsSlot.dataset.approvalsKey = approvalsKey;
       if (composeSlot) composeSlot.dataset.composeKey = composeKey;
+      const childInput = composeSlot?.querySelector<HTMLInputElement>('[data-wb-dlg-input]');
+      if (childInput) childInput.value = this.childDrafts.get(tab.delegationId) ?? '';
       if (outlineSlot) outlineSlot.dataset.outlineKey = outlineKey;
       if (scrollSlot) {
         scrollSlot.dataset.scrollKey = scrollKey;
+        scrollSlot.dataset.scrollPage = currentScrollPage;
         hydrateChildToolsAndImages(scrollSlot);
-        scrollSlot.scrollTop = scrollSlot.scrollHeight;
+        scrollSlot.scrollTop = isConversationPage ? scrollSlot.scrollHeight : 0;
       }
       return;
     }
@@ -11339,12 +11654,20 @@ export class CockpitApp {
 
     const scrollSlot = prevShell.querySelector<HTMLElement>('[data-wb-dlg-scroll]');
     if (scrollSlot && scrollSlot.dataset.scrollKey !== scrollKey) {
+      const compareOpen = scrollSlot.querySelector<HTMLDetailsElement>('[data-cv-compare]')?.open;
+      const prevPage = scrollSlot.dataset.scrollPage;
+      const pageChanged = prevPage !== currentScrollPage;
       const wasAtBottom = scrollSlot.scrollHeight - scrollSlot.scrollTop - scrollSlot.clientHeight < 36;
       const prevTop = scrollSlot.scrollTop;
       scrollSlot.innerHTML = parts.scrollBodyHtml;
       scrollSlot.dataset.scrollKey = scrollKey;
+      scrollSlot.dataset.scrollPage = currentScrollPage;
       hydrateChildToolsAndImages(scrollSlot);
-      scrollSlot.scrollTop = wasAtBottom ? scrollSlot.scrollHeight : prevTop;
+      const compare = scrollSlot.querySelector<HTMLDetailsElement>('[data-cv-compare]');
+      if (compare && compareOpen) compare.open = true;
+      scrollSlot.scrollTop = pageChanged
+        ? (isConversationPage ? scrollSlot.scrollHeight : 0)
+        : (isConversationPage && wasAtBottom ? scrollSlot.scrollHeight : prevTop);
     }
 
     const approvalsSlot = prevShell.querySelector<HTMLElement>('[data-wb-dlg-approvals-slot]');
@@ -11356,7 +11679,7 @@ export class CockpitApp {
     const composeSlot = prevShell.querySelector<HTMLElement>('[data-wb-dlg-compose-slot]');
     if (composeSlot && composeSlot.dataset.composeKey !== composeKey) {
       const prevInput = composeSlot.querySelector<HTMLInputElement>('[data-wb-dlg-input]');
-      const preservedDraft = prevInput?.value ?? '';
+      const preservedDraft = prevInput?.value ?? this.childDrafts.get(tab.delegationId) ?? '';
       const wasFocused = Boolean(prevInput && document.activeElement === prevInput);
       composeSlot.innerHTML = parts.footerHtml;
       composeSlot.dataset.composeKey = composeKey;
@@ -12321,6 +12644,7 @@ export class CockpitApp {
         this.openSkillsView(target.dataset.openSkillsEngine as SkillsViewTab);
         return;
       }
+      if (this.handleCollabNavigation(target as HTMLButtonElement)) return;
       if (target.hasAttribute('data-open-engines-view')) {
         const eng = target.dataset.openEnginesView?.trim();
         const engineId = eng && eng !== 'all' ? eng : undefined;
@@ -12979,6 +13303,10 @@ export class CockpitApp {
         }
       }
       if (target.dataset.dlgOpen) {
+        if (target.classList.contains('dlg-inspect-btn') && target.getAttribute('aria-expanded') === 'true') {
+          this.closeDelegationWorkbench();
+          return;
+        }
         if (this.sessionOverviewOpen) { this.sessionOverviewOpen = false; this.render(); }
         void this.openDelegationTab(target.dataset.dlgOpen, target);
         return;
@@ -13136,7 +13464,10 @@ export class CockpitApp {
         const active = (this.current.session.collaboration?.delegations ?? []).filter(d => isActiveDelegationStatus(d.status));
         if (active.length) {
           void this.action(async () => {
-            for (const d of active) await this.client.cancelDelegation(d.id, '用户在协作停靠条取消全部子任务');
+            for (const d of active) {
+              if (d.task) await this.client.controlDelegation(d.id, { action: 'cancel', revision: d.task.revision, runNo: d.task.runNo, attemptNo: d.task.attemptNo, requestId: globalThis.crypto.randomUUID() });
+              else await this.client.cancelDelegation(d.id, '用户在协作停靠条取消全部子任务');
+            }
           });
         }
         return;
@@ -13508,6 +13839,12 @@ export class CockpitApp {
     }, { signal });
     this.root.addEventListener('input', event => {
       const targetEl = event.target as HTMLInputElement | null;
+      if (targetEl?.hasAttribute?.('data-wb-dlg-input')) {
+        const id = targetEl.closest<HTMLElement>('[data-wb-dlg-compose]')?.dataset.dlgId;
+        if (id && targetEl.value) this.childDrafts.set(id, targetEl.value);
+        else if (id) this.childDrafts.delete(id);
+        return;
+      }
       if (targetEl?.hasAttribute?.('data-agent-search')) {
         this.agentSearchQuery = targetEl.value;
         this.syncNewAgentControl();
@@ -13917,6 +14254,12 @@ export class CockpitApp {
     }, { signal });
     this.root.addEventListener('change', event => {
       const checkbox = event.target as HTMLInputElement;
+      if (checkbox.dataset.cvEdit) { void this.editCollabSettings(checkbox); return; }
+      if (checkbox.dataset.cvReplace && this.collabIntervention?.id === checkbox.dataset.cvReplace) {
+        this.collabIntervention.selected = checkbox.value;
+        this.renderWorkbench();
+        this.root.querySelector<HTMLElement>('[data-cv-replace]')?.focus(); return;
+      }
       if (checkbox.closest('[data-proc-settings-form]') && this.confirmDialog?.kind === 'process-governance') {
         const form = checkbox.closest<HTMLFormElement>('[data-proc-settings-form]');
         if (form) this.syncProcessDialogDraft(form);
@@ -14386,7 +14729,7 @@ export class CockpitApp {
           const selectedWorkspaceMode = this.newProject()?.isGitRepo === false ? 'local' : this.newWorkspaceMode;
           const selectedBaseRef = selectedWorkspaceMode === 'worktree' ? this.newWorkspaceBaseRef.trim() : '';
           const knownLegacyCore = this.isLegacyCollabCore();
-          const collabInput: SessionCollaborationPolicyInput | undefined = this.newCollabEnabled
+          const collabInput: SessionCollaborationPolicyInput | undefined = this.supportsCollaborationV3() ? this.v3Policy('new') : this.newCollabEnabled
             ? {
                 enabled: true,
                 strategy: this.newCollabStrategy,
@@ -14423,7 +14766,7 @@ export class CockpitApp {
               ...(collabInput ? { collaboration: collabInput } : {}),
             });
           } catch (err) {
-            if (!knownLegacyCore && collabInput && isLegacyCollabPatchError(err, collabInput)) {
+            if (!knownLegacyCore && collabInput && !collabInput.version && isLegacyCollabPatchError(err, collabInput)) {
               this.legacyCollabFallbackHit = true;
               this.renderRailState();
               this.renderCoreSyncBanner();
@@ -14435,6 +14778,7 @@ export class CockpitApp {
               throw err;
             }
           }
+          this.newCollabPolicies.delete(projectId);
           savePreference('newSessionProject', projectId);
           this.newGoal = ''; this.newGoalMode = false; this.composerAddPopover = null; this.newCollabEnabled = false; this.newCollabStrategy = 'auto'; this.newCollabStrategyScope = 'turn'; this.newCollabReturnAfterTurn = undefined; this.newCollabReviewers = undefined; this.newCollabAllowedAgentIds = undefined; this.newCollabMaxPerChain = 6; this.collabPopoverScope = null; this.collabFocusedReviewerSlot = null; this.newModel = 'default'; this.newEffort = 'default'; this.newServiceTier = 'default'; this.newWorkspaceBaseRef = ''; this.newCustomModelOpen = false; this.newCustomModelDraft = ''; this.modelEffortPopover = null; this.serviceTierPopover = null; this.effortFallbackNotice = '';
           if (newEditor) { setComposerValue(newEditor, '', []); resetComposerUndo(newEditor, ''); }
@@ -14448,13 +14792,27 @@ export class CockpitApp {
         const body = inputEl?.value.trim() ?? '';
         if (childStageId && body && this.online && !this.busy) {
           void this.action(async () => {
-            await this.client.sendStageInput(childStageId, body);
-            if (inputEl) inputEl.value = '';
+            const tab = activeWorkbenchTab(this.workbench);
+            const t = tab?.kind === 'delegation' && tab.delegationId === delegationId ? tab.delegation?.task : undefined;
+            if (delegationId && t) {
+              const { revision, runNo, attemptNo } = t;
+              const previous = this.childMessageIds.get(delegationId);
+              const id = previous?.text === body ? previous.id : globalThis.crypto.randomUUID();
+              this.childMessageIds.set(delegationId, { text: body, id });
+              await this.client.sendStageInput(childStageId, body, [], [], id, { revision, runNo, attemptNo });
+              this.childMessageIds.delete(delegationId);
+            } else await this.client.sendStageInput(childStageId, body);
             if (delegationId) {
+              const draft = this.childDrafts.get(delegationId);
+              if (!draft || draft.trim() === body) {
+                this.childDrafts.delete(delegationId);
+                const currentInput = this.root.querySelector<HTMLInputElement>('[data-wb-dlg-input]');
+                if (currentInput?.form?.dataset.dlgId === delegationId) currentInput.value = '';
+              }
               const detail = await this.client.delegationDetail(delegationId);
               this.updateDelegationTab(delegationId, tab => ({
                 ...tab,
-                delegation: detail.delegation,
+                delegation: detail.delegation, attempts: detail.attempts, controls: detail.controls, chainSummary: detail.chainSummary,
                 item: { workItem: detail.workItem, stage: detail.stage, session: detail.session },
               }));
             }
@@ -14819,15 +15177,19 @@ export class CockpitApp {
           return;
         }
         if (this.collabPopoverScope) {
+          const panel = this.collabPanel;
+          if (panel && this.supportsCollaborationV3()) { this.leaveCollabPage(panel); return; }
           const prev = this.collabPopoverScope;
           this.collabPopoverScope = null;
-    this.collabFocusedReviewerSlot = null;
-    this.composerAddPopover = null;
-    this.closeHandoffPalette(false);
+          this.collabFocusedReviewerSlot = null;
           if (prev === 'new') this.syncNewCollabControl();
           else this.render();
           this.root.querySelector<HTMLElement>(`[data-collab-open-popover="${prev}"]`)?.focus();
           return;
+        }
+        if (this.collabIntervention && this.root.querySelector('.cv-intervene')) {
+          this.collabIntervention = undefined; this.renderWorkbench();
+          this.root.querySelector<HTMLElement>('[data-cv-tools]')?.focus(); return;
         }
         if (this.contextPopoverOpen) { this.contextPopoverOpen = false; this.render(); return; }
         if (this.sessionOverviewOpen) { this.sessionOverviewOpen = false; this.render(); this.root.querySelector<HTMLElement>('[data-session-overview-toggle]')?.focus(); return; }
@@ -17817,6 +18179,7 @@ export class CockpitApp {
     this.permissionPopover = null;
     this.serviceTierPopover = null;
     this.agentPopoverOpen = false;
+    this.collabPopoverScope = null;
     this.closeContextMenu();
     this.closeProjectMenu();
     this.slashCtrl.close();
@@ -17841,6 +18204,7 @@ export class CockpitApp {
     this.permissionPopover = null;
     this.serviceTierPopover = null;
     this.agentPopoverOpen = false;
+    this.collabPopoverScope = null;
     this.closeContextMenu();
     this.closeProjectMenu();
     this.slashCtrl.close();

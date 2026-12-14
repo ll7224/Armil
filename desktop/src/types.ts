@@ -1,3 +1,4 @@
+import type { CollaborationSettings } from '../../src/task-center/collaboration-v3.js';
 /**
  * 桌面端用到的核心接口数据类型（与 src/task-center/api-contract.ts 中的定义对应，只保留界面需要的字段）。
  */
@@ -39,6 +40,8 @@ export type CollaborationStrategy = 'auto' | 'verify' | 'dual_review';
 export type CollaborationStrategyScope = 'turn' | 'session';
 
 export interface CollaborationReturnTarget {
+  reviewers?: CollaborationReviewerSpec[];
+  strategyScope?: CollaborationStrategyScope;
   enabled: boolean;
   strategy: CollaborationStrategy;
 }
@@ -50,13 +53,15 @@ export interface CollaborationTurnBinding {
 }
 
 export interface CollaborationReviewerSpec {
+  accountId?: string;
+  routeLabel?: string;
   agentId: string;
   model?: string;
   effort?: string;
   focus?: string;
 }
 
-export interface SessionCollaborationPolicyInput {
+export interface SessionCollaborationPolicyInput extends CollaborationSettings {
   enabled: boolean;
   strategy?: CollaborationStrategy;
   strategyScope?: CollaborationStrategyScope;
@@ -68,7 +73,7 @@ export interface SessionCollaborationPolicyInput {
   longRunRemindMinutes?: number;
 }
 
-export interface SessionCollaborationPolicy {
+export interface SessionCollaborationPolicy extends CollaborationSettings {
   enabled: boolean;
   strategy?: CollaborationStrategy;
   strategyScope?: CollaborationStrategyScope;

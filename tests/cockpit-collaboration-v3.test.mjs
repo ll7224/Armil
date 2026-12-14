@@ -1,0 +1,895 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openDatabase } from '../src/task-center/db.ts';
+import { TaskStore } from '../src/task-center/store.ts';
+import { DelegationCoordinator } from '../src/task-center/delegation-coordinator.ts';
+import { createCockpitDelegationCoordinator } from '../src/task-center/delegation-runtime.ts';
+import { sendFileBoxRequest } from '../src/task-center/delegation-ipc.ts';
+import { handleCollabMcpRpcRequest } from '../src/task-center/collab-mcp-server.ts';
+import { summarizeChainExecution } from '../src/task-center/collaboration-v3.ts';
+import { childExecution } from '../src/task-center/delegation-outcome.ts';
+import { createClaudeReplayParser } from '../src/task-center/session.ts';
+import { createCodexReplayParser } from '../src/task-center/codex-session.ts';
+import { createAgyReplayParser } from '../src/task-center/agy-live.ts';
+import { createPiRpcReplayParser, piPromptLine } from '../src/task-center/engines/drivers/pi-rpc-driver.ts';
+
+const route = (id, channel, accountId, model = 'a', agentId = 'codex', tier = 1) => ({
+  id, agentId, name: agentId, engine: agentId === 'alias' ? 'codex' : agentId, model, tier,
+  accountId, channel, accountLabel: accountId, routeLabel: channel,
+});
+const relay = route('relay', 'xingchi', 'relay-1');
+const sibling = route('sibling', 'xingchi', 'relay-2');
+const official = route('official', 'official', 'official');
+const second = route('second', 'official', 'second', 'b', 'claude');
+const changedModel = route('new-model', 'xingchi', 'relay-1', 'b');
+const finding = { evidence: 'src/index.ts:10', decision: 'adopted', reason: '已增加断言', verification: '边界测试通过' };
+const approval = (d, action, ext) => ({ action, requestId: `${action}-${d.task.revision}`, revision: d.task.revision,
+  runNo: d.task.runNo, attemptNo: d.task.attemptNo, ...ext });
+const execution = { stageAttempt: 1, inputSeq: 1, requestedModel: 'a', reportedModel: 'a' };
+const success = { sessionState: 'review', conclusion: '独立核对通过', execution };
+const failure = (kind = 'client_not_allowed') => ({ sessionState: 'failed', faultKind: kind, error: kind,
+  effectsClear: true, pendingApproval: false, execution: { stageAttempt: 1, inputSeq: 1, requestedModel: 'a' } });
+
+/** 隔离 SQLite + File-Box；只模拟 Git、CLI 进程和父会话收件箱。 */
+function fixture(t, policy = {}, routes = [relay, sibling, official, second], goal = '排查 Codex 的报错') {
+  const dir = mkdtempSync(join(tmpdir(), 'armil-relay-'));
+  const file = join(dir, 'center.db');
+  let db = openDatabase(file).db;
+  let store = new TaskStore(db);
+  const parent = store.createWorkItem({ template: 'session', projectId: 'demo', title: goal, goal,
+    collaboration: { enabled: true, version: 3, processEnabled: true, ...policy }, requestedAgents: { develop: 'main' } });
+  const stageId = store.listStageTasks(parent.id)[0].id;
+  const started = [], deliveries = [], stopped = [];
+  const h = { tree: 'v1', running: false, pending: [], started, deliveries, stopped, routes, parent, stageId, store };
+  const runtime = {
+    listAgents: () => [...new Map(routes.map(r => [r.agentId, { id: r.agentId, engine: r.engine, name: r.name, projectIds: ['demo'], permissionMode: 'auto' }])).values()],
+    listRoutes: () => h.routes,
+    getParentContext: () => ({ parentStageId: stageId, parentAttempt: 1, parentRoundNumber: 1, parentAgentId: 'main', parentAgentLabel: '主会话',
+      parentPermissionMode: 'auto', worktree: dir, isRunningTurn: h.running, goalActive: h.goalActive }),
+    captureWorktreeTree: () => h.tree,
+    diffWorktreeFiles: (_w, a, b) => a === b ? [] : [{ path: 'index.ts' }],
+    startChildSession: d => { store.claimStage(d.childStageId, 'fake', 30000, d.targetAgentId); started.push(d); },
+    continueChildSession: d => { started.push(d); },
+    stopChildSession: async d => { stopped.push(d); await h.onStop?.(d); },
+    inspectChildAfterRestart: d => h.inspect?.(d) ?? { alive: true },
+    listChildPendingApprovals: () => h.pending,
+    wakeParentSession: (_pid, _stage, text, ids, key) => {
+      if (!deliveries.some(x => x.key === key)) deliveries.push({ text, ids, key });
+      if (h.dropAck) throw new Error('lost ack');
+    },
+    notifyParentChanged: () => {}, longRunRemindMinutes: () => 30,
+  };
+  function open() {
+    h.c = new DelegationCoordinator(store, runtime, dir);
+    const { collabDir, nonce } = h.c.attachParentSession(parent.id, stageId, 1);
+    h.ipc = { dir: collabDir, nonce, stageId, timeoutMs: 2000, pollMs: 5 };
+  }
+  open();
+  h.c.bindCollaborationTurn(parent.id, 1, 1);
+  h.c.beginUserChain(parent.id, goal);
+  h.restart = async () => {
+    h.c.stop(); db.close(); db = openDatabase(file).db; h.store = store = new TaskStore(db); open(); await h.c.reconcileOnStartup();
+  };
+  h.get = d => store.getDelegation(d.id);
+  h.delegate = (params = {}) => sendFileBoxRequest(h.ipc, 'delegate', { to: 'codex', task: '核查变更', ...params });
+  h.start = async params => {
+    const res = await h.delegate(params);
+    assert.equal(res.ok, true, res.error);
+    return store.getDelegation(res.data.delegationId);
+  };
+  h.receipt = (d, findings = [finding]) => sendFileBoxRequest(h.ipc, 'receipt', {
+    delegationId: d.id, revision: d.task.revision, runNo: d.task.runNo, attemptNo: d.task.attemptNo, findings,
+  });
+  h.settle = (d, outcome) => h.c.onChildRoundSettled(d.childStageId, outcome);
+  h.gap = () => h.c.deliveryGap(parent.id, true);
+  h.patch = delta => store.patchWorkItemCollaboration(parent.id, { version: 3, revision: h.c.effectivePolicy(parent.id).revision, ...delta }, 'admin');
+  t.after(() => { h.c.stop(); db.close(); rmSync(dir, { recursive: true, force: true }); });
+  return h;
+}
+
+test('AC-04: same-channel accounts are skipped for this chain; an old success cannot settle the replacement', async t => {
+  const h = fixture(t, {}, [relay, sibling, { ...official, effort: 'high' }, second]);
+  const d = await h.start();
+  await h.settle(d, failure());
+  const next = h.get(d);
+  assert.equal(next.task.route.id, 'official');
+  assert.equal(next.targetEffort, 'high');
+  assert.equal(h.store.getWorkItem(next.childWorkItemId).effort, 'high');
+  assert.equal(h.store.delegationHistory(d.id)[0].targetEffort, undefined);
+  assert.equal(next.task.origin, 'auto');
+  assert.equal(h.deliveries.length, 0);
+  await h.settle(d, success);
+  assert.equal(h.get(d).status, 'running');
+  await h.restart();
+  const other = await h.start({ task: '另查数据通路' });
+  assert.equal(other.task.route.id, 'official');
+  await h.settle(next, success);
+  assert.equal(h.deliveries.length, 0);
+  await h.settle(other, success);
+  assert.equal(h.deliveries.length, 1);
+  assert.deepEqual(new Set(h.deliveries[0].ids), new Set([d.id, other.id]));
+  assert.equal(h.store.delegationHistory(d.id)[0].faultKind, 'client_not_allowed');
+  h.c.beginUserChain(h.parent.id, '另一条任务');
+  assert.equal((await h.start()).task.route.id, 'relay');
+});
+
+test('AC-04: two recoveries are shared between account, model and engine; exhaustion returns only a failed auxiliary result', async t => {
+  const h = fixture(t, {}, [relay, sibling, route('alt', 'xingchi', 'relay-2', 'b'), second]);
+  const d = await h.start();
+  await h.settle(d, failure('auth'));
+  assert.equal(h.get(d).task.route.id, 'sibling');
+  await h.settle(h.get(d), failure('model_unavailable'));
+  assert.equal(h.get(d).task.route.id, 'alt');
+  await h.settle(h.get(d), failure('quota'));
+  assert.equal(h.started.length, 3);
+  assert.equal(h.get(d).task.recoveries, 2);
+  assert.equal(h.get(d).status, 'failed');
+  assert.equal(h.deliveries.length, 1);
+  assert.match(h.deliveries[0].text, /未完成/);
+  assert.equal(h.c.buildCollaborationState(h.parent.id).activeChainUsed, 1);
+});
+
+test('AC-04: autonomous cross-agent fallback vs a named request and a locked reviewer', async t => {
+  const auto = fixture(t, {}, [relay, route('weaker', 'new', 'x', 'b', 'other', 3), second]);
+  const first = await auto.start({ origin: 'user' });
+  await auto.settle(first, failure());
+  assert.equal(auto.get(first).targetAgentId, 'claude');
+  const named = fixture(t, {}, [relay, second], '请让 Codex 复核改动');
+  const user = await named.start({ origin: 'auto' });
+  await named.settle(user, failure());
+  assert.equal(named.started.length, 1);
+  assert.ok(named.get(user).task.hold);
+  assert.equal(named.deliveries.length, 0);
+  const strict = fixture(t, { strategy: 'verify', reviewers: [{ agentId: 'codex', model: 'a', routeLabel: 'xingchi' }] });
+  const locked = await strict.start();
+  await strict.settle(locked, failure());
+  assert.ok(strict.get(locked).task.hold);
+  assert.equal(strict.started.length, 1);
+});
+
+test('AC-04: policy, quota, pending tools, side effects and unverified snapshots fail closed', async t => {
+  for (const scenario of ['forbidden', 'unknown', 'dirty', 'effects', 'approval', 'goal', 'stop', 'narrow']) {
+    const h = fixture(t, {}, [relay, official]);
+    const d = await h.start();
+    const outcome = failure(scenario === 'forbidden' ? 'forbidden' : 'client_not_allowed');
+    if (scenario === 'dirty') h.tree = 'changed';
+    if (scenario === 'unknown') h.tree = undefined;
+    if (scenario === 'effects') outcome.effectsClear = false;
+    if (scenario === 'approval') h.pending.push({ delegationId: d.id });
+    if (scenario === 'goal') h.goalActive = true;
+    if (scenario === 'stop') h.onStop = () => { throw new Error('still alive'); };
+    if (scenario === 'narrow') h.onStop = () => h.patch({ allowedAgentIds: [] });
+    await h.settle(d, outcome);
+    assert.equal(h.started.length, 1, scenario);
+    if (scenario === 'stop') assert.equal(h.get(d).status, 'stop_unconfirmed');
+    if (!['forbidden', 'narrow'].includes(scenario)) assert.equal(h.deliveries.length, 0, scenario);
+  }
+});
+
+test('AC-04: takeover during stop survives restart and suppresses the relay and pending delivery', async t => {
+  const h = fixture(t);
+  const d = await h.start();
+  h.onStop = async () => { await h.c.control(d.id, approval(h.get(d), 'takeover')); };
+  await h.settle(d, failure());
+  await h.restart();
+  assert.equal(h.get(d).task.owner, 'user');
+  assert.equal(h.started.length, 1);
+  assert.equal(h.deliveries.length, 0);
+  await assert.rejects(h.c.control(d.id, approval(h.get(d), 'return')), /可核实/);
+  await h.c.control(d.id, approval(h.get(d), 'handback'));
+  assert.equal(h.deliveries.length, 1);
+});
+
+test('AC-04: failed callback acknowledgement reuses the same inbox key after two restarts', async t => {
+  const h = fixture(t);
+  const d = await h.start();
+  await h.settle(d, failure());
+  h.dropAck = true;
+  await assert.rejects(h.settle(h.get(d), success), /lost ack/);
+  assert.equal(h.get(d).deliveredToParent, false);
+  h.dropAck = false;
+  await h.restart(); await h.restart();
+  assert.equal(h.deliveries.length, 1);
+  assert.equal(h.get(d).deliveredToParent, true);
+  assert.equal(h.started.length, 2);
+});
+
+const verify = { strategy: 'verify', reviewers: [{ agentId: 'codex' }], strategyScope: 'session' };
+const dual = { strategy: 'dual_review', reviewers: [{ agentId: 'codex' }, { agentId: 'claude' }], strategyScope: 'session' };
+test('AC-05: delivered, pending, adopted without verification and handled are separate; the last state requires every finding', async t => {
+  const h = fixture(t, verify);
+  const d = await h.start();
+  assert.equal((await h.receipt(d)).ok, false);
+  await h.settle(d, success);
+  assert.ok(h.gap());
+  const first = h.get(d);
+  const args = { delegationId: d.id, revision: first.task.revision, runNo: 1, attemptNo: 1,
+    findings: [{ ...finding, decision: 'pending', verification: undefined }, { ...finding, evidence: 'spec:3', decision: 'rejected', reason: '协议已限制空值' }] };
+  const rpc = await handleCollabMcpRpcRequest({ id: 1, method: 'tools/call', params: { name: 'collab_receipt', arguments: args } }, h.ipc);
+  assert.equal(JSON.parse(rpc.result.content[0].text).data.handled, false);
+  assert.match(h.gap(), /待处理/);
+  assert.ok(h.c.buildCollaborationSummariesBatch([h.store.getWorkItem(h.parent.id)]).get(h.parent.id).deliveryGap);
+  assert.equal((await h.receipt(first)).ok, false, 'stale revision');
+  assert.equal((await sendFileBoxRequest(h.ipc, 'receipt', { ...args, action: 'waive' })).ok, false);
+  assert.equal((await h.receipt(h.get(d), [{ ...finding, verification: undefined }])).data.handled, false);
+  assert.ok(h.gap());
+  assert.equal((await h.receipt(h.get(d))).data.handled, true);
+  assert.equal(h.get(d).task.findings.length, 2);
+  assert.equal(h.gap(), undefined);
+  await h.restart();
+  assert.equal(h.gap(), undefined);
+  h.c.beginUserChain(h.parent.id, '核对新的输入要求');
+  assert.ok(h.gap(), 'a different user instruction cannot borrow evidence from an older chain');
+});
+
+test('AC-05: no duplicate dispatch, unchanged recheck needs new evidence, old receipts cannot close a new run', async t => {
+  const h = fixture(t, verify);
+  const d = await h.start();
+  await h.settle(d, success);
+  await h.receipt(h.get(d));
+  assert.equal(h.gap(), undefined);
+  assert.equal((await h.delegate()).data.reused, true);
+  assert.equal(h.started.length, 1);
+  assert.equal((await h.delegate({ continueDelegationId: d.id })).code, 'NO_NEW_EVIDENCE');
+  const prev = h.get(d);
+  h.tree = 'v2';
+  assert.ok(h.gap());
+  const again = await h.start({ continueDelegationId: d.id, task: '复检修复部分', evidence: '新增样例 B' });
+  assert.equal(again.id, d.id);
+  assert.equal(again.task.runNo, 2);
+  assert.equal(again.task.attemptNo, 1);
+  assert.equal(again.task.recoveries, 0);
+  assert.equal(again.task.findings, undefined);
+  await h.settle(d, success);
+  assert.equal(h.get(d).status, 'running', 'earlier input receipt is stale');
+  await h.settle(again, { ...success, execution: { ...execution, inputSeq: 2 } });
+  assert.equal((await h.receipt(prev)).ok, false);
+  assert.equal((await h.receipt(h.get(d))).ok, true);
+  assert.equal(h.gap(), undefined);
+  assert.equal((await h.delegate({ continueDelegationId: d.id, evidence: '新增样例 B' })).code, 'NO_NEW_EVIDENCE');
+  assert.equal(h.store.delegationHistory(d.id).length, 2);
+  assert.equal(h.c.buildCollaborationState(h.parent.id).activeChainUsed, 2);
+  assert.equal(h.deliveries.length, 2);
+});
+
+test('AC-05: dual review uses two distinct real engines on the same tree; one valid report survives a retry', async t => {
+  const h = fixture(t, dual, [relay, official, second]);
+  const a = await h.start();
+  const b = await h.start({ to: 'claude' });
+  await h.settle(a, failure());
+  await h.settle(b, success);
+  assert.ok(h.gap());
+  await h.settle(h.get(a), success);
+  await h.receipt(h.get(a));
+  assert.match(h.gap(), /2\/2/);
+  await h.receipt(h.get(b));
+  assert.equal(h.gap(), undefined);
+  h.tree = 'v2';
+  assert.ok(h.gap());
+  const alias = fixture(t, { ...dual, reviewers: [{ agentId: 'codex' }, { agentId: 'alias' }] }, [relay, route('alias', 'elsewhere', 'y', 'b', 'alias')]);
+  const one = await alias.start();
+  const two = await alias.start({ to: 'alias' });
+  await alias.settle(one, success); await alias.settle(two, success);
+  await alias.receipt(alias.get(one)); await alias.receipt(alias.get(two));
+  assert.match(alias.gap(), /2\/2/);
+});
+
+test('AC-05: a cancelled review does not count or silently waive; an explicit waiver is audited for this chain only', async t => {
+  const h = fixture(t, dual);
+  const first = await h.start();
+  const missing = await h.start({ to: 'claude' });
+  await h.settle(first, success);
+  await h.c.control(missing.id, approval(missing, 'cancel'));
+  await h.receipt(h.get(first));
+  assert.match(h.gap(), /2\/2/);
+  await assert.rejects(h.c.control(missing.id, approval(h.get(missing), 'waive')), /原因/);
+  const cmd = approval(h.get(missing), 'waive', { reason: '本次仅验收第一份结论' });
+  await h.c.control(missing.id, cmd);
+  await h.c.control(missing.id, cmd);
+  assert.equal(h.gap(), undefined);
+  assert.equal(h.get(missing).status, 'cancelled');
+  assert.equal(h.store.controlLog(missing.id).filter(e => e.command.action === 'waive').length, 1);
+  await h.restart();
+  assert.equal(h.gap(), undefined);
+  h.c.beginUserChain(h.parent.id, '实现新版本');
+  assert.match(h.gap(), /1\/2/);
+});
+
+test('AC-05: an exploratory result is not proof of the requested scope, but a processed verification on the same version is reusable', async t => {
+  const h = fixture(t, { ...verify, reviewers: [{ agentId: 'codex', focus: '边界检查' }] });
+  const read = await h.start({ intent: '探索', task: '只定位文档' });
+  await h.settle(read, success); await h.receipt(h.get(read));
+  assert.ok(h.gap());
+  const check = await h.start({ intent: '验证', task: '执行边界检查', expected: '边界检查' });
+  await h.settle(check, success); await h.receipt(h.get(check));
+  assert.equal(h.gap(), undefined);
+  assert.equal((await h.delegate({ task: '复核', expected: '边界检查' })).data.delegationId, check.id);
+  assert.equal(h.started.length, 2);
+});
+
+test('AC-02: V3 one-turn policy patches honor the process switch and restore the explicit target after restart-safe binding', t => {
+  const h = fixture(t, { processEnabled: true, strategy: 'auto' });
+  const reviewers = [{ agentId: 'codex', model: 'a', focus: '边界' }];
+  const armed = h.patch({
+    enabled: false,
+    strategy: 'verify',
+    strategyScope: 'turn',
+    reviewers,
+    returnAfterTurn: { enabled: false, strategy: 'auto' },
+  }).policy;
+  assert.equal(armed.processEnabled, false, 'legacy enabled input maps to the independent V3 process switch when processEnabled is absent');
+  assert.equal(armed.enabled, true, 'the required review remains active while process collaboration is off');
+  assert.deepEqual(armed.returnAfterTurn, { enabled: false, strategy: 'auto' });
+
+  h.c.bindCollaborationTurn(h.parent.id, 1, 1);
+  const reverted = h.store.revertCollaborationAfterTurn(h.parent.id);
+  assert.equal(reverted.reverted, true);
+  assert.equal(reverted.policy.processEnabled, false);
+  assert.equal(reverted.policy.enabled, false);
+  assert.equal(reverted.policy.strategy, 'auto');
+  assert.equal(reverted.policy.strategyScope, undefined);
+  assert.equal(reverted.policy.turnBinding, undefined);
+  assert.ok(reverted.policy.revision > armed.revision);
+});
+
+test('AC-04: retry backoff ignores late success and the second consecutive failure trips the circuit', async t => {
+  const h = fixture(t);
+  const d = await h.start();
+  const settlement = h.settle(d, failure('network'));
+  await new Promise(resolve => setTimeout(resolve, 30));
+  await h.settle(d, success);
+  await settlement;
+  assert.equal(h.get(d).task.attemptNo, 2);
+  assert.equal(h.deliveries.length, 0);
+  await h.settle(h.get(d), failure('network'));
+  assert.match(h.get(d).task.hold, /连续失败/);
+  assert.equal(h.started.length, 2);
+  assert.equal(h.deliveries.length, 0);
+});
+
+test('AC-04: a replacement writer needs fresh approval; denial is final and never replayed automatically', async t => {
+  const h = fixture(t);
+  const first = await h.start({ mode: 'write', task: '修改文件' });
+  assert.equal(first.startApprovalStatus, 'pending');
+  assert.equal(h.started.length, 0);
+  await h.c.control(first.id, approval(first, 'approve'));
+  assert.equal(h.started.length, 1);
+  await h.settle(h.get(first), failure());
+  const waiting = h.get(first);
+  assert.equal(waiting.startApprovalStatus, 'pending');
+  assert.equal(h.started.length, 1);
+  assert.equal(h.store.getStageTask(waiting.childStageId).status, 'blocked');
+  await h.restart();
+  assert.equal(h.started.length, 1);
+  await h.c.control(first.id, approval(waiting, 'deny'));
+  assert.equal(h.get(first).startApprovalStatus, 'denied');
+  assert.equal(h.get(first).task.recoveries, 0, 'denied before the call does not consume a recovery');
+  assert.equal(h.get(first).task.recoveryReserved, undefined);
+  assert.equal(h.started.length, 1);
+  assert.equal((await h.delegate({ mode: 'write', task: '修改文件' })).ok, false);
+});
+
+test('AC-04: manual replacement neither resets recovery budget nor grants a new delivery; stale controls cannot replace it again', async t => {
+  const h = fixture(t, { maxRecoveries: 1 }, [relay, official, second], '请让 Codex 复核改动');
+  const d = await h.start();
+  await h.settle(d, failure());
+  await h.settle(h.get(d), failure('quota'));
+  const held = h.get(d);
+  assert.ok(held.task.hold);
+  const cmd = approval(held, 'reassign', { routeId: 'second' });
+  const result = await h.c.control(d.id, cmd);
+  const repeat = await h.c.control(d.id, cmd);
+  assert.equal(result.childStageId, repeat.childStageId);
+  assert.equal(result.status, repeat.status);
+  assert.equal(h.get(d).task.recoveries, 1);
+  assert.equal(h.started.length, 3);
+  await assert.rejects(h.c.control(d.id, { ...cmd, requestId: 'different' }), /已变化/);
+  await h.settle(h.get(d), success);
+  assert.equal(h.deliveries.length, 1);
+  assert.equal(h.store.delegationHistory(d.id).length, 3);
+});
+
+test('AC-04: an interrupted stop is reconciled as a failure, not cancellation or success', async t => {
+  const h = fixture(t);
+  const d = await h.start();
+  h.onStop = () => { throw new Error('unconfirmed'); };
+  await h.settle(d, failure());
+  h.inspect = () => ({ alive: false, settled: success });
+  await h.restart();
+  assert.equal(h.get(d).status, 'failed');
+  assert.equal(h.get(d).faultKind, 'client_not_allowed');
+  assert.equal(h.get(d).task.stopped, true);
+  assert.equal(h.started.length, 1);
+  assert.equal(h.deliveries.length, 0);
+});
+
+test('AC-04: route restrictions cover later work and fixed accounts are not silently rotated on failure', async t => {
+  const h = fixture(t, {}, [relay, changedModel, sibling, official]);
+  const d = await h.start();
+  await h.settle(d, failure('model_unavailable'));
+  assert.equal(h.get(d).task.route.id, 'official');
+  assert.ok(h.c.routesForParent(h.parent.id).find(r => r.id === sibling.id).unavailable);
+  assert.equal(h.c.routesForParent(h.parent.id).find(r => r.id === changedModel.id).unavailable, undefined);
+  const next = await h.start({ task: '核对其他模型', model: 'b' });
+  assert.equal(next.task.route.id, changedModel.id);
+  const fixed = fixture(t, {}, [{ ...relay, fixedAccount: true }, { ...official, fixedAccount: true }]);
+  const locked = await fixed.start();
+  await fixed.settle(locked, failure());
+  assert.equal(fixed.started.length, 1);
+  assert.equal(fixed.get(locked).task.route.id, 'relay');
+  assert.equal(fixed.get(locked).status, 'failed', 'a fixed account has no automatic route replacement');
+});
+
+test('AC-02: all six combinations keep process work independent from required read-only verification', async t => {
+  for (const processEnabled of [false, true]) for (const policy of [{ strategy: 'auto' }, verify, dual]) {
+    const h = fixture(t, { ...policy, processEnabled });
+    const p = h.c.effectivePolicy(h.parent.id);
+    assert.equal(p.enabled, processEnabled || policy.strategy !== 'auto');
+    assert.equal((await h.delegate({ intent: '探索', task: '阅读日志' })).ok, processEnabled);
+    if (!processEnabled) assert.equal((await h.delegate({ mode: 'write' })).ok, false);
+    for (const reviewer of policy.reviewers ?? []) {
+      const d = await h.start({ to: reviewer.agentId, intent: '验证' });
+      assert.equal(d.task.origin, 'review');
+      await h.settle(d, success);
+    }
+    for (const d of h.started.filter(d => d.task.origin === 'auto')) await h.settle(d, success);
+    for (const d of h.started.filter(d => d.task.origin === 'review')) assert.equal((await h.receipt(h.get(d))).ok, true);
+    assert.equal(h.gap(), undefined);
+    assert.equal(h.c.effectivePolicy(h.parent.id).processEnabled, processEnabled);
+  }
+});
+
+test('AC-02: a bound one-turn review waits for processing across restart and preserves a later process toggle', async t => {
+  const h = fixture(t, { ...verify, strategyScope: 'turn', processEnabled: false });
+  const d = await h.start();
+  h.patch({ processEnabled: true });
+  await h.settle(d, success);
+  await h.restart();
+  assert.equal(h.c.effectivePolicy(h.parent.id).strategy, 'verify');
+  assert.equal((await h.receipt(h.get(d))).ok, true);
+  await h.restart();
+  const p = h.c.effectivePolicy(h.parent.id);
+  assert.equal(p.strategy, 'auto');
+  assert.equal(p.processEnabled, true);
+  assert.equal(h.gap(), undefined);
+  const persistent = fixture(t, verify, [relay], '状态怎么样');
+  assert.equal(persistent.gap(), undefined);
+  persistent.c.beginUserChain(persistent.parent.id, '修复渠道问题');
+  assert.ok(persistent.gap());
+});
+
+test('AC-03: exclusions, empty sets and current authorization beat reviewers, CLI aliases, manual dispatch and stale writes', async t => {
+  const h = fixture(t, { ...verify, excludedAgentIds: ['codex'] });
+  for (const to of ['codex', 'gpt']) assert.equal((await h.delegate({ to })).ok, false);
+  await assert.rejects(h.c.dispatchManualDelegations(h.parent.id, { targetAgentId: 'codex' }), /不可用/);
+  h.patch({ excludedAgentIds: [], allowedAgentIds: [] });
+  assert.deepEqual(h.c.resolveAllowedAgents(h.parent.id), []);
+  assert.throws(() => h.store.patchWorkItemCollaboration(h.parent.id, { enabled: true }), /升级/);
+  assert.throws(() => h.patch({ revision: 1, allowedAgentIds: null }), /刷新/);
+  await h.restart();
+  assert.equal((await h.delegate({ to: 'gpt' })).ok, false);
+  h.patch({ allowedAgentIds: null, allowedRoutes: { codex: ['official'] }, confirmation: 'always' });
+  const d = await h.start();
+  assert.equal(d.task.route.id, 'official');
+  h.patch({ allowedRoutes: { codex: [] } });
+  await assert.rejects(h.c.control(d.id, approval(d, 'approve')), /授权/);
+  assert.equal(h.started.length, 0);
+  assert.equal((await h.delegate({ task: '绕过组合', model: 'a' })).ok, false);
+});
+
+test('AC-03: three concurrent requests claim next approval once; a denied request cannot reach the engine', async t => {
+  const h = fixture(t, { confirmation: 'next' });
+  const list = await Promise.all(['甲','乙','丙'].map(task => h.start({ task })));
+  const pending = list.filter(d => d.startApprovalStatus === 'pending');
+  assert.equal(pending.length, 1);
+  assert.equal(h.started.length, 2);
+  assert.equal(h.store.getStageTask(pending[0].childStageId).status, 'blocked');
+  await h.c.control(pending[0].id, approval(pending[0], 'deny'));
+  assert.equal(h.started.length, 2);
+  assert.equal(h.c.effectivePolicy(h.parent.id).confirmation, 'never');
+});
+
+test('AC-03: a named model or relay ceiling cannot be bypassed by changing channel and model together', async t => {
+  const alt = route('alt-channel', 'other', 'next', 'b');
+  const h = fixture(t, { relayLimit: 2 }, [relay, alt]);
+  await h.settle(await h.start(), failure());
+  assert.equal(h.started.length, 1);
+  const user = fixture(t, {}, [relay, alt], '请让 Codex 复核，模型 a，渠道 xingchi');
+  const d = await user.start();
+  assert.equal(d.task.locks.model, 'a');
+  assert.equal(d.task.locks.routeLabel, 'xingchi');
+  await user.settle(d, failure());
+  assert.equal(user.started.length, 1);
+});
+
+test('AC-07: a supplement stays with the original owner; takeover survives restart and only a verified completion can be returned once', async t => {
+  const h = fixture(t);
+  const first = await h.start();
+  h.c.onManualChildInput(first.childStageId, '也检查 403', 'draft-1');
+  assert.equal(h.get(first).task.owner, 'agent');
+  await h.c.control(first.id, approval(h.get(first), 'takeover'));
+  await assert.rejects(h.c.control(first.id, approval(h.get(first), 'return')), /回传/);
+  await h.restart();
+  await h.settle(first, success);
+  const held = h.get(first);
+  assert.equal(held.task.owner, 'user');
+  assert.equal(h.deliveries.length, 0);
+  const cmd = approval(held, 'return');
+  await h.c.control(first.id, cmd);
+  await h.c.control(first.id, cmd);
+  assert.equal(h.deliveries.length, 1);
+  assert.match(h.deliveries[0].text, /也检查 403/);
+  assert.equal(h.get(first).task.owner, 'agent');
+});
+
+test('AC-03: pending user locks survive a follow-up and restart, and a different manual task is not a substitute', async t => {
+  const h = fixture(t, {}, [relay, second], '请让 Codex 复核改动');
+  assert.match(h.gap(), /点名/);
+  const id = h.c.currentChainId(h.parent.id);
+  h.c.beginUserChain(h.parent.id, '进度怎么样');
+  await h.restart();
+  assert.equal(h.c.currentChainId(h.parent.id), id);
+  assert.match(h.gap(), /点名/);
+  assert.equal((await h.delegate({ to: 'claude' })).ok, false);
+  const other = await h.c.dispatchManualDelegations(h.parent.id, { targetAgentId: 'claude', task: '复核其他内容' });
+  await h.settle(other.delegations[0], success);
+  assert.match(h.gap(), /点名/);
+  const d = await h.start();
+  assert.equal(d.task.origin, 'user');
+  await h.settle(d, success);
+  assert.equal(h.gap(), undefined);
+  assert.notEqual(h.c.beginUserChain(h.parent.id, '接下来实现第二个功能'), id);
+});
+
+test('AC-03: a named review does not prevent the other required dual-engine slot; it cannot be silently replaced', async t => {
+  const h = fixture(t, dual, [relay, second], '请让 Codex 复核改动');
+  const other = await h.start({ to: 'claude' });
+  await h.settle(other, success);
+  assert.match(h.gap(), /点名/);
+  const d = await h.start();
+  await h.settle(d, success);
+  await h.receipt(h.get(other)); await h.receipt(h.get(d));
+  assert.equal(h.gap(), undefined);
+});
+
+test('AC-04: crash during stopping or relay backoff reconciles cleanly without deadlocking in running', async t => {
+  // 1) Crashed while stopping=true and child still alive -> stop_unconfirmed (never wedged in running+stopping)
+  const h1 = fixture(t);
+  const d1 = await h1.start();
+  h1.store.updateDelegation(d1.id, {
+    status: 'running',
+    faultKind: 'client_not_allowed',
+    error: '403 client_not_allowed',
+    task: { ...d1.task, revision: d1.task.revision + 1, stopping: true, hold: '正在核对接力条件' },
+  });
+  h1.inspect = () => ({ alive: true });
+  await h1.restart();
+  assert.equal(h1.get(d1).status, 'stop_unconfirmed');
+  assert.equal(h1.get(d1).task.stopping, false);
+  assert.match(h1.get(d1).task.hold ?? '', /停止未确认/);
+
+  // 2) Next restart confirms child exited -> failed (preserves faultKind, clears stopping, ignores contradictory success)
+  h1.inspect = () => ({ alive: false, settled: success });
+  await h1.restart();
+  assert.equal(h1.get(d1).status, 'failed');
+  assert.equal(h1.get(d1).faultKind, 'client_not_allowed');
+  assert.equal(h1.get(d1).task.stopping, false);
+  assert.equal(h1.get(d1).task.stopped, true);
+  assert.ok(h1.get(d1).task.hold);
+
+  // 3) Crashed during network backoff after stop confirmed (status=running, stopped=true) -> failed with hold
+  const h2 = fixture(t);
+  const d2 = await h2.start();
+  h2.store.updateDelegation(d2.id, {
+    status: 'running',
+    faultKind: 'network',
+    error: 'timeout',
+    task: { ...d2.task, revision: d2.task.revision + 1, stopping: false, stopped: true, hold: '正在核对接力条件' },
+  });
+  await h2.restart();
+  assert.equal(h2.get(d2).status, 'failed');
+  assert.equal(h2.get(d2).faultKind, 'network');
+  assert.equal(h2.get(d2).task.stopped, true);
+  assert.ok(h2.get(d2).task.hold);
+});
+
+test('AC-03: clause-level named agent locks even when excluded, and ordinary tool phrasing does not false-trigger', async t => {
+  const h = fixture(t, { excludedAgentIds: ['codex'] }, [relay, second], '修完后，请让 Codex 复核改动');
+  const chain = h.store.getLatestDelegationChain(h.parent.id);
+  assert.equal(chain.directive.requested, true);
+  assert.equal(chain.directive.locks.agentId, 'codex');
+  assert.match(h.gap(), /点名/);
+  assert.equal((await h.delegate({ to: 'claude' })).ok, false, 'claude cannot satisfy a user lock naming excluded codex');
+
+  const normal = fixture(t, {}, [relay, second], '修完后，用 pytest 检查回归');
+  assert.equal(normal.store.getLatestDelegationChain(normal.parent.id).directive.requested, false);
+  assert.equal(normal.gap(), undefined);
+});
+
+test('AC-07: taken-over task supports multi-turn follow-up after round settlement and verifies fresh output before return', async t => {
+  const h = fixture(t);
+  const d = await h.start();
+  await h.c.control(d.id, approval(h.get(d), 'takeover'));
+  await h.settle(d, success);
+  assert.equal(h.get(d).status, 'completed');
+  assert.equal(h.get(d).task.owner, 'user');
+  assert.equal(h.deliveries.length, 0);
+
+  // User sends another follow-up directly to the taken-over sub-session after round 1 completed
+  h.c.onManualChildInput(d.childStageId, '再补充核对边界 B', 'takeover-msg-2');
+  const resumed = h.get(d);
+  assert.equal(resumed.status, 'running');
+  assert.equal(resumed.task.owner, 'user');
+  assert.equal(resumed.conclusion, undefined);
+  assert.equal(resumed.task.supplements.at(-1).text, '再补充核对边界 B');
+
+  // Stale round-1 settlement must be ignored via previousInput
+  await h.settle(resumed, success);
+  assert.equal(h.get(d).status, 'running');
+
+  // Fresh round-2 settlement completes and stays held for user until explicit return
+  await h.settle(resumed, { ...success, conclusion: '边界 B 已核对通过', execution: { ...execution, inputSeq: 2 } });
+  const completed = h.get(d);
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.task.owner, 'user');
+  assert.equal(h.deliveries.length, 0);
+
+  await h.c.control(d.id, approval(completed, 'return'));
+  assert.equal(h.deliveries.length, 1);
+  assert.match(h.deliveries[0].text, /边界 B 已核对通过/);
+  assert.match(h.deliveries[0].text, /再补充核对边界 B/);
+});
+
+test('AC-02: V3 handoff sections carry unfinished constraints, in-flight work, and adopted findings without duplication', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'armil-handoff-v3-'));
+  const { db } = openDatabase(join(dir, 'center.db'));
+  const store = new TaskStore(db);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  const parent = store.createWorkItem({
+    template: 'session', projectId: 'demo', title: '主会话交接测试', goal: '请让 Codex 复核改动',
+    collaboration: { enabled: true, version: 3, processEnabled: false, strategy: 'dual_review', strategyScope: 'session', reviewers: [{ agentId: 'codex' }, { agentId: 'claude' }] },
+    requestedAgents: { develop: 'main' },
+  });
+  const parentStage = store.listStageTasks(parent.id)[0];
+
+  let hooks;
+  const fakeExecutor = {
+    setDelegationHooks: h => { hooks = h; },
+    workspaceContextForWorkItem: () => ({ worktree: dir }),
+    session: () => ({ state: 'waiting', rounds: [{ number: 1, state: 'waiting', inputs: [], steps: [] }], pendingInputs: [], approvals: [], permissionMode: 'auto' }),
+    hasLiveCollaborationEnv: () => ({ live: true, hasEnv: true, idle: true }),
+    captureWorktreeTree: () => 'tree-v1',
+    diffWorktreeTrees: () => [],
+    diffWorktreeTreesStrict: () => [],
+    liveState: async () => ({ available: true }),
+    sendInput: async () => 1,
+    isParked: () => false,
+    collaborationRoutes: a => [{ id: `${a.id}|r1`, agentId: a.id, name: a.role, engine: a.engine, tier: 1, model: 'm1', accountLabel: '测试号', routeLabel: '官方', channel: 'native' }],
+    processSettings: () => ({ delegationLongRunRemindMinutes: 30 }),
+  };
+  const coordinator = createCockpitDelegationCoordinator({
+    store,
+    executor: fakeExecutor,
+    agents: [
+      { id: 'codex', role: 'Codex', engine: 'codex', permissionMode: 'auto' },
+      { id: 'claude', role: 'Claude', engine: 'claude-code', permissionMode: 'auto' },
+    ],
+    resolveAgentProjectIds: () => ['demo'],
+    dataDir: dir,
+  });
+  t.after(() => coordinator.stop());
+
+  const { collabDir, nonce } = coordinator.attachParentSession(parent.id, parentStage.id, 1);
+  const ipc = { dir: collabDir, nonce, stageId: parentStage.id, timeoutMs: 2000, pollMs: 5 };
+  coordinator.beginUserChain(parent.id, '请让 Codex 复核改动');
+
+  // 1) Completed + adopted review from Codex
+  const r1 = await sendFileBoxRequest(ipc, 'delegate', { to: 'codex', intent: '验证', task: '检查边界' });
+  assert.equal(r1.ok, true, r1.error);
+  const d1 = store.getDelegation(r1.data.delegationId);
+  store.claimStage(d1.childStageId, 'fake', 30000, 'codex');
+  await coordinator.onChildRoundSettled(d1.childStageId, { sessionState: 'review', conclusion: '发现一处边界', execution });
+  const settled1 = store.getDelegation(d1.id);
+  assert.equal(settled1.deliveredToParent, true);
+  const rec = await sendFileBoxRequest(ipc, 'receipt', {
+    delegationId: d1.id, revision: settled1.task.revision, runNo: 1, attemptNo: 1, findings: [finding],
+  });
+  assert.equal(rec.ok, true, rec.error);
+
+  // 2) Second slot (Claude) still in-flight
+  const r2 = await sendFileBoxRequest(ipc, 'delegate', { to: 'claude', intent: '验证', task: '架构复核' });
+  assert.equal(r2.ok, true, r2.error);
+
+  const sections = hooks.formatDelegationHandoffSections(parent.id);
+  const byTitle = new Map(sections.map(s => [s.title, s.body]));
+  assert.match(byTitle.get('未完成协作约束') ?? '', /未满足交付条件/);
+  assert.match(byTitle.get('未完成协作约束') ?? '', /过程自主已关闭/);
+  assert.match(byTitle.get('未完成协作约束') ?? '', /用户点名协作约束.*agentId=codex/);
+  assert.match(byTitle.get('在途协作任务（请勿重复派发）') ?? '', /请勿重复派发/);
+  assert.match(byTitle.get('在途协作任务（请勿重复派发）') ?? '', new RegExp(r2.data.delegationId));
+  assert.match(byTitle.get('协作子任务摘要与已采纳结论') ?? '', /已采用\(src\/index\.ts:10: 已增加断言 · 验证：边界测试通过\)/);
+});
+
+test('Spec §3.2: chain execution summary aggregates launches and usage across auto-relay, recheck, manual reassign and excludes unstarted attempts', async t => {
+  const h = fixture(t);
+  // 1) Spec §3.2 example: 1 task fails attempt 1 -> auto-relays to attempt 2 -> --continue recheck (run 2)
+  let d = await h.start({ to: 'codex', task: '检查边界' });
+  await h.settle(d, {
+    sessionState: 'failed',
+    faultKind: 'client_not_allowed',
+    error: 'client_not_allowed',
+    effectsClear: true,
+    pendingApproval: false,
+    execution: { stageAttempt: 1, inputSeq: 1, requestedModel: 'a', inputTokens: 1200, outputTokens: 80, durationMs: 2400 },
+  });
+  d = h.get(d);
+  assert.equal(d.task.attemptNo, 2);
+  assert.equal(d.task.recoveries, 1);
+  await h.settle(d, {
+    sessionState: 'review',
+    conclusion: '发现一处边界',
+    execution: { stageAttempt: 1, inputSeq: 1, requestedModel: 'a', reportedModel: 'a', inputTokens: 2400, outputTokens: 320, durationMs: 3600 },
+  });
+  d = h.get(d);
+  assert.equal(d.deliveredToParent, true);
+
+  // Recheck (--continue) on changed tree with unknown usage (engine reports no tokens)
+  h.tree = 'v2';
+  const cont = await h.delegate({ continueDelegationId: d.id, task: '复检修复后边界' });
+  assert.equal(cont.ok, true, cont.error);
+  d = h.get(d);
+  assert.equal(d.task.runNo, 2);
+  assert.equal(d.task.recoveries, 0);
+  await h.settle(d, {
+    sessionState: 'review',
+    conclusion: '复检通过',
+    execution: { stageAttempt: 1, inputSeq: 2, requestedModel: 'a', reportedModel: 'a' },
+  });
+
+  const state = h.c.buildCollaborationState(h.parent.id);
+  assert.deepEqual(state.activeChainSummary, {
+    chainId: d.chainId,
+    used: 2,
+    limit: 6,
+    startedCount: 3,
+    usage: { inputTokens: 3600, outputTokens: 400, measuredAttempts: 2, unknownAttempts: 1 },
+  });
+
+  // 2) Denied preconfirmation attempt must NOT count toward startedCount or usage
+  const h2 = fixture(t, { confirmation: 'always' });
+  const pd = await h2.start({ to: 'codex', task: '待确认检查' });
+  assert.equal(pd.startApprovalStatus, 'pending');
+  assert.equal(h2.c.buildChainSummary(h2.parent.id, pd.chainId)?.startedCount, 0);
+  await h2.c.control(pd.id, approval(pd, 'deny', { reason: '暂不启动' }), 'admin');
+  assert.deepEqual(h2.c.buildChainSummary(h2.parent.id, pd.chainId), {
+    chainId: pd.chainId,
+    used: 1,
+    limit: 6,
+    startedCount: 0,
+    usage: { measuredAttempts: 0, unknownAttempts: 0 },
+  });
+
+  // 3) Manual reassign counts toward startedCount, does NOT reset recoveries, and keeps all-unknown usage undefined (never 0)
+  const h3 = fixture(t, {}, [relay, sibling, official, second], '请用 Codex 排查慢查询');
+  let d3 = await h3.start({ to: 'codex', task: '排查慢查询' });
+  await h3.settle(d3, failure('client_not_allowed'));
+  d3 = h3.get(d3);
+  assert.equal(d3.task.recoveries, 1);
+  // Second failure (non-retryable forbidden) holds for user; user manually reassigns
+  await h3.settle(d3, {
+    sessionState: 'failed',
+    faultKind: 'forbidden',
+    error: 'forbidden',
+    effectsClear: true,
+    pendingApproval: false,
+    execution: { stageAttempt: 1, inputSeq: 1, requestedModel: 'a' },
+  });
+  d3 = h3.get(d3);
+  assert.equal(d3.task.recoveries, 1);
+  await h3.c.control(d3.id, approval(d3, 'reassign', { routeId: second.id }), 'admin');
+  d3 = h3.get(d3);
+  assert.equal(d3.task.recoveries, 1, 'manual reassign must NOT reset auto-recovery count');
+  assert.equal(d3.task.attemptNo, 3);
+  await h3.settle(d3, {
+    sessionState: 'review',
+    conclusion: '改派后完成',
+    execution: { stageAttempt: 1, inputSeq: 1, requestedModel: 'b', reportedModel: 'b' },
+  });
+  const s3 = h3.c.buildChainSummary(h3.parent.id, d3.chainId);
+  assert.deepEqual(s3, {
+    chainId: d3.chainId,
+    used: 1,
+    limit: 6,
+    startedCount: 3,
+    usage: { measuredAttempts: 0, unknownAttempts: 3 },
+  });
+  assert.equal(s3.usage.inputTokens, undefined);
+  assert.equal(s3.usage.outputTokens, undefined);
+
+  // 4) Pure helper deduplicates archived & current records and ignores records from other chains
+  const pure = summarizeChainExecution(
+    { chainId: 'c1', usedCount: 1, maxLimit: 6 },
+    [
+      { id: 'd1', chainId: 'c1', childStageId: 's1', task: { runNo: 1, attemptNo: 1, startedCount: 2 }, execution: { stageAttempt: 1, inputSeq: 1, inputTokens: 100, outputTokens: 50 } },
+      { id: 'd9', chainId: 'other', childStageId: 's9', task: { runNo: 1, attemptNo: 1, startedCount: 1 }, execution: { stageAttempt: 1, inputSeq: 1, inputTokens: 9999, outputTokens: 9999 } },
+    ],
+    [
+      { id: 'd1', chainId: 'c1', childStageId: 's1', task: { runNo: 1, attemptNo: 1, startedCount: 2 }, execution: { stageAttempt: 1, inputSeq: 1, inputTokens: 100, outputTokens: 50 } },
+    ],
+  );
+  assert.equal(pure.startedCount, 2, 'extra unarchived takeover turn counted once without double-counting duplicate attempt');
+  assert.deepEqual(pure.usage, { inputTokens: 100, outputTokens: 50, measuredAttempts: 1, unknownAttempts: 1 });
+});
+
+test('Spec §3.2: engine replay parsers capture per-round input/output tokens and childExecution omits absent metrics', () => {
+  const at = '2026-12-14T08:00:00.000Z';
+
+  const allRounds = (parser, entries, acked) => [...parser.stableRounds, ...parser.tailRounds(entries, acked)];
+
+  // Claude
+  const claude = createClaudeReplayParser();
+  const claudeEntries = [{ seq: 1, kind: 'prompt', text: 'check', at }];
+  claude.feedLines([
+    JSON.stringify({ type: 'user', message: { role: 'user', content: 'check' } }),
+    JSON.stringify({ type: 'assistant', message: { id: 'msg_1', model: 'claude-sonnet-4', content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 100, cache_read_input_tokens: 900, cache_creation_input_tokens: 200, output_tokens: 60 } } }),
+    JSON.stringify({ type: 'result', subtype: 'success', is_error: false, duration_ms: 1800, result: 'ok', usage: { input_tokens: 100, cache_read_input_tokens: 900, cache_creation_input_tokens: 200, output_tokens: 60 } }),
+  ], claudeEntries, 1);
+  const claudeRound = allRounds(claude, claudeEntries, 1)[0];
+  assert.equal(claudeRound.inputTokens, 1200);
+  assert.equal(claudeRound.outputTokens, 60);
+  const claudeExec = childExecution(1, { engine: 'claude-code', accountName: '测试号', accountRouteLabel: '官方' }, { seq: 1, text: 'check', at, requestedModel: 'claude-sonnet-4' }, claudeRound);
+  assert.equal(claudeExec.inputTokens, 1200);
+  assert.equal(claudeExec.outputTokens, 60);
+  assert.equal(claudeExec.durationMs, 1800);
+
+  // Codex
+  const codex = createCodexReplayParser();
+  const codexReqLine = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'turn/start', params: { model: 'gpt-5', effort: 'high' } });
+  const codexEntries = [{ seq: 1, kind: 'prompt', method: 'turn/start', text: 'check', line: codexReqLine, at }];
+  codex.feedFullLines([
+    JSON.stringify({ jsonrpc: '2.0', id: 1, result: { turn: { id: 't1' } } }),
+    JSON.stringify({ jsonrpc: '2.0', method: 'turn/started', params: { turn: { id: 't1', status: 'inProgress' } } }),
+    JSON.stringify({ jsonrpc: '2.0', method: 'thread/tokenUsage/updated', params: { turnId: 't1', tokenUsage: { total: { inputTokens: 3200, outputTokens: 450 }, last: { inputTokens: 3200, outputTokens: 450 } } } }),
+    JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 't1', status: 'completed', durationMs: 2500 } } }),
+  ], codexEntries, 1);
+  const codexRound = allRounds(codex, codexEntries, 1)[0];
+  assert.equal(codexRound.inputTokens, 3200);
+  assert.equal(codexRound.outputTokens, 450);
+
+  // agy
+  const agy = createAgyReplayParser();
+  const agyEntries = [{
+    seq: 1, kind: 'prompt', method: 'session/prompt', text: 'check', at, delivered: true,
+    line: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/prompt', params: { sessionId: 's1', prompt: [{ type: 'text', text: 'check' }] } }),
+  }];
+  agy.feedLines([
+    JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } } }),
+    JSON.stringify({ jsonrpc: '2.0', id: 1, result: { stopReason: 'end_turn', durationMs: 1400, usage: { inputTokens: 500, cachedReadTokens: 1500, outputTokens: 210 } } }),
+  ], agyEntries, 1);
+  const agyRound = allRounds(agy, agyEntries, 1)[0];
+  assert.equal(agyRound.inputTokens, 2000);
+  assert.equal(agyRound.outputTokens, 210);
+
+  // Pi-RPC
+  const pi = createPiRpcReplayParser();
+  const piEntries = [{ seq: 1, kind: 'prompt', method: 'prompt', text: 'check', at, delivered: true, line: piPromptLine(1, 'check') }];
+  pi.feedLines([
+    JSON.stringify({ type: 'agent_start' }),
+    JSON.stringify({ type: 'message_end', message: { role: 'assistant', model: 'pi-m1', stopReason: 'toolUse', content: [{ type: 'text', text: 'step1' }], usage: { input: 300, cacheRead: 200, output: 40 } } }),
+    JSON.stringify({ type: 'message_end', message: { role: 'assistant', model: 'pi-m1', stopReason: 'stop', content: [{ type: 'text', text: 'done' }], usage: { input: 400, output: 60 } } }),
+    JSON.stringify({ type: 'agent_end', messages: [{ role: 'assistant', stopReason: 'stop' }] }),
+  ], piEntries, 1);
+  const piRound = allRounds(pi, piEntries, 1)[0];
+  assert.equal(piRound.inputTokens, 900);
+  assert.equal(piRound.outputTokens, 100);
+
+  // Absent usage must remain undefined, never 0
+  const unknownExec = childExecution(1, { engine: 'claude-code' }, { seq: 1, text: 'check', at }, { number: 1, inputs: [], steps: [], state: 'review' });
+  assert.equal(unknownExec.inputTokens, undefined);
+  assert.equal(unknownExec.outputTokens, undefined);
+  assert.equal(unknownExec.durationMs, undefined);
+});

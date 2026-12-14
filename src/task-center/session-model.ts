@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { classifySessionFault, extractStructuredUpstreamHttpCode, redactSessionErrorDetail, type ClassifiedSessionFault, type SessionFaultKind } from './session.js';
+import { classifySessionFault, redactSessionErrorDetail, type ClassifiedSessionFault } from './session.js';
 export { classifySessionFault, type ClassifiedSessionFault };
 import { listDescendantPids, processAlive, processStartedAt, type ProcessDescendant } from '../core/process-identity.js';
 import { readCodexBinaryVersion, resolveCodexBinary, resolveCodexCommand } from './codex-bin.js';
@@ -428,37 +428,27 @@ export function redactAlertSummary(raw: string): string {
   return redactSessionErrorDetail(raw);
 }
 
-export function classifyRuntimeAlert(rawText?: string | null): { code: CockpitEngineAlertCode; summary: string } | undefined {
+/** 回放已判定的终态告警直接使用其种类，不能二次解析截断后的展示字符串。 */
+export type RuntimeFaultEvidence = Pick<ClassifiedSessionFault, 'kind' | 'summary'>;
+
+export function classifyRuntimeAlert(rawText?: string | null, evidence?: RuntimeFaultEvidence): { code: CockpitEngineAlertCode; summary: string } | undefined {
   if (typeof rawText !== 'string' || !rawText.trim()) return undefined;
-  const text = rawText.trim();
-  // 先按结构化上游 HTTP 状态码判别：401 归 auth_expired，429 归 rate_limited，403 继续区分额度不足与凭据失效，404/5xx 等不误冷却健康账号
-  const structuredCode = extractStructuredUpstreamHttpCode(text);
-  if (structuredCode !== undefined) {
-    if (structuredCode === 401) {
-      return { code: 'auth_expired', summary: redactAlertSummary(text) };
-    }
-    if (structuredCode === 429) {
-      return { code: 'rate_limited', summary: redactAlertSummary(text) };
-    }
-    if (structuredCode !== 403) {
+  const fault = evidence ?? classifySessionFault(rawText);
+  if (!fault) return undefined;
+  switch (fault.kind) {
+    case 'client_not_allowed':
+    case 'forbidden':
+    case 'model_unavailable':
+      return { code: 'provider_error', summary: fault.summary };
+    case 'auth':
+      // 账号池本地的可用性提示不能作为上游认证失效的依据。
+      if (/没有处于就绪状态的账号|暂无可用账号|凭据或额度曾报错|已停用/.test(rawText)) return undefined;
+      return { code: 'auth_expired', summary: redactAlertSummary(rawText) };
+    case 'quota':
+      return { code: /\b429\b|rate[_ -]?limit|too many requests/i.test(rawText) ? 'rate_limited' : 'quota_exceeded', summary: redactAlertSummary(rawText) };
+    default:
       return undefined;
-    }
   }
-  const lower = text.toLowerCase();
-  if (/\b401\b/.test(lower)
-    || /api[_ -]?key[_ -]?expired|invalid[_ -]?api[_ -]?key|authentication[_ -]?error|unauthorized|token[_ -]?expired|oauth.*expired|authenticate\s*失败|no browser is available|agy\s+acp\s+--login|sign-in redirect/.test(lower)) {
-    return { code: 'auth_expired', summary: redactAlertSummary(text) };
-  }
-  if (/insufficient[_ -]?quota|quota[_ -]?exceeded|individual\s+quota\s+reached|quota\s+reached|billing|credit\s+balance|spend[_ -]?limit|usage[_ -]?limit|余额不足|额度不足|额度已用尽|欠费/.test(lower)) {
-    return { code: 'quota_exceeded', summary: redactAlertSummary(text) };
-  }
-  if (/\b403\b/.test(lower) || /forbidden/.test(lower)) {
-    return { code: 'auth_expired', summary: redactAlertSummary(text) };
-  }
-  if (/\b429\b/.test(lower) || /rate[_ -]?limit|too many requests/.test(lower)) {
-    return { code: 'rate_limited', summary: redactAlertSummary(text) };
-  }
-  return undefined;
 }
 
 export function builtinModelsForEngine(engine: SessionModelEngine): SessionModelOption[] {
@@ -2186,8 +2176,8 @@ export class LocalModelCatalog {
     this.save();
   }
 
-  recordRuntimeAlert(engine: SessionModelEngine, rawError: string): void {
-    const classified = classifyRuntimeAlert(rawError);
+  recordRuntimeAlert(engine: SessionModelEngine, rawError: string, evidence?: RuntimeFaultEvidence): void {
+    const classified = classifyRuntimeAlert(rawError, evidence);
     if (!classified) return;
     this.runtimeAlerts.set(engine, {
       code: classified.code,

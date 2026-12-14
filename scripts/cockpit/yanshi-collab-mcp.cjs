@@ -32,6 +32,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        intent: { type: 'string' }, expected: { type: 'string' }, evidence: { type: 'string' },
         to: { type: 'string', description: '目标 Agent ID 或引擎 ID（如 local-codex / local-claude / local-dsh / local-omp）' },
         title: { type: 'string', description: '一句话任务标题' },
         task: { type: 'string', description: '清晰的任务目标、上下文与核查重点' },
@@ -52,6 +53,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        evidence: { type: 'string' },
         delegationId: { type: 'string', description: '此前委派返回的 delegationId' },
         task: { type: 'string', description: '补充要求或复检说明' },
         mode: { type: 'string', enum: ['readonly', 'write'], description: '可选覆盖模式' },
@@ -70,6 +72,17 @@ const TOOLS = [
         delegationId: { type: 'string', description: '可选，只查询指定子任务' },
       },
       additionalProperties: false,
+    },
+  },
+  {
+    name: 'collab_receipt', description: '记录已返回任务的逐项处理依据；从 collab_status 取得最新 revision、runNo、attemptNo。',
+    inputSchema: { type: 'object', additionalProperties: false,
+      required: ['delegationId', 'revision', 'runNo', 'attemptNo', 'findings'],
+      properties: { delegationId: { type: 'string' }, revision: { type: 'integer' }, runNo: { type: 'integer' }, attemptNo: { type: 'integer' },
+        findings: { type: 'array', minItems: 1, items: { type: 'object', additionalProperties: false,
+          required: ['decision', 'evidence', 'reason'], properties: { decision: { type: 'string', enum: ['adopted', 'rejected', 'pending'] },
+            evidence: { type: 'string' }, reason: { type: 'string' }, verification: { type: 'string' } } } },
+      },
     },
   },
 ];
@@ -146,6 +159,10 @@ async function handleToolCall(name, args) {
     const res = await sendFileBox(collabDir, nonce, stageId, 'status', delegationId ? { delegationId } : undefined, timeoutMs);
     return toolResult(res, !res.ok);
   }
+  if (name === 'collab_receipt') {
+    const res = await sendFileBox(collabDir, nonce, stageId, 'receipt', input, timeoutMs);
+    return toolResult(res, !res.ok);
+  }
   if (name === 'collab_delegate') {
     const to = typeof input.to === 'string' ? input.to.trim() : '';
     const task = typeof input.task === 'string' ? input.task.trim() : '';
@@ -155,6 +172,9 @@ async function handleToolCall(name, args) {
     const params = {
       to,
       task,
+      ...(typeof input.intent === 'string' ? { intent: input.intent.trim() } : {}),
+      ...(typeof input.expected === 'string' ? { expected: input.expected.trim() } : {}),
+      ...(typeof input.evidence === 'string' ? { evidence: input.evidence.trim() } : {}),
       ...(typeof input.title === 'string' && input.title.trim() ? { title: input.title.trim() } : {}),
       ...(typeof input.reason === 'string' && input.reason.trim() ? { reason: input.reason.trim() } : {}),
       ...(input.mode === 'write' || input.mode === 'readonly' ? { mode: input.mode } : {}),
@@ -175,6 +195,7 @@ async function handleToolCall(name, args) {
     const params = {
       continueDelegationId: delegationId,
       task,
+      ...(typeof input.evidence === 'string' ? { evidence: input.evidence.trim() } : {}),
       ...(input.mode === 'write' || input.mode === 'readonly' ? { mode: input.mode } : {}),
       ...(Array.isArray(input.files) ? { files: input.files.map(String).filter(Boolean) } : {}),
     };

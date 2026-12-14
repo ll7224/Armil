@@ -1,3 +1,4 @@
+import { formatChainUsage, inspector, taskNote, taskStatus, inlineControls, type InspectorOptions } from './collaboration-inspector.js';
 /**
  * 驾驶舱三引擎自主协作 UI 纯渲染模块（CD-04 / CD-05 / B+C 融合改版）。
  *
@@ -228,6 +229,37 @@ function compactReviewerModelName(
   return sepIdx > 0 ? full.slice(0, sepIdx).trim() : full;
 }
 
+/** 历史事实不经过今天的模型目录。请求强度不能冒充本次引擎回执。 */
+function delegationModelText(d: DelegationRecord): string {
+  const call = d.execution;
+  if (!call) {
+    const planned = [d.targetModel, d.targetEffort].filter(Boolean).join(' · ');
+    if (d.status === 'queued' || d.startApprovalStatus === 'pending') return planned ? `拟用 ${planned}` : '等待启动';
+    return planned ? `拟用 ${planned} · 实际未确认` : '实际未确认';
+  }
+  const requested = [call.requestedModel === 'default' ? '引擎默认' : call.requestedModel ?? '未记录', call.requestedEffort].filter(Boolean).join(' · ');
+  const reported = [call.reportedModel, call.reportedEffort].filter(Boolean).join(' · ');
+  if (!call.reportedModel) return `请求 ${requested} · 实际未确认`;
+  if (reported === requested) return `已确认 ${reported}`;
+  return `请求 ${requested} · 引擎报告 ${reported}`;
+}
+
+function executionHtml(d: DelegationRecord, agent?: { name: string; engine: string }): string {
+  const call = d.execution;
+  const route = call?.routeLabel ? `${call.routeLabel}（上游未确认）` : '渠道未确认';
+  const who = agent ? `<span class="dlg-call-agent"><span class="agent-engine-mark ${agentEngineClass(agent.engine)}" aria-hidden="true">${agentEngineIcon(agent.engine)}</span>${esc(agent.name)}</span>` : '';
+  return `<div class="dlg-call" data-dlg-execution="${esc(d.id)}">
+    ${who}<span class="dlg-call-model">${esc(delegationModelText(d))}</span>
+    ${call ? `<span class="dlg-call-route">${esc(call.accountLabel ?? '账号未确认')} · ${esc(route)}</span>` : d.task ? `<span class="dlg-call-route">拟用 ${esc(d.task.route.accountLabel)} · ${esc(d.task.route.routeLabel)}</span>` : ''}
+  </div>`;
+}
+
+function providerAction(d: DelegationRecord, busy: boolean): string {
+  if (d.status !== 'failed') return '';
+  const label = d.faultKind === 'client_not_allowed' ? '检查渠道' : d.faultKind === 'model_unavailable' ? '检查模型' : '';
+  return label ? `<button type="button" class="dlg-card-action is-accent" data-open-engines-view="${esc(d.targetEngine)}"${busy ? ' disabled' : ''}>${label}</button>` : '';
+}
+
 function strategyDiagramSvg(strategy: CollaborationStrategy): string {
   if (strategy === 'auto') {
     return '<svg class="collab-topo-svg" width="84" height="20" viewBox="0 0 84 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="10" cy="10" r="3.6" fill="currentColor"/><path d="M16 10h24" stroke-dasharray="3 3" opacity="0.65"/><circle cx="46" cy="10" r="3.2" opacity="0.65"/></svg>';
@@ -281,6 +313,7 @@ export interface DelegationWorkbenchRenderOptions {
   siblingDelegations?: readonly DelegationRecord[];
   parentPermissionMode?: string;
   worktree?: string;
+  inspector?: InspectorOptions;
   briefExpanded?: boolean;
 }
 
@@ -311,8 +344,6 @@ export function buildDelegationWorkbenchParts(opts: DelegationWorkbenchRenderOpt
   const info = agentDisplay(agents, tab.targetAgentId, tab.targetEngine);
   const tone = del ? statusToneClass(del) : 'is-running';
   const elapsed = del ? formatDelegationElapsed(del, nowMs) : '0s';
-  const modelText = del?.targetModel ? compactReviewerModelName(info.agent?.models ?? [], del.targetModel) : '';
-  const effortText = del?.targetEffort ?? '';
   const modeText = delegationModeLabel(tab.mode);
   const effectivePerm = del?.effectivePermissionMode ?? tab.item?.session.permissionMode ?? parentPermissionMode;
   const permNote = effectivePerm ? `跟随${permissionModeShortLabel(effectivePerm)}` : '';
@@ -325,8 +356,6 @@ export function buildDelegationWorkbenchParts(opts: DelegationWorkbenchRenderOpt
   const touchedFiles = extractSubtaskTouchedFiles(childRounds, worktree ?? tab.item?.session.worktree, breachFiles);
 
   const metaParts: string[] = [info.name];
-  if (modelText) metaParts.push(modelText);
-  if (effortText) metaParts.push(effortText);
   metaParts.push(modeText);
   if (permNote) metaParts.push(permNote);
   if (del && del.continuedFromRun > 0) metaParts.push(`第 ${del.continuedFromRun} 次复检`);
@@ -371,6 +400,7 @@ export function buildDelegationWorkbenchParts(opts: DelegationWorkbenchRenderOpt
       </div>
       ${runPillsHtml}
     </div>
+    ${del ? executionHtml(del) : ''}
   </header>`;
 
   const rawInstruction = del?.instruction?.trim();
@@ -399,7 +429,7 @@ export function buildDelegationWorkbenchParts(opts: DelegationWorkbenchRenderOpt
     ? `<div class="wb-dlg-alert is-failed" role="alert">${esc(tab.error)}</div>`
     : del?.error && (status === 'failed' || status === 'rate_limited' || status === 'stop_unconfirmed')
       ? `<div class="wb-dlg-alert ${status === 'rate_limited' || status === 'stop_unconfirmed' ? 'is-needs-me' : 'is-failed'}" role="alert">
-          <div class="wb-dlg-alert-text">${esc(del.error)}</div>
+          <div class="wb-dlg-alert-text">${esc(del.error)} ${providerAction(del, busy)}</div>
           ${canReassign && otherAgents.length > 0 ? `<div class="wb-dlg-reassign-row">
             <label class="wb-dlg-reassign-label">一键改派：</label>
             ${otherAgents.map(a => `<button type="button" class="btn-line wb-dlg-btn" data-dlg-reassign="${esc(tab.delegationId)}" data-dlg-target="${esc(a.id)}"${busy ? ' disabled' : ''}>${esc(a.name)}</button>`).join('')}
@@ -414,7 +444,7 @@ export function buildDelegationWorkbenchParts(opts: DelegationWorkbenchRenderOpt
     ? `<div class="wb-dlg-approvals" data-wb-dlg-approvals>${pendingApprovals.map(a => renderApprovalCard(a, childStageId, childAttempt, tab.delegationId)).join('')}</div>`
     : '';
 
-  const readonlyReceiptHtml = tab.mode === 'readonly' && breachFiles.length === 0 && !isActive && Boolean(roundsHtml)
+  const readonlyReceiptHtml = tab.mode === 'readonly' && breachFiles.length === 0 && status === 'completed' && del?.readonlyVerification === 'clean' && Boolean(roundsHtml)
     ? `<div class="wb-dlg-readonly-receipt" data-wb-dlg-readonly-receipt>
         <span class="wb-dlg-receipt-left">${SVG_SHIELD}<span><strong>只读边界完整</strong> · 本子任务未修改任何工作区文件</span></span>
         ${touchedFiles.length > 0 && !outlineOpen ? `<button type="button" class="wb-dlg-receipt-link" data-wb-dlg-open-outline>查看涉及的 ${touchedFiles.length} 个文件 ${SVG_CHEV_RIGHT}</button>` : ''}
@@ -499,6 +529,10 @@ export function buildDelegationWorkbenchParts(opts: DelegationWorkbenchRenderOpt
     </aside>`;
   }
 
+  if (del?.task && opts.inspector) {
+    const content = inspector(tab, opts.inspector, busy, scrollBodyHtml, footerHtml);
+    return { ...content, headHtml: content.headHtml + breachBannerHtml, approvalsHtml, outlineHtml };
+  }
   return {
     headHtml: `${headerHtml}${briefHtml}${breachBannerHtml}${errorBannerHtml}`,
     scrollBodyHtml,
@@ -616,15 +650,9 @@ export function collaborationTimelineWorkbenchHtml(opts: {
         const tone = statusToneClass(d);
         const isLast = idx === list.length - 1;
         const elapsed = formatDelegationElapsed(d, nowMs);
-        const modelText = d.targetModel ? shortModelLabel(info.agent?.models ?? [], d.targetModel) : '';
-        const effortText = d.targetEffort ?? '';
         const isActive = isActiveDelegationStatus(d.status);
         const canDiff = d.changedFilesCount > 0 || Boolean(d.readonlyBreachFiles?.length);
-        const snippet = isActive
-          ? singleLineExcerpt(d.livePreview || '子会话执行中…', 110)
-          : d.error
-            ? singleLineExcerpt(d.error, 110)
-            : singleLineExcerpt(d.conclusion || '已完成', 110);
+        const snippet = singleLineExcerpt(d.error || (isActive ? d.livePreview : d.conclusion) || delegationStatusLabel(d.status), 110);
         return `<div class="wb-tl-node ${tone}" data-wb-tl-node="${esc(d.id)}">
           <div class="wb-tl-axis">
             <span class="wb-tl-dot ${tone}" aria-hidden="true"></span>
@@ -635,8 +663,6 @@ export function collaborationTimelineWorkbenchHtml(opts: {
               <div class="wb-tl-card-who">
                 <span class="agent-engine-mark ${agentEngineClass(info.engine)}" aria-hidden="true">${agentEngineIcon(info.engine)}</span>
                 <strong class="wb-tl-agent">${esc(info.name)}</strong>
-                ${modelText ? `<span class="dlg-pill is-muted n">${esc(modelText)}</span>` : ''}
-                ${effortText ? `<span class="dlg-pill is-muted n">${esc(effortText)}</span>` : ''}
                 <span class="dlg-pill ${d.mode === 'write' ? 'is-write' : 'is-readonly'}">${esc(delegationModeLabel(d.mode))}</span>
                 ${d.continuedFromRun > 0 ? `<span class="dlg-pill is-muted">复检 #${d.continuedFromRun}</span>` : ''}
               </div>
@@ -646,11 +672,12 @@ export function collaborationTimelineWorkbenchHtml(opts: {
               </div>
             </div>
             <div class="wb-tl-title">${esc(d.title)}</div>
+            ${executionHtml(d)}
             <p class="wb-tl-snippet">${esc(snippet)}</p>
             <div class="wb-tl-actions">
               <button type="button" class="dlg-card-action" data-dlg-open="${esc(d.id)}">透视子会话 ${SVG_CHEV_RIGHT}</button>
               ${canDiff ? `<button type="button" class="dlg-card-action" data-dlg-diff="${esc(d.id)}">改动（${d.changedFilesCount || d.readonlyBreachFiles?.length || 0}）${SVG_CHEV_RIGHT}</button>` : ''}
-              ${isActive ? `<button type="button" class="dlg-card-action is-danger" data-dlg-cancel="${esc(d.id)}"${busy ? ' disabled' : ''}>取消</button>` : ''}
+              ${isActive && !d.task ? `<button type="button" class="dlg-card-action is-danger" data-dlg-cancel="${esc(d.id)}"${busy ? ' disabled' : ''}>取消</button>` : ''}
             </div>
           </div>
         </div>`;
@@ -666,6 +693,11 @@ export function collaborationTimelineWorkbenchHtml(opts: {
     timelineBodyHtml = `<div class="wb-tl-groups">${groupsHtml}</div>`;
   }
 
+  const chainSummary = collab?.activeChainSummary;
+  const chainSummaryHtml = chainSummary
+    ? `<div class="wb-tl-chain-meta" data-wb-tl-chain-summary>全链共启动 ${chainSummary.startedCount} 次 · 全链用量 ${esc(formatChainUsage(chainSummary))}</div>`
+    : '';
+
   return `<div class="wb-tl-shell" data-wb-collab-timeline>
     <header class="wb-dlg-head wb-tl-head">
       <div class="wb-dlg-head-main">
@@ -676,6 +708,7 @@ export function collaborationTimelineWorkbenchHtml(opts: {
           <span class="dlg-pill is-muted">${esc(strategyText)}</span>
           <span class="collab-dock-quota n">${used}/${limit}</span>
         </div>
+        ${chainSummaryHtml}
       </div>
       <div class="wb-dlg-head-actions">
         <button type="button" class="btn-line wb-dlg-btn" data-collab-dispatch-preset="${dispatchPreset}"${dispatchDisabled ? ' disabled' : ''}>${esc(strategy === 'dual_review' ? '补派双引擎复核' : '补派校验')}</button>
@@ -703,7 +736,13 @@ export function sessionCollabHeaderPillHtml(opts: {
   const needsMe = Boolean(
     collab.pendingApprovals?.length
     || collab.blockedReason
-    || delegations.some(d => d.status === 'waiting_approval' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed' || (Boolean(d.readonlyBreachFiles?.length) && !d.deliveredToParent)),
+    || delegations.some(d =>
+      d.status === 'waiting_approval'
+      || d.status === 'rate_limited'
+      || d.status === 'stop_unconfirmed'
+      || Boolean(d.task && !d.task.waived && !d.task.stopping && (d.task.hold || d.task.owner === 'user'))
+      || (Boolean(d.readonlyBreachFiles?.length) && !d.deliveredToParent),
+    ),
   );
   const used = collab.activeChainUsed;
   const limit = collab.activeChainLimit;
@@ -809,7 +848,13 @@ export function sessionOverviewAnchorHtml(opts: SessionOverviewAnchorOptions): s
   const needsMe = !isChildSession && Boolean(
     collab?.pendingApprovals?.length
     || collab?.blockedReason
-    || delegations.some(d => d.status === 'waiting_approval' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed' || (Boolean(d.readonlyBreachFiles?.length) && !d.deliveredToParent)),
+    || delegations.some(d =>
+      d.status === 'waiting_approval'
+      || d.status === 'rate_limited'
+      || d.status === 'stop_unconfirmed'
+      || Boolean(d.task && !d.task.waived && !d.task.stopping && (d.task.hold || d.task.owner === 'user'))
+      || (Boolean(d.readonlyBreachFiles?.length) && !d.deliveredToParent),
+    ),
   );
   const used = collab?.activeChainUsed ?? 0;
   const limit = collab?.activeChainLimit ?? collab?.policy.maxDelegationsPerChain ?? 6;
@@ -908,7 +953,23 @@ export function sessionOverviewAnchorHtml(opts: SessionOverviewAnchorOptions): s
       let stHtml = '';
       if (d.readonlyBreachFiles?.length) {
         stHtml = '<span class="session-ov-st is-needs-me"><span class="session-ov-dot is-needs-me"></span>越权</span>';
-      } else if (isAct) {
+      } else if (d.task) {
+        const label = taskStatus(d);
+        if (d.task.waived) {
+          stHtml = `<span class="session-ov-st is-ended">${esc(label)}</span>`;
+        } else if (d.task.owner === 'user' || (!d.task.stopping && d.task.hold) || d.startApprovalStatus === 'pending' || d.status === 'waiting_approval' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed') {
+          stHtml = `<span class="session-ov-st is-needs-me"><span class="session-ov-dot is-needs-me"></span>${esc(label)}</span>`;
+        } else if (d.status === 'queued' || d.status === 'running') {
+          stHtml = `<span class="session-ov-st is-running n"><span class="session-ov-dot is-running"></span><span data-dlg-elapsed="${esc(d.id)}">${esc(elapsed)}</span></span>`;
+        } else if (d.status === 'failed') {
+          stHtml = `<span class="session-ov-st is-failed">${esc(label)}</span>`;
+        } else if (d.status === 'completed') {
+          const ok = label === '已处理';
+          stHtml = `<span class="session-ov-st ${ok ? 'is-ok' : 'is-ended'}">${ok ? SVG_CHECK : ''}<span>${esc(label)}</span></span>`;
+        } else {
+          stHtml = `<span class="session-ov-st is-ended">${esc(label)}</span>`;
+        }
+      } else if (d.status === 'queued' || d.status === 'running') {
         stHtml = `<span class="session-ov-st is-running n"><span class="session-ov-dot is-running"></span><span data-dlg-elapsed="${esc(d.id)}">${esc(elapsed)}</span></span>`;
       } else if (d.status === 'waiting_approval' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed') {
         stHtml = `<span class="session-ov-st is-needs-me"><span class="session-ov-dot is-needs-me"></span>${esc(delegationStatusLabel(d.status))}</span>`;
@@ -1089,10 +1150,8 @@ export function roundCollaborationStepperHtml(opts: {
     const stepNodes = delegations.map(d => {
       const info = agentDisplay(agents, d.targetAgentId, d.targetEngine);
       const tone = statusToneClass(d);
-      const modelText = compactReviewerModelName(info.agent?.models ?? [], d.targetModel);
-      const effortText = d.targetEffort ?? '';
       const elapsed = formatDelegationElapsed(d, nowMs);
-      const badgeText = [info.name, modelText, effortText].filter(Boolean).join(' · ');
+      const badgeText = `${info.name} · ${delegationModelText(d)}`;
       const recheck = d.continuedFromRun > 0 ? ` · 复检 #${d.continuedFromRun}` : '';
       const iconHtml = isActiveDelegationStatus(d.status)
         ? '<span class="collab-pill-dot is-running" aria-hidden="true"></span>'
@@ -1217,8 +1276,6 @@ export function delegationFeedCardsHtml(
     const isSelected = opts.activeDelegationId === d.id;
     const elapsed = formatDelegationElapsed(d, nowMs);
     const modeText = delegationModeLabel(d.mode);
-    const modelText = d.targetModel ? compactReviewerModelName(info.agent?.models ?? [], d.targetModel) : '';
-    const effortText = d.targetEffort ?? '';
     const breachCount = d.readonlyBreachFiles?.length ?? 0;
     const hasDiff = d.changedFilesCount > 0 || breachCount > 0;
     const canReassign = d.status === 'rate_limited' || d.status === 'failed';
@@ -1232,8 +1289,8 @@ export function delegationFeedCardsHtml(
     let statusHtml: string;
     if (breachCount > 0) {
       statusHtml = `<span class="dlg-verdict is-needs-me"><span class="dlg-verdict-dot" aria-hidden="true"></span>只读越权</span>`;
-    } else if (isActive) {
-      statusHtml = `<span class="dlg-verdict is-running"><span class="dlg-verdict-dot" aria-hidden="true"></span>${esc(d.status === 'queued' ? '排队中' : '校验中')}</span>`;
+    } else if (d.status === 'running' || d.status === 'queued') {
+      statusHtml = `<span class="dlg-verdict is-running"><span class="dlg-verdict-dot" aria-hidden="true"></span>${esc(delegationStatusLabel(d.status))}</span>`;
     } else if (d.status === 'waiting_approval' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed') {
       statusHtml = `<span class="dlg-verdict is-needs-me"><span class="dlg-verdict-dot" aria-hidden="true"></span>${esc(delegationStatusLabel(d.status))}</span>`;
     } else if (d.status === 'failed') {
@@ -1247,25 +1304,23 @@ export function delegationFeedCardsHtml(
       statusHtml = `<span class="dlg-verdict is-ended">${esc(delegationStatusLabel(d.status))}</span>`;
     }
 
-    const metaBits = [modelText, effortText, modeText].filter(Boolean);
-    const metaHtml = metaBits.length
-      ? `<span class="dlg-card-meta">${metaBits.map((bit, i) => `${i > 0 ? '<span class="dlg-card-sep" aria-hidden="true">·</span>' : ''}<span${i < 2 ? ' class="n"' : ''}>${esc(bit)}</span>`).join('')}</span>`
-      : '';
+    if (d.task && !breachCount) statusHtml = `<span class="dlg-verdict ${d.task.hold || d.startApprovalStatus === 'pending' ? 'is-needs-me' : tone}">${esc(taskStatus(d))}</span>`;
     const recheckHtml = d.continuedFromRun > 0
       ? `<span class="dlg-recheck-tag n" title="${esc(`第 ${d.continuedFromRun} 次复检 · ${d.title}`)}">复检 #${d.continuedFromRun}</span>`
       : '';
 
-    let bodyHtml = '';
+    let bodyHtml = executionHtml(d, info);
+    if (d.task) bodyHtml += taskNote(d);
     if (d.triggerReason?.trim()) {
       bodyHtml += `<p class="dlg-card-reason" title="${esc(d.triggerReason)}">介入契机：${esc(singleLineExcerpt(d.triggerReason, 120))}</p>`;
     }
     if (breachCount > 0) {
       bodyHtml += `<div class="dlg-card-breach" role="alert">只读越权：修改了 ${breachCount} 个文件（${esc(d.readonlyBreachFiles!.slice(0, 3).join('、'))}${breachCount > 3 ? '…' : ''}）</div>`;
     }
-    if (isActive && d.livePreview) {
-      bodyHtml += `<p class="dlg-card-preview">${esc(stripMarkdownForExcerpt(d.livePreview, 150))}</p>`;
-    } else if (d.status === 'failed' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed') {
+    if (d.status === 'failed' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed') {
       if (d.error) bodyHtml += `<p class="dlg-card-error">${esc(singleLineExcerpt(d.error, 180))}</p>`;
+    } else if (isActive && d.livePreview) {
+      bodyHtml += `<p class="dlg-card-preview">${esc(stripMarkdownForExcerpt(d.livePreview, 150))}</p>`;
     } else if (d.conclusion) {
       const expanded = Boolean(opts.expandedConclusionIds?.has(d.id));
       const excerpt = verdictInfo?.summary || stripMarkdownForExcerpt(d.conclusion, 150);
@@ -1276,18 +1331,21 @@ export function delegationFeedCardsHtml(
       bodyHtml += needsToggle
         ? `<details class="dlg-card-conclusion" data-dlg-conclusion="${esc(d.id)}"${expanded ? ' open' : ''}><summary><span class="dlg-card-summary-text">${esc(excerpt)}</span></summary>${fullContentHtml}</details>`
         : `<p class="dlg-card-summary">${esc(excerpt)}</p>`;
-    } else if (!isActive && d.title) {
-      bodyHtml += `<p class="dlg-card-summary">${esc(d.title)}</p>`;
     }
 
     const extraActions: string[] = [];
+    const check = providerAction(d, busy);
+    if (check) extraActions.push(check);
     if (hasDiff) {
       extraActions.push(`<button type="button" class="dlg-card-action" data-dlg-diff="${esc(d.id)}">查看改动（${d.changedFilesCount || breachCount}）›</button>`);
     }
-    if (isActive) {
+    if (d.task) {
+      const controls = inlineControls(d, busy);
+      if (controls) extraActions.push(controls);
+    } else if (isActive) {
       extraActions.push(`<button type="button" class="dlg-card-action is-danger" data-dlg-cancel="${esc(d.id)}"${busy ? ' disabled' : ''}>取消</button>`);
     }
-    if (canReassign && otherAgents.length > 0) {
+    if (!d.task && canReassign && otherAgents.length > 0) {
       extraActions.push(
         `<span class="dlg-reassign-group">${otherAgents.slice(0, 2).map(a =>
           `<button type="button" class="dlg-card-action is-accent" data-dlg-reassign="${esc(d.id)}" data-dlg-target="${esc(a.id)}"${busy ? ' disabled' : ''}>改派 ${esc(a.name)}</button>`,
@@ -1298,15 +1356,14 @@ export function delegationFeedCardsHtml(
     return `<div class="dlg-card ${tone}${inGroup ? ' is-in-group' : ''}${isSelected ? ' is-selected' : ''}" data-dlg-card="${esc(d.id)}" data-dlg-status="${esc(d.status)}">
       <div class="dlg-card-head">
         <div class="dlg-card-who" title="${esc(d.title)}">
-          <span class="agent-engine-mark ${agentEngineClass(info.engine)}" aria-hidden="true">${agentEngineIcon(info.engine)}</span>
-          <span class="dlg-card-agent">${esc(info.name)}</span>
-          ${metaHtml}
+          <strong class="dlg-card-title">${esc(d.title)}</strong>
+          <span class="dlg-card-meta">${esc(modeText)}</span>
           ${recheckHtml}
         </div>
         <div class="dlg-card-right">
           ${statusHtml}
           <span class="dlg-card-elapsed n" data-dlg-elapsed="${esc(d.id)}">${esc(elapsed)}</span>
-          <button type="button" class="dlg-inspect-btn" data-dlg-open="${esc(d.id)}" title="在右侧透视子任务详情"><span>透视</span>${SVG_CHEV_RIGHT}</button>
+          <button type="button" class="dlg-inspect-btn" data-dlg-open="${esc(d.id)}" aria-expanded="${isSelected}" title="${isSelected ? '收起透视' : '在右侧透视子任务详情'}"><span>${isSelected ? '收起透视' : '透视'}</span>${SVG_CHEV_RIGHT}</button>
         </div>
       </div>
       ${bodyHtml}
@@ -1352,6 +1409,7 @@ export function collaborationDockBarHtml(
   if (!collab) return '';
   const active = collab.delegations.filter(d => isActiveDelegationStatus(d.status));
   const undelivered = collab.delegations.filter(d => !d.deliveredToParent && !isActiveDelegationStatus(d.status));
+  if (collab.policy.version === 3 && !collab.blockedReason && !collab.autoResumePaused && !collab.pendingRestartNotice) return '';
   const show = Boolean(
     active.length > 0
     || collab.waitingForDelegations
@@ -1381,8 +1439,7 @@ export function collaborationDockBarHtml(
   } else if (active.length > 0) {
     const names = active.map(d => {
       const info = agentDisplay(agents, d.targetAgentId, d.targetEngine);
-      const model = d.targetModel ? shortModelLabel(info.agent?.models ?? [], d.targetModel) : '';
-      return model ? `${info.name}（${model}）` : info.name;
+      return d.execution || d.targetModel ? `${info.name}（${delegationModelText(d)}）` : info.name;
     }).join('、');
     const firstElapsed = formatDelegationElapsed(active[0], nowMs);
     summaryHtml = `等待子任务 ${esc(names)}（${active.length} 个运行中 · <span class="n" data-collab-dock-elapsed="${esc(active[0].id)}">${esc(firstElapsed)}</span>）`;

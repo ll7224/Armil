@@ -3,9 +3,12 @@
  *
  * 保持纯函数与零副作用，供核心编排、CLI 校验、HTTP 契约与单测共用。
  */
+import type { ChainExecutionSummary, CollaborationSettings, CollaborationTask, CollaborationUsageSummary } from './collaboration-v3.js';
+export type { ChainExecutionSummary, CollaborationUsageSummary };
 import type { UnifiedCockpitPermissionMode } from './permission.js';
 import type { ApprovalQuestion } from './live-input.js';
 import type { SafetyRedlineHit } from './delegation-safety.js';
+import type { SessionFaultKind } from './session.js';
 
 export const DELEGATION_MODES = ['readonly', 'write'] as const;
 export type DelegationMode = (typeof DELEGATION_MODES)[number];
@@ -17,6 +20,8 @@ export const COLLABORATION_STRATEGY_SCOPES = ['turn', 'session'] as const;
 export type CollaborationStrategyScope = (typeof COLLABORATION_STRATEGY_SCOPES)[number];
 
 export interface CollaborationReturnTarget {
+  reviewers?: CollaborationReviewerSpec[];
+  strategyScope?: CollaborationStrategyScope;
   enabled: boolean;
   strategy: CollaborationStrategy;
 }
@@ -28,6 +33,8 @@ export interface CollaborationTurnBinding {
 }
 
 export interface CollaborationReviewerSpec {
+  accountId?: string;
+  routeLabel?: string;
   agentId: string;
   /** 指定用于兜底校验/复核的强模型；省略或 default 表示沿用该 Agent 默认模型 */
   model?: string;
@@ -74,7 +81,7 @@ export type DelegationBlockedReason =
 
 export type DelegationStartApprovalStatus = 'pending' | 'approved' | 'denied';
 
-export interface SessionCollaborationPolicy {
+export interface SessionCollaborationPolicy extends CollaborationSettings {
   enabled: boolean;
   /** 协作工作流策略：auto=按需自主、verify=单引擎兜底校验、dual_review=双引擎并行复核 */
   strategy: CollaborationStrategy;
@@ -88,7 +95,7 @@ export interface SessionCollaborationPolicy {
   reviewers?: CollaborationReviewerSpec[];
   /** 策略最近一次开启或切换为 verify/dual_review 的时间戳（ISO），用于避免误把策略生效前的历史轮标为漏检 */
   strategyActivatedAt?: string;
-  /** 允许委派的目标驾驶舱 Agent ID 列表；空数组或未指定表示允许当前项目全部已就绪本地 Agent */
+  /** 允许委派的目标驾驶舱 Agent ID 列表；未指定表示继承，v3 空数组表示明确禁止全部 */
   allowedAgentIds?: string[];
   /** 单次用户指令链允许的最大自动委派次数（默认 6） */
   maxDelegationsPerChain: number;
@@ -119,10 +126,16 @@ export function normalizeCollaborationStrategyScope(
 
 function normalizeCollaborationReturnTarget(raw?: unknown): CollaborationReturnTarget | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
-  const obj = raw as { enabled?: unknown; strategy?: unknown };
+  const obj = raw as { enabled?: unknown; strategy?: unknown; strategyScope?: unknown; reviewers?: unknown };
   const enabled = Boolean(obj.enabled);
-  const strategy: CollaborationStrategy = enabled ? normalizeCollaborationStrategy(obj.strategy) : 'auto';
-  return { enabled, strategy: enabled && strategy !== 'auto' ? 'auto' : strategy };
+  const strategy = enabled ? normalizeCollaborationStrategy(obj.strategy) : 'auto';
+  const reviewers = normalizeCollaborationReviewers(obj.reviewers as CollaborationReviewerSpec[] | undefined);
+  return {
+    enabled,
+    strategy,
+    ...(strategy !== 'auto' ? { strategyScope: 'session' as const } : {}),
+    ...(reviewers ? { reviewers } : {}),
+  };
 }
 
 function normalizeCollaborationTurnBinding(raw?: unknown): CollaborationTurnBinding | undefined {
@@ -158,6 +171,8 @@ export function normalizeCollaborationReviewers(
     const focus = typeof item.focus === 'string' && item.focus.trim() ? item.focus.trim().slice(0, 120) : undefined;
     out.push({
       agentId,
+      ...(item.accountId ? { accountId: item.accountId } : {}),
+      ...(item.routeLabel ? { routeLabel: item.routeLabel } : {}),
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
       ...(focus ? { focus } : {}),
@@ -170,6 +185,7 @@ export function normalizeCollaborationReviewers(
 export function collaborationPolicySignature(policy: SessionCollaborationPolicy): string {
   return JSON.stringify([
     policy.enabled,
+    policy.version, policy.revision, policy.processEnabled,
     policy.strategy,
     policy.strategyScope ?? '',
     policy.reviewers ?? [],
@@ -193,14 +209,16 @@ export function normalizeCollaborationPolicy(
   const allowedAgentIds = Array.isArray(raw?.allowedAgentIds)
     ? [...new Set(raw!.allowedAgentIds.map(id => String(id).trim()).filter(Boolean))]
     : undefined;
-  const enabled = Boolean(raw?.enabled);
+  const v3 = raw?.version === 3;
   const strategy = normalizeCollaborationStrategy(raw?.strategy);
+  const processEnabled = raw?.processEnabled ?? (Boolean(raw?.enabled) && strategy === 'auto');
+  const enabled = v3 ? processEnabled || strategy !== 'auto' : Boolean(raw?.enabled);
   const hasScopedStrategy = enabled && strategy !== 'auto';
   const strategyScope = hasScopedStrategy
     ? normalizeCollaborationStrategyScope(raw?.strategyScope, opts.defaultStrategyScope ?? 'session')
     : undefined;
   const returnAfterTurn = hasScopedStrategy && strategyScope === 'turn'
-    ? (normalizeCollaborationReturnTarget(raw?.returnAfterTurn) ?? { enabled: true, strategy: 'auto' })
+    ? (normalizeCollaborationReturnTarget(raw?.returnAfterTurn) ?? { enabled: v3 ? processEnabled : true, strategy: 'auto' as const })
     : undefined;
   const turnBinding = hasScopedStrategy && strategyScope === 'turn'
     ? normalizeCollaborationTurnBinding(raw?.turnBinding)
@@ -218,15 +236,37 @@ export function normalizeCollaborationPolicy(
     ...(turnBinding ? { turnBinding } : {}),
     ...(reviewers ? { reviewers } : {}),
     ...(strategyActivatedAt ? { strategyActivatedAt } : {}),
-    ...(allowedAgentIds && allowedAgentIds.length > 0 ? { allowedAgentIds } : {}),
+    ...(v3 ? {
+      version: 3 as const, processEnabled, revision: raw.revision ?? 1,
+      excludedAgentIds: raw.excludedAgentIds ?? [], allowedRoutes: raw.allowedRoutes ?? {}, preferredRoutes: raw.preferredRoutes ?? {},
+      confirmation: raw.confirmation ?? 'never', confirmModels: raw.confirmModels ?? [],
+      relayLimit: Math.max(-1, Math.min(4, raw.relayLimit ?? 4)), maxRecoveries: Math.max(0, Math.min(6, raw.maxRecoveries ?? 2)),
+    } : {}),
+    ...(allowedAgentIds && (v3 || allowedAgentIds.length > 0) ? { allowedAgentIds } : {}),
     maxDelegationsPerChain: maxPerChain,
-    maxParallelReadonly: maxParallel,
+    maxParallelReadonly: v3 ? Math.min(3, maxParallel) : maxParallel,
     maxDepth: 1,
     longRunRemindMinutes: longRun,
   };
 }
 
+/** 本轮实际发送和收到的字段。stageAttempt 是执行器编号，不是协作重试计数。 */
+export interface DelegationExecution {
+  stageAttempt: number;
+  inputSeq: number;
+  requestedModel?: string;
+  requestedEffort?: string;
+  reportedModel?: string;
+  reportedEffort?: string;
+  accountLabel?: string;
+  routeLabel?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  durationMs?: number;
+}
+
 export interface DelegationRecord {
+  task?: CollaborationTask;
   id: string;
   parentWorkItemId: string;
   parentStageId: string;
@@ -242,6 +282,8 @@ export interface DelegationRecord {
   targetEngine: string;
   targetModel?: string;
   targetEffort?: string;
+  execution?: DelegationExecution;
+  faultKind?: SessionFaultKind;
   effectivePermissionMode: UnifiedCockpitPermissionMode;
   mode: DelegationMode;
 
@@ -282,6 +324,16 @@ export interface DelegationRecord {
 }
 
 export interface DelegationChainState {
+  directive?: {
+    locks?: import('./collaboration-v3.js').RouteLock;
+    requested?: boolean;
+    ambiguous?: boolean;
+    substantive?: boolean;
+    initialTree?: string;
+    reviewedTree?: string;
+    reviewers?: CollaborationReviewerSpec[];
+    reviewCount?: number;
+  };
   chainId: string;
   parentWorkItemId: string;
   usedCount: number;
@@ -302,17 +354,19 @@ export interface DelegationPendingApproval {
   approvalId: string;
   tool: string;
   detail?: string;
-  kind?: 'approval' | 'question' | 'write_delegation';
+  kind?: 'approval' | 'question' | 'write_delegation' | 'delegation_start';
   questions?: ApprovalQuestion[];
   safetyHits?: SafetyRedlineHit[];
   createdAt: string;
 }
 
 export interface SessionCollaborationState {
+  deliveryGap?: string;
   policy: SessionCollaborationPolicy;
   activeChainId?: string;
   activeChainUsed: number;
   activeChainLimit: number;
+  activeChainSummary?: ChainExecutionSummary;
   waitingForDelegations: boolean;
   autoResumePaused: boolean;
   blockedReason?: DelegationBlockedReason;
@@ -356,7 +410,7 @@ export function capDelegationPermission(
  * 仅允许严格的单条 `yanshi-collab` 调用，彻底拒绝一切 shell 串联、管道、命令替换、重定向、换行或后台符。
  */
 const FORBIDDEN_SHELL_META = /[;&|`$<>()\r\n\\]/;
-const ALLOWED_SUBCOMMANDS = new Set(['delegate', 'agents', 'status']);
+const ALLOWED_SUBCOMMANDS = new Set(['delegate', 'agents', 'status', 'receipt']);
 
 export function isSafeYanshiCollabCommand(commandLine: string | undefined): boolean {
   if (typeof commandLine !== 'string') return false;

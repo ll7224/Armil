@@ -122,7 +122,8 @@ async function main() {
       usage: [
         'yanshi-collab agents',
         'yanshi-collab status [--id <delegationId>]',
-        'yanshi-collab delegate --to <codex|claude|agy|agentId> --title <一句话> --task <要求> [--reason <触发原因>] [--mode readonly|write] [--model <模型>] [--effort <强度>] [--files a.ts,b.ts] [--include-context] [--continue <delegationId>]',
+        'yanshi-collab receipt --id <任务> --revision <版本> --run <工作轮> --attempt <尝试> --decision <adopted|rejected|pending> --evidence <证据位置> --reason <决定依据> [--verification <验证结果>]',
+        'yanshi-collab delegate --to <codex|claude|agy|agentId> --title <一句话> --task <要求> [--reason <触发原因>] [--mode readonly|write] [--model <模型>] [--effort <强度>] [--files a.ts,b.ts] [--include-context] [--intent <意图>] [--expected <交付条件>] [--continue <delegationId> --evidence <新证据>]',
       ],
     }, 0);
   }
@@ -149,6 +150,14 @@ async function main() {
   if (sub === 'status') {
     const delegationId = typeof flags.id === 'string' ? flags.id.trim() : undefined;
     const res = await sendIpc(collabDir, nonce, stageId, 'status', delegationId ? { delegationId } : undefined, timeoutMs);
+    printJson(res, res.ok ? 0 : 1);
+  }
+
+  if (sub === 'receipt') {
+    const res = await sendIpc(collabDir, nonce, stageId, 'receipt', {
+      delegationId: flags.id, revision: Number(flags.revision), runNo: Number(flags.run), attemptNo: Number(flags.attempt),
+      findings: [{ decision: flags.decision, evidence: flags.evidence, reason: flags.reason, verification: flags.verification }],
+    }, timeoutMs);
     printJson(res, res.ok ? 0 : 1);
   }
 
@@ -208,6 +217,9 @@ async function main() {
       ...(title ? { title } : {}),
       ...(reason ? { reason } : {}),
       task: task.trim(),
+      ...(typeof flags.intent === 'string' ? { intent: flags.intent } : {}),
+      ...(typeof flags.expected === 'string' ? { expected: flags.expected } : {}),
+      ...(typeof flags.evidence === 'string' ? { evidence: flags.evidence } : {}),
       ...(mode ? { mode } : {}),
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),

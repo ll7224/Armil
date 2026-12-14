@@ -10,6 +10,7 @@
 import type {
   CockpitItem,
   DelegationMode,
+  DelegationDetailResponse,
   DelegationRecord,
   LocalDiffResponse,
   WorktreeFile,
@@ -91,7 +92,10 @@ export interface WorkbenchFileTab {
   selectedLines?: WorkbenchLineRange | null;
 }
 
-export interface WorkbenchDelegationTab {
+export interface WorkbenchDelegationTab extends Pick<DelegationDetailResponse, 'attempts' | 'controls' | 'chainSummary'> {
+  detailRevision?: number;
+  fetchingRevision?: number;
+  page?: 'history' | 'basis' | 'conversation';
   kind: 'delegation';
   id: string;
   delegationId: string;
@@ -111,6 +115,7 @@ export interface WorkbenchDelegationTab {
 }
 
 export interface WorkbenchCollabTimelineTab {
+  settings?: boolean;
   kind: 'collab_timeline';
   id: string;
   parentWorkItemId: string;
@@ -174,7 +179,7 @@ export function workbenchTabLabel(tab: WorkbenchTab): string {
     return `${labelAgent} · ${shortTitle}`;
   }
   if (tab.kind === 'collab_timeline') {
-    return '协作链路';
+    return tab.settings ? '全部设置' : '协作链路';
   }
   if (tab.kind === 'native_subagent') {
     const shortRole = tab.role.length > 18 ? `${tab.role.slice(0, 17)}…` : tab.role;
@@ -197,7 +202,7 @@ export function workbenchTabTitle(tab: WorkbenchTab): string {
     return `${labelAgent}（${tab.mode === 'write' ? '可写' : '只读'}）· ${tab.title}`;
   }
   if (tab.kind === 'collab_timeline') {
-    return '当前会话协作链路与复盘';
+    return tab.settings ? '自主协作 · 全部设置' : '当前会话协作链路与复盘';
   }
   if (tab.kind === 'native_subagent') {
     return `${tab.role} · ${tab.title}`;

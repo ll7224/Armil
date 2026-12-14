@@ -20,12 +20,14 @@ import {
   stripMarkdownForExcerpt,
 } from '../desktop/src/ui/delegation-ui.ts';
 import {
+  collaborationNeedsMe,
   formatDelegationElapsed,
   mergeSessionRoundsByNumber,
   normalizeSystemEvents,
   parseCollabCallbackSummary,
   partitionSessionDelegations,
   partitionSystemEvents,
+  sessionLabel,
 } from '../desktop/src/cockpit.ts';
 import { cockpitNotificationCandidate } from '../desktop/src/notifications.ts';
 import { processesDialogHtml } from '../desktop/src/ui/processes-settings.ts';
@@ -67,6 +69,40 @@ function makeDelegation(overrides = {}) {
     ...overrides,
   };
 }
+
+test('AC-01: feed, inspector and timeline agree on requested vs confirmed, client rejection and old records', () => {
+  const d = makeDelegation({
+    status: 'failed', targetModel: 'planned-model', faultKind: 'client_not_allowed',
+    execution: { stageAttempt: 1, inputSeq: 3, requestedModel: 'asked-model', requestedEffort: 'high', accountLabel: '开发号', routeLabel: '中转 · 测试' },
+    error: '当前渠道不接受此客户端的请求（HTTP 403 · client_not_allowed）',
+  });
+  const feed = delegationFeedCardsHtml([d], AGENTS);
+  const inspector = delegationWorkbenchHtml({
+    tab: { delegationId: d.id, delegation: d, mode: d.mode, title: d.title, targetAgentId: 'codex', targetEngine: 'codex' },
+    agents: AGENTS, roundsHtml: '<article>已结束</article>', renderApprovalCard: () => '',
+  });
+  const timeline = collaborationTimelineWorkbenchHtml({
+    collab: { policy: { enabled: true }, activeChainUsed: 1, activeChainLimit: 6, delegations: [d] },
+    agents: AGENTS, parentAgentId: 'claude', parentRoundsCount: 1,
+  });
+  for (const html of [feed, inspector, timeline]) {
+    assert.match(html, /请求 asked-model · high · 实际未确认/);
+    assert.match(html, /开发号 · 中转 · 测试（上游未确认）/);
+    assert.match(html, /403 · client_not_allowed/);
+    assert.doesNotMatch(html, /认证失败|已取消|planned-model|只读边界完整|Bash pnpm test/);
+  }
+  assert.match(feed, /data-open-engines-view="codex"[^>]*>检查渠道/);
+  const reported = delegationFeedCardsHtml([{ ...d, execution: { ...d.execution, reportedModel: 'model-v2' } }], AGENTS);
+  assert.match(reported, /请求 asked-model · high · 引擎报告 model-v2/);
+  assert.doesNotMatch(reported, /model-v2 · high/);
+  const old = delegationFeedCardsHtml([{ ...d, execution: undefined }], AGENTS);
+  assert.match(old, /拟用 planned-model · 实际未确认/);
+  assert.doesNotMatch(old, /开发号|已确认/);
+  const limited = delegationFeedCardsHtml([makeDelegation({ status: 'rate_limited', error: '额度用尽' })], AGENTS);
+  assert.match(limited, /限流暂停/);
+  assert.match(limited, /额度用尽/);
+  assert.doesNotMatch(limited, /校验中|Bash pnpm test/);
+});
 
 test('CD-05 pure renderers: feed single/parallel cards, dock bar, bubbling approvals, sidebar nesting, composer popover, 409 guard & process settings', () => {
   const d1 = makeDelegation({ id: 'd1', targetAgentId: 'codex', targetEngine: 'codex', status: 'running' });
@@ -212,7 +248,7 @@ test('CD-05 pure renderers: feed single/parallel cards, dock bar, bubbling appro
   assert.match(procHtml, /30 分钟（默认）/);
 });
 
-test('CD-05 JSDOM interactive flow: feed cards, sidebar child open -> right workbench, bubbling approval, dock pause, popover PATCH, and 409 ACTIVE_DELEGATIONS retry', async t => {
+async function mountDelegationApp(t, v3 = false) {
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/' });
   const keys = ['window', 'document', 'Node', 'Element', 'HTMLElement', 'FormData', 'AbortController', 'AbortSignal', 'fetch', 'localStorage', 'requestAnimationFrame', 'cancelAnimationFrame'];
   const originals = new Map(keys.map(k => [k, globalThis[k]]));
@@ -322,6 +358,18 @@ test('CD-05 JSDOM interactive flow: feed cards, sidebar child open -> right work
     },
   };
 
+  const collab = parentItem.session.collaboration;
+  const route = { id: 'ready', agentId: 'codex', name: 'Codex', engine: 'codex', tier: 1, model: 'model-a', effort: 'high', accountLabel: '工作号', accountId: 'primary', channel: 'native', routeLabel: '官方' };
+  const first = { ...route, id: 'relay', accountId: 'old', accountLabel: '旧账号', channel: 'relay', routeLabel: '中转' };
+  const routes = [{ ...first, unavailable: '本链受限 · client_not_allowed' }, route,
+    { ...route, id: 'second', accountLabel: '备用号', accountId: 'secondary' },
+    { ...route, agentId: 'claude', engine: 'claude-code', id: 'other', name: 'Claude', model: 'model-b' }];
+  if (v3) {
+    collab.pendingApprovals = [];
+    Object.assign(collab.policy, { version: 3, revision: 1, processEnabled: true, strategy: 'auto', preferredRoutes: { codex: 'relay' } });
+    Object.assign(d1, { status: 'running', task: { route, revision: 3, runNo: 1, attemptNo: 2, minProtection: 1,
+      owner: 'agent', locks: {}, origin: 'auto', intent: '验证', expected: '检查错误归因', recoveries: 1, startedCount: 2 } });
+  }
   const snapshot = {
     available: true,
     sessionStream: false,
@@ -338,6 +386,31 @@ test('CD-05 JSDOM interactive flow: feed cards, sidebar child open -> right work
     const method = init.method ?? 'GET';
     calls.push({ method, path, search: u.search, body: init.body ? JSON.parse(init.body) : undefined });
 
+    if (v3) {
+      if (path === '/api/v1/health') return Response.json({ ok: true, capabilities: { collaborationV3: true, collaborationV2: true } });
+      if (path === '/api/v1/collaboration/routes') return Response.json({ routes });
+      if (path === '/api/v1/stages/st-p1/collaboration' && method === 'PATCH') {
+        const patch = JSON.parse(init.body);
+        if (patch.revision !== collab.policy.revision || patch.version !== 3) return Response.json({ error: '策略过期' }, { status: 409 });
+        Object.assign(collab.policy, patch, { revision: patch.revision + 1 });
+        return Response.json({ collaboration: collab });
+      }
+      if (path === '/api/v1/delegations/d_dom_1/control') {
+        const cmd = JSON.parse(init.body);
+        if (cmd.revision !== d1.task.revision || cmd.runNo !== 1 || cmd.attemptNo !== 2 || !cmd.requestId) return Response.json({ error: '版本错误' }, { status: 409 });
+        if (cmd.action === 'takeover') d1.task.owner = 'user';
+        if (cmd.action === 'handback') d1.task.owner = 'agent';
+        if (cmd.action === 'stop-relay') d1.task.relayStopped = true;
+        d1.task.revision++;
+        return Response.json({ delegation: d1, collaboration: collab });
+      }
+      if (path === '/api/v1/stages/st-c1/input') {
+        const entry = { id: new Headers(init.headers).get('x-idempotency-key'), text: JSON.parse(init.body).body };
+        d1.task.supplements = [entry];
+        d1.task.revision++;
+        return Response.json({ seq: 3 });
+      }
+    }
     if (path === '/api/v1/events') {
       return new Response(new ReadableStream({
         start(c) { init.signal?.addEventListener('abort', () => { try { c.close(); } catch {} }, { once: true }); },
@@ -348,6 +421,7 @@ test('CD-05 JSDOM interactive flow: feed cards, sidebar child open -> right work
     if (path === '/api/v1/cockpit/slash-catalog') return Response.json({ engine: 'agy', skills: [], commands: [], catalogVersion: 'v1' });
     if (path === '/api/v1/delegations/d_dom_1') {
       return Response.json({
+        ...(v3 ? { attempts: [{ ...d1, task: { ...d1.task, route: first, attemptNo: 1 }, status: 'failed', faultKind: 'client_not_allowed' }, d1] } : {}),
         delegation: d1,
         workItem: { ...parentItem.workItem, id: 'wi-c1', parentWorkItemId: 'wi-p1', title: d1.title },
         stage: { ...parentItem.stage, id: 'st-c1', workItemId: 'wi-c1', agentId: 'codex' },
@@ -372,7 +446,7 @@ test('CD-05 JSDOM interactive flow: feed cards, sidebar child open -> right work
           pendingInputs: [],
           permissionMode: 'auto',
           canAccept: false,
-          approvals: [{ id: 'apr-child-1', tool: 'Bash', detail: 'pnpm test', at: '2026-12-04T08:01:00.000Z', status: 'pending' }],
+          approvals: v3 ? [] : [{ id: 'apr-child-1', tool: 'Bash', detail: 'pnpm test', at: '2026-12-04T08:01:00.000Z', status: 'pending' }],
         },
       });
     }
@@ -427,6 +501,11 @@ test('CD-05 JSDOM interactive flow: feed cards, sidebar child open -> right work
   root.querySelector('[data-session="wi-p1"]').click();
   await flush();
 
+  return { dom, app, root, calls, flush, d1, collab };
+}
+
+test('CD-05 JSDOM interactive flow: feed cards, sidebar child open -> right workbench, bubbling approval, dock pause, popover PATCH, and 409 ACTIVE_DELEGATIONS retry', async t => {
+  const { dom, app, root, calls, flush } = await mountDelegationApp(t);
   // 1. Main feed renders parallel delegation group + dock bar + bubbling approval card
   assert.ok(root.querySelector('[data-dlg-parallel-group]'), 'parallel group should render in main feed');
   assert.ok(root.querySelector('[data-collab-dock-bar]'), 'collaboration dock bar should render');
@@ -1435,6 +1514,7 @@ test('Feed card & subtask workbench redesign: stripped markdown verdicts, hairli
   // 2. Subtask workbench pure HTML: inherited permission label, run pills, collapsible brief, readonly receipt & outline rail
   const delDone = makeDelegation({
     id: 'd_sub_1',
+    readonlyVerification: 'clean',
     targetAgentId: 'codex',
     targetEngine: 'codex',
     targetModel: 'codex-2/gpt-6-astra',
@@ -1647,6 +1727,18 @@ test('Feed card & subtask workbench redesign: stripped markdown verdicts, hairli
   assert.equal(dlgDrawer.querySelector('[data-diff-card]'), null, 'readonly subtask must not display parent worktree edits');
   assert.ok(dlgDrawer.querySelector('[data-wb-dlg-readonly-receipt]'), 'readonly subtask renders readonly boundary receipt');
   assert.equal(dlgDrawer.querySelector('[data-wb-dlg-outline]'), null, 'outline rail is collapsed by default for 100% reading width');
+
+  const inspect = () => root.querySelector('[data-dlg-card="d_sub_1"] .dlg-inspect-btn');
+  assert.equal(inspect().getAttribute('aria-expanded'), 'true');
+  const childInput = dlgDrawer.querySelector('[data-wb-dlg-input]');
+  childInput.value = '补充核对账号状态';
+  childInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  inspect().click();
+  assert.equal(inspect().getAttribute('aria-expanded'), 'false');
+  assert.equal(dom.window.document.activeElement, inspect());
+  inspect().click();
+  await flush();
+  assert.equal(dlgDrawer.querySelector('[data-wb-dlg-input]').value, '补充核对账号状态');
 
   // Clicking top-right "大纲" button opens subtask outline rail (NOT repo file tree!)
   const toggleBtn = root.querySelector('[data-wb-toggle-tree]');
@@ -2304,4 +2396,274 @@ test('CD2-02: minimal UI convergence - 4-state pill, turn|session scope switch, 
     isCallbackRound: false,
   });
   assert.equal(turnMissedHtml, '');
+});
+
+test('AC-08: settings drill down returns to the actual entry, previews the fallback and edits the same policy in the workbench', async t => {
+  const { dom, root, calls, flush, collab } = await mountDelegationApp(t, true);
+  const el = selector => root.querySelector(selector);
+  const click = async selector => { assert.ok(el(selector), selector); el(selector).click(); await flush(); };
+  const esc = () => root.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  await click('[data-cv-open="root"]');
+  const codex = '[data-cv-agent="codex"]';
+  assert.match(el(codex).textContent, /model-a · high.*工作号 · 官方/s);
+  await click(codex);
+  await click('[data-cv-edit="prefer"][value="second"]');
+  esc();
+  assert.ok(el('[data-cv-settings="root"]'), 'direct entry should skip the agents list on return');
+  assert.equal(dom.window.document.activeElement, el(codex));
+  assert.match(el(codex).textContent, /备用号/);
+  await click('[data-cv-page="agents"]'); await click(codex); esc();
+  assert.ok(el('[data-cv-settings="agents"]'));
+  esc(); await click('[data-cv-page="relay"]');
+  await click('[data-cv-edit="sim"]');
+  assert.match(el('.cv-sim [role="status"]').textContent, /换 Agent.*Claude/);
+  await click('[data-cv-edit="relayLimit"][value="2"]');
+  assert.match(el('.cv-sim [role="status"]').textContent, /没有可用组合/);
+  assert.ok(el('.cv-table tbody tr:last-child td.cv-hit'), 'exhausted simulation should highlight landing cell in 仍未成功 row');
+  await click('[data-cv-page="all"]');
+  assert.equal(el('.cv-popover'), null);
+  assert.ok(el('.cv-sheet [data-cv-edit="relayLimit"][value="2"][aria-pressed="true"]'));
+  await click('.cv-sheet [data-cv-edit="process"]');
+  await click('[data-cv-open="review"]');
+  assert.equal(el('.cv-sheet:not([hidden])')?.closest('[data-session-delegation]:not([hidden])') ?? null, null);
+  await click('.cv-popover [data-cv-edit="strategy"][value="dual_review"]');
+  assert.equal(collab.policy.processEnabled, false);
+  assert.deepEqual(collab.policy.reviewers.map(r => r.agentId), ['codex', 'claude']);
+  assert.equal(collab.policy.strategyScope, 'turn');
+  esc(); assert.equal(dom.window.document.activeElement, el('[data-cv-open="review"]'));
+  assert.deepEqual(calls.filter(c => c.method === 'PATCH').map(c => c.body.revision), [1,2,3,4]);
+});
+
+test('AC-06/07: inspector keeps two attempts, drafts, ownership and versioned controls separate from the parent', async t => {
+  const { dom, root, calls, flush, d1 } = await mountDelegationApp(t, true);
+  const el = selector => root.querySelector(selector);
+  const click = async selector => { assert.ok(el(selector), selector); el(selector).click(); await flush(); };
+  const esc = async () => { root.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await flush(); };
+  const inspect = '[data-dlg-card="d_dom_1"] .dlg-inspect-btn';
+  const draft = text => {
+    const box = el('[data-wb-dlg-input]');
+    box.value = text;
+    box.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  };
+  const main = el('[data-session-compose] textarea');
+  main.value = '主会话未发草稿';
+  main.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  await click(inspect);
+  assert.ok(el('[data-dlg-card="d_dom_1"].is-selected'));
+  assert.equal(el('[data-wb-dlg-scroll]').dataset.scrollPage, 'history');
+  assert.equal(el('[data-wb-dlg-scroll]').scrollTop, 0, 'opening V3 history page must keep top summary in view');
+  assert.match(el('.cv-story').textContent, /403 · 渠道拒绝客户端/);
+  assert.equal(root.querySelectorAll('.cv-story li').length, 2);
+  await click('[data-cv-tab="basis"]');
+  assert.equal(el('[data-wb-dlg-scroll]').dataset.scrollPage, 'basis');
+  assert.match(el('.cv-story').textContent, /检查错误归因/);
+  await click('[data-cv-tab="conversation"]');
+  assert.equal(el('[data-wb-dlg-scroll]').dataset.scrollPage, 'conversation');
+  draft('追加对照样例');
+  await click('.wb-dlg-send');
+  const send = calls.find(c => c.path.endsWith('st-c1/input'));
+  assert.deepEqual(send.body, { body: '追加对照样例', delegation: { revision: 3, runNo: 1, attemptNo: 2 } });
+  assert.ok(d1.task.supplements[0].id);
+  assert.equal(d1.task.owner, 'agent');
+  draft('暂存子任务草稿');
+  await click('.cv-tools [data-cv-command="takeover"]');
+  assert.equal(d1.task.owner, 'user');
+  await esc();
+  assert.equal(dom.window.document.activeElement, el(inspect));
+  assert.equal(main.value, '主会话未发草稿');
+  await click(inspect);
+  assert.equal(el('[data-wb-dlg-input]').value, '暂存子任务草稿');
+  assert.match(el('.wb-dlg-head').textContent, /由你接管/);
+  await click('[data-cv-tools]');
+  assert.ok(el('[data-cv-replace]'));
+  await esc();
+  assert.ok(el('[data-cv-tools][aria-expanded="false"]'));
+  assert.equal(dom.window.document.activeElement, el('[data-cv-tools]'));
+  await click('.cv-tools [data-cv-command="handback"]');
+  await click('[data-cv-tools]');
+  await click('[data-cv-command="stop-relay"]');
+  assert.equal(d1.task.relayStopped, true);
+  assert.equal(d1.status, 'running');
+  await click('[data-cv-tools]');
+  const route = el('[data-cv-replace]');
+  route.value = 'other';
+  route.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  assert.match(el('.cv-intervene p').textContent, /Claude.*model-b.*L1/);
+  const actions = () => calls.filter(c => c.path.endsWith('d_dom_1/control')).map(c => c.body);
+  assert.deepEqual(actions().map(a => a.action), ['takeover', 'handback', 'stop-relay']);
+  await click('[data-cv-command="reassign"]');
+  assert.equal(actions().at(-1).routeId, 'other');
+  assert.deepEqual(actions().map(a => a.revision), [4,5,6,7]);
+  assert.equal(new Set(actions().map(a => a.requestId)).size, 4);
+});
+
+test('AC-06/07/08: V3 needs-me promotion, overview status, notifications, cancelled review inline action, and takeover reply input', () => {
+  const route = { id: 'r1', agentId: 'codex', name: 'Codex', engine: 'codex', tier: 1, model: 'gpt-5', accountLabel: '工作号', routeLabel: '官方', channel: 'native' };
+  const heldTask = makeDelegation({
+    id: 'd_held',
+    status: 'failed',
+    deliveredToParent: false,
+    task: { revision: 2, runNo: 1, attemptNo: 1, recoveries: 0, policyRevision: 1, owner: 'agent', origin: 'user', intent: '验证', expected: '复核', locks: { agentId: 'codex' }, route, minProtection: 1, startedCount: 1, hold: '点名对象无可用渠道，请确认是否改派 Claude' },
+  });
+  const takenOverDone = makeDelegation({
+    id: 'd_user_done',
+    status: 'completed',
+    deliveredToParent: false,
+    conclusion: '已核对完成',
+    execution: { stageAttempt: 1, inputSeq: 1, requestedModel: 'gpt-5', reportedModel: 'gpt-5' },
+    readonlyVerification: 'clean',
+    task: { revision: 3, runNo: 1, attemptNo: 1, recoveries: 0, policyRevision: 1, owner: 'user', origin: 'auto', intent: '验证', expected: '复核', locks: {}, route, minProtection: 1, startedCount: 1 },
+  });
+  const cancelledReview = makeDelegation({
+    id: 'd_cancel_rev',
+    status: 'cancelled',
+    deliveredToParent: true,
+    task: { revision: 2, runNo: 1, attemptNo: 1, recoveries: 0, policyRevision: 1, owner: 'agent', origin: 'review', intent: '验证', expected: '复核', locks: { agentId: 'codex' }, slot: 0, route, minProtection: 1, startedCount: 1 },
+  });
+
+  const heldCollab = { policy: { enabled: true, version: 3, maxDelegationsPerChain: 6, maxParallelReadonly: 3, maxDepth: 1, longRunRemindMinutes: 30 }, activeChainUsed: 1, activeChainLimit: 6, waitingForDelegations: false, autoResumePaused: false, delegations: [heldTask] };
+  assert.equal(collaborationNeedsMe(heldCollab), true);
+  const heldOverview = sessionOverviewAnchorHtml({ collab: heldCollab, agents: AGENTS, open: true });
+  assert.match(heldOverview, /等你处理/);
+  assert.match(heldOverview, /等你确认/);
+  const heldPill = sessionCollabHeaderPillHtml({ collab: heldCollab, agents: AGENTS, sessionRunning: false, timelineOpen: false });
+  assert.match(heldPill, /协作等你处理/);
+
+  const makeItem = (collab) => ({
+    workItem: { id: 'wi-v3', projectId: 'p1', template: 'session', title: 't', goal: 'g', createdAt: '2026-12-14T08:00:00.000Z', updatedAt: '2026-12-14T08:01:00.000Z' },
+    stage: { id: 'st-v3', workItemId: 'wi-v3', stage: 'develop', agentId: 'agy', status: 'claimed', attempts: 1 },
+    session: { state: 'waiting', rounds: [], pendingInputs: [], approvals: [], collaboration: collab },
+  });
+  assert.equal(sessionLabel(makeItem(heldCollab)), '子任务等你确认');
+  const heldNote = cockpitNotificationCandidate(makeItem(heldCollab));
+  assert.equal(heldNote?.kind, 'delegation_attention');
+  assert.equal(heldNote?.delegationId, 'd_held');
+  assert.match(heldNote?.body ?? '', /点名对象无可用渠道/);
+
+  // User-taken-over completed task promotes to needs-me, shows 由你接管, and keeps child follow-up form open
+  const takenCollab = { ...heldCollab, delegations: [takenOverDone] };
+  assert.equal(collaborationNeedsMe(takenCollab), true);
+  assert.equal(sessionLabel(makeItem(takenCollab)), '子任务由你接管');
+  assert.match(sessionOverviewAnchorHtml({ collab: takenCollab, agents: AGENTS, open: true }), /由你接管/);
+  const takenInspector = delegationWorkbenchHtml({
+    tab: { delegationId: takenOverDone.id, delegation: takenOverDone, mode: 'readonly', title: takenOverDone.title, targetAgentId: 'codex', targetEngine: 'codex', childStageId: 'st-c1', item: { workItem: { archivedAt: undefined }, stage: { id: 'st-c1', attempts: 1 }, session: { rounds: [], approvals: [] } } },
+    agents: AGENTS, roundsHtml: '<article>完成</article>', renderApprovalCard: () => '',
+    inspector: { policy: { enabled: true, version: 3 }, routes: [route] },
+  });
+  assert.match(takenInspector, /data-wb-dlg-compose/, 'taken-over completed task must allow follow-up input before return');
+
+  // Cancelled required review keeps inline intervention entry so user can explicitly waive
+  const cancelledFeed = delegationFeedCardsHtml([cancelledReview], AGENTS);
+  assert.match(cancelledFeed, /data-cv-intervene/);
+
+  // Preconfirmation notification avoids raw tool name & stop_unconfirmed gets dedicated title
+  const preconfirmCollab = {
+    ...heldCollab,
+    pendingApprovals: [{ delegationId: 'd_pre', childStageId: 'st-c2', childWorkItemId: 'wi-c2', targetAgentId: 'codex', targetEngine: 'codex', title: '只读核对', approvalId: 'write_start:d_pre', tool: 'delegation_start', detail: '核对边界', kind: 'delegation_start', createdAt: '2026-12-14T08:01:00.000Z' }],
+  };
+  const preNote = cockpitNotificationCandidate(makeItem(preconfirmCollab));
+  assert.match(preNote?.title ?? '', /等你确认/);
+  assert.doesNotMatch(preNote?.body ?? '', /delegation_start/);
+
+  const stopCollab = { ...heldCollab, delegations: [], blockedReason: 'stop_unconfirmed', blockedDetail: '进程尚未确认退出' };
+  const stopNote = cockpitNotificationCandidate(makeItem(stopCollab));
+  assert.match(stopNote?.title ?? '', /停止未确认/);
+});
+
+test('AC-08: CollaborationPanel renders cannotPinModel label on routes that cannot force a model', async () => {
+  const { CollaborationPanel } = await import('../desktop/src/ui/collaboration-settings.ts');
+  const panel = new CollaborationPanel('session', 'st-1');
+  panel.routes = [
+    { id: 'r-no-pin', agentId: 'custom', name: 'Custom', engine: 'custom:cli', tier: 3, model: 'default', accountLabel: '本机默认', routeLabel: '本机配置', channel: 'native', cannotPinModel: true },
+  ];
+  const rootHtml = panel.html({ enabled: true, version: 3, processEnabled: true }, []);
+  assert.match(rootHtml, /无法指定模型/);
+  panel.openAgent('custom');
+  const agentHtml = panel.html({ enabled: true, version: 3, processEnabled: true }, []);
+  assert.match(agentHtml, /无法指定模型/);
+});
+
+test('Spec §3.2: collaboration inspector & timeline display per-attempt usage, per-run recovery ratios, chain launches and unknown usage without synthesizing 0', () => {
+  const r1 = { id: 'codex|relay', agentId: 'codex', name: 'Codex', engine: 'codex', tier: 1, model: 'gpt-5', accountLabel: '中转号', routeLabel: '中转渠道', channel: 'relay' };
+  const r2 = { id: 'codex|official', agentId: 'codex', name: 'Codex', engine: 'codex', tier: 1, model: 'gpt-5', accountLabel: '官方号', routeLabel: '官方渠道', channel: 'official' };
+  const attempt1 = {
+    id: 'd_spec32', chainId: 'ch_spec32', childWorkItemId: 'wi-c1', childStageId: 'st-c1',
+    status: 'failed', instruction: '检查边界', faultKind: 'client_not_allowed', error: '403',
+    execution: { stageAttempt: 1, inputSeq: 1, requestedModel: 'gpt-5', accountLabel: '中转号', routeLabel: '中转渠道', inputTokens: 1200, outputTokens: 80, durationMs: 2400 },
+    task: { revision: 1, runNo: 1, attemptNo: 1, recoveries: 0, policyRevision: 1, owner: 'agent', origin: 'auto', intent: '验证', expected: '核对边界', locks: {}, route: r1, minProtection: 1, startedCount: 1, stopped: true },
+  };
+  const attempt2 = {
+    id: 'd_spec32', chainId: 'ch_spec32', childWorkItemId: 'wi-c2', childStageId: 'st-c2',
+    status: 'completed', instruction: '检查边界', conclusion: '发现一处边界',
+    execution: { stageAttempt: 1, inputSeq: 1, requestedModel: 'gpt-5', reportedModel: 'gpt-5', accountLabel: '官方号', routeLabel: '官方渠道', inputTokens: 2400, outputTokens: 320, durationMs: 3600 },
+    task: { revision: 2, runNo: 1, attemptNo: 2, recoveries: 1, policyRevision: 1, owner: 'agent', origin: 'auto', intent: '验证', expected: '核对边界', locks: {}, route: r2, minProtection: 1, startedCount: 2 },
+  };
+  const currentRun2 = makeDelegation({
+    id: 'd_spec32', chainId: 'ch_spec32', status: 'completed', deliveredToParent: true, conclusion: '复检通过',
+    execution: { stageAttempt: 1, inputSeq: 2, requestedModel: 'gpt-5', reportedModel: 'gpt-5', accountLabel: '官方号', routeLabel: '官方渠道' },
+    task: { revision: 3, runNo: 2, attemptNo: 1, recoveries: 0, policyRevision: 1, owner: 'agent', origin: 'auto', intent: '验证', expected: '核对边界', locks: {}, route: r2, minProtection: 1, startedCount: 3 },
+  });
+  const chainSummary = {
+    chainId: 'ch_spec32', used: 2, limit: 6, startedCount: 3,
+    usage: { inputTokens: 3600, outputTokens: 400, measuredAttempts: 2, unknownAttempts: 1 },
+  };
+
+  const html = delegationWorkbenchHtml({
+    tab: {
+      delegationId: currentRun2.id, delegation: currentRun2, attempts: [attempt1, attempt2, currentRun2], controls: [], chainSummary,
+      mode: 'readonly', title: currentRun2.title, targetAgentId: 'codex', targetEngine: 'codex', childStageId: 'st-c2',
+      item: { workItem: { archivedAt: undefined }, stage: { id: 'st-c2', attempts: 1 }, session: { rounds: [], approvals: [] } },
+    },
+    agents: AGENTS, roundsHtml: '', renderApprovalCard: () => '',
+    inspector: { policy: { enabled: true, version: 3, maxRecoveries: 2 }, routes: [r1, r2], chainSummary },
+  });
+  assert.match(html, /委派 2 \/ 6 · 首次自动恢复 1 \/ 2 · 复检自动恢复 0 \/ 2 · 全链共启动 3 次/);
+  assert.match(html, /全链用量 输入 3\.6k · 输出 400 tokens（另有 1 次未知）/);
+  assert.match(html, /用量 输入 1\.2k · 输出 80 tokens · 耗时 2s/);
+  assert.match(html, /用量 输入 2\.4k · 输出 320 tokens · 耗时 4s/);
+  assert.match(html, /用量 未知/);
+  assert.doesNotMatch(html, /输入 0\b|输出 0\b|\b0 tokens/);
+
+  // Timeline workbench header also displays chain launches & usage
+  const timeline = collaborationTimelineWorkbenchHtml({
+    collab: {
+      policy: { enabled: true, version: 3, strategy: 'auto', maxDelegationsPerChain: 6, maxParallelReadonly: 3, maxDepth: 1, longRunRemindMinutes: 30 },
+      activeChainId: 'ch_spec32', activeChainUsed: 2, activeChainLimit: 6, activeChainSummary: chainSummary,
+      waitingForDelegations: false, autoResumePaused: false, delegations: [currentRun2],
+    },
+    agents: AGENTS, parentRoundsCount: 2,
+  });
+  assert.match(timeline, /全链共启动 3 次 · 全链用量 输入 3\.6k · 输出 400 tokens（另有 1 次未知）/);
+
+  // All-unknown usage displays 未知 (never 0) and denied/unstarted displays 未启动（不计执行）
+  const deniedTask = makeDelegation({
+    id: 'd_denied', chainId: 'ch_denied', status: 'cancelled', startApprovalStatus: 'denied',
+    task: { revision: 2, runNo: 1, attemptNo: 1, recoveries: 0, policyRevision: 1, owner: 'agent', origin: 'auto', intent: '验证', expected: '核对', locks: {}, route: r1, minProtection: 1, startedCount: 0 },
+  });
+  const deniedHtml = delegationWorkbenchHtml({
+    tab: {
+      delegationId: deniedTask.id, delegation: deniedTask, attempts: [deniedTask], controls: [],
+      chainSummary: { chainId: 'ch_denied', used: 1, limit: 6, startedCount: 0, usage: { measuredAttempts: 0, unknownAttempts: 0 } },
+      mode: 'readonly', title: deniedTask.title, targetAgentId: 'codex', targetEngine: 'codex', childStageId: 'st-d1',
+      item: { workItem: { archivedAt: undefined }, stage: { id: 'st-d1', attempts: 1 }, session: { rounds: [], approvals: [] } },
+    },
+    agents: AGENTS, roundsHtml: '', renderApprovalCard: () => '',
+    inspector: { policy: { enabled: true, version: 3, maxRecoveries: 2 }, routes: [r1] },
+  });
+  assert.match(deniedHtml, /全链共启动 0 次/);
+  assert.match(deniedHtml, /全链用量 尚未启动/);
+  assert.match(deniedHtml, /未启动（不计执行）/);
+
+  const unknownOnlyHtml = delegationWorkbenchHtml({
+    tab: {
+      delegationId: currentRun2.id, delegation: currentRun2, attempts: [currentRun2], controls: [],
+      chainSummary: { chainId: 'ch_spec32', used: 1, limit: 6, startedCount: 2, usage: { measuredAttempts: 0, unknownAttempts: 2 } },
+      mode: 'readonly', title: currentRun2.title, targetAgentId: 'codex', targetEngine: 'codex', childStageId: 'st-c2',
+      item: { workItem: { archivedAt: undefined }, stage: { id: 'st-c2', attempts: 1 }, session: { rounds: [], approvals: [] } },
+    },
+    agents: AGENTS, roundsHtml: '', renderApprovalCard: () => '',
+    inspector: { policy: { enabled: true, version: 3, maxRecoveries: 2 }, routes: [r2] },
+  });
+  assert.match(unknownOnlyHtml, /全链用量 未知/);
+  assert.doesNotMatch(unknownOnlyHtml, /0 tokens/);
 });

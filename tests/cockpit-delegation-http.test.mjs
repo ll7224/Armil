@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
+import { AccountPoolSelector } from '../src/task-center/account-pool.ts';
+import { EngineAccountRegistry } from '../src/task-center/engine-account-registry.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
@@ -19,6 +21,7 @@ import { createTaskCenterServer } from '../src/task-center/http.ts';
 import {
   buildOpenApiDocument,
   CockpitSchema,
+  DelegationDetailResponseSchema,
   ProcessPolicyUpdateResponseSchema,
   SessionCollaborationStateSchema,
 } from '../src/task-center/api-contract.ts';
@@ -64,8 +67,13 @@ test('OpenAPI spec includes Collaboration & Delegation schemas and all 8 endpoin
   assert.ok(doc.components.schemas.DelegationCancel);
   assert.ok(doc.components.schemas.DelegationStartApproval);
   assert.ok(doc.components.schemas.DelegationReassign);
+  assert.ok(doc.components.schemas.CollaborationRoute);
+  assert.ok(doc.components.schemas.CollaborationRoutesResponse);
+  assert.ok(doc.components.schemas.TaskCommand);
   assert.ok(doc.components.schemas.DelegationDetailResponse);
   assert.ok(doc.components.schemas.DelegationActionResponse);
+  assert.ok(doc.paths['/api/v1/collaboration/routes']?.get.responses[200].content);
+  assert.ok(doc.paths['/api/v1/delegations/{id}/control']?.post.responses[200].content);
   assert.ok(doc.paths['/api/v1/delegations/{id}/start-approval']?.post);
   assert.ok(doc.components.schemas.Error.properties.code);
   assert.ok(doc.components.schemas.Error.properties.activeDelegations);
@@ -135,7 +143,7 @@ test('LocalSkillCatalog discovers built-in collab-verify and collab-dual-review 
   }
 });
 
-test('HTTP E2E: collaboration session, real yanshi-collab File-Box delegation, child auto-run, wakeup, 409 guards, pause/extend/cancel/reassign/diff', async t => {
+async function createDelegationServer(t) {
   const root = mkdtempSync(join(tmpdir(), 'delegation-http-'));
   const repo = join(root, 'repo');
   makeRepo(repo);
@@ -165,7 +173,7 @@ let activeTurnId = null;
 
 function finishTurn(tid, text) {
   emit({ method: 'item/completed', params: { threadId, turnId: tid, item: { id: 'm-' + tid, type: 'agentMessage', text } } });
-  emit({ method: 'turn/completed', params: { threadId, turn: { id: tid, status: 'completed' } } });
+  emit({ method: 'turn/completed', params: { threadId, turn: { id: tid, status: 'completed', model: 'reported-test-model', reasoningEffort: 'medium' } } });
   activeTurnId = null;
 }
 
@@ -176,6 +184,11 @@ rl.on('line', line => {
     emit({ id: msg.id, result: { userAgent: 'codex-cli/0.173.0' } });
   } else if (msg.method === 'thread/start' || msg.method === 'thread/resume') {
     emit({ id: msg.id, result: { thread: { id: threadId, path: rollout } } });
+  } else if (msg.method === 'turn/steer') {
+    // UI 可能先看到 turn/completed，驱动稍后才清除 turnId。模拟真实拒绝，让驱动只补发一次 turn/start。
+    emit(activeTurnId && activeTurnId === msg.params.expectedTurnId
+      ? { id: msg.id, result: { turnId: activeTurnId } }
+      : { id: msg.id, error: { code: -32600, message: 'no active turn to steer' } });
   } else if (msg.method === 'turn/interrupt') {
     emit({ id: msg.id, result: {} });
     if (activeTurnId) {
@@ -184,10 +197,30 @@ rl.on('line', line => {
     }
   } else if (msg.method === 'turn/start') {
     const tid = 't-' + (++n);
+    const input = (msg.params?.input || []).map(p => p.text || '').join(' ');
+    const rejection = { message: 'unexpected status 403 Forbidden: xingchi: 本站仅支持编程客户端使用 (HTTP 403, client_not_allowed), url: http://127.0.0.1:3425/v1/responses' };
+    if (input.includes('V3_VERIFY') && process.env.YANSHI_COLLAB_DIR && !input.includes('[协作回传]')) {
+      const output = JSON.parse(execFileSync('yanshi-collab', ['delegate', '--to', 'reviewer', '--task', 'V3_RELAY 复核 README', '--reason', '需要独立核验'], { encoding: 'utf8' }));
+      emit({ id: msg.id, result: { turn: { id: tid, status: 'inProgress' } } });
+      finishTurn(tid, '已发起 ' + output.data.delegationId + '\\n\\n状态：完成');
+      return;
+    }
+    if (input.includes('V3_RELAY') && !process.env.YANSHI_COLLAB_DIR && process.env.CODEX_HOME.endsWith('/codex-home')) {
+      emit({ id: msg.id, error: rejection });
+      return;
+    }
+    if (input.includes('FAIL_BEFORE_TURN')) {
+      emit({ id: msg.id, error: rejection });
+      return;
+    }
     activeTurnId = tid;
     emit({ id: msg.id, result: { turn: { id: tid, status: 'inProgress' } } });
     emit({ method: 'turn/started', params: { threadId, turn: { id: tid, status: 'inProgress' } } });
     const promptText = (msg.params?.input || []).map(p => p.text || '').join('\\n');
+    if (input.includes('FAIL_DURING_TURN')) {
+      emit({ method: 'turn/completed', params: { threadId, turn: { id: tid, status: 'failed', error: rejection } } });
+      return;
+    }
 
     if (promptText.includes('DELEGATE_NOW')) {
       // Parent calls real yanshi-collab CLI over File-Box IPC!
@@ -234,11 +267,25 @@ rl.on('line', line => {
 
     if (promptText.includes('HOLD_FOREVER')) {
       // Child intentionally stays running so 409 guard & cancel/reassign can be tested
+      emit({ method: 'model/rerouted', params: { threadId, turnId: tid, toModel: 'live-reported-model' } });
       emit({ method: 'item/started', params: { threadId, turnId: tid, item: { id: 'cmd-' + tid, type: 'commandExecution', command: 'echo scanning' } } });
       return;
     }
 
     if (promptText.includes('[协作回传]')) {
+      const receipt = promptText.match(/receipt --id (\\S+) --revision (\\d+) --run (\\d+) --attempt (\\d+)/);
+      if (receipt) {
+        const poll = setInterval(() => {
+          if (!fs.existsSync(path.join(__dirname, 'allow-receipt'))) return;
+          clearInterval(poll);
+          const [, id, revision, run, attempt] = receipt;
+          const out = JSON.parse(execFileSync('yanshi-collab', [
+            'receipt', '--id', id, '--revision', revision, '--run', run, '--attempt', attempt,
+            '--decision', 'adopted', '--evidence', 'README.md:1', '--reason', '依据复核保留开头', '--verification', '已核对首行',
+          ], { encoding: 'utf8' }));
+          fs.writeFileSync(path.join(__dirname, 'receipt-result'), JSON.stringify(out));
+        }, 50);
+      }
       finishTurn(tid, '已收到子任务回传结论并完成最终收尾。\\n\\n状态：完成');
       return;
     }
@@ -273,12 +320,16 @@ rl.on('line', line => {
   const tokens = new AdminTokenStore(db);
   const adminToken = tokens.issue();
   const attachments = new AttachmentStore(dataDir);
+  const engineAccounts = new EngineAccountRegistry({ db, dataDir });
+  const host = engineAccounts.ensureHostDefaultAccount('codex', { routeKind: 'relay', routeLabel: '中转 · 测试', status: 'ready' });
   const executor = new LocalStageExecutor({
     dataDir,
     worktreeDir,
+    engineAccounts,
+    accountPool: new AccountPoolSelector({ registry: engineAccounts }),
     codexCommand: [process.execPath, fakeCodex],
     agyCredentialIsolation: false,
-    env: { ...process.env, CODEX_HOME: codexHome },
+    env: { ...process.env, CODEX_HOME: codexHome, PATH: process.env.PATH.split(':').filter(p => !p.endsWith('/local-bin')).join(':') },
   });
   const registry = new AgentRegistry(config.agents, config.projects, [], { OPENAI_API_KEY: 'fake-key' }, true);
   const scheduler = new TaskScheduler(store, executor, config.projects, {
@@ -340,6 +391,87 @@ rl.on('line', line => {
     return { status: res.status, json };
   };
 
+  return { api, baseUrl, adminToken, store, executor, config, engineAccounts, host, root };
+}
+
+test('AC-04 / AC-05: 403 replaces the channel once and the final review needs an evidence receipt', async t => {
+  const { api, store, executor, engineAccounts, host, root } = await createDelegationServer(t);
+  const backup = engineAccounts.createAccount({ engine: 'codex', kind: 'oauth', label: '测试官方', routeLabel: '官方', accountKey: 'test-only', status: 'ready' });
+  engineAccounts.updateEngine('codex', { rotationEnabled: true, acknowledgeTos: true });
+  const health = await api('GET', '/api/v1/health');
+  assert.equal(health.json.capabilities?.collaborationV3, true);
+  const routes = (await api('GET', '/api/v1/collaboration/routes?projectId=p1')).json.routes;
+  const relay = routes.find(r => r.agentId === 'reviewer' && r.accountId === host.id);
+  assert.ok(relay);
+  const created = await api('POST', '/api/v1/work-items', {
+    projectId: 'p1', template: 'session', title: '接力验收', goal: 'V3_VERIFY 更新 README 后复核',
+    agents: { develop: 'main' }, workspaceMode: 'worktree',
+    collaboration: { version: 3, enabled: true, processEnabled: false, strategy: 'verify', strategyScope: 'turn',
+      allowedAgentIds: ['reviewer'], reviewers: [{ agentId: 'reviewer' }], preferredRoutes: { reviewer: relay.id } },
+  });
+  assert.equal(created.status, 201, created.json.error);
+  const parentId = created.json.id ?? created.json.workItem?.id;
+  const stageId = (created.json.stageTasks ?? created.json.stages)[0].id;
+  const get = async () => (await api('GET', `/api/v1/stages/${stageId}/delegations`)).json.collaboration;
+  const state = await until(async () => {
+    const c = await get();
+    const d = c.delegations[0];
+    if (d && ['failed', 'stop_unconfirmed', 'cancelled'].includes(d.status)) assert.fail(JSON.stringify([d.status, d.error, d.task]));
+    const rounds = executor.session(store.getStageTask(stageId)).rounds;
+    return d?.deliveredToParent && rounds.length >= 2 && rounds.at(-1)?.state === 'review' ? c : undefined;
+  }, 15000, 'V3 channel relay and callback');
+  assert.equal(state.activeChainUsed, 1);
+  assert.equal(state.delegations.length, 1);
+  const [d] = state.delegations;
+  const detail = (await api('GET', `/api/v1/delegations/${d.id}`)).json;
+  DelegationDetailResponseSchema.parse(detail);
+  assert.deepEqual(detail.chainSummary, {
+    chainId: d.chainId,
+    used: 1,
+    limit: 6,
+    startedCount: 2,
+    usage: { measuredAttempts: 0, unknownAttempts: 2 },
+  });
+  assert.deepEqual(state.activeChainSummary, detail.chainSummary);
+  assert.deepEqual(detail.attempts.map(a => a.id), [d.id, d.id]);
+  assert.deepEqual(detail.attempts.map(a => a.status), ['failed', 'completed']);
+  assert.deepEqual(detail.attempts.map(a => a.task.route.accountId), [host.id, backup.id]);
+  assert.deepEqual(detail.attempts.map(a => a.execution.accountLabel), [host.label, '测试官方']);
+  assert.equal(detail.attempts[0].faultKind, 'client_not_allowed');
+  assert.equal(detail.attempts[0].execution.reportedModel, undefined);
+  assert.equal(detail.attempts[0].task.stopped, true);
+  assert.equal(detail.attempts[1].execution.reportedModel, 'reported-test-model');
+  assert.equal(engineAccounts.getAccount(host.id).status, 'ready');
+  assert.equal(d.task.recoveries, 1);
+  assert.equal(d.task.startedCount, 2);
+  const session = executor.session(store.getStageTask(stageId));
+  const callbacks = session.rounds.flatMap(r => r.inputs).filter(i => i.text.includes('[协作回传]') && i.text.includes(d.id));
+  assert.equal(callbacks.length, 1);
+  assert.match(callbacks[0].text, /第 2 次尝试/);
+  assert.match(state.deliveryGap, /缺少当前版本/);
+  const blocked = await api('POST', `/api/v1/stages/${stageId}/accept?attempt=1`, {});
+  assert.equal(blocked.status, 409);
+  assert.match(blocked.json.error, /缺少当前版本/);
+  assert.equal(store.getWorkItem(parentId).collaboration.strategy, 'verify');
+  writeFileSync(join(root, 'allow-receipt'), 'ok');
+  await until(() => existsSync(join(root, 'receipt-result')), 5000, 'parent CLI receipt');
+  const processed = await get();
+  assert.equal(processed.deliveryGap, undefined);
+  assert.equal(processed.policy.strategy, 'auto');
+  assert.equal(processed.policy.processEnabled, false);
+  assert.deepEqual(processed.delegations[0].task.findings, [{ decision: 'adopted', evidence: 'README.md:1', reason: '依据复核保留开头', verification: '已核对首行' }]);
+  writeFileSync(join(session.worktree, 'README.md'), 'changed after approval\n');
+  const stale = await api('POST', `/api/v1/stages/${stageId}/accept?attempt=1`, {});
+  assert.equal(stale.status, 409);
+  assert.match(stale.json.error, /缺少当前版本/);
+  writeFileSync(join(session.worktree, 'README.md'), 'hello\n');
+  const accepted = await api('POST', `/api/v1/stages/${stageId}/accept?attempt=1`, {});
+  assert.equal(accepted.status, 202, accepted.json.error);
+  assert.equal(accepted.json.accepted, true);
+});
+
+test('HTTP E2E: collaboration session, real yanshi-collab File-Box delegation, child auto-run, wakeup, 409 guards, pause/extend/cancel/reassign/diff', async t => {
+  const { api, baseUrl, adminToken, store, executor, config, engineAccounts, host } = await createDelegationServer(t);
   // 1. Non-session work item must reject collaboration field
   const badNonSession = await api('POST', '/api/v1/work-items', {
     projectId: 'p1',
@@ -401,6 +533,9 @@ rl.on('line', line => {
   const firstDelegation = finalState.collab.delegations[0];
   assert.equal(firstDelegation.targetAgentId, 'reviewer');
   assert.equal(firstDelegation.mode, 'readonly');
+  assert.equal(firstDelegation.execution.reportedModel, 'reported-test-model');
+  assert.equal(firstDelegation.execution.reportedEffort, 'medium');
+  assert.match(finalState.parentItem.session.rounds[1].inputs[0].text, /引擎报告 reported-test-model · medium/);
   assert.match(firstDelegation.conclusion ?? '', /hasCollabEnv=false,hasLocalBin=false/);
 
   // 3b. Verify child sessions do NOT leak into /work-items, /snapshot, or /cockpit/processes (#14)
@@ -466,6 +601,10 @@ rl.on('line', line => {
     return res.json.collaboration.delegations.find(d => d.title === '崩溃子任务' && d.status === 'failed') ?? null;
   }, 15_000, 'crashed child delegation settles as failed');
   assert.equal(crashedDel.status, 'failed');
+  await until(() => {
+    const rounds = executor.session(store.getStageTask(parentStageId)).rounds;
+    return rounds.length >= 4 && rounds.at(-1).state === 'review';
+  }, 10_000, 'crash callback is processed before sending the next prompt');
 
   // 4. Inspect child session detail & diff via /api/v1/delegations/:id and /diff
   const delDetail = await api('GET', `/api/v1/delegations/${firstDelegation.id}`);
@@ -515,8 +654,10 @@ rl.on('line', line => {
   const activeHold = await until(async () => {
     const res = await api('GET', `/api/v1/stages/${parentStageId}/delegations`);
     const running = res.json.collaboration.delegations.find(d => d.title === '长耗时任务' && d.status === 'running');
-    return running ?? null;
+    return running?.execution?.reportedModel ? running : null;
   }, 15_000, 'holding child delegation running');
+  assert.equal(activeHold.execution.accountLabel, host.label);
+  assert.equal(activeHold.execution.reportedModel, 'live-reported-model');
 
   // Verify 409 ACTIVE_DELEGATIONS across accept, archive, switch, escape, unload
   const guardAccept = await api('POST', `/api/v1/stages/${parentStageId}/accept?attempt=1`, {});
@@ -557,6 +698,46 @@ rl.on('line', line => {
     return res.json.delegation.status === 'completed' ? res.json : null;
   }, 15_000, 'manual dispatched SOTA review completes');
 
+  // A client rejected before or during a turn must not silently become a cancelled delegation.
+  for (const task of ['FAIL_DURING_TURN', 'FAIL_BEFORE_TURN']) {
+    const dispatched = await api('POST', `/api/v1/stages/${parentStageId}/delegations/dispatch`, {
+      targetAgentId: task === 'FAIL_DURING_TURN' ? 'reviewer' : 'backup', targetModel: 'gpt-5.3-codex', targetEffort: 'high', task,
+    });
+    assert.equal(dispatched.status, 201);
+    const id = dispatched.json.delegations[0].id;
+    const result = await until(async () => {
+      const res = await api('GET', `/api/v1/delegations/${id}`);
+      return ['failed', 'cancelled', 'needs_clarification'].includes(res.json.delegation?.status) ? res.json : null;
+    }, 15_000, task);
+    const d = result.delegation;
+    assert.equal(d.status, 'failed');
+    assert.equal(d.faultKind, 'client_not_allowed');
+    assert.match(d.error, /渠道.*客户端.*403.*client_not_allowed/);
+    assert.equal(d.conclusion, undefined, 'a failed request is not a review result');
+    assert.equal(result.session.rounds.at(-1).error.kind, d.faultKind);
+    assert.equal(result.session.fault?.kind, d.faultKind);
+    assert.equal(engineAccounts.getAccount(host.id).status, 'ready');
+    assert.equal(d.execution.requestedModel, 'gpt-5.3-codex');
+    assert.equal(d.execution.requestedEffort, 'high');
+    assert.equal(d.execution.accountLabel, host.label);
+    assert.equal(d.execution.routeLabel, '中转 · 测试');
+    assert.equal(d.execution.reportedModel, undefined, 'a turn/start ACK is not a model report');
+    assert.doesNotMatch(JSON.stringify(d), /127\.0\.0\.1|认证失败|已取消/);
+    const parent = await api('GET', `/api/v1/stages/${parentStageId}/delegations`);
+    const card = SessionCollaborationStateSchema.parse(parent.json.collaboration).delegations.find(d => d.id === id);
+    assert.deepEqual(card.execution, d.execution);
+    assert.equal(card.faultKind, d.faultKind);
+    const results = await until(() => {
+      const rounds = executor.session(store.getStageTask(parentStageId)).rounds;
+      const matches = rounds.flatMap(r => r.inputs).filter(i => i.text.includes('[协作回传]') && i.text.includes(id));
+      return matches.length && rounds.at(-1).state === 'review' ? matches : null;
+    }, 10_000, `parent receives ${task}`);
+    assert.equal(results.length, 1);
+    assert.match(results[0].text, /请求 gpt-5.3-codex · high · 实际未确认/);
+    assert.match(results[0].text, /执行失败.*client_not_allowed/);
+    assert.doesNotMatch(results[0].text, /127\.0\.0\.1|凭据已失效|已取消/);
+  }
+
   // Reassign the cancelled delegation to backup agent
   const reassignRes = await api('POST', `/api/v1/delegations/${activeHold.id}/reassign`, { targetAgentId: 'backup' });
   assert.equal(reassignRes.status, 200);
@@ -573,4 +754,69 @@ rl.on('line', line => {
   const cancelledChildStage = store.getStageTask(afterArchiveDel.json.delegation.childStageId);
   assert.equal(cancelledChildStage.status, 'failed');
   assert.ok(store.getWorkItem(afterArchiveDel.json.delegation.childWorkItemId)?.stoppedAt);
+});
+
+test('AC-02/03/06/07: first and live prompts persist their constraints before delegation, and controls validate the current attempt', async t => {
+  const { api, store, executor } = await createDelegationServer(t);
+  const create = await api('POST', '/api/v1/work-items', {
+    projectId: 'p1', template: 'session', title: '点名和人工接管', goal: '请让 reviewer 复核文档',
+    agents: { develop: 'main' }, workspaceMode: 'worktree',
+    collaboration: { version: 3, enabled: true, processEnabled: true, confirmation: 'next' },
+  });
+  assert.equal(create.status, 201, create.json.error);
+  const parentId = create.json.id ?? create.json.workItem.id;
+  const stage = (create.json.stageTasks ?? create.json.stages)[0].id;
+  const get = async () => (await api('GET', `/api/v1/stages/${stage}/delegations`)).json.collaboration;
+  await until(() => executor.session(store.getStageTask(stage)).rounds.at(-1)?.state === 'review', 15000, 'first prompt');
+  const initial = await get();
+  assert.match(initial.deliveryGap ?? '', /点名/);
+  assert.equal(store.getLatestDelegationChain(parentId).directive.locks.agentId, 'reviewer');
+  const follow = await api('POST', `/api/v1/stages/${stage}/input`, { body: '进度如何？DELEGATE_HOLD' });
+  assert.equal(follow.status, 202, follow.json.error);
+  const d = await until(async () => {
+    const state = await get();
+    const task = state.delegations[0];
+    if (task) {
+      assert.equal(task.startApprovalStatus, 'pending', `首次委派应等待确认，实际状态：${task.status} / ${task.error ?? ''}`);
+      return task;
+    }
+    const session = executor.session(store.getStageTask(stage));
+    if (session.fault || session.rounds.at(-1)?.error) assert.fail(JSON.stringify(session.fault ?? session.rounds.at(-1)?.error));
+  }, 15000, 'preconfirmation');
+  assert.equal(d.chainId, initial.activeChainId);
+  assert.equal(d.task.origin, 'user');
+  assert.equal(d.execution, undefined);
+  assert.equal(store.getStageTask(d.childStageId).attempts, 0);
+  const control = (action, task, extra) => api('POST', `/api/v1/delegations/${d.id}/control`, { action, requestId: `${action}-${task.revision}`,
+    revision: task.revision, runNo: task.runNo, attemptNo: task.attemptNo, ...extra });
+  const ok = await control('approve', d.task);
+  assert.equal(ok.status, 200, ok.json.error);
+  const live = await until(async () => (await get()).delegations.find(d => d.execution?.reportedModel), 15000, 'launched approved task');
+  assert.equal((await control('takeover', d.task)).status, 409);
+  const taken = await control('takeover', live.task);
+  assert.equal(taken.status, 200, taken.json.error);
+  assert.equal(taken.json.delegation.task.owner, 'user');
+  assert.equal((await api('POST', `/api/v1/delegations/${d.id}/cancel`, {})).status, 409);
+  const supplement = (task, clientMessageId) => api('POST', `/api/v1/stages/${d.childStageId}/input`, {
+    body: '保留测试数据', clientMessageId, delegation: { revision: task.revision, runNo: task.runNo, attemptNo: task.attemptNo },
+  });
+  assert.equal((await supplement(live.task, 'stale-draft')).status, 409);
+  const sent = await supplement(taken.json.delegation.task, 'draft-1');
+  assert.equal(sent.status, 202, sent.json.error);
+  assert.equal((await supplement(taken.json.delegation.task, 'draft-1')).json.deduplicated, true);
+  const updated = (await get()).delegations[0];
+  assert.equal(updated.task.owner, 'user');
+  assert.equal(updated.task.supplements.length, 1);
+  const cancel = await control('cancel', updated.task);
+  assert.equal(cancel.status, 200, cancel.json.error);
+  assert.equal(cancel.json.delegation.status, 'cancelled');
+  assert.ok((await get()).deliveryGap);
+  const waived = await control('waive', cancel.json.delegation.task, { reason: '不再需要本次检查' });
+  assert.equal(waived.status, 200, waived.json.error);
+  assert.equal((await get()).deliveryGap, undefined);
+  const next = await api('POST', `/api/v1/stages/${stage}/input`, { body: '请让 backup 复核文档' });
+  assert.equal(next.status, 202, next.json.error);
+  const chain = store.getLatestDelegationChain(parentId);
+  assert.notEqual(chain.chainId, initial.activeChainId);
+  assert.equal(chain.directive.locks.agentId, 'backup');
 });

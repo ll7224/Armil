@@ -1,3 +1,4 @@
+import type { Route, TaskCommand } from '../../src/task-center/collaboration-v3.js';
 /**
  * 核心管理 API 客户端：所有请求都带管理员令牌（Bearer）。
  */
@@ -13,6 +14,7 @@ export interface HealthCapabilitiesResponse {
     keepAwake?: boolean;
     pushRelay?: boolean;
     collaborationV2?: boolean;
+    collaborationV3?: boolean;
     coreRestart?: boolean;
     dynamicEngines?: boolean;
     mcpCollaboration?: boolean;
@@ -164,12 +166,14 @@ export class CoreClient {
     attachments: string[] = [],
     skills: Array<{ name: string; path?: string }> = [],
     clientMessageId?: string,
+    delegation?: Pick<TaskCommand, 'revision' | 'runNo' | 'attemptNo'>,
   ): Promise<{ seq: number; deduplicated?: boolean }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/input`, {
       method: 'POST',
       ...(clientMessageId ? { headers: { 'x-idempotency-key': clientMessageId } } : {}),
       body: JSON.stringify({
         body,
+        ...(delegation ? { delegation } : {}),
         ...(attachments.length ? { attachments } : {}),
         ...(skills.length ? { skills } : {}),
       }),
@@ -637,6 +641,12 @@ export class CoreClient {
     return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/worktree/unload${extra}`, { method: 'POST', body: '{}' });
   }
   /** 驾驶舱三引擎自主协作与主从子会话编排接口（CD-04） */
+  collaborationRoutes(query: { stageId: string } | { projectId: string }): Promise<{ routes: Route[] }> {
+    return this.request(`/api/v1/collaboration/routes?${new URLSearchParams(query)}`);
+  }
+  controlDelegation(id: string, command: TaskCommand): Promise<{ delegation: import('./cockpit.js').DelegationRecord; collaboration: import('./cockpit.js').SessionCollaborationState }> {
+    return this.request(`/api/v1/delegations/${encodeURIComponent(id)}/control`, { method: 'POST', body: JSON.stringify(command) });
+  }
   patchStageCollaboration(stageId: string, patch: import('./cockpit.js').StageCollaborationPatch, signal?: AbortSignal): Promise<{ collaboration: import('./cockpit.js').SessionCollaborationState }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/collaboration`, { method: 'PATCH', body: JSON.stringify(patch), signal });
   }

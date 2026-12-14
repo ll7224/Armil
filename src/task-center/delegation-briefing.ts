@@ -135,13 +135,24 @@ export function buildParentCallbackMessage(items: readonly CallbackDelegationIte
           : d.status === 'failed' ? `执行失败（${d.error || '未知错误'}）`
             : '已取消';
     const runTag = d.continuedFromRun > 0 ? ` · 复检 #${d.continuedFromRun}` : '';
-    const modelTag = d.targetModel ? ` / ${d.targetModel}` : '';
+    const call = d.execution;
+    const request = call ? `请求 ${call.requestedModel === 'default' ? '引擎默认' : call.requestedModel ?? '未记录'}${call.requestedEffort ? ` · ${call.requestedEffort}` : ''}`
+      : d.targetModel ? `拟用 ${d.targetModel}` : '请求未记录';
+    const actual = call?.reportedModel ? `引擎报告 ${call.reportedModel}${call.reportedEffort ? ` · ${call.reportedEffort}` : ''}` : '实际未确认';
     const lines: string[] = [
       '',
-      `### 子任务 \`${d.id}\` · ${item.targetLabel}${modelTag} · ${d.mode}${runTag}`,
+      `### 子任务 \`${d.id}\` · ${item.targetLabel} · ${d.mode}${runTag}`,
       `- 任务：${d.title}`,
+      `- 模型：${request} · ${actual}`,
       `- 状态：${statusText}`,
     ];
+    if (d.task) {
+      const t = d.task;
+      lines.push(`- 第 ${t.runNo} 轮 · 第 ${t.attemptNo} 次尝试，已自动恢复 ${t.recoveries} 次。${t.lastAction ?? ''}`);
+      for (const s of t.supplements ?? []) lines.push(`- 用户在子会话补充：${s.text}`);
+      if (d.status === 'completed') lines.push(`- 处理后请记录依据：yanshi-collab receipt --id ${d.id} --revision ${t.revision} --run ${t.runNo} --attempt ${t.attemptNo} --decision adopted|rejected|pending --evidence "证据位置" --reason "处理决定或未决事项及负责人" --verification "验证结果"。复核未处理或未验证不可交付。`);
+      else if (d.status === 'failed') lines.push('- 该项未完成，请说明尚缺的验证，不能计为通过。');
+    }
     if (d.readonlyBreachFiles && d.readonlyBreachFiles.length > 0) {
       const caveat = d.readonlyVerification === 'shared_dirty'
         ? '（注：共享工作区同期存在主会话或其他并发子任务活动，上述改动未必全部来自该只读子任务，请逐项核查或还原）'
@@ -212,6 +223,10 @@ export function buildParentCollaborationHint(
     '【协作编排能力已开启】本会话可使用 `yanshi-collab` 命令自主委派其他本地 Agent 协作（默认只读校验、结果自动回传唤醒本会话）：',
     `- 可用目标：${agentList}（单链上限 ${policy.maxDelegationsPerChain} 次，只读同轮最多并发 ${policy.maxParallelReadonly} 个，可写严格串行）。`,
   ];
+  if (policy.version === 3) {
+    lines.push(policy.processEnabled ? '- 过程自主：按需委派，主 Agent 负责最终验证。' : '- 过程委派已关闭，只允许指定的只读交付复核。');
+    lines.push('- 说明目标、范围、结束条件与选择依据。可传 --intent、--expected。重复复检必须有新版本或 --evidence；收到结果后用 receipt 记录处理依据。');
+  }
   if (configuredReviewers.length > 0 && policy.strategy === 'auto') {
     lines.push(`- 用户预设专家偏好：${configuredReviewers.join('；')}（未显式传 \`--model\`/\`--effort\` 时底座也会自动继承对应专家配置）。`);
   }

@@ -111,6 +111,7 @@ const collabPresetSlot = z.object({
   mode: z.enum(['readonly', 'write']).optional(),
 });
 const collabPreset = z.object({
+  defaultScope: z.enum(['turn', 'session']).optional(),
   id: str,
   name: str,
   description: str.optional(),
@@ -123,6 +124,7 @@ const collabPreset = z.object({
   updatedAt: str,
 });
 const collabPresetInput = z.object({
+  defaultScope: z.enum(['turn', 'session']).optional(),
   id: str.optional(),
   name: str,
   description: str.optional(),

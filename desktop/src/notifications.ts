@@ -95,13 +95,19 @@ export function cockpitNotificationCandidate(item: CockpitItem, agentName = 'Cla
   if (collab) {
     const childApproval = collab.pendingApprovals?.[0];
     if (childApproval) {
-      const label = childApproval.kind === 'question' ? '子任务向你提问' : `子任务 ${childApproval.targetAgentId} 等你批准`;
+      const label = childApproval.kind === 'question'
+        ? '子任务向你提问'
+        : childApproval.kind === 'delegation_start'
+          ? `子任务 ${childApproval.targetAgentId} 等你确认`
+          : `子任务 ${childApproval.targetAgentId} 等你批准`;
       const questionPrompt = childApproval.kind === 'question'
         ? (childApproval.questions?.[0]?.question?.trim() || childApproval.detail?.trim() || '')
         : '';
       const body = childApproval.kind === 'question'
         ? (questionPrompt ? `${childApproval.title} · ${questionPrompt}` : childApproval.title).slice(0, 180)
-        : (childApproval.detail ? `${childApproval.title} · 想用 ${childApproval.tool}：${childApproval.detail}` : `${childApproval.title} · 想用 ${childApproval.tool}`).slice(0, 180);
+        : childApproval.kind === 'delegation_start'
+          ? (childApproval.detail ? `${childApproval.title} · ${childApproval.detail}` : childApproval.title).slice(0, 180)
+          : (childApproval.detail ? `${childApproval.title} · 想用 ${childApproval.tool}：${childApproval.detail}` : `${childApproval.title} · 想用 ${childApproval.tool}`).slice(0, 180);
       return {
         key: `${item.workItem.id}:delegation:${childApproval.delegationId}:approval:${childApproval.approvalId}`,
         workItemId: item.workItem.id,
@@ -109,6 +115,19 @@ export function cockpitNotificationCandidate(item: CockpitItem, agentName = 'Cla
         title: `#${callsign(item.workItem.id)} ${label}`,
         body,
         kind: 'delegation_approval',
+      };
+    }
+    const held = [...collab.delegations]
+      .filter(d => d.task && !d.task.waived && !d.task.stopping && Boolean(d.task.hold) && d.startApprovalStatus !== 'pending')
+      .sort(compareDelegationsByLatestActivity)[0];
+    if (held) {
+      return {
+        key: `${item.workItem.id}:delegation:${held.id}:hold:${held.task!.revision}`,
+        workItemId: item.workItem.id,
+        delegationId: held.id,
+        title: `#${callsign(item.workItem.id)} 协作任务等你确认`,
+        body: `${held.title} · ${held.task!.hold}`.slice(0, 180),
+        kind: 'delegation_attention',
       };
     }
     const breach = [...collab.delegations]
@@ -125,16 +144,22 @@ export function cockpitNotificationCandidate(item: CockpitItem, agentName = 'Cla
       };
     }
     if (collab.blockedReason) {
-      const reasonTitle = collab.blockedReason === 'rate_limited'
-        ? '协作子任务遇限流，可一键改派'
-        : collab.blockedReason === 'consecutive_failures'
-          ? '协作子任务连续失败，等你处理'
-          : '协作链已达上限，可追加继续';
-      const preferredStatus = collab.blockedReason === 'rate_limited'
-        ? 'rate_limited'
-        : collab.blockedReason === 'consecutive_failures'
-          ? 'failed'
-          : undefined;
+      const reasonTitle = collab.blockedReason === 'stop_unconfirmed'
+        ? '协作子任务停止未确认，请先核对'
+        : collab.blockedReason === 'rate_limited'
+          ? '协作子任务遇限流，可一键改派'
+          : collab.blockedReason === 'consecutive_failures'
+            ? '协作子任务连续失败，等你处理'
+            : collab.blockedReason === 'loop_detected'
+              ? '检测到重复委派循环，等你确认'
+              : '协作链已达上限，可追加继续';
+      const preferredStatus = collab.blockedReason === 'stop_unconfirmed'
+        ? 'stop_unconfirmed'
+        : collab.blockedReason === 'rate_limited'
+          ? 'rate_limited'
+          : collab.blockedReason === 'consecutive_failures'
+            ? 'failed'
+            : undefined;
       const targetDel = [...collab.delegations]
         .filter(d => preferredStatus ? d.status === preferredStatus : (d.status === 'rate_limited' || d.status === 'failed'))
         .sort(compareDelegationsByLatestActivity)[0]

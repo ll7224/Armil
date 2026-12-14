@@ -1,3 +1,5 @@
+import type { AttemptRecord, ChainExecutionSummary, CollaborationSettings, CollaborationTask, CollaborationUsageSummary, TaskCommand } from '../../src/task-center/collaboration-v3.js';
+export type { ChainExecutionSummary, CollaborationUsageSummary };
 import type { CollaborationReturnTarget, CollaborationReviewerSpec, CollaborationStrategy, CollaborationStrategyScope, PermissionMode, SafetyRedlineHit, SessionCollaborationPolicy, StageApproval, StageApprovalQuestion, StageTask, UnifiedPermissionMode, WorkItem, WorkspaceMode } from './types.js';
 import { isImagePath, stepFilePaths } from './links.js';
 
@@ -155,7 +157,7 @@ export interface GoalActionResult {
   goal?: SessionGoalState;
 }
 
-export type SessionFaultKind = 'network' | 'auth' | 'quota' | 'user_cancelled' | 'process_fatal';
+export type SessionFaultKind = 'network' | 'auth' | 'quota' | 'client_not_allowed' | 'forbidden' | 'model_unavailable' | 'user_cancelled' | 'process_fatal';
 export interface SessionRoundRetrySource {
   attempt: number;
   seq: number;
@@ -212,7 +214,8 @@ export interface SessionStep {
   kind: 'text' | 'reasoning' | 'read' | 'search' | 'edit' | 'command' | 'compact' | 'goal_check' | 'other'; id: string; name: string;
   text?: string; input?: Record<string, unknown>; output?: string; status?: 'running' | 'ok' | 'failed';
 }
-export interface SessionRound { number: number; inputs: SessionInput[]; steps: SessionStep[]; state: SessionState; conclusion?: string; durationMs?: number; outputTokens?: number; outputDurationMs?: number; lastRequestOutputTokens?: number; lastRequestDurationMs?: number; thinkingTokens?: number; source?: 'terminal'; goalContinuation?: boolean; goalContinuationIndex?: number; diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; fileList?: LocalDiffFile[]; error?: string }; intervention?: { id: number; category: InterventionCategory; subtype: string; reason?: string }; error?: SessionRoundError;
+export interface SessionRound { number: number; inputs: SessionInput[]; steps: SessionStep[]; state: SessionState; conclusion?: string; durationMs?: number; inputTokens?: number; outputTokens?: number; outputDurationMs?: number; lastRequestOutputTokens?: number; lastRequestDurationMs?: number; thinkingTokens?: number; source?: 'terminal'; goalContinuation?: boolean; goalContinuationIndex?: number; diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; fileList?: LocalDiffFile[]; error?: string }; intervention?: { id: number; category: InterventionCategory; subtype: string; reason?: string }; error?: SessionRoundError;
+  reportedModel?: string; reportedEffort?: string; cancelledByUser?: boolean;
   /** 这一轮实际说话的 Agent（本会话交接后同一会话里会有多个） */
   agent?: { id: string; engine: string };
   /** 本会话交接后目标 Agent 的第一轮：在它上方画交接分隔 */
@@ -831,7 +834,22 @@ export type DelegationStatus =
 export type DelegationBlockedReason = 'limit_reached' | 'consecutive_failures' | 'rate_limited' | 'stop_unconfirmed' | 'loop_detected';
 export type DelegationStartApprovalStatus = 'pending' | 'approved' | 'denied';
 
+export interface DelegationExecution {
+  stageAttempt: number;
+  inputSeq: number;
+  requestedModel?: string;
+  requestedEffort?: string;
+  reportedModel?: string;
+  reportedEffort?: string;
+  accountLabel?: string;
+  routeLabel?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  durationMs?: number;
+}
+
 export interface DelegationRecord {
+  task?: CollaborationTask;
   id: string;
   parentWorkItemId: string;
   parentStageId: string;
@@ -846,6 +864,8 @@ export interface DelegationRecord {
   targetEngine: string;
   targetModel?: string;
   targetEffort?: string;
+  execution?: DelegationExecution;
+  faultKind?: SessionFaultKind;
   effectivePermissionMode: UnifiedPermissionMode;
   mode: DelegationMode;
   title: string;
@@ -863,6 +883,7 @@ export interface DelegationRecord {
   afterTree?: string;
   changedFilesCount: number;
   readonlyBreachFiles?: string[];
+  readonlyVerification?: 'clean' | 'breach' | 'shared_dirty' | 'unverifiable';
   conclusion?: string;
   error?: string;
   consecutiveFailures: number;
@@ -885,17 +906,19 @@ export interface DelegationPendingApproval {
   approvalId: string;
   tool: string;
   detail?: string;
-  kind?: 'approval' | 'question' | 'write_delegation';
+  kind?: 'approval' | 'question' | 'write_delegation' | 'delegation_start';
   questions?: StageApprovalQuestion[];
   safetyHits?: SafetyRedlineHit[];
   createdAt: string;
 }
 
 export interface SessionCollaborationState {
+  deliveryGap?: string;
   policy: SessionCollaborationPolicy;
   activeChainId?: string;
   activeChainUsed: number;
   activeChainLimit: number;
+  activeChainSummary?: ChainExecutionSummary;
   waitingForDelegations: boolean;
   autoResumePaused: boolean;
   blockedReason?: DelegationBlockedReason;
@@ -906,7 +929,7 @@ export interface SessionCollaborationState {
   pendingRestartNotice?: string;
 }
 
-export interface StageCollaborationPatch {
+export interface StageCollaborationPatch extends Omit<CollaborationSettings, 'allowedAgentIds'> {
   enabled?: boolean;
   strategy?: CollaborationStrategy;
   strategyScope?: CollaborationStrategyScope;
@@ -931,6 +954,9 @@ export interface StageDelegationDispatchInput {
 }
 
 export interface DelegationDetailResponse {
+  attempts?: AttemptRecord[];
+  controls?: { actor: string; at: string; command: TaskCommand }[];
+  chainSummary?: ChainExecutionSummary;
   delegation: DelegationRecord;
   workItem: WorkItem;
   stage: StageTask;
@@ -2213,7 +2239,12 @@ export function collaborationNeedsMe(collab?: SessionCollaborationState): boolea
   if (!collab) return false;
   if (collab.pendingApprovals && collab.pendingApprovals.length > 0) return true;
   if (collab.blockedReason) return true;
-  if (collab.delegations.some(d => d.status === 'waiting_approval' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed')) return true;
+  if (collab.delegations.some(d =>
+    d.status === 'waiting_approval'
+    || d.status === 'rate_limited'
+    || d.status === 'stop_unconfirmed'
+    || Boolean(d.task && !d.task.waived && !d.task.stopping && (d.task.hold || d.task.owner === 'user')),
+  )) return true;
   return false;
 }
 
@@ -2375,8 +2406,14 @@ export function sessionLabel(item: CockpitItem): string {
   const collab = item.session.collaboration;
   if (collab?.pendingApprovals?.length) {
     const first = collab.pendingApprovals[0];
-    return first.kind === 'question' ? '子任务问你' : `子任务等你批准 ${first.tool}`;
+    return first.kind === 'question' ? '子任务问你'
+      : first.kind === 'delegation_start' ? '子任务等你确认'
+        : `子任务等你批准 ${first.tool}`;
   }
+  const takenOver = collab?.delegations.find(d => d.task && !d.task.waived && d.task.owner === 'user');
+  if (takenOver) return '子任务由你接管';
+  const heldTask = collab?.delegations.find(d => d.task && !d.task.waived && !d.task.stopping && Boolean(d.task.hold));
+  if (heldTask) return '子任务等你确认';
   if (collab?.blockedReason === 'stop_unconfirmed') return '子任务停止未确认';
   if (collab?.blockedReason === 'rate_limited') return '子任务限流，待改派';
   if (collab?.blockedReason === 'consecutive_failures') return '子任务连续失败';
@@ -2391,6 +2428,9 @@ export function sessionLabel(item: CockpitItem): string {
     if (item.session.fault.kind === 'network') return '网络中断';
     if (item.session.fault.kind === 'auth') return '账号认证失败';
     if (item.session.fault.kind === 'quota') return '触发限额';
+    if (item.session.fault.kind === 'client_not_allowed') return '渠道拒绝当前客户端';
+    if (item.session.fault.kind === 'forbidden') return '请求被拒绝';
+    if (item.session.fault.kind === 'model_unavailable') return '模型不可用';
   }
   return { running: '运行中', question: '问你', review: '待验收', waiting: '这一轮结束，等你', interrupted: '已中断', elsewhere: '在别处继续', accepted: '已验收' }[item.session.state];
 }

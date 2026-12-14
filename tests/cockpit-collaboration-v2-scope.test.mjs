@@ -159,6 +159,32 @@ test('CD2-01: legacy policy without strategyScope normalizes to session, new PAT
   }
 });
 
+test('AC-02: turning a persistent legacy review into a one-turn review restores the full prior review policy', () => {
+  const env = setupEnv();
+  try {
+    const reviewers = [{ agentId: 'codex', model: 'gpt-5.3-codex', focus: '独立检查' }];
+    const id = env.store.createWorkItem({
+      projectId: env.project.id,
+      template: 'session',
+      title: '持续复核临时收窄为本轮',
+      goal: '切换后继续保留持续复核',
+      collaboration: { enabled: true, strategy: 'verify', strategyScope: 'session', reviewers },
+    }).id;
+    const turn = env.store.patchWorkItemCollaboration(id, { strategyScope: 'turn' }, 'admin').policy;
+    assert.deepEqual(turn.returnAfterTurn, {
+      enabled: true, strategy: 'verify', strategyScope: 'session', reviewers,
+    });
+    env.store.bindCollaborationTurn(id, { attempt: 1, roundNumber: 1 });
+    const reverted = env.store.revertCollaborationAfterTurn(id);
+    assert.equal(reverted.reverted, true);
+    assert.equal(reverted.policy.strategy, 'verify');
+    assert.equal(reverted.policy.strategyScope, 'session');
+    assert.deepEqual(reverted.policy.reviewers, reviewers);
+  } finally {
+    env.cleanup();
+  }
+});
+
 test('CD2-01: turn-scoped verify armed before send does NOT prematurely revert; reverts cleanly only after delegation callback loop finishes', async () => {
   const env = setupEnv();
   try {

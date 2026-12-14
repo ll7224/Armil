@@ -431,7 +431,7 @@ test('CockpitApp hides recovery banner, unlocks composer, renders ! fault action
 
   // 4. Clicking switch-and-retry invokes retryStageInput with target accountId
   switchBtn.click();
-  await until(() => retryCalls.length === 1);
+  await until(() => retryCalls.length === 1 && !app.busy);
   assert.equal(retryCalls[0].path, '/api/v1/stages/st-fault-1/retry-input');
   assert.deepEqual(retryCalls[0].payload, {
     attempt: 1,
@@ -440,6 +440,21 @@ test('CockpitApp hides recovery banner, unlocks composer, renders ! fault action
     mode: 'retry',
     accountId: 'acc-2',
   });
+
+  // 渠道拒绝不能诱导用户重登、切号或原样重试，正文和故障条也不应各报一次。
+  const rejected = { kind: 'client_not_allowed', summary: '当前渠道不接受此客户端的请求', detail: 'HTTP 403 · client_not_allowed' };
+  const current = app.current;
+  const round = current.session.rounds[0];
+  Object.assign(round.error, rejected);
+  Object.assign(current.session.fault, rejected);
+  round.conclusion = `${rejected.summary}（${rejected.detail}）`;
+  app.render();
+  const fault = root.querySelector('[data-round-fault="client_not_allowed"]');
+  assert.ok(fault);
+  assert.match(fault.textContent, /检查渠道/);
+  assert.doesNotMatch(fault.textContent, /账号|切至|重试|凭据/);
+  assert.equal(root.querySelectorAll('.session-answer').length, 0);
+  assert.match(root.querySelector('#session-input-editor').dataset.placeholder, /渠道/);
 });
 
 test('LocalStageExecutor feeds active agy subagent transcript mtime into lastActivityAt so parent silence does not trigger false stall alert', () => {

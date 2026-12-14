@@ -13,7 +13,9 @@ import { HostKeepAwakeService, parseAcPowerFromPmset } from '../src/task-center/
 import { extractCockpitPushCandidate, isPublicIpAddress, PushRelayService, validatePushRelayUrl } from '../src/task-center/push-relay.ts';
 import { probeTailscaleServe } from '../src/task-center/tailscale-probe.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
-import { buildOpenApiDocument, TaskEventSchema } from '../src/task-center/api-contract.ts';
+import { buildOpenApiDocument, CollaborationRoutesResponseSchema, DelegationDetailResponseSchema, TaskEventSchema } from '../src/task-center/api-contract.ts';
+import { createCockpitDelegationCoordinator } from '../src/task-center/delegation-runtime.ts';
+import { sendFileBoxRequest } from '../src/task-center/delegation-ipc.ts';
 
 function makeTmpDb(t) {
   const dir = mkdtempSync(join(tmpdir(), 'mobile-core-'));
@@ -1149,4 +1151,194 @@ test('mobile device switch + collaboration APIs enforce strict contract and push
   );
   assert.ok(collabOffFrame);
   ac.abort();
+});
+
+test('mobile device token supports V3 collaboration routes, versioned control, child supplement, and preserves DESKTOP_ONLY account boundary', async t => {
+  const { dir, db } = makeTmpDb(t);
+  const store = new TaskStore(db);
+  const ledger = new UsageLedger(db);
+  const tokens = new AdminTokenStore(db);
+  const ch = tokens.createPairingChallenge();
+  const dev = tokens.redeemPairingChallenge({ code: ch.code, deviceName: 'iPhone 16 Pro', platform: 'ios' });
+  const mobileActor = dev.actor;
+
+  const project = { id: 'p-mobile-v3', name: 'Armil', workspaceDir: dir, baseRef: 'main', maxConcurrency: 2, models: {} };
+  const sessionItem = store.createWorkItem({
+    projectId: project.id,
+    title: 'Mobile V3 Collab',
+    goal: '排查边界并核对状态',
+    template: 'session',
+    workspaceMode: 'local',
+    requestedAgents: { develop: 'local-claude' },
+    collaboration: { enabled: true, version: 3, revision: 1, processEnabled: true, confirmation: 'always' },
+  });
+  const rawStage = store.listStageTasks(sessionItem.id)[0];
+  const stage = store.claimStage(rawStage.id, 'core-test', 60_000, 'local-claude');
+
+  const routes = [
+    { id: 'local-codex|official', agentId: 'local-codex', name: 'Codex', engine: 'codex', tier: 1, model: 'gpt-5', accountId: 'acc-1', accountLabel: '开发主号', routeLabel: 'OpenAI 官方', channel: 'native' },
+    { id: 'local-claude|official', agentId: 'local-claude', name: 'Claude', engine: 'claude-code', tier: 1, model: 'claude-sonnet-4', accountId: 'acc-2', accountLabel: '工作账号', routeLabel: 'Anthropic 官方', channel: 'native' },
+  ];
+  const sentInputs = [];
+  const fakeExecutor = {
+    dataDir: dir,
+    setDelegationHooks: () => {},
+    workspaceContextForWorkItem: () => ({ worktree: dir, branch: 'main', baseRef: 'main', mode: 'local' }),
+    captureWorktreeTree: () => 'tree-v1',
+    diffWorktreeTrees: () => [],
+    diffWorktreeTreesStrict: () => [],
+    liveState: async () => ({ available: true }),
+    ensureStopped: async () => {},
+    delegationStopConfirmed: () => true,
+    sendInput: async (targetStage, text, actor, _atts, _skills, clientMessageId) => {
+      sentInputs.push({ stageId: targetStage.id, text, actor, clientMessageId });
+      return sentInputs.length;
+    },
+    collaborationRoutes: a => routes.filter(r => r.agentId === a.id),
+    processSettings: () => ({ delegationLongRunRemindMinutes: 30 }),
+    session: targetStage => ({
+      stageId: targetStage.id,
+      attempt: targetStage.attempts,
+      state: 'running',
+      permissionMode: 'auto',
+      canAccept: false,
+      approvals: [],
+      pendingInputs: [],
+      rounds: [{ number: 1, inputs: [{ seq: 1, text: 'Run task', at: '2026-12-14T00:00:00Z', delivered: true }], steps: [], state: 'running' }],
+    }),
+    isParked: () => false,
+    hasLiveCollaborationEnv: () => ({ live: true, hasEnv: true, idle: false }),
+    subscribeSession: () => () => {},
+    notifySessionChange: () => {},
+  };
+
+  const agents = [
+    { id: 'local-claude', role: 'Claude', name: 'Claude', engine: 'claude-code', permissionMode: 'auto' },
+    { id: 'local-codex', role: 'Codex', name: 'Codex', engine: 'codex', permissionMode: 'auto' },
+  ];
+  const delegationCoordinator = createCockpitDelegationCoordinator({
+    store,
+    executor: fakeExecutor,
+    agents,
+    resolveAgentProjectIds: () => [project.id],
+    dataDir: dir,
+  });
+  t.after(() => delegationCoordinator.stop());
+
+  const { req } = await startTestServer(t, {
+    store,
+    tokens,
+    projects: [project],
+    ledger,
+    liveInput: fakeExecutor,
+    cockpit: {
+      executor: fakeExecutor,
+      delegationCoordinator,
+      projectId: project.id,
+      projectIds: [project.id],
+      dataDir: dir,
+      agents,
+    },
+  });
+
+  // 1. Health reports collaborationV3 capability
+  const health = await req('GET', '/api/v1/health');
+  assert.equal(health.status, 200);
+  assert.equal(health.json.capabilities?.collaborationV3, true);
+
+  // 2. Mobile token can read sanitized collaboration routes, while engine account CRUD stays 403 DESKTOP_ONLY
+  const routesRes = await req('GET', `/api/v1/collaboration/routes?stageId=${stage.id}`, { token: dev.token });
+  assert.equal(routesRes.status, 200, routesRes.text);
+  const parsedRoutes = CollaborationRoutesResponseSchema.parse(routesRes.json);
+  assert.equal(parsedRoutes.routes.length, 2);
+  const blockedAcct = await req('POST', '/api/v1/cockpit/engines/codex/accounts', {
+    token: dev.token,
+    body: { label: 'evil', authMode: 'api-key', apiKey: 'sk-test' },
+  });
+  assert.equal(blockedAcct.status, 403);
+  assert.equal(blockedAcct.json?.code, 'DESKTOP_ONLY');
+
+  // 3. Mobile V3 collaboration PATCH requires version: 3 + current revision; legacy patch rejected with 409
+  const legacyPatch = await req('PATCH', `/api/v1/stages/${stage.id}/collaboration`, {
+    token: dev.token,
+    body: { enabled: false },
+  });
+  assert.equal(legacyPatch.status, 409);
+  const v3Patch = await req('PATCH', `/api/v1/stages/${stage.id}/collaboration`, {
+    token: dev.token,
+    body: { version: 3, revision: 1, processEnabled: true, confirmation: 'always', maxRecoveries: 2 },
+  });
+  assert.equal(v3Patch.status, 200, v3Patch.text);
+  assert.equal(v3Patch.json.collaboration.policy.revision, 2);
+
+  // 4. Create a pending V3 delegation -> legacy /cancel returns 409; mobile /control approve succeeds & audits mobile:<deviceId>
+  const { collabDir, nonce } = delegationCoordinator.attachParentSession(sessionItem.id, stage.id, 1);
+  const ipc = { dir: collabDir, nonce, stageId: stage.id, timeoutMs: 2000, pollMs: 5 };
+  delegationCoordinator.beginUserChain(sessionItem.id, '排查边界并核对状态');
+  const created = await sendFileBoxRequest(ipc, 'delegate', { to: 'local-codex', intent: '验证', task: '独立检查边界' });
+  assert.equal(created.ok, true, created.error);
+  const d0 = store.getDelegation(created.data.delegationId);
+  assert.equal(d0.status, 'waiting_approval');
+  assert.equal(d0.startApprovalStatus, 'pending');
+
+  const legacyCancel = await req('POST', `/api/v1/delegations/${d0.id}/cancel`, { token: dev.token, body: {} });
+  assert.equal(legacyCancel.status, 409);
+
+  const approveRes = await req('POST', `/api/v1/delegations/${d0.id}/control`, {
+    token: dev.token,
+    body: { requestId: `m-approve-${d0.id}`, revision: d0.task.revision, runNo: d0.task.runNo, attemptNo: d0.task.attemptNo, action: 'approve' },
+  });
+  assert.equal(approveRes.status, 200, approveRes.text);
+  const d1 = approveRes.json.delegation;
+  assert.equal(d1.status, 'running');
+  store.claimStage(d1.childStageId, 'core-test', 60_000, 'local-codex');
+
+  // 5. Mobile takeover + stale revision 409 + versioned child supplement
+  const takeoverRes = await req('POST', `/api/v1/delegations/${d1.id}/control`, {
+    token: dev.token,
+    body: { requestId: `m-takeover-${d1.id}`, revision: d1.task.revision, runNo: d1.task.runNo, attemptNo: d1.task.attemptNo, action: 'takeover' },
+  });
+  assert.equal(takeoverRes.status, 200, takeoverRes.text);
+  const d2 = takeoverRes.json.delegation;
+  assert.equal(d2.task.owner, 'user');
+
+  const staleControl = await req('POST', `/api/v1/delegations/${d1.id}/control`, {
+    token: dev.token,
+    body: { requestId: `m-stale-${d1.id}`, revision: d1.task.revision, runNo: d1.task.runNo, attemptNo: d1.task.attemptNo, action: 'stop-relay' },
+  });
+  assert.equal(staleControl.status, 409);
+
+  const unversionedInput = await req('POST', `/api/v1/stages/${d2.childStageId}/input`, {
+    token: dev.token,
+    body: { body: '缺少版本号的补充' },
+  });
+  assert.equal(unversionedInput.status, 409);
+
+  const versionedInput = await req('POST', `/api/v1/stages/${d2.childStageId}/input`, {
+    token: dev.token,
+    body: {
+      body: '请补充边界回归检查',
+      clientMessageId: 'mob-msg-1',
+      delegation: { revision: d2.task.revision, runNo: d2.task.runNo, attemptNo: d2.task.attemptNo },
+    },
+  });
+  assert.equal(versionedInput.status, 202, versionedInput.text);
+  assert.equal(sentInputs.at(-1)?.actor, mobileActor);
+
+  // 6. Detail response validates against schema and preserves mobile:<deviceId> actor audit trail + chainSummary
+  const detailRes = await req('GET', `/api/v1/delegations/${d2.id}`, { token: dev.token });
+  assert.equal(detailRes.status, 200, detailRes.text);
+  const detail = DelegationDetailResponseSchema.parse(detailRes.json);
+  assert.ok(detail.controls?.some(c => c.actor === mobileActor && c.command.action === 'approve'));
+  assert.ok(detail.controls?.some(c => c.actor === mobileActor && c.command.action === 'takeover'));
+  assert.equal(detail.chainSummary?.chainId, d2.chainId);
+
+  // 7. Mobile cancel closes the running task cleanly
+  const latest = store.getDelegation(d2.id);
+  const cancelRes = await req('POST', `/api/v1/delegations/${d2.id}/control`, {
+    token: dev.token,
+    body: { requestId: `m-cancel-${d2.id}`, revision: latest.task.revision, runNo: latest.task.runNo, attemptNo: latest.task.attemptNo, action: 'cancel', reason: '手机端终止' },
+  });
+  assert.equal(cancelRes.status, 200, cancelRes.text);
+  assert.equal(cancelRes.json.delegation.status, 'cancelled');
 });

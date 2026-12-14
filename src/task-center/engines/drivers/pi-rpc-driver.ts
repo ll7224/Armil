@@ -21,6 +21,9 @@ import {
   nonNegativeInt,
   positiveInt,
   promptCacheFields,
+  publicSessionError,
+  recordModelReport,
+  rpcErrorText,
   redactSessionSecrets,
   sessionConclusion,
   syncRoundInputDelivery,
@@ -47,6 +50,7 @@ export interface PiModelOption {
 
 export interface PiRpcState {
   engine: string;
+  isDelegationChild?: boolean;
   cwd: string;
   permissionMode: UnifiedCockpitPermissionMode;
   requestedModel?: string;
@@ -693,6 +697,7 @@ export class PiRpcDriver {
 
   private queueInitialPrompt(): void {
     if (!this.state.sessionId) return;
+    const request = this.state.isDelegationChild ? { requestedModel: this.state.requestedModel ?? 'default', requestedEffort: this.state.requestedEffort } : {};
     if (this.state.resumeSessionFile) {
       if (!this.state.wakeupPromptText) return;
       if (this.inbox.entries().some(entry => entry.method === 'prompt')) return;
@@ -706,6 +711,7 @@ export class PiRpcDriver {
           kind: this.state.wakeupPromptKind === 'command' ? 'command' : 'prompt',
           ...(this.state.wakeupPromptCommandName ? { commandName: this.state.wakeupPromptCommandName } : {}),
           method: 'prompt',
+          ...request,
           text: this.state.wakeupPromptLabel ?? this.state.wakeupPromptText,
           ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}),
           ...(skills.length ? { skills } : {}),
@@ -724,6 +730,7 @@ export class PiRpcDriver {
         actor: 'admin',
         kind: 'prompt',
         method: 'prompt',
+        ...request,
         text: this.state.promptLabel ?? this.state.promptText,
         ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}),
         ...(skills.length ? { skills } : {}),
@@ -886,7 +893,7 @@ class PiRpcReplayParser implements IncrementalReplayParser {
 
     if (finalErr || finalStop === 'aborted' || finalStop === 'cancelled' || finalStop === 'error') {
       round.state = 'interrupted';
-      round.conclusion = conclusion.text || (finalErr ? redactSessionSecrets(finalErr) : undefined);
+      round.conclusion = conclusion.text || (finalErr ? publicSessionError(finalErr) : undefined);
       for (const s of round.steps) if (s.status === 'running') s.status = 'failed';
       if (finalErr) {
         round.error = buildRoundError(round, finalErr);
@@ -956,7 +963,7 @@ class PiRpcReplayParser implements IncrementalReplayParser {
               const p = promptBySeq.get(reqSeq)!;
               this.openRound(p.entry, p.text, entryDelivered(p.entry, acked));
             }
-            this.settleActive('error', evt.error ?? 'Pi RPC 执行失败');
+            this.settleActive('error', rpcErrorText(evt.error, 'Pi RPC 执行失败'));
           }
         }
         continue;
@@ -1034,12 +1041,16 @@ class PiRpcReplayParser implements IncrementalReplayParser {
         if (msg.role !== 'assistant') continue;
         const round = ensureRound(lineStartOffset);
         if (!round) { this.hadUnmatchedEvent = true; continue; }
+        if (!msg.errorMessage && msg.stopReason !== 'error') recordModelReport(round, msg.model);
         const usage = parsePiUsage(msg.usage);
         if (usage) {
           this._contextUsage = mergeSessionContextUsage(this._contextUsage, usage);
         }
-        const outTokens = positiveInt((msg.usage as Record<string, unknown> | undefined)?.output ?? (msg.usage as Record<string, unknown> | undefined)?.outputTokens);
-        if (outTokens !== undefined) round.outputTokens = outTokens;
+        const rawUsage = msg.usage as Record<string, unknown> | undefined;
+        const inTokens = positiveInt(usage?.inputTokens);
+        const outTokens = positiveInt(rawUsage?.output ?? rawUsage?.outputTokens ?? rawUsage?.output_tokens);
+        if (inTokens !== undefined) round.inputTokens = (round.inputTokens ?? 0) + inTokens;
+        if (outTokens !== undefined) round.outputTokens = (round.outputTokens ?? 0) + outTokens;
         if (typeof msg.stopReason === 'string') this.activeStopReason = msg.stopReason;
         if (typeof msg.errorMessage === 'string' && msg.errorMessage.trim()) {
           this.activeErrorMessage = msg.errorMessage.trim();
@@ -1064,6 +1075,7 @@ class PiRpcReplayParser implements IncrementalReplayParser {
             m => m && typeof m === 'object' && (m as Record<string, unknown>).role === 'assistant',
           ) as Record<string, unknown> | undefined;
           if (lastAssistant) {
+            if (!lastAssistant.errorMessage && lastAssistant.stopReason !== 'error') recordModelReport(round, lastAssistant.model);
             if (typeof lastAssistant.stopReason === 'string') this.activeStopReason = lastAssistant.stopReason;
             if (typeof lastAssistant.errorMessage === 'string' && lastAssistant.errorMessage.trim()) {
               this.activeErrorMessage = lastAssistant.errorMessage.trim();

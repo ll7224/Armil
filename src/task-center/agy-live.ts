@@ -3,7 +3,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ApprovalRequest, AttemptInbox, InboxEntry, InlineImage, TurnSignal } from './live-input.js';
 import { inlineImages, publicAttachment, type DeliveredAttachment } from './attachments.js';
-import { buildRoundError, classifySessionFault, cloneSessionGoalState, cloneSessionRound, entryDelivered, goalCapabilitiesForEngine, inputActor, inputAttachments, inputClientId, inputSkills, mergeSessionContextUsage, nonNegativeInt, positiveInt, promptCacheFields, redactSessionSecrets, selectSingleRequestMetric, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionGoalState, type SessionRound, type SessionState, type SessionStep, type SessionStepKind, type SingleRequestMetric } from './session.js';
+import { buildRoundError, classifySessionFault, cloneSessionGoalState, cloneSessionRound, entryDelivered, goalCapabilitiesForEngine, inputActor, inputAttachments, inputClientId, inputSkills, mergeSessionContextUsage, nonNegativeInt, positiveInt, promptCacheFields, publicSessionError, recordModelReport, redactSessionSecrets, rpcErrorText, selectSingleRequestMetric, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionGoalState, type SessionRound, type SessionState, type SessionStep, type SessionStepKind, type SingleRequestMetric } from './session.js';
 import type { AgyPermissionMode, CockpitPermissionMode } from './permission.js';
 import { coerceStoredPermissionMode, type UnifiedCockpitPermissionMode } from './permission.js';
 import { parseAgyConfigOptions, parseAgyThoughtOptions } from './session-model.js';
@@ -229,6 +229,10 @@ function parseAgyUsagePayload(raw: unknown): SessionContextUsage | undefined {
   return undefined;
 }
 
+function extractAgyInputTokens(raw: unknown): number | undefined {
+  return positiveInt(parseAgyUsagePayload(raw)?.inputTokens);
+}
+
 function extractAgyOutputTokens(raw: unknown): number | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
@@ -447,7 +451,7 @@ export class AgyDriver {
         this.save(this.state);
         return;
       }
-      const rawMsg = String(message.error.message ?? 'ACP 请求失败');
+      const rawMsg = rpcErrorText(message.error, 'ACP 请求失败');
       const crossAccountHint = this.isAgy()
         && entry.method === 'session/load'
         && /not found|permission|unauthorized|forbidden|unauthenticated|invalid|access/i.test(rawMsg)
@@ -599,6 +603,9 @@ export class AgyDriver {
 
   private queueInitialPrompt(): void {
     if (!this.state.sessionId) return;
+    const request = this.state.isDelegationChild ? {
+      requestedModel: this.state.requestedModel ?? 'default', requestedEffort: this.state.requestedEffort,
+    } : {};
     if (this.state.resumeSessionId) {
       if (!this.state.wakeupPromptText) return;
       if (this.inbox.entries().some(entry => entry.method === 'session/prompt')) return;
@@ -619,6 +626,7 @@ export class AgyDriver {
         actor,
         kind: 'prompt',
         method: 'session/prompt',
+        ...request,
         text: this.state.wakeupPromptLabel ?? this.state.wakeupPromptText,
         ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}),
         ...(skills.length ? { skills } : {}),
@@ -632,6 +640,7 @@ export class AgyDriver {
     const skills = this.state.promptSkills ?? [];
     this.inbox.send(seq => agyPromptLine(seq, this.state.sessionId!, this.state.promptText!, inlineImages(attachments)), {
       actor: 'admin', kind: 'prompt', method: 'session/prompt', text: this.state.promptLabel ?? this.state.promptText,
+      ...request,
       ...(attachments.length ? { attachments: attachments.map(publicAttachment) } : {}),
       ...(skills.length ? { skills } : {}),
       ...(this.state.promptClientMessageId ? { clientMessageId: this.state.promptClientMessageId } : {}),
@@ -1130,7 +1139,7 @@ function settleRoundConclusion(
   if (errorMessage || stopReason === 'cancelled') round.state = 'interrupted';
   else if (stopReason === 'end_turn') round.state = conclusion.state;
   else round.state = 'waiting';
-  round.conclusion = conclusion.text || (errorMessage ? redactSessionSecrets(errorMessage) : undefined);
+  round.conclusion = conclusion.text || (errorMessage ? publicSessionError(errorMessage) : undefined);
   if (lastText) round.steps.splice(conclusionIndex, 1);
   if (errorMessage || stopReason === 'cancelled') {
     for (const item of round.steps) if (item.status === 'running') item.status = 'failed';
@@ -1150,7 +1159,7 @@ function settleRoundConclusion(
             fallbackKind: 'process_fatal',
             fallbackSummary: '上游接口返回异常，本轮已停止',
           });
-      round.conclusion = redactSessionSecrets(round.conclusion ?? terminalWarning);
+      round.conclusion = redactSessionSecrets((round.conclusion ?? terminalWarning).replace(terminalWarning, () => publicSessionError(terminalWarning)));
     } else {
       delete round.error;
     }
@@ -1606,10 +1615,14 @@ class AgyReplayParser implements IncrementalReplayParser {
         if (kind === 'usage_update') {
           const parsed = parseAgyUsagePayload(update);
           if (parsed) this._contextUsage = mergeSessionContextUsage(this._contextUsage, parsed);
+          const inTokens = positiveInt(parsed?.inputTokens);
           const outTokens = extractAgyOutputTokens(update);
-          if (outTokens !== undefined) {
+          if (inTokens !== undefined || outTokens !== undefined) {
             const activeRound = [...this.openRounds.values()].at(-1);
-            if (activeRound) activeRound.outputTokens = outTokens;
+            if (activeRound) {
+              if (inTokens !== undefined) activeRound.inputTokens = inTokens;
+              if (outTokens !== undefined) activeRound.outputTokens = outTokens;
+            }
           }
           continue;
         }
@@ -1775,6 +1788,8 @@ class AgyReplayParser implements IncrementalReplayParser {
       if (resultUsage && (resultUsage.contextWindowTokens || !this._contextUsage)) {
         this._contextUsage = mergeSessionContextUsage(this._contextUsage, resultUsage);
       }
+      const resultInTokens = extractAgyInputTokens(message.result?.usage);
+      if (resultInTokens !== undefined) round.inputTokens = resultInTokens;
       const resultOutTokens = extractAgyOutputTokens(message.result?.usage);
       if (resultOutTokens !== undefined) round.outputTokens = resultOutTokens;
       const resultDurationMs = positiveInt(message.result?.durationMs ?? message.result?.duration_ms);
@@ -1783,7 +1798,8 @@ class AgyReplayParser implements IncrementalReplayParser {
       const marker = this.roundGoalMarker.get(seq);
       const terminalWarning = detectRoundTrailingTerminalWarning(round);
       const stopReason = message.result?.stopReason;
-      const errMsg = message.error ? String(message.error.message ?? '') : undefined;
+      const errMsg = message.error ? rpcErrorText(message.error, 'ACP 请求失败') : undefined;
+      recordModelReport(round, message.result?.modelId);
       if (this._goalState?.status === 'active') {
         const now = new Date().toISOString();
         if (marker === 'cancelled') {
@@ -1803,7 +1819,7 @@ class AgyReplayParser implements IncrementalReplayParser {
             status: 'paused',
             needsCancelMarker: true,
             updatedAt: now,
-            statusDetail: errMsg ? `目标执行出错：${errMsg}` : '已打断当前轮次，需确认解除以清空 agy 内部目标状态',
+            statusDetail: errMsg ? `目标执行出错：${publicSessionError(errMsg)}` : '已打断当前轮次，需确认解除以清空 agy 内部目标状态',
           };
         } else if (stopReason === 'end_turn') {
           const next: SessionGoalState = { ...this._goalState, status: 'complete', updatedAt: now };

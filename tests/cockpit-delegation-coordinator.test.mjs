@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { DelegationCoordinator } from '../src/task-center/delegation-coordinator.ts';
+import { childExecution, childTurnOutcome } from '../src/task-center/delegation-outcome.ts';
 import { buildParentCollaborationHint, buildTurnCollaborationDirective } from '../src/task-center/delegation-briefing.ts';
 import { sendFileBoxRequest } from '../src/task-center/delegation-ipc.ts';
 
@@ -92,6 +93,71 @@ function createHarness() {
     cleanup: () => { coordinator.stop(); db.close(); rmSync(dir, { recursive: true, force: true }); },
   };
 }
+
+test('AC-01: an interrupted child requires matching, delivered user cancellation; error quotes in answers are inert', () => {
+  const round = { state: 'interrupted', inputs: [{ seq: 5 }], steps: [] };
+  const view = { state: 'interrupted', rounds: [round] };
+  const entries = [{ seq: 4, kind: 'interrupt', actor: 'admin' }, { seq: 6, kind: 'interrupt', actor: 'admin' }];
+  assert.equal(childTurnOutcome(view, entries, 5).faultKind, 'process_fatal');
+  assert.equal(childTurnOutcome(view, entries, 6).faultKind, 'user_cancelled');
+  assert.equal(childTurnOutcome(view, [{ ...entries[1], actor: 'core' }], 6).sessionState, 'failed');
+  assert.equal(childTurnOutcome({ state: 'review', rounds: [{ ...round, state: 'review', conclusion: '例：HTTP 403 client_not_allowed' }] }, [], 5).sessionState, 'review');
+  const snapshot = childExecution(1, {
+    engine: 'codex', requestedModel: 'next-turn', accountName: '开发 user@internal.example', accountRouteLabel: '中转 · 127.0.0.1:3425',
+  }, { seq: 5, method: 'turn/start', line: JSON.stringify({ params: { model: 'asked', effort: 'high', input: ['private input'] } }) }, { reportedModel: 'reported' });
+  assert.equal(snapshot.requestedModel, 'asked');
+  assert.equal(snapshot.reportedModel, 'reported');
+  assert.equal(snapshot.reportedEffort, undefined);
+  assert.equal(snapshot.routeLabel, '中转');
+  assert.doesNotMatch(JSON.stringify(snapshot), /private input|next-turn|internal.example|127\.0\.0\.1/);
+  const settings = { engine: 'claude-code', requestedModel: 'next-turn', requestedEffort: 'low' };
+  const frozen = childExecution(1, settings, { seq: 1, requestedModel: 'this-turn', requestedEffort: 'high' });
+  assert.equal(frozen.requestedModel, 'this-turn');
+  assert.equal(frozen.requestedEffort, 'high');
+  assert.equal(childExecution(1, settings, { seq: 1 }).requestedModel, undefined, '缺少历史请求不能回填当前配置');
+});
+
+test('AC-01: concurrent stop holds the lock; restart retains the refusal even when the user also cancelled', async t => {
+  const h = createHarness();
+  t.after(h.cleanup);
+  const { delegations: [d] } = await h.coordinator.dispatchManualDelegations(h.parent.id, { targetAgentId: 'local-codex' });
+  const outcome = { sessionState: 'failed', faultKind: 'client_not_allowed', error: 'HTTP 403 · client_not_allowed' };
+  h.coordinator.runtime.stopChildSession = async () => {
+    await h.coordinator.onChildRoundSettled(d.childStageId, outcome);
+    throw new Error('no receipt');
+  };
+  h.setParentRunning(false);
+  await assert.rejects(h.coordinator.cancelDelegation(d.id), /STOP_UNCONFIRMED/);
+  assert.equal(h.store.getDelegation(d.id).status, 'stop_unconfirmed');
+  h.setRestartInspect(() => ({ alive: false, settled: outcome }));
+  await h.coordinator.reconcileOnStartup();
+  const stopped = h.store.getDelegation(d.id);
+  assert.equal(stopped.status, 'cancelled');
+  assert.equal(stopped.faultKind, outcome.faultKind);
+  assert.match(stopped.error, /client_not_allowed/);
+  assert.equal(h.wokenParents.length, 0);
+});
+
+test('AC-01: restart preserves a structured rejection and never delivers a second callback', async t => {
+  const h = createHarness();
+  t.after(h.cleanup);
+  const { delegations: [d] } = await h.coordinator.dispatchManualDelegations(h.parent.id, { targetAgentId: 'local-codex' });
+  const error = { kind: 'client_not_allowed', summary: '渠道拒绝当前客户端', detail: 'HTTP 403 · client_not_allowed' };
+  const settled = childTurnOutcome({ state: 'waiting', rounds: [{ state: 'waiting', inputs: [], steps: [], error }] }, [], 0, '进程已退出');
+  h.setRestartInspect(() => ({ alive: false, settled }));
+  h.setParentRunning(false);
+  const restarted = new DelegationCoordinator(h.store, h.coordinator.runtime, h.dir);
+  t.after(() => restarted.stop());
+  await restarted.reconcileOnStartup();
+  await restarted.reconcileOnStartup();
+  await restarted.onChildRoundSettled(d.childStageId, { sessionState: 'review', conclusion: '迟到的成功' });
+  const stored = h.store.getDelegation(d.id);
+  assert.equal(stored.status, 'failed');
+  assert.equal(stored.faultKind, error.kind);
+  assert.equal(h.wokenParents.length, 1);
+  assert.match(h.wokenParents[0].msg, /执行失败.*403.*client_not_allowed/);
+  assert.doesNotMatch(h.wokenParents[0].msg, /已取消|迟到的成功/);
+});
 
 test('CD-02: end-to-end single delegation -> barrier wakeup -> --continue recheck -> permission cap & readonly breach detection', async () => {
   const h = createHarness();

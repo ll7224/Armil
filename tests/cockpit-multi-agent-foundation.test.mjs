@@ -119,7 +119,7 @@ test('MA-01: SQLite v67 migration and open EngineAccountRegistry CRUD, presets, 
   const { db } = openDatabase(join(dataDir, 'task-center.db'));
   t.after(() => db.close());
 
-  assert.equal(LATEST_SCHEMA_VERSION, 67);
+  assert.ok(LATEST_SCHEMA_VERSION >= 67);
   const presetTable = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='collaboration_presets'").get();
   assert.ok(presetTable, 'collaboration_presets table must exist in v67');
 

@@ -1838,6 +1838,33 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       );
     `,
   },
+  // v68：当前协作工作轮的调用回执。旧记录保持 NULL，绝不按今天的模型或账号配置回填。
+  {
+    version: 68,
+    sql: `
+      ALTER TABLE session_delegations ADD COLUMN execution_json TEXT;
+      ALTER TABLE session_delegations ADD COLUMN fault_kind TEXT;
+    `,
+  },
+  // v69：稳定任务指针、已归档的工作轮/尝试和幂等干预记录。旧调用不合成证据。
+  {
+    version: 69,
+    sql: `
+      ALTER TABLE session_delegations ADD COLUMN task_json TEXT;
+      ALTER TABLE session_collaboration_chains ADD COLUMN directive_json TEXT;
+      CREATE TABLE collaboration_attempts (
+        delegation_id TEXT NOT NULL REFERENCES session_delegations(id) ON DELETE CASCADE,
+        run_no INTEGER NOT NULL, attempt_no INTEGER NOT NULL, chain_id TEXT NOT NULL,
+        record_json TEXT NOT NULL, PRIMARY KEY (delegation_id, run_no, attempt_no)
+      );
+      CREATE INDEX collaboration_attempts_chain ON collaboration_attempts(chain_id);
+      CREATE TABLE collaboration_controls (
+        delegation_id TEXT NOT NULL REFERENCES session_delegations(id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL, actor TEXT NOT NULL, created_at TEXT NOT NULL,
+        command_json TEXT NOT NULL, result_json TEXT NOT NULL, PRIMARY KEY (delegation_id, request_id)
+      );
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

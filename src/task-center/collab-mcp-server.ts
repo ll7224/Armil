@@ -10,13 +10,13 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { sendFileBoxRequest, type DelegationIpcDelegateParams, type FileBoxClientOptions } from './delegation-ipc.js';
+import { sendFileBoxRequest, type DelegationIpcDelegateParams, type DelegationReceipt, type FileBoxClientOptions } from './delegation-ipc.js';
 import type { AcpMcpStdioServerSpec } from './engines/drivers/acp-driver.js';
 
 export const COLLAB_MCP_SERVER_NAME = 'armil-collab';
 
 export interface CollabMcpToolDefinition {
-  name: 'collab_agents' | 'collab_delegate' | 'collab_continue' | 'collab_status';
+  name: 'collab_agents' | 'collab_delegate' | 'collab_continue' | 'collab_status' | 'collab_receipt';
   description: string;
   inputSchema: Record<string, unknown>;
 }
@@ -33,6 +33,7 @@ export const COLLAB_MCP_TOOLS: readonly CollabMcpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        intent: { type: 'string' }, expected: { type: 'string' }, evidence: { type: 'string' },
         to: { type: 'string' },
         title: { type: 'string' },
         task: { type: 'string' },
@@ -53,6 +54,7 @@ export const COLLAB_MCP_TOOLS: readonly CollabMcpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        evidence: { type: 'string' },
         delegationId: { type: 'string' },
         task: { type: 'string' },
         mode: { type: 'string', enum: ['readonly', 'write'] },
@@ -69,6 +71,17 @@ export const COLLAB_MCP_TOOLS: readonly CollabMcpToolDefinition[] = [
       type: 'object',
       properties: { delegationId: { type: 'string' } },
       additionalProperties: false,
+    },
+  },
+  {
+    name: 'collab_receipt', description: '记录已返回任务的逐项处理依据；从 collab_status 取得最新 revision、runNo、attemptNo。',
+    inputSchema: { type: 'object', additionalProperties: false,
+      required: ['delegationId', 'revision', 'runNo', 'attemptNo', 'findings'],
+      properties: { delegationId: { type: 'string' }, revision: { type: 'integer' }, runNo: { type: 'integer' }, attemptNo: { type: 'integer' },
+        findings: { type: 'array', minItems: 1, items: { type: 'object', additionalProperties: false,
+          required: ['decision', 'evidence', 'reason'], properties: { decision: { type: 'string', enum: ['adopted', 'rejected', 'pending'] },
+            evidence: { type: 'string' }, reason: { type: 'string' }, verification: { type: 'string' } } } },
+      },
     },
   },
 ];
@@ -164,6 +177,8 @@ export async function handleCollabMcpRpcRequest(
     } else if (toolName === 'collab_status') {
       const delegationId = typeof args.delegationId === 'string' && args.delegationId.trim() ? args.delegationId.trim() : undefined;
       ipcRes = await sendFileBoxRequest(client, 'status', delegationId ? { delegationId } : undefined);
+    } else if (toolName === 'collab_receipt') {
+      ipcRes = await sendFileBoxRequest(client, 'receipt', args as DelegationReceipt);
     } else if (toolName === 'collab_delegate') {
       const to = typeof args.to === 'string' ? args.to.trim() : '';
       const task = typeof args.task === 'string' ? args.task.trim() : '';
@@ -180,6 +195,9 @@ export async function handleCollabMcpRpcRequest(
       const reqParams: DelegationIpcDelegateParams = {
         to,
         task,
+        ...(typeof args.intent === 'string' ? { intent: args.intent.trim() } : {}),
+        ...(typeof args.expected === 'string' ? { expected: args.expected.trim() } : {}),
+        ...(typeof args.evidence === 'string' ? { evidence: args.evidence.trim() } : {}),
         ...(typeof args.title === 'string' && args.title.trim() ? { title: args.title.trim() } : {}),
         ...(typeof args.reason === 'string' && args.reason.trim() ? { reason: args.reason.trim() } : {}),
         ...(args.mode === 'write' || args.mode === 'readonly' ? { mode: args.mode } : {}),
@@ -205,6 +223,7 @@ export async function handleCollabMcpRpcRequest(
       ipcRes = await sendFileBoxRequest(client, 'delegate', {
         continueDelegationId: delegationId,
         task,
+        ...(typeof args.evidence === 'string' ? { evidence: args.evidence.trim() } : {}),
         ...(args.mode === 'write' || args.mode === 'readonly' ? { mode: args.mode } : {}),
         ...(Array.isArray(args.files) ? { files: args.files.map(String).filter(Boolean) } : {}),
       });

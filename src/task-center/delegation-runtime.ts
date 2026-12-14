@@ -15,6 +15,7 @@ import { buildHandoffBriefing } from './handoff-briefing.js';
 import type { LocalDelegationHooks, LocalStageExecutor } from './local-executor.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine } from './permission.js';
 import { isSessionModelEngine } from './session-model.js';
+import { childFailure } from './delegation-outcome.js';
 import type { TaskStore, WorkItem } from './store.js';
 
 export interface DelegationRuntimeDeps {
@@ -90,6 +91,10 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
 
   const runtime: DelegationRuntimeAdapter = {
     listAgents,
+    listRoutes(projectId) {
+      return getAgents().filter(a => resolveAgentProjectIds(a.id).includes(projectId))
+        .flatMap(a => executor.collaborationRoutes(a, projectId));
+    },
     getParentContext(parentWorkItemId: string) {
       const item = store.getWorkItem(parentWorkItemId);
       const stage = store.listStageTasks(parentWorkItemId)[0];
@@ -121,6 +126,7 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
         worktree: ws.worktree,
         ...(ws.base ? { baseRef: ws.base } : {}),
         isRunningTurn: session.state === 'running',
+        goalActive: session.goal?.status === 'active' || session.goal?.status === 'cancelling',
         envReady,
         ...(pendingRestartNotice ? { pendingRestartNotice } : {}),
       };
@@ -179,6 +185,9 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
         } catch { /* best-effort interrupt */ }
         // 停机确认不得吞错：无法确认进程已退出时必须抛错，保留工作区互斥占用
         await executor.ensureStopped(childStage);
+        if (delegation.task && childStage.attempts && !executor.delegationStopConfirmed(childStage)) {
+          throw new Error('缺少子进程停止凭据');
+        }
         store.stopChildDelegationWorkItem(delegation.childWorkItemId, reason);
       };
       if (deps.runExclusiveSessionAction) {
@@ -271,35 +280,23 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
     async inspectChildAfterRestart(delegation: DelegationRecord) {
       const stage = store.getStageTask(delegation.childStageId);
       if (!stage) return { alive: false, settled: { sessionState: 'failed', error: '子会话阶段不存在' } };
-      if (stage.status === 'ready') return { alive: true };
+      if ((delegation.status === 'stop_unconfirmed' || delegation.task?.stopping) && !executor.delegationStopConfirmed(stage)) return { alive: true };
+      if (stage.status === 'ready') return { alive: true }; // 已在调度队列里，不能重复启动。
+      if (stage.attempts < 1) return { alive: false, settled: { sessionState: 'failed', error: '核心重启时子任务尚未启动' } };
       const live = await executor.liveState(stage);
-      const view = stage.attempts > 0 ? executor.session(stage) : { state: 'waiting' as const, rounds: [], approvals: [], pendingInputs: [] };
+      const view = executor.session(stage);
       if (live.available && (view.state === 'running' || view.approvals.some(a => a.status === 'pending'))) {
         return { alive: true };
       }
-      const expectedMinRounds = delegation.continuedFromRun + 1;
+      const expectedMinRounds = delegation.task && delegation.task.attemptNo > 1 ? 1 : delegation.continuedFromRun + 1;
       const hasUnfinishedPending = view.pendingInputs.length > 0 && !executor.isParked(stage);
-      if (stage.status === 'failed' || hasUnfinishedPending || (view.rounds.length < expectedMinRounds && !executor.isParked(stage))) {
-        return {
-          alive: false,
-          settled: {
-            sessionState: 'failed',
-            error: stage.error || (view.rounds.length < expectedMinRounds ? '核心重启时子任务本轮尚未完成即已退出' : '核心重启时子任务进程已意外退出'),
-          },
-        };
+      if (hasUnfinishedPending || view.rounds.length < expectedMinRounds) {
+        // 复检/手动追问还没有自己的回执，不能沿用上一轮的成功或错误。
+        const reason = stage.error || '核心重启时子任务本轮尚未完成即已退出';
+        return { alive: false, settled: childFailure(reason) };
       }
-      const lastRound = view.rounds.at(-1);
-      const st = lastRound?.state ?? view.state;
-      return {
-        alive: false,
-        settled: {
-          sessionState: st === 'review' ? 'review'
-            : st === 'question' ? 'question'
-              : st === 'interrupted' ? 'interrupted'
-                : 'waiting',
-          conclusion: lastRound?.conclusion,
-        },
-      };
+      const exitError = stage.status === 'failed' ? stage.error || '核心重启时子任务进程已意外退出' : undefined;
+      return { alive: false, settled: executor.delegationSettlement(stage, view, exitError) };
     },
     notifyParentChanged(parentWorkItemId: string, parentStageId: string) {
       deps.notifyParentChanged?.(parentWorkItemId, parentStageId);
@@ -314,6 +311,11 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
   const coordinator = new DelegationCoordinator(store, runtime, dataDir);
 
   const hooks: LocalDelegationHooks = {
+    validateChild(stageId, agentId) {
+      const d = store.getDelegationByChildStage(stageId);
+      // 旧版允许直接创建只读子会话。v3 的已换线子会话绝不能借这条兼容路径重启。
+      if (d) coordinator.validateChild(stageId, agentId);
+    },
     resolveChildWorkspace(childWorkItem: WorkItem) {
       if (!childWorkItem.parentWorkItemId) return undefined;
       const parentStage = store.listStageTasks(childWorkItem.parentWorkItemId)[0];
@@ -322,9 +324,10 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
       if (!ws) return undefined;
       const del = store.listDelegationsForParent(childWorkItem.parentWorkItemId)
         .find(d => d.childWorkItemId === childWorkItem.id);
+      if (!del && store.getWorkItem(childWorkItem.parentWorkItemId)?.collaboration?.version === 3) return undefined;
       return {
         ...ws,
-        mode: del?.mode ?? 'readonly',
+        mode: del?.mode ?? 'readonly', managed: !!del?.task,
       };
     },
     attachParentSession(parentWorkItemId: string, parentStageId: string, attempt: number, previousNonce?: string) {
@@ -338,8 +341,15 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
     detachParentSession(parentStageId: string, attempt?: number) {
       coordinator.detachParentSession(parentStageId, attempt);
     },
-    bindCollaborationTurn(parentWorkItemId: string, attempt: number, roundNumber: number) {
-      coordinator.bindCollaborationTurn(parentWorkItemId, attempt, roundNumber);
+    onParentPromptQueued(parentWorkItemId, text, attempt, roundNumber, initial) {
+      const policy = coordinator.effectivePolicy(parentWorkItemId);
+      if (!policy.enabled) return;
+      if (policy.version !== 3) {
+        if (policy.strategyScope === 'turn') coordinator.bindCollaborationTurn(parentWorkItemId, attempt, roundNumber);
+        return;
+      }
+      if (initial && store.getLatestDelegationChain(parentWorkItemId)) return;
+      coordinator.beginUserChain(parentWorkItemId, text, { attempt, roundNumber });
     },
     prepareTurnCollaborationDirective(parentWorkItemId: string, ctx) {
       coordinator.maybeRevertTurnScopedStrategy(parentWorkItemId, {
@@ -352,9 +362,6 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
           ? '【协作状态已更新：当前协作已关闭】本轮起无需委派其他 Agent，请直接独立完成任务。'
           : undefined;
         return { policySignature, enabled: false, ...(turnedOffNotice ? { directive: turnedOffNotice } : {}) };
-      }
-      if (policy.strategyScope === 'turn') {
-        coordinator.bindCollaborationTurn(parentWorkItemId, ctx.attempt, ctx.roundNumber);
       }
       const allowed = coordinator.resolveAllowedAgents(parentWorkItemId);
       if (!ctx.alreadyInjectedHint) {
@@ -401,6 +408,9 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
     onChildRateLimited(childStageId: string, detail: string) {
       coordinator.onChildRateLimited(childStageId, detail);
     },
+    onChildExecution(childStageId, execution) {
+      coordinator.onChildExecution(childStageId, execution);
+    },
     onChildRoundSettled(childStageId: string, outcome) {
       void coordinator.onChildRoundSettled(childStageId, outcome).catch(() => {});
     },
@@ -420,17 +430,61 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
       }
     },
     formatDelegationHandoffSections(parentWorkItemId: string) {
-      const list = store.listDelegationsForParent(parentWorkItemId)
-        .filter(d => d.status === 'completed' || d.status === 'needs_clarification' || d.status === 'failed');
-      if (list.length === 0) return [];
-      const lines = list.slice(-6).map(d => {
-        const statusLabel = d.status === 'completed' ? '已完成'
-          : d.status === 'needs_clarification' ? '待澄清' : '失败';
-        const snippet = (d.conclusion ?? d.error ?? '').replace(/\s+/g, ' ').trim().slice(0, 220);
-        const modeTag = d.mode === 'write' ? '可写' : '只读';
-        return `- [${statusLabel}][${d.targetAgentId}/${modeTag}] ${d.title}${snippet ? `：${snippet}` : ''}`;
-      });
-      return [{ title: '协作子任务摘要', body: lines.join('\n') }];
+      const policy = coordinator.effectivePolicy(parentWorkItemId);
+      const all = store.listDelegationsForParent(parentWorkItemId);
+      const chain = store.getLatestDelegationChain(parentWorkItemId);
+      const sections: Array<{ title: string; body: string }> = [];
+
+      const constraints: string[] = [];
+      const gap = coordinator.deliveryGap(parentWorkItemId);
+      if (gap) constraints.push(`- 未满足交付条件：${gap}`);
+      if (policy.version === 3) {
+        if (!policy.processEnabled && policy.strategy !== 'auto') {
+          constraints.push('- 过程自主已关闭，仅允许指定的只读交付复核。');
+        }
+        if (chain?.directive?.requested) {
+          const lockEntries = Object.entries(chain.directive.locks ?? {}).filter(([, value]) => Boolean(value)).map(([k, v]) => `${k}=${v}`);
+          constraints.push(`- 当前指令链存在用户点名协作约束${lockEntries.length ? `（${lockEntries.join('，')}）` : ''}。`);
+        }
+      }
+      if (constraints.length > 0) {
+        sections.push({ title: '未完成协作约束', body: constraints.join('\n') });
+      }
+
+      const inFlight = all.filter(d =>
+        !isTerminalDelegationStatus(d.status)
+        || Boolean(d.task && !d.task.waived && (d.task.owner === 'user' || d.task.hold)),
+      );
+      if (inFlight.length > 0) {
+        const lines = inFlight.slice(-6).map(d => {
+          const modeTag = d.mode === 'write' ? '可写' : '只读';
+          const state = d.task?.owner === 'user' ? '用户接管中'
+            : d.task?.hold ? `待确认：${d.task.hold}`
+              : d.startApprovalStatus === 'pending' ? '待启动确认'
+                : d.status;
+          return `- [${state}][${d.targetAgentId}/${modeTag}] ${d.title}（id=${d.id}，请勿重复派发）`;
+        });
+        sections.push({ title: '在途协作任务（请勿重复派发）', body: lines.join('\n') });
+      }
+
+      const done = all.filter(d => d.status === 'completed' || d.status === 'needs_clarification' || d.status === 'failed');
+      if (done.length > 0) {
+        const lines = done.slice(-6).map(d => {
+          const statusLabel = d.status === 'completed' ? '已完成'
+            : d.status === 'needs_clarification' ? '待澄清' : '失败';
+          const snippet = (d.conclusion ?? d.error ?? '').replace(/\s+/g, ' ').trim().slice(0, 220);
+          const modeTag = d.mode === 'write' ? '可写' : '只读';
+          const findingNotes = (d.task?.findings ?? []).map(f => {
+            const label = f.decision === 'adopted' ? '已采用' : f.decision === 'rejected' ? '未采用' : '待处理';
+            return `${label}(${f.evidence}: ${f.reason}${f.verification ? ` · 验证：${f.verification}` : ''})`;
+          });
+          const findingsSuffix = findingNotes.length > 0 ? `；处理记录：${findingNotes.join('；')}` : '';
+          return `- [${statusLabel}][${d.targetAgentId}/${modeTag}] ${d.title}${snippet ? `：${snippet}` : ''}${findingsSuffix}`;
+        });
+        sections.push({ title: '协作子任务摘要与已采纳结论', body: lines.join('\n') });
+      }
+
+      return sections;
     },
     onDispose() {
       coordinator.stop();

@@ -96,6 +96,7 @@ test('MA-03: stdio MCP collab server speaks MCP JSON-RPC over File-Box IPC and b
       if (req.action === 'agents') return { ok: true, data: { agents: [{ id: 'local-omp', engine: 'omp' }] } };
       if (req.action === 'delegate') return { ok: true, data: { delegationId: 'del-99', status: 'queued' } };
       if (req.action === 'status') return { ok: true, data: { delegations: [{ id: 'del-99', status: 'completed' }] } };
+      if (req.action === 'receipt') return { ok: true, data: { revision: 5 } };
       return { ok: false, error: 'unknown' };
     },
   });
@@ -129,14 +130,20 @@ test('MA-03: stdio MCP collab server speaks MCP JSON-RPC over File-Box IPC and b
       { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'collab_delegate', arguments: { to: 'local-omp', title: '复核', task: '检查边界' } } },
       { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'collab_continue', arguments: { delegationId: 'del-99', task: '再核对一次' } } },
       { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'collab_status', arguments: { delegationId: 'del-99' } } },
+      { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'collab_receipt', arguments: {
+        delegationId: 'del-99', revision: 4, runNo: 1, attemptNo: 2,
+        findings: [{ decision: 'rejected', reason: '已有空值断言', evidence: 'test.ts:27' }],
+      } } },
     ],
   );
   assert.equal(okRes.get(1).result.serverInfo.name, 'armil-collab');
-  assert.deepEqual(okRes.get(2).result.tools.map(t => t.name), ['collab_agents', 'collab_delegate', 'collab_continue', 'collab_status']);
+  assert.deepEqual(okRes.get(2).result.tools.map(t => t.name), ['collab_agents', 'collab_delegate', 'collab_continue', 'collab_status', 'collab_receipt']);
   assert.equal(JSON.parse(okRes.get(3).result.content[0].text).data.agents[0].id, 'local-omp');
   assert.equal(JSON.parse(okRes.get(4).result.content[0].text).data.delegationId, 'del-99');
   assert.equal(received[2].params.continueDelegationId, 'del-99');
   assert.equal(JSON.parse(okRes.get(6).result.content[0].text).data.delegations[0].status, 'completed');
+  assert.equal(JSON.parse(okRes.get(7).result.content[0].text).data.revision, 5);
+  assert.equal(received.find(r => r.action === 'receipt').params.findings[0].evidence, 'test.ts:27');
 
   // Without env vars (child session mechanical guard) -> returns isError COLLAB_DISABLED
   const cleanEnv = { ...process.env };

@@ -19,6 +19,7 @@ import {
   classifyRuntimeAlert,
   type CockpitEngineAlertCode,
   type CockpitEngineQuota,
+  type RuntimeFaultEvidence,
   type SessionModelEngine,
 } from './session-model.js';
 
@@ -115,7 +116,7 @@ function quotaScore(quota: CockpitEngineQuota | undefined, engine: SessionModelE
   };
 }
 
-function isRelayAccount(account: LocalAccountRecord): boolean {
+export function isRelayAccount(account: LocalAccountRecord): boolean {
   if (account.kind === 'relay' || account.routeKind === 'relay') return true;
   if (account.baseUrl) {
     try {
@@ -360,8 +361,8 @@ export class AccountPoolSelector {
   }
 
   /** 将运行时错误分类并回写账号状态（cooling / auth_expired） */
-  recordRuntimeFailure(engine: SessionModelEngine, accountId: string, rawError: string): RuntimeFailureResult {
-    const classified = classifyRuntimeAlert(rawError);
+  recordRuntimeFailure(engine: SessionModelEngine, accountId: string, rawError: string, evidence?: RuntimeFaultEvidence): RuntimeFailureResult {
+    const classified = classifyRuntimeAlert(rawError, evidence);
     if (!classified) return { transitioned: 'none' };
     if (classified.code === 'auth_expired') {
       this.registry.markAccountAuthExpired(accountId, classified.summary);

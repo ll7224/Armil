@@ -2,6 +2,7 @@
 import type { InboxEntry } from './live-input.js';
 import {
   buildRoundError,
+  classifyProviderFault,
   cloneSessionGoalState,
   cloneSessionRound,
   entryDelivered,
@@ -13,7 +14,9 @@ import {
   promptCacheFields,
   nonNegativeInt,
   positiveInt,
-  redactSessionSecrets,
+  publicSessionError,
+  recordModelReport,
+  rpcErrorText,
   selectSingleRequestMetric,
   sessionConclusion,
   sessionStepKind,
@@ -212,10 +215,10 @@ function finish(round: SessionRound, status?: string, error?: unknown, finalText
   const last = round.steps.at(-1);
   const conclusionStep = last?.kind === 'text' && last.name === '说明' ? last : undefined;
   const conclusion = sessionConclusion(finalText ?? conclusionStep?.text ?? '');
-  const interruptedOrFailed = status === 'interrupted' || status === 'failed';
+  const interruptedOrFailed = status === 'interrupted' || status === 'failed' || Boolean(error);
   round.state = interruptedOrFailed ? 'interrupted' : conclusion.state;
   const errorText = error ? display(error) : undefined;
-  round.conclusion = conclusion.text || (errorText ? redactSessionSecrets(errorText) : undefined);
+  round.conclusion = conclusion.text || (errorText ? publicSessionError(errorText) : undefined);
   if (conclusionStep) round.steps.pop();
   for (let i = round.steps.length - 1; i >= 0; i--) {
     const step = round.steps[i];
@@ -243,6 +246,11 @@ function parseCodexBreakdownUsed(raw: unknown): number | undefined {
     if (sum > 0) return sum;
   }
   return total;
+}
+
+function parseCodexInputTokens(raw: unknown): number | undefined {
+  if (!object(raw)) return undefined;
+  return nonNegativeInt(raw.inputTokens ?? raw.input_tokens);
 }
 
 function parseCodexOutputTokens(raw: unknown): number | undefined {
@@ -492,7 +500,10 @@ class CodexAppServerReplayParser implements CodexReplayParser {
   private _finalReconciled = false;
   /** 命令 item id → 进程号：item/started 带 processId 时记下，item/completed 时去掉 */
   private openProcesses = new Map<string, number>();
-  /** 每轮输出 token（#251 tok/s）：上一次看到的累计输出、每轮起点、没有累计值时按 last 累加的结果 */
+  /** 每轮输入/输出 token（#251 tok/s 与协作尝试用量）：上一次看到的累计值、每轮起点、没有累计值时按 last 累加的结果 */
+  private lastSeenTotalInput?: number;
+  private turnInputBase = new Map<string, number>();
+  private turnInputFallback = new Map<string, number>();
   private lastSeenTotalOutput?: number;
   private turnOutputBase = new Map<string, number>();
   private turnOutputFallback = new Map<string, number>();
@@ -579,6 +590,9 @@ class CodexAppServerReplayParser implements CodexReplayParser {
     copy._reconciledSettledCount = this._reconciledSettledCount;
     copy._finalReconciled = this._finalReconciled;
     copy.openProcesses = new Map(this.openProcesses);
+    copy.lastSeenTotalInput = this.lastSeenTotalInput;
+    copy.turnInputBase = new Map(this.turnInputBase);
+    copy.turnInputFallback = new Map(this.turnInputFallback);
     copy.lastSeenTotalOutput = this.lastSeenTotalOutput;
     copy.turnOutputBase = new Map(this.turnOutputBase);
     copy.turnOutputFallback = new Map(this.turnOutputFallback);
@@ -776,9 +790,7 @@ class CodexAppServerReplayParser implements CodexReplayParser {
         this.forceReparse = true;
       }
       this.rejected.add(entry.seq);
-      const errMsg = typeof message.error?.message === 'string' && message.error.message.trim()
-        ? message.error.message.trim()
-        : display(message.error) ?? '请求被 Codex 拒绝';
+      const errMsg = rpcErrorText(message.error, '请求被 Codex 拒绝');
       this.rejectedErrors.set(entry.seq, errMsg);
       return;
     }
@@ -985,6 +997,12 @@ class CodexAppServerReplayParser implements CodexReplayParser {
       this.rounds.set(turnId, round);
       this.settledSnapshotCache.delete(turnId);
     }
+    // thread/start 的默认模型和 turn/start 的请求回显都不是这一次执行的回执。
+    if (message.method === 'turn/started' || message.method === 'turn/completed' || message.method === 'model/rerouted') {
+      const model = message.method === 'model/rerouted' ? params.toModel : params.turn?.model;
+      const effort = params.turn?.reasoningEffort ?? params.turn?.effort;
+      recordModelReport(round, model, effort);
+    }
     if (message.method === 'item/started' || message.method === 'item/completed') {
       if (object(params.item)) {
         updateItem(round, params.item, message.method === 'item/completed');
@@ -1021,7 +1039,7 @@ class CodexAppServerReplayParser implements CodexReplayParser {
       }
       step.text = (step.text ?? '') + delta;
     } else if (message.method === 'turn/completed') {
-      finish(round, params.turn?.status, params.turn?.error?.message);
+      finish(round, params.turn?.status, params.turn?.error ? rpcErrorText(params.turn.error) : undefined);
       const duration = params.turn?.durationMs;
       if (typeof duration === 'number') round.durationMs = duration;
       this.settledTurnIds.add(turnId);
@@ -1038,13 +1056,32 @@ class CodexAppServerReplayParser implements CodexReplayParser {
    */
   private trackOutputTokens(params: Value, acked: number): void {
     const tokenUsage = object(params.tokenUsage) ? params.tokenUsage : undefined;
-    const totalOut = parseCodexOutputTokens(tokenUsage?.total ?? tokenUsage?.total_token_usage);
-    const lastOut = parseCodexOutputTokens(tokenUsage?.last ?? tokenUsage?.last_token_usage);
+    const totalRaw = tokenUsage?.total ?? tokenUsage?.total_token_usage;
+    const lastRaw = tokenUsage?.last ?? tokenUsage?.last_token_usage;
+    const totalIn = parseCodexInputTokens(totalRaw);
+    const lastIn = parseCodexInputTokens(lastRaw);
+    const totalOut = parseCodexOutputTokens(totalRaw);
+    const lastOut = parseCodexOutputTokens(lastRaw);
     const usageTurnId = String(params.turnId ?? params.turn?.id ?? '')
       || [...this.rounds.entries()].reverse().find(([, candidate]) => candidate.state === 'running')?.[0]
       || '';
     const targetRound = usageTurnId ? (this.rounds.get(usageTurnId) ?? this.ensureRound(usageTurnId, acked)) : undefined;
     if (targetRound && usageTurnId) {
+      if (totalIn !== undefined) {
+        if (!this.turnInputBase.has(usageTurnId)) {
+          const baseline = this.lastSeenTotalInput !== undefined && totalIn >= this.lastSeenTotalInput
+            ? this.lastSeenTotalInput
+            : (lastIn !== undefined && totalIn >= lastIn ? totalIn - lastIn : 0);
+          this.turnInputBase.set(usageTurnId, baseline);
+        }
+        const delta = Math.max(0, totalIn - this.turnInputBase.get(usageTurnId)!);
+        if (delta > 0) targetRound.inputTokens = delta;
+        this.lastSeenTotalInput = totalIn;
+      } else if (lastIn !== undefined && lastIn > 0) {
+        const nextIn = (this.turnInputFallback.get(usageTurnId) ?? 0) + lastIn;
+        this.turnInputFallback.set(usageTurnId, nextIn);
+        targetRound.inputTokens = nextIn;
+      }
       if (totalOut !== undefined) {
         if (!this.turnOutputBase.has(usageTurnId)) {
           const baseline = this.lastSeenTotalOutput !== undefined && totalOut >= this.lastSeenTotalOutput
@@ -1060,8 +1097,9 @@ class CodexAppServerReplayParser implements CodexReplayParser {
         this.turnOutputFallback.set(usageTurnId, nextOut);
         targetRound.outputTokens = nextOut;
       }
-    } else if (totalOut !== undefined) {
-      this.lastSeenTotalOutput = totalOut;
+    } else {
+      if (totalIn !== undefined) this.lastSeenTotalInput = totalIn;
+      if (totalOut !== undefined) this.lastSeenTotalOutput = totalOut;
     }
   }
 
@@ -1204,6 +1242,7 @@ class CodexAppServerReplayParser implements CodexReplayParser {
       const retries = retriesByOrigin.get(origin.seq) ?? [];
       const permanentlyRejected = origin.method === 'review/start'
         || origin.kind === 'prompt'
+        || (!retries.length && origin.method === 'turn/start' && classifyProviderFault(this.rejectedErrors.get(origin.seq) ?? ''))
         || (retries.length > 0 && retries.every(retry => this.rejected.has(retry.seq)));
       if (!permanentlyRejected) continue;
       rejectedOriginSeqs.add(origin.seq);
@@ -1214,7 +1253,7 @@ class CodexAppServerReplayParser implements CodexReplayParser {
         inputs: [toSessionInput(origin, acked)],
         steps: [],
         state: 'interrupted',
-        conclusion: `Codex 拒绝执行：${redactSessionSecrets(reason)}`,
+        conclusion: `Codex 拒绝执行：${publicSessionError(reason)}`,
       };
       rejectedRound.error = buildRoundError(rejectedRound, reason);
       rejectedRounds.push(rejectedRound);

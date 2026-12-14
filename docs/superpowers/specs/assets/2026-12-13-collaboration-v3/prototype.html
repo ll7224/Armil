@@ -1,0 +1,1069 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Armil · 自主协作 3.0 · 对话内联与并排透视</title>
+<!-- Offline review fixture for 2026-12-13-cockpit-collaboration-v3-design.md.
+     No network, product APIs, local credentials or user session data.
+     Tokens: desktop/DESIGN.md. Local brand glyphs: desktop/src/ui/{icons,brand-icons}.ts. -->
+<style>
+@font-face{font-family:Geist;src:url("../../../../../desktop/src/fonts/geist-400.woff2");font-weight:400}
+@font-face{font-family:Geist;src:url("../../../../../desktop/src/fonts/geist-500.woff2");font-weight:500}
+@font-face{font-family:Geist;src:url("../../../../../desktop/src/fonts/geist-600.woff2");font-weight:600}
+@font-face{font-family:Geist;src:url("../../../../../desktop/src/fonts/geist-700.woff2");font-weight:700}
+@font-face{font-family:"Geist Mono";src:url("../../../../../desktop/src/fonts/geist-mono-400.woff2");font-weight:400}
+:root {
+  --bg:#fff;--panel:#f5f5f7;--hover:#ececef;--edge:#e5e5e7;--ink:#181818;--muted:#6a6a6a;
+  --accent:#1f5fae;--wash:rgb(31 95 174 / 8%);--alert:#aa372b;--on:#fff;
+  --ui:Geist,-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Noto Sans CJK SC",sans-serif;
+  --mono:"Geist Mono","SF Mono",ui-monospace,Menlo,monospace;
+  font:400 14px/24px var(--ui);font-variant-numeric:tabular-nums;color-scheme:light;
+}
+[data-theme=dark] {
+  --bg:#111112;--panel:#1c1c1e;--hover:#262629;--edge:#2c2c2e;--ink:#f5f5f7;--muted:#a1a1a6;
+  --accent:#6eb2ff;--wash:rgb(110 178 255 / 12%);--alert:#ff9589;--on:#111112;color-scheme:dark;
+}
+* {box-sizing:border-box;scrollbar-width:thin;scrollbar-color:var(--edge) transparent}
+body,h1,h2,h3,p,button,fieldset,legend,dl,dd,dt,ol,ul,form{margin:0;padding:0}
+body{color:var(--ink);background:var(--bg);height:100vh;height:100dvh;display:flex;flex-direction:column;overflow:hidden}
+body{font:inherit;-webkit-font-smoothing:antialiased}
+button,input,select,textarea{font:inherit;color:inherit}
+main,section,article,aside,form,header,footer,div,fieldset{min-width:0}
+button,select,input,textarea{border:none;background:none;outline:none;caret-color:var(--accent)}
+button,select{cursor:pointer}
+button{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-height:32px;padding:4px 12px;border-radius:8px;
+  font-weight:500;transition:background .14s,color .14s;line-height:24px;white-space:nowrap}
+button:hover:not(:disabled),select:hover{background:var(--hover);color:var(--ink)}
+button:disabled, input:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:2px solid var(--accent);outline-offset:4px}
+input::placeholder{color:var(--muted);opacity:1}
+::selection{background:var(--accent);color:var(--on)}
+label{cursor:pointer}
+h1,h2,h3,strong{font-weight:600}
+h1,h2{font-size:18px;line-height:28px;letter-spacing:0}
+h3{font-size:16px;line-height:24px}
+code,.mono,time{font:400 14px/20px var(--mono);overflow-wrap:anywhere}
+code{display:inline;padding:0 4px;border-radius:8px;background:var(--hover)}
+ul,ol{list-style:none}
+.icon,.mark{width:24px;height:24px;display:inline-grid;flex:none;place-items:center;vertical-align:middle}
+.icon svg{width:18px;height:18px}
+.mark svg{width:24px;height:24px}
+[data-theme=dark] .codex{color:#8e94ff}
+[data-theme=dark] .claude{color:#ea946b}
+[data-theme=dark] .agy{color:#81a3ff}
+[data-theme=light] .codex{color:#585ed8}
+[data-theme=light] .claude{color:#bc542e}
+[data-theme=light] .agy{color:#4267c9}
+.row,.between,.wrap,.line,.stack{display:flex;align-items:center;gap:8px}
+.line{gap:4px}
+.between{justify-content:space-between}
+.wrap{flex-wrap:wrap}
+.stack{flex-direction:column;align-items:stretch;gap:16px}
+.end{margin-left:auto}
+.grow{flex:1}
+.muted,time{color:var(--muted)}
+.link,.on{color:var(--accent)}
+.link:hover:not(:disabled),.selected:hover:not(:disabled){color:var(--accent);background:var(--wash)}
+.compact{padding:4px}
+.quiet{padding:4px 8px;color:var(--muted)}
+.soft{background:var(--panel)}
+.selected{color:var(--accent);background:var(--wash)}
+.primary,.strong{padding:8px 16px}
+.primary{background:var(--accent);color:var(--on)}
+.primary:hover:not(:disabled){color:var(--on);background:var(--accent);filter:brightness(1.08)}
+.strong{background:var(--ink);color:var(--bg)}
+.strong:hover:not(:disabled){color:var(--bg);background:var(--ink);opacity:.86}
+.truncate{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;min-width:0}
+.dot{width:8px;height:8px;display:inline-block;background:currentColor;border-radius:50%;flex-shrink:0}
+.state{color:var(--accent);display:inline-flex;align-items:center;gap:8px;white-space:nowrap;font-weight:500}
+.state.wait,.wait{color:var(--alert)}
+.state.rest{color:var(--muted)}
+.segments{display:flex;gap:4px;align-items:center;padding:4px;background:var(--panel);border-radius:12px}
+.segments button{flex:1;color:var(--muted)}
+.segments button[aria-pressed=true]{background:var(--bg);color:var(--ink)}
+select{padding:8px 12px;border-radius:8px;background:var(--panel);max-width:100%}
+fieldset{border:0}
+.preview{background:var(--panel);padding:12px 24px;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:16px;border-bottom:1px solid var(--edge)}
+.preview .segments{background:var(--hover)}
+.preview .variants button{gap:8px;padding-inline:16px}
+.variants b{font-weight:600}
+.variants [aria-pressed=true] b{color:var(--accent)}
+.preview label{font-weight:500}
+.preview select{padding:4px 8px;min-height:32px;background:var(--bg)}
+.preview-title{font-weight:600}
+.preview.fusion .segments button{padding-inline:16px}
+.preview.fusion .segments button[aria-pressed=true]{color:var(--accent)}
+.preview.fusion .design-label{display:flex;align-items:center;gap:8px;font-weight:600}
+.preview.fusion .design-label span:last-child{color:var(--muted);font-weight:400}
+#app{display:flex;flex:1;min-height:0}
+.sidebar{display:flex;width:300px;flex-shrink:0;background:var(--panel);border-right:1px solid var(--edge)}
+.rail{width:56px;display:flex;flex-direction:column;align-items:center;padding:16px 0;gap:20px;border-right:1px solid var(--edge);color:var(--muted)}
+.rail .icon,.rail .mark{width:36px;height:36px}
+.rail .current{background:var(--hover);border-radius:12px;color:var(--ink)}
+.rail .mark{color:var(--ink);margin-bottom:4px}
+.pushdown{margin-top:auto}
+.inbox{flex:1;padding:0 12px 20px;display:flex;flex-direction:column;overflow:auto}
+.new{height:68px;flex:none;font-weight:600;font-size:16px;padding-inline:8px}
+.inbox .meta,.inbox .archive{padding:0 8px;color:var(--muted)}
+.meta{margin:20px 0 12px;font-weight:500}
+.project{margin-top:8px;margin-bottom:4px;padding:4px 8px;font-weight:500}
+.project.others{color:var(--muted)}
+.chat{padding:8px 8px 8px 12px;border-radius:8px;display:flex;gap:8px;align-items:center;margin-bottom:4px}
+.chat.active{background:var(--hover);font-weight:500}
+.chat .mark svg{width:20px;height:20px}
+.thread-child{margin:0 0 8px 32px;color:var(--muted);font-size:14px}
+.archive{padding-top:32px!important}
+.workspace{display:flex;flex:1;flex-direction:column;min-height:0}
+.titlebar{padding:16px 24px;height:68px;flex-shrink:0;border-bottom:1px solid var(--edge);gap:12px}
+.titlebar h1{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.titlebar .right-tools{flex-shrink:0}
+.titlebar .branch{font-size:14px;font-weight:400}
+.content{display:flex;min-height:0;flex:1}
+.thread{display:flex;flex:1;flex-direction:column;min-height:0;--padding:32px}
+.read{flex:1;overflow-y:auto;min-height:0;padding:32px var(--padding) 16px;scroll-padding-top:16px}
+.col{max-width:800px;margin:0 auto;width:100%}
+.user{background:var(--panel);width:fit-content;max-width:88%;margin-left:auto;border-radius:16px;padding:12px 20px;line-height:24px}
+.reply{margin-top:32px}
+.reply-head{margin-bottom:12px;gap:8px}
+.reply-head h3{font-size:16px}
+.reply-body{display:flex;flex-direction:column;gap:16px;max-width:74ch}
+.reply-body p{line-height:24px;overflow-wrap:anywhere}
+.steps{display:flex;flex-direction:column;gap:4px}
+.steps .line{color:var(--muted);min-height:28px;gap:8px;flex-wrap:wrap}
+.steps .file{color:var(--ink);font-family:var(--mono)}
+.snippet{display:grid;grid-template-columns:max-content 1fr;gap:8px 16px;line-height:24px}
+.snippet code{justify-self:start;color:var(--muted)}
+.review-card{padding:20px 24px;border:1px solid var(--edge);border-radius:16px;margin-top:24px}
+.review-card h3{font-size:16px}
+.task-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--muted)}
+.task-meta strong{color:var(--ink)}
+.task-meta .spacer{height:12px;width:1px;background:var(--edge);margin:0 4px}
+.review-card>.task-meta{margin-top:8px}
+.review-card .action-row{margin-top:20px}
+.task-lead{gap:8px;flex-wrap:wrap}
+.task-lead .state{margin-left:auto}
+.action-row{flex-wrap:wrap;gap:8px}
+.review-card .history{gap:12px;margin-top:20px}
+.review-card .event:not(:last-child):before{bottom:-12px}
+.review-card .event dl{display:flex;gap:4px 16px;flex-wrap:wrap}
+.review-card .event dd{margin-top:0}
+.action-row .primary,.action-row .strong{padding:4px 16px}
+.action-row .quiet{font-weight:400}
+.history{position:relative;margin-top:24px;display:flex;flex-direction:column;gap:20px}
+.event{display:grid;grid-template-columns:24px 1fr auto;gap:8px;position:relative}
+.event:not(:last-child):before{content:"";position:absolute;background:var(--edge);width:1px;top:24px;bottom:-20px;left:12px}
+.event dt{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-weight:500}
+.event dd{color:var(--muted);margin-top:4px;overflow-wrap:anywhere}
+.event time{padding-top:4px}
+.event .icon{color:var(--muted)}
+.event.active .icon,.event.active dt{color:var(--accent)}
+.event.policy .icon{color:var(--alert)}
+.event.active .pulse{width:12px;height:12px;border-radius:50%;border:3px solid var(--accent)}
+.event .mono{font-size:14px}
+.compact-card{margin-top:24px;border-radius:12px;background:var(--panel);padding:16px 20px}
+.compact-card .between{flex-wrap:wrap}
+.compact-card .task-meta{margin-top:4px}
+.inline-task{padding:20px 24px;margin-top:24px;border-radius:16px;border:1px solid var(--edge)}
+.inline-task .task-meta{margin-top:8px}
+.inline-task .brief{display:flex;gap:8px;align-items:flex-start;margin-top:16px}
+.inline-task .brief .icon{color:var(--muted)}
+.inline-task .brief p{overflow-wrap:anywhere}
+.inline-task .action-row{margin-top:16px}
+.inline-task .action-row button[data-do=inspect]{padding-inline:8px}
+.with-detail .inline-task{padding:16px 20px;background:var(--panel);border-color:transparent}
+.with-detail .inline-task .brief{color:var(--muted);margin-top:8px}
+.with-detail .inline-task .action-row{margin-top:8px}
+.with-detail .inline-task button[data-do=return]{padding:4px 0}
+.attempts{margin-top:20px}
+.attempts summary{width:max-content;color:var(--accent);cursor:pointer;display:flex;align-items:center;gap:4px;font-weight:500}
+.attempts summary::-webkit-details-marker{display:none}
+.attempts[open] summary .icon{transform:rotate(90deg)}
+.attempts .matrix th,.attempts .matrix td{padding-block:8px;vertical-align:top}
+.attempts .matrix th:first-child{width:64px}
+.attempts time{display:block}
+.detail-view .inspector-heading{align-items:baseline;flex-wrap:wrap}
+.detail-view .inspector-heading h3{margin-bottom:0}
+.detail-view .current-meta{margin-top:4px}
+.detail-foot .action-row:first-child{margin-top:0}
+.detail-foot .action-row button[data-do=intervene]{margin-left:auto}
+.detail-foot .form-target{color:var(--muted);margin:0 0 8px}
+.detail-foot .form-target strong{color:var(--ink);font-weight:500}
+.detail-header .tabs button{min-height:40px}
+.detail{flex:none;width:clamp(392px,32vw,504px);border-left:1px solid var(--edge);min-height:0;display:flex;flex-direction:column;background:var(--bg)}
+.detail-header{flex:none;padding:16px 24px 0}
+.detail-header .tabs{display:flex;gap:20px;align-items:center;margin-top:12px}
+.tabs button{padding:8px 0 12px;border-radius:0;color:var(--muted);border-bottom:2px solid transparent}
+.tabs button:hover:not(:disabled){background:none}
+.tabs button[aria-pressed=true]{border-color:var(--accent);color:var(--ink);font-weight:600}
+.detail-view{padding:24px;overflow:auto;flex:1;border-top:1px solid var(--edge);scroll-padding:24px}
+.detail-view .task-meta{margin-top:8px}
+.detail-view .history{gap:24px;margin-top:28px}
+.detail-view .event:not(:last-child):before{bottom:-24px}
+.detail-view .event dt{font-weight:600}
+.detail-view .event dd{margin-top:4px}
+.detail-view h3{margin-bottom:8px}
+.detail-foot{padding:12px 24px 24px;flex:none}
+.detail-foot .action-row{margin-top:16px}
+.info{display:flex;flex-direction:column;gap:16px}
+.info-row{display:grid;grid-template-columns:88px 1fr;gap:8px;align-items:start}
+.info-row dt{color:var(--muted)}
+.info-row dd{overflow-wrap:anywhere}
+.info-row.wide{grid-template-columns:120px 1fr}
+.view-spacer{margin-top:24px}
+.input-shell{flex:none;padding:12px var(--padding) 24px}
+.composer{background:var(--panel);padding:16px;border:1px solid var(--edge);border-radius:20px;display:flex;flex-direction:column;gap:20px}
+.composer:focus-within,.sub-form:focus-within{border-color:var(--accent)}
+.composer input,.sub-form input{flex:1;width:100%;line-height:24px;padding:0 4px}
+.composer input:focus,.sub-form input:focus{outline:none}
+.composer .toolbar{flex-wrap:wrap;gap:4px}
+.toolbar .soft{background:var(--bg)}
+.toolbar button{padding:4px 8px}
+.toolbar .role{display:flex;align-items:center;gap:4px;margin-right:8px;font-weight:500}
+.toolbar .send,.send{width:32px;height:32px;padding:0;flex:none;color:var(--bg);background:var(--ink);border-radius:50%}
+.send:disabled{color:var(--muted);background:var(--hover);opacity:1}
+.send:not(:disabled):hover{color:var(--bg);background:var(--ink)}
+.sub-form{display:flex;background:var(--panel);align-items:center;border:1px solid var(--edge);border-radius:12px;padding:8px;gap:8px}
+.sub-form .send{margin-left:auto}
+.blurb{line-height:24px;overflow-wrap:anywhere}
+.blurb+.blurb{margin-top:8px}
+.dock{padding:4px 0 12px;flex-shrink:0}
+.dock-heading .state{margin-left:auto;margin-right:16px}
+.dock-heading{padding:8px 0}
+.dock-body{padding:8px 0 12px}
+.dock-toggle{padding-left:0}
+.dock-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.rail-map{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:24px 0 20px}
+.map-cell{position:relative;display:flex;gap:4px;flex-direction:column}
+.map-cell:not(:last-child):after{content:"";position:absolute;left:32px;right:0;top:12px;height:1px;background:var(--edge)}
+.map-cell.pending:after{background:none;border-top:1px dashed var(--muted)}
+.map-cell .icon{margin-bottom:4px}
+.map-cell.active{color:var(--accent)}
+.map-cell small{font-size:14px;color:var(--muted);line-height:20px}
+.dock-note{display:flex;align-items:center;gap:8px;color:var(--muted);flex-wrap:wrap}
+.focus{flex:1;overflow:auto;padding:40px}
+.focus-layout{max-width:1088px;margin:auto;display:grid;grid-template-columns:minmax(0,1fr) 332px;gap:64px;align-items:start}
+.focus-layout .large-heading{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.focus .subhead{margin-top:32px}
+.focus .action-row{margin-top:20px}
+.focus .aside{padding-left:28px;border-left:1px solid var(--edge);display:flex;flex-direction:column;gap:28px}
+.matrix{margin-top:12px;width:100%;border-collapse:collapse;table-layout:fixed;text-align:left}
+.matrix th,.matrix td{padding:12px 8px 12px 0;overflow-wrap:anywhere;font-weight:400}
+.matrix th:first-child{width:20%;color:var(--muted)}
+.matrix thead th{font-weight:500;border-bottom:1px solid var(--edge)}
+.matrix tr:last-child td{padding-bottom:4px}
+.matrix tbody td:nth-child(2){color:var(--muted)}
+.matrix th span{font-weight:400}
+.why{display:flex;gap:8px;margin-top:24px;align-items:flex-start;color:var(--muted)}
+.why strong{color:var(--ink)}
+.policy-line{display:flex;gap:12px;justify-content:space-between;align-items:center;min-height:32px}
+.policy-group .list-btn{padding:4px 0;justify-content:space-between;font-weight:400}
+.switch{position:relative;width:36px;height:20px;flex-shrink:0;border-radius:12px;appearance:none;background:var(--muted);cursor:pointer;margin:0;transition:background .18s}
+.switch:checked{background:var(--accent)}
+.switch:before{content:"";position:absolute;left:4px;top:4px;display:block;width:12px;height:12px;background:var(--bg);border-radius:50%;transition:transform .16s}
+.switch:checked:before{transform:translateX(16px)}
+.policy-group{display:flex;flex-direction:column;gap:12px}
+.policy-group h3{margin-bottom:4px}
+.policy-group .segments button{padding:4px 8px}
+.ghost-row{color:var(--muted);display:flex;gap:8px;align-items:center;justify-content:space-between}
+.finding{display:flex;align-items:flex-start;gap:8px}
+.finding .icon{color:var(--accent)}
+.finding .muted{margin-top:4px}
+button.link.clean{padding:0}
+.feed-note{margin-top:16px;color:var(--muted);display:flex;align-items:center;gap:8px}
+dialog{color:var(--ink);background:var(--bg);border:1px solid var(--edge);border-radius:24px;padding:36px;margin:auto;width:min(480px,calc(100vw - 32px));max-height:calc(100dvh - 64px);overflow:auto}
+dialog::backdrop{background:rgb(0 0 0 / 44%)}
+dialog header{margin-bottom:24px}
+dialog .form-row{display:flex;flex-direction:column;align-items:stretch;gap:8px}
+dialog footer{margin-top:24px}
+dialog select{width:100%;min-height:40px}
+dialog .list-btn{padding:8px 0;justify-content:flex-start;gap:12px;text-align:left}
+dialog .list-btn:hover:not(:disabled){color:var(--accent);background:none}
+dialog .list{gap:8px}
+dialog .policy-group + .policy-group{margin-top:24px}
+dialog .policy-group .segments button{padding:4px}
+dialog .reviewer{width:100%}
+dialog .resources label{display:flex;align-items:center;gap:8px}
+dialog .resources input{width:16px;height:16px;accent-color:var(--accent)}
+dialog .resources .combo{padding-left:24px}
+dialog .resources .combo .muted{font-weight:400}
+#notice{position:fixed;z-index:8;max-width:calc(100% - 32px);left:50%;top:72px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 16px;border-radius:12px;pointer-events:none}
+#notice:empty{display:none}
+@media(prefers-reduced-motion:no-preference){
+  dialog[open]{animation:arrive .22s cubic-bezier(.16,1,.3,1)}
+  @keyframes arrive{from{opacity:.4;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
+}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+@media(max-width:1399px){
+  .sidebar{width:272px}
+  .focus{padding:32px}
+  .focus-layout{gap:36px;grid-template-columns:minmax(0,1fr) 300px}
+  .focus .aside{padding-left:24px}
+  .with-detail .thread{--padding:24px}
+}
+@media(max-width:1279px){
+  .with-detail .sidebar,.focused .sidebar{display:none}
+  .preview{padding:12px 16px;gap:8px}
+  .preview .variants button{padding:4px 12px}
+  .preview .preview-title span.text{display:none}
+  .detail{width:400px}
+}
+@media(max-width:1080px){
+  .sidebar{display:none}
+  .thread{--padding:24px}
+  .preview .variants button{padding:4px 8px}
+  .preview .preview-title{display:none}
+  .preview{grid-template-columns:1fr auto}
+  .preview .segments{justify-self:start}
+  .titlebar{padding:12px 16px;height:60px}
+  .focus-layout{gap:28px;grid-template-columns:minmax(0,1fr) 268px}
+}
+@media(max-width:900px){
+  .with-detail .thread{display:none}
+  .detail{flex:1;border:none;width:auto}
+  .detail-header,.detail-view,.detail-foot{padding-inline:max(24px,calc((100% - 608px) / 2))}
+  .focus{padding:24px}
+  .focus-layout{grid-template-columns:1fr}
+  .focus .aside{border-left:0;padding:24px 0 0;border-top:1px solid var(--edge)}
+  .preview .label,.branch{display:none}
+  .preview .variants button{padding:4px 12px}
+  .preview .variants .text{display:none}
+  .review-card{padding:16px}
+  .reply{margin-top:20px}
+  .reply-body{gap:12px}
+  .steps .line{gap:4px}
+  .review-card .event dl{gap:4px 12px}
+  .review-card .event time{display:none}
+  .review-card .event{grid-template-columns:24px minmax(0,1fr)}
+}
+@media(max-width:650px){
+  .titlebar .branch,.titlebar .branch-icon,.preview .label,.wide-only,.extra-label{display:none}
+  .toolbar .role{font-size:0;gap:0;margin-right:0}
+  .toolbar button{padding:4px}
+  .composer{padding:12px;gap:12px}
+  .thread{--padding:16px}
+  .read{padding-top:20px}
+  .input-shell{padding-bottom:16px}
+  .titlebar h1{font-size:16px}
+  .titlebar .right-tools{gap:4px}
+  .reply{margin-top:20px}
+  .preview{padding:8px;gap:4px}
+  .preview .variants button{min-width:32px;padding:4px 8px}
+  .preview .right-tools{gap:4px}
+  .review-card{margin-top:16px}
+  .review-card .action-row{margin-top:12px}
+  .review-card .history{margin-top:16px}
+  .review-card .feed-note{margin-top:12px}
+  .map-cell small{font-size:14px}
+  .dock-body{max-height:36vh;overflow:auto}
+  .dock-title .task-meta{gap:4px}
+  .dock-heading .state{margin-right:0}
+  .snippet{grid-template-columns:1fr;gap:4px}
+  .review-card .task-meta{gap:4px}
+  .titlebar .selected{padding-inline:8px}
+}
+@media(max-width:480px){
+  .user{max-width:100%}
+  .preview .right-tools select{max-width:116px}
+  .preview .variants{gap:0}
+  .preview .right-tools{gap:0}
+  .right-tools .meta-toggle{display:none}
+  .input-shell{padding-inline:12px}
+  .titlebar h1{font-size:14px}
+  .titlebar{gap:4px;padding-inline:12px}
+  .dock-heading .state{display:none}
+  .rail-map{grid-template-columns:repeat(2,1fr);row-gap:16px}
+  .rail-map .map-cell:nth-child(2):after{display:none}
+  .event{grid-template-columns:24px minmax(0,1fr)}
+  .event time{display:none}
+  .policy-group .segments button{padding-inline:4px}
+  dialog{padding:20px}
+}
+@media(max-height:800px){
+  .read{padding-top:20px}
+  .reply{margin-top:20px}
+  .reply-body{gap:12px}
+  .review-card,.compact-card{margin-top:16px}
+  .review-card .history{gap:12px;margin-top:16px}
+  .review-card .action-row{margin-top:12px}
+  .composer{gap:12px}
+  .input-shell{padding-block:8px 16px}
+  .detail-view{padding-top:16px}
+  .detail-view .history{gap:12px;margin-top:16px}
+  .detail-view .event:not(:last-child):before{bottom:-12px}
+  .detail-header{padding-top:8px}
+  .detail-header .tabs{margin-top:4px}
+  .detail-view .event dd{line-height:20px}
+  .detail-view .event time{display:none}
+  .detail-view .event{grid-template-columns:24px minmax(0,1fr)}
+  .detail-foot{padding-block:8px 16px}
+  .dock-body{max-height:32vh;overflow:auto}
+  .rail-map{margin-block:16px}
+  .focus{padding-top:20px}
+}
+@media(max-height:859px){
+  .read .snippet{display:none}
+  .steps .line{min-height:24px}
+  .thread:not(.docked) .review-card .feed-note{display:none}
+}
+@media(max-height:759px){
+  .thread.docked .steps{display:none}
+}
+@media(max-width:1199px){
+  .preview.fusion{grid-template-columns:1fr auto}
+  .preview.fusion .design-label{display:none}
+}
+@media(max-width:900px){
+  .preview.fusion .segments button{padding-inline:8px}
+  .preview.fusion .right-tools [data-do="layout:A"]{display:none}
+  .inline-task{padding:16px}
+  .detail-view .history{gap:16px;margin-top:16px}
+  .detail-view .event:not(:last-child):before{bottom:-16px}
+  .detail-header{padding-top:8px}
+  .detail-header .tabs{margin-top:4px}
+  .attempts{margin-top:12px}
+  .with-detail .detail-header [data-do=return] .narrow-back{display:inline}
+  .with-detail .detail-header [data-do=return] .narrow-back + .icon{display:none}
+}
+@media(min-width:901px){
+  .narrow-back{display:none}
+}
+@media(max-width:600px){
+  .preview.fusion .segments button{padding-inline:4px}
+  .preview.fusion .segments{gap:0}
+  .inline-task .task-meta{gap:4px}
+  .inline-task .brief{margin-top:12px}
+}
+@media(max-width:480px){
+  .preview.fusion{grid-template-columns:minmax(0,1fr) auto}
+  .preview.fusion .segments{max-width:100%;overflow-x:auto;justify-self:stretch}
+  .preview.fusion .segments button{padding-inline:8px}
+  .inline-task .task-meta .spacer{display:none}
+  .inline-task .task-meta .route-label{flex-basis:100%}
+  .inline-task .action-row{gap:4px}
+  .inline-task .action-row button{padding:4px 8px}
+}
+</style>
+</head>
+<body>
+<nav class="preview" aria-label="设计评审"></nav>
+<div id="app"></div>
+<dialog aria-labelledby="dialog-name"></dialog>
+<output id="notice" role="status"></output>
+<script>
+const glyphs={
+  "claude": "<path d=\"M11.45 11.96L11.39 3.54A1.2 1.2 0 0 1 13.78 3.7L12.55 12.04ZM11.54 11.69L14.98 5.44A1.2 1.2 0 0 1 16.97 6.78L12.46 12.31ZM11.76 11.51L18.75 7.37A1.2 1.2 0 0 1 19.81 9.53L12.24 12.49ZM12.04 11.45L18.87 11.28A1.2 1.2 0 0 1 18.7 13.67L11.96 12.55ZM12.31 11.54L19.8 15.81A1.2 1.2 0 0 1 18.46 17.8L11.69 12.46ZM12.49 11.76L16.28 18.04A1.2 1.2 0 0 1 14.12 19.09L11.51 12.24ZM12.55 12.04L12.63 20.26A1.2 1.2 0 0 1 10.23 20.1L11.45 11.96ZM12.46 12.31L9.14 18.39A1.2 1.2 0 0 1 7.15 17.05L11.54 11.69ZM12.24 12.49L4.98 16.76A1.2 1.2 0 0 1 3.92 14.6L11.76 11.51ZM11.96 12.55L4.43 12.67A1.2 1.2 0 0 1 4.6 10.28L12.04 11.45ZM11.69 12.46L4.78 8.58A1.2 1.2 0 0 1 6.12 6.59L12.31 11.54ZM11.51 12.24L7.81 6.14A1.2 1.2 0 0 1 9.97 5.09L12.49 11.76Z\" fill=\"currentColor\"/><circle cx=\"12\" cy=\"12\" r=\"1.9\" fill=\"currentColor\"/>",
+  "codex": "<g fill=\"currentColor\"><circle cx=\"12\" cy=\"12\" r=\"6.4\"/><circle cx=\"12\" cy=\"6.70\" r=\"4.2\"/><circle cx=\"16.59\" cy=\"9.35\" r=\"4.2\"/><circle cx=\"16.59\" cy=\"14.65\" r=\"4.2\"/><circle cx=\"12\" cy=\"17.30\" r=\"4.2\"/><circle cx=\"7.41\" cy=\"14.65\" r=\"4.2\"/><circle cx=\"7.41\" cy=\"9.35\" r=\"4.2\"/></g><path d=\"M8.4 9.5 10.8 12l-2.4 2.5M12.6 14.7h3.3\" stroke=\"#fff\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>",
+  "agy": "<path d=\"M3.9 20.2C6 11.6 9 3.6 12 3.6s6 8 8.1 16.6c-2.7-3.7-5.3-5.5-8.1-5.5s-5.4 1.8-8.1 5.5Z\" fill=\"currentColor\"/><path d=\"M12 3.6c1.6 0 3.3 2.4 4.8 6-1.6-1-3.1-1.4-4.8-1.4s-3.2.4-4.8 1.4c1.5-3.6 3.2-6 4.8-6Z\" fill=\"#fff\" opacity=\".28\"/>",
+  "core": "<svg class=\"armil-core-mark\" viewBox=\"0 0 1024 1024\" width=\"20\" height=\"20\" aria-hidden=\"true\"><path fill=\"currentColor\" d=\"M448 192H576V416H448ZM448 608H576V832H448ZM192 448H416V576H192ZM608 448H832V576H608Z\"/><path fill=\"var(--accent)\" d=\"M448 448H576V576H448Z\"/></svg>"
+};
+
+const shapes = {
+  aside:'<rect x="2" y="3" width="14" height="12" rx="2"/><path d="M11 3v12"/>',
+  more:'<path d="M3 9h.1M9 9h.1M15 9h.1" stroke-width="2.6"/>',
+  plus:'<path d="M9 3.75v10.5M3.75 9h10.5"/>',
+  search:'<circle cx="7.5" cy="7.5" r="5"/><path d="m11.5 11.5 4 4"/>',
+  back:'<path d="m11 4-5 5 5 5"/>',
+  down:'<path d="m5 7 4 4 4-4"/>',
+  right:'<path d="m7 5 4 4-4 4"/>',
+  up:'<path d="m5 11 4-4 4 4"/>',
+  cross:'<path d="m4.5 4.5 9 9m0-9-9 9"/>',
+  close:'<path d="m4.5 4.5 9 9m0-9-9 9"/>',
+  sun:'<circle cx="9" cy="9" r="3.2"/><path d="M9 1v1.5M9 15.5V17M1 9h1.5M15.5 9H17M3.2 3.2l1.2 1.2m9.2 9.2 1.2 1.2M3.2 14.8l1.2-1.2m9.2-9.2 1.2-1.2"/>',
+  moon:'<path d="M15 11a6.3 6.3 0 0 1-8-8 6.5 6.5 0 1 0 8 8Z"/>',
+  send:'<path d="M9 15V3m-5 5 5-5 5 5"/>',
+  folder:'<path d="M2 5a2 2 0 0 1 2-2h3l2 2h5a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/>',
+  message:'<path d="M6 14H4l-2 2V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2Z"/>',
+  star:'<path d="m9 2 2 4.3 4.9.8-3.5 3.4.8 4.9L9 13l-4.2 2.4.8-4.9-3.5-3.4L7 6.3Z"/>',
+  grid:'<rect x="2" y="2" width="5" height="5" rx="1"/><rect x="11" y="2" width="5" height="5" rx="1"/><rect x="2" y="11" width="5" height="5" rx="1"/><rect x="11" y="11" width="5" height="5" rx="1"/>',
+  archive:'<path d="M3 7v7a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V7M7 10h4"/><rect x="2" y="3" width="14" height="4" rx="1"/>',
+  branch:'<circle cx="5" cy="4" r="2"/><circle cx="5" cy="14" r="2"/><circle cx="13" cy="5" r="2"/><path d="M5 6v6m8-5c0 5-8 1-8 5"/>',
+  tree:'<path d="M4 3v6a2 2 0 0 0 2 2h8m-3-3 3 3-3 3"/>',
+  check:'<path d="m3.5 9 3.5 3.5 7.5-7.5"/>',
+  done:'<circle cx="9" cy="9" r="6.5"/><path d="m6 9 2 2 4-4"/>',
+  error:'<circle cx="9" cy="9" r="6.5"/><path d="M9 5.6v4.2m0 2.4v.1"/>',
+  clock:'<circle cx="9" cy="9" r="6.5"/><path d="M9 5v4l2.5 1.5"/>',
+  play:'<path d="m6 4 8 5-8 5Z"/>',
+  next:'<circle cx="9" cy="9" r="6.5" stroke-dasharray="2 3"/>',
+  stop:'<rect x="4" y="4" width="10" height="10" rx="2"/>',
+  pause:'<circle cx="9" cy="9" r="6.5"/><path d="M7.3 6.7v4.6M10.7 6.7v4.6"/>',
+  switch:'<path d="M3 6h11L11 3m4 9H4l3 3"/>',
+  details:'<path d="M3 5h6m4 0h2M3 13h2m4 0h6"/><circle cx="11" cy="5" r="2"/><circle cx="7" cy="13" r="2"/>',
+  read:'<path d="M4 3v12h10V7l-4-4H4ZM10 3v4h4M7 9h4m-4 3h4"/>',
+  route:'<circle cx="4" cy="4" r="2"/><circle cx="14" cy="14" r="2"/><path d="M6 4h6a2.5 2.5 0 0 1 0 5H6a2.5 2.5 0 0 0 0 5h6"/>',
+  protect:'<path d="M9 2 15 4v5c0 3.4-3 5.4-6 7-3-1.6-6-3.6-6-7V4L9 2Z"/><path d="m6.5 9 1.8 1.8 3.5-3.6"/>',
+  user:'<circle cx="9" cy="5.5" r="3"/><path d="M3 15v-1a6.5 4 0 0 1 12 0v1"/>',
+  edit:'<path d="m3 12 9-9c1.6-1.6 4.6 1.4 3 3l-9 9-4 1Zm7-7 3 3"/>',
+  history:'<path d="M2.5 3.5v4h4M3 7a6.4 6.4 0 1 1 .8 6M9 5.5V9l3 2"/>',
+  settings:'<circle cx="9" cy="9" r="2.5"/><path d="M7 2h4l.4 2 2 .9 1.8-.6L17 8l-1.7 1v1l1 2-2.4 2.6-1.9-.7-1 .5-.6 1.6H7.5L7 14.3 5 13.5l-1.6.5L1.5 11 3 9.5V8L1.5 7 3.5 4l2 .6L7 4Z"/>',
+  home:'<rect x="2" y="3" width="14" height="5" rx="1.5"/><rect x="2" y="10" width="14" height="5" rx="1.5"/><path d="M5 5.5h.1M5 12.5h.1"/>'
+};
+const icon = name => `<span class="icon" aria-hidden="true"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${shapes[name]}</svg></span>`;
+const brand = name => `<span class="mark ${name}" aria-hidden="true">${name==='core'?glyphs.core:`<svg viewBox="0 0 24 24" fill="none">${glyphs[name]}</svg>`}</span>`;
+const button=(action,content,cls='',label='')=>`<button type="button" class="${cls}" data-do="${action}" ${label?`aria-label="${label}" title="${label}"`:''}>${content}</button>`;
+const toggle=(id,label,checked)=>`<label class="policy-line"><span>${label}</span><input class="switch" role="switch" type="checkbox" data-setting="${id}" ${checked?'checked':''}></label>`;
+const pair=(name,value)=>`<div class="info-row"><dt>${name}</dt><dd>${value}</dd></div>`;
+const segments=(id,options,current)=>`<div class="segments">${options.map((text,i)=>`<button type="button" data-do="${id}:${i}" aria-pressed="${current===i}">${text}</button>`).join('')}</div>`;
+const esc=text=>text.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const app=document.querySelector('#app'),bar=document.querySelector('.preview'),dialog=document.querySelector('dialog');
+const variants=['对话内联','并排透视','底部托盘','任务聚焦'];
+const scenarios={run:'自动接力',ask:'点名受阻',take:'人工接管',done:'结果已处理'};
+const agentList=[
+  {id:'codex',label:'Codex',model:'GPT-5.3-Codex',effort:'xhigh',account:'开发主号',channel:'OpenAI 官方'},
+  {id:'claude',label:'Claude',model:'Sonnet 4.6',effort:'high',account:'工作账号',channel:'Anthropic 官方'},
+  {id:'agy',label:'Antigravity',model:'Gemini Pro',effort:'默认',account:'本机默认',channel:'Google 官方'}
+];
+// Additional valid combination on the same engine. It does not count as another reviewer.
+const combinations=[...agentList,{...agentList[0],model:'GPT-5.2',effort:'high'}];
+const reviewOptions=['自主判断','指定复核','双引擎复核'];
+// The gallery is for comparing the original studies only. AB has one content model
+// and a single inspector; the user never switches between A and B to open it.
+function locationLayout(){
+  const id=location.hash.slice(1).toUpperCase();
+  return /^[A-D]$/.test(id)?id:'AB';
+}
+let layout=locationLayout();
+const fused=()=>layout==='AB';
+let scenario='run',overlay='',detail=layout==='B',focus=layout==='D',tab=0,tray=true;
+let lastReadTop=0,compareOpen=false,inspectorOrigin='inspect';
+let mode='run',selected=0,priorControl='run',relayStopped=false;
+let messages=[],notes=[],original='',draft='',pending=0,sceneReason='自动接力';
+const defaultPolicy=()=>({enabled:true,relay:true,once:false,review:0,scope:0,reviewer:0,other:1,allowed:[true,true,true],extraModel:true});
+let cfg=defaultPolicy();
+let noticeTimer,priorAttempts=[];
+const notRun=()=>scenario==='ask'&&sceneReason!=='你已改派';
+const clockAt=sec=>new Date(1000*(21*3600+18*60+sec+priorAttempts.length*8)).toISOString().slice(11,19);
+function resetNotice(){
+  clearTimeout(noticeTimer);document.querySelector('#notice').textContent='';
+}
+function flash(text){
+  const notice=document.querySelector('#notice');
+  notice.textContent=text; clearTimeout(noticeTimer);
+  noticeTimer=setTimeout(()=>notice.textContent='',2400);
+}
+function stateText(){
+  return ({run:'执行中',ask:'等你确认',take:'你已接管',done:'已处理',cancel:'已取消',sent:'已返回'})[mode];
+}
+function state(){
+  const sign={run:'<span class="dot"></span>',ask:icon('error'),take:icon('user'),done:icon('done'),cancel:icon('stop'),sent:icon('check')};
+  return `<span class="state ${mode==='ask'?'wait':mode==='cancel'?'rest':''}">${sign[mode]}${stateText()}</span>`;
+}
+function preview(){
+  const dark=document.documentElement.dataset.theme==='dark';
+  bar.classList.toggle('fusion',fused());
+  if(fused()){
+    bar.innerHTML=`<div class="design-label">${brand('core')}Armil<span>自主协作 3.0 · A+B 原型</span></div>
+      <div class="segments" aria-label="模拟场景">${Object.entries(scenarios).map(([id,text])=>
+        `<button type="button" data-do="scene:${id}" aria-pressed="${scenario===id}">${text}</button>`).join('')}</div>
+      <div class="right-tools end row">${button('layout:A','对比原稿','quiet')}
+      ${button('reset',icon('history'),'compact','重置场景')}${button('theme',icon(dark?'sun':'moon'),'compact',dark?'切为浅色':'切为深色')}</div>`;
+    return;
+  }
+  bar.innerHTML=`<div class="preview-title row">${brand('core')}<span>Armil</span><span class="muted text">协作 3.0 设计稿</span></div>
+  <div class="variants segments" aria-label="布局">${variants.map((text,i)=>`<button type="button" aria-label="${'ABCD'[i]} ${text}" aria-pressed="${layout==='ABCD'[i]}" data-do="layout:${'ABCD'[i]}"><b>${'ABCD'[i]}</b><span class="text">${text}</span></button>`).join('')}</div>
+  <div class="right-tools end row">${button('layout:AB','A+B','link compact','返回融合稿')}
+  <select id="scene" aria-label="模拟场景">${Object.entries(scenarios).map(([k,v])=>`<option value="${k}" ${scenario===k?'selected':''}>${v}</option>`).join('')}</select>
+  ${button('reset',icon('history'),'compact','重置场景')}${button('theme',icon(dark?'sun':'moon'),'compact',dark?'切为浅色':'切为深色')}</div>`;
+}
+function side(){
+  const items=[['claude','接入中心异常提示'],['codex','检查会话恢复逻辑'],['agy','整理工作区变更'],['claude','移动端配对流程']];
+  return `<aside class="sidebar" aria-label="项目与会话">
+    <div class="rail">${brand('core')}<div class="current">${icon('message')}</div>${icon('star')}${icon('grid')}<div class="pushdown">${icon('settings')}</div>${icon('home')}</div>
+    <div class="inbox"><div class="new row">${icon('plus')}新建会话<span class="end muted">${icon('search')}</span></div>
+    <div class="meta between">项目 ${icon('plus')}</div>
+    <div class="project row">${icon('folder')}Armil</div>
+    ${items.map(([a,n],i)=>`<div class="chat ${i===0?'active':''}">${brand(a)}<span class="truncate">${n}</span>${i===0?`<span class="dot end ${mode==='ask'?'wait':'on'}"></span>`:''}</div>${i===0?`<div class="thread-child line">${icon('tree')}1 项协作 · ${stateText()}</div>`:''}`).join('')}
+    <div class="project others row">${icon('folder')}armil-ios</div>
+    <div class="project others row">${icon('folder')}design-system</div>
+    <div class="archive pushdown row">${icon('archive')}已归档<span class="end">12</span></div>
+    </div></aside>`;
+}
+function titlebar(){
+  return `<header class="titlebar between">${focus?button('return',icon('back')+'返回对话','quiet'):''}
+  <h1>${focus?'协作详情':'接入中心异常提示'}</h1>
+  <span class="line muted branch wide-only">${icon('branch')}Worktree</span>
+  <div class="end row right-tools">
+  ${button('open-task',icon('switch')+(focus?'1 项协作':mode==='ask'?'协作待确认':mode==='done'?'协作已处理':mode==='take'?'接管中':mode==='cancel'?'协作已取消':mode==='sent'?'已回传':'协作中 · 1'),'selected')}
+  ${button('settings',icon('details'),'compact muted','协作设置')}
+  ${!focus&&!fused()?button('inspector',icon('aside'),'compact muted meta-toggle',detail?'收起透视':'打开透视'):''}</div></header>`;
+}
+function taskMeta(full=true){
+  const a=combinations[selected],unconfirmed=notRun();
+  return `<div class="task-meta">${brand(a.id)}<strong>${a.label}</strong><span>${unconfirmed?'请求 ':''}${a.model}</span><span>·</span><span>${a.effort}</span>${full?`<span class="spacer"></span><span class="route-label">${unconfirmed?'实际未确认':a.account+' · '+a.channel}</span>`:''}</div>`;
+}
+function taskLead(){
+  return `<div class="row task-lead"><h3>核对账号状态写入逻辑</h3><span class="muted">只读</span>${state()}</div>`;
+}
+function summary(){
+  if(mode==='ask')return '你指定的 Codex 暂无其他可用渠道。改用 Claude 需要你确认。';
+  if(mode==='take')return '控制权已交给你，自动接力和回传已暂停。';
+  if(mode==='done')return '已采用 1 条建议：渠道拒绝不再写成账号失效。';
+  if(mode==='sent')return '结论已送达，等待主 Agent 处理。';
+  if(mode==='cancel')return '用户已取消，不再自动接力。';
+  return relayStopped||!cfg.relay?'后续自动接力已关闭，本次检查继续。':`${sceneReason}至 ${combinations[selected].channel}，继续只读检查。`;
+}
+function eventItem(label,body,clock,sign='done',kind=''){
+  return `<div class="event ${kind}">${sign==='pulse'?'<span class="icon"><i class="pulse"></i></span>':icon(sign)}
+    <dl><dt>${label}</dt><dd>${body}</dd></dl><time>${clock}</time></div>`;
+}
+function timeline(extended=false){
+  const a=combinations[selected];
+  const log=[];
+  if(extended)log.push(eventItem(scenario==='ask'?'你点名了 Codex':'Claude 发起只读检查',scenario==='ask'?'仅允许在 Codex 内自动切换。':'交由 Codex 独立核对写入条件。','21:18:05','switch'));
+  log.push(eventItem('中转渠道拒绝当前客户端',`本机默认 · xingchi${extended?'<br>':'　'}<span class="mono">403 · client_not_allowed</span>${extended?'<br>保留账号状态，跳过此渠道。':''}`,'21:18:24','error'));
+  if(mode==='ask')log.push(eventItem(cfg.allowed[1]?'改用 Claude？':'等待你调整授权',cfg.allowed[1]?'Codex 没有其他可用渠道。<br>拟用 Sonnet 4.6 · 工作账号 · Anthropic 官方':'没有符合条件的备用组合。','21:18:25','user','policy'));
+  else if(!notRun()){
+    for(const prev of priorAttempts)log.push(eventItem(prev.why+'至 '+prev.target.channel,prev.target.label+' · '+prev.target.model+' · 已停止',prev.time,'route'));
+    log.push(eventItem(`${sceneReason}至 ${a.channel}`,`${a.label} · ${a.account}${extended?'<br>已停止原请求，未写入数据。':' · '+a.model}`,clockAt(25),extended||mode!=='run'?'route':'pulse',!extended&&mode==='run'?'active':''));
+    if(mode==='take')log.push(eventItem('你已接管','自动接力与结果回传暂停，权限仍为只读。',clockAt(36),'user','active'));
+    if(mode==='sent'||mode==='done')log.push(eventItem('结果已返回','发现两处分类逻辑需要同步修改。',clockAt(52),'done'));
+    if(mode==='done')log.push(eventItem('主 Agent 已处理','已采用建议，补充回归用例并验证。',clockAt(90),'done','active'));
+    if(mode==='run'&&extended)log.push(eventItem('正在核对账号状态','读取 account-pool.ts 和 session-model.ts',clockAt(36),'pulse','active'));
+  }
+  if(mode==='cancel')log.push(eventItem('用户已取消','当前任务已停止，不再接力。',clockAt(40),'stop'));
+  return `<div class="history">${log.join('')}</div>`;
+}
+function actions(showView=true){
+  const parts=[];
+  if(mode==='ask')parts.push(cfg.allowed[1]?button('approve','改用 Claude','primary'):button('resources','调整授权','strong'),button('pick','另选对象','soft'),button('cancel','取消任务','quiet'));
+  if(mode==='take')parts.push(button('give','交还继续','strong'),button('send-result','回传结果','soft'),button('cancel','终止任务','quiet'));
+  if(mode==='sent')parts.push(button('consume','查看处理结果','soft'));
+  if(mode==='run')parts.push(button('take',icon('user')+'接管','soft'),button('intervene','干预'+icon('down'),'soft'));
+  if(showView)parts.push(button('inspect','透视'+icon('right'),'link end'));
+  if(mode==='done'&&!showView)parts.push(button('evidence','查看验证依据','soft'));
+  return parts.length?`<div class="action-row row">${parts.join('')}</div>`:'';
+}
+function findings(){
+  return `<div class="stack view-spacer">
+  <div class="finding">${icon('done')}<div><strong>已采用 · 统一故障分类</strong><p class="muted">在会话提示和账号健康记录中区分渠道拒绝与认证失效。</p></div></div>
+  <div class="finding">${icon('check')}<div><strong>已验证 · 账号仍可用</strong><p class="muted">重放 client_not_allowed，未写入 auth_expired。</p></div></div></div>`;
+}
+function fusedCard(){
+  let message=summary(),sign='route';
+  const a=combinations[selected];
+  if(mode==='run'&&cfg.relay&&!relayStopped){
+    message=sceneReason==='自动接力'
+      ?'xingchi 拒绝当前客户端（403），已自动改用官方渠道。原账号状态未变。'
+      :`已按你的选择改派给 ${a.label}，仅本次生效。`;
+  }
+  if(mode==='ask'){
+    sign='error';
+    message=cfg.allowed[1]
+      ?'中转渠道拒绝请求（403）。你点名的 Codex 没有其他可用渠道。'
+      :'Codex 没有其他可用渠道。Claude 不在授权范围内。';
+  }
+  if(mode==='take')sign='pause';
+  if(mode==='cancel')sign='stop';
+  if(mode==='sent'||mode==='done')sign='done';
+  const line=mode==='run'&&detail&&cfg.relay&&!relayStopped?`${sceneReason}至 ${a.channel}，继续只读检查。`:message;
+  const open=button('inspect',(mode==='take'?'返回子会话':'透视')+icon('aside'),'link end');
+  const close=button('return','收起透视'+icon('aside'),'link end');
+  // Keep only one set of task-changing controls, in the pane with the relevant evidence.
+  let controls='';
+  if(!detail){
+    if(mode==='run')controls=button('take',icon('user')+'接管','soft')+button('intervene','干预'+icon('down'),'soft');
+    if(mode==='ask')controls=button('inspect',cfg.allowed[1]?'查看改派建议':'查看授权范围','primary');
+    if(mode==='take')controls=button('give','交还继续','soft');
+    if(mode==='done')controls=button('evidence','查看验证依据','soft');
+  }
+  const shortcut=detail?close:mode==='ask'?'':open;
+  return `<article class="inline-task" aria-label="核对账号状态写入逻辑">
+    ${taskLead()}${taskMeta(!detail)}
+    <div class="brief">${icon(sign)}<p>${line}</p></div>
+    <div class="action-row row">${controls}${shortcut}</div>
+  </article>`;
+}
+function inline(){
+  return `<article class="review-card">${taskLead()}${taskMeta()}${timeline()}
+  ${mode==='run'?`<div class="feed-note">${icon('read')}正在读取 <span class="mono">account-pool.ts</span></div>`:''}
+  ${mode==='take'?`<div class="view-spacer">${subForm()}</div>`:''}
+  ${actions()}</article>`;
+}
+function compact(){
+  return `<article class="compact-card">
+    ${taskLead()}${taskMeta(false)}
+    <div class="between"><span class="muted">${summary()}</span>
+    ${button('open-task',(detail?(tab===1?'执行历史':'查看依据'):layout==='D'?'聚焦任务':'透视')+icon('right'),'link clean')}</div>
+    </article>`;
+}
+function composer(){
+  return `<form class="composer" data-form="main"><input name="message" value="${esc(original)}" placeholder="补充要求，或输入 / 使用技能" aria-label="给主会话补充要求" autocomplete="off">
+  <div class="row toolbar">
+  <span class="role">${brand('claude')}Claude<span class="muted extra-label">· Opus 4.6</span></span>
+  ${button('settings',icon('switch')+`自主协作${cfg.enabled?'':' · 关'}`+icon('down'),cfg.enabled?'selected':'quiet')}
+  ${button('review',icon('protect')+(cfg.review?reviewOptions[cfg.review]:'交付复核')+icon('down'),cfg.review?'selected':'quiet')}
+  <button class="send end" aria-label="发送主会话指令" ${original.trim()?'':'disabled'}>${icon('send')}</button></div></form>`;
+}
+function thread(){
+  const docked=layout==='C'&&!detail;
+  return `<section class="thread ${docked?'docked':''}">
+  <div class="read"><div class="col">
+  <div class="user">${scenario==='ask'?'修正接入中心的提示，别把渠道拒绝当成账号过期。请让 Codex 复核。':'修正 Agent 接入中心的错误提示，别把渠道拒绝当成账号过期。'}</div>
+  <article class="reply">
+    <div class="row reply-head">${brand('claude')}<h3>Claude</h3><span class="muted">Opus 4.6</span></div>
+    <div class="reply-body">
+    <p>有两处代码在判断同一个错误。如果只改提示，账号池仍会把正常账号标为失效。</p>
+    <div class="steps">
+      <div class="line">${icon('search')}已定位 <span class="file">classifySessionFault</span></div>
+      <div class="line">${icon('read')}已读取 <span class="file">session-model.ts</span> 和 <span class="file">account-pool.ts</span></div>
+    </div>
+    <p>${scenario==='ask'?'按你的要求，由 Codex 独立复核这两处判断。':'我会统一这两处判断。改动会影响账号轮换，我请 Codex 独立核对写入条件。'}</p>
+    ${detail||fused()?`<div class="snippet"><code>client_not_allowed</code><span>渠道拒绝，保留账号状态</span><code>invalid_credentials</code><span>凭据失效，提示重新登录</span></div>`:''}
+    </div>
+    ${fused()?fusedCard():docked?'':detail||layout!=='A'?compact():inline()}
+    ${mode==='done'&&!detail&&!fused()?`<p class="view-spacer">${summary()}真实的凭据失效仍会提示重新登录。</p>`:''}
+    ${notes.map(n=>`<div class="user view-spacer">${esc(n)}</div>`).join('')}
+  </article></div></div>
+  <footer class="input-shell"><div class="col">${docked?dock():''}${composer()}</div></footer></section>`;
+}
+
+function subForm(){
+  const a=combinations[selected];
+  return `<form class="sub-form" data-form="sub"><input name="message" autocomplete="off" value="${esc(draft)}" aria-label="向协作者发消息" placeholder="${mode==='take'?'直接与':'补充指令给'} ${a.label}${mode==='take'?' 对话':'…'}"><button class="send" aria-label="发送子会话指令" ${draft.trim()?'':'disabled'}>${icon('send')}</button></form>`;
+}
+function compareAttempts(){
+  if(notRun())return '';
+  const a=combinations[selected];
+  const n=priorAttempts.length+2;
+  const rows=[
+    ['Agent','Codex',a.label],
+    ['请求模型','GPT-5.3-Codex',a.model],
+    ['实际模型','未确认',a.model],
+    ['请求强度','xhigh',a.effort],
+    ['账号','本机默认',a.account],
+    ['渠道','xingchi · 中转',a.channel],
+    ['状态','403 · 客户端受限',stateText()]
+  ];
+  return `<details class="attempts" ${compareOpen?'open':''}>
+    <summary>${icon('right')}${n===2?'对比两次调用':'对比首次与第 '+n+' 次调用'}</summary>
+    <table class="matrix" aria-label="调用对照">
+      <thead><tr><th></th><th>首次请求<time>21:18:05</time></th><th>第 ${n} 次<time>${clockAt(25)}</time></th></tr></thead>
+      <tbody>${rows.map(([key,old,current])=>`<tr><th scope="row">${key}</th><td>${old}</td><td>${current}</td></tr>`).join('')}</tbody>
+    </table></details>`;
+}
+function inspect(){
+  const a=combinations[selected];
+  const analysis=`<div class="info">
+    <dl class="info">${pair('发起人',scenario==='ask'?'你明确要求 Codex 复核':'Claude · 主 Agent 自主发起')}${pair('为什么协作','账号健康会影响后续任务能否使用，需要一次独立验证。')}${pair('选择依据','Codex 支持隔离的只读沙箱，可独立检查状态写入，不改动工作区。')}${pair('请求模型','GPT-5.3-Codex · xhigh')}${pair('第一次调用','本机默认 · xingchi<br>实际模型未确认')}${pair('恢复判断','403 指向客户端限制，跳过该组合，不隔离账号。')}${pair('允许范围',scenario==='ask'?'你点名了 Codex，跨 Agent 需另行确认。':'授权范围内可切换模型、账号或 Agent。')}${pair('停止条件','返回触发路径、写入证据和修复建议。')}</dl></div>`;
+  const talk=`<div class="stack"><div class="muted">Claude　21:18:05</div><p>核对渠道拒绝是否会让可用账号被停用。只读，返回代码位置和写入条件。</p>
+    ${notRun()?'<div class="muted">首个请求被拒绝，未收到子会话回复。</div>':`<div class="row">${brand(a.id)}<strong>${a.label}</strong><span class="muted">${a.model}</span></div>
+    <p>我会检查错误码如何从会话传递到账号池，确认哪些分支会修改账号状态。</p>
+    <div class="steps"><div class="line">${icon('read')}读取 account-pool.ts</div><div class="line">${icon('search')}查找 recordRuntimeFailure</div></div>`}
+    ${messages.map(m=>`<div class="user">${esc(m.text)}</div><p class="muted">${m.private?'已送达 · 待交还时同步':'已送达 · 主会话已同步'}</p>`).join('')}
+    ${mode==='take'?'<p>初步结论：两个分类入口都要先判断客户端限制，才能保留健康账号。</p>':''}
+    ${mode==='done'||mode==='sent'?'<p>确认两处入口都存在误判。建议在通用 403 分支前识别 client_not_allowed，单独保留 401 的认证处理。</p>':''}</div>`;
+  const history=timeline(true)+(fused()?compareAttempts():'');
+  const exit=fused()?'<span class="narrow-back">返回对话</span>'+icon('close'):icon('close');
+  const showInput=mode==='run'||mode==='take';
+  const recipient=mode==='take'?'由你控制':'主会话可见';
+  return `<aside class="detail" aria-label="协作透视">
+  <div class="detail-header"><div class="between"><h3 class="row">${brand(a.id)}${a.label} · 只读</h3>${button('return',exit,'quiet compact','关闭透视')}</div>
+    <div class="tabs">${['执行历史','决策依据','子会话'].map((name,i)=>`<button type="button" data-do="tab:${i}" aria-pressed="${tab===i}">${name}</button>`).join('')}</div>
+  </div>
+  <div class="detail-view">
+    <div class="between inspector-heading"><h3>核对账号状态写入逻辑</h3>${state()}</div>
+    <p class="muted current-meta">${notRun()?'请求 '+a.model+' · 实际未确认':a.model+' · '+a.effort+' · '+a.account}</p>
+    ${mode==='take'?'<p class="on">自动接力与回传已暂停</p>':''}
+    ${tab===0?history:`<div class="view-spacer">${tab===1?analysis:talk}</div>`}
+  </div>
+  <div class="detail-foot">
+    ${fused()&&mode==='ask'&&cfg.allowed[1]?'<p class="form-target">仅此次改派 · 仍为只读</p>':''}
+    ${fused()&&showInput&&tab===2?`<p class="form-target">发给 <strong>${a.label}</strong> · ${recipient}</p>`:''}
+    ${showInput?subForm():''}
+    ${actions(false)}
+  </div></aside>`;
+}
+function dock(){
+  const a=combinations[selected];
+  const stopped=mode==='cancel',awaiting=mode==='ask',complete=mode==='done'||mode==='sent';
+  const route=[
+    ['switch','只读委派','Claude 发起'],
+    ['error','中转拒绝','xingchi · 403'],
+    [awaiting?'user':stopped?'stop':complete?'done':'live',awaiting?'等待改派':stopped?'已取消':a.channel,awaiting?'需你确认':stopped?'接力已停止':a.account],
+    [complete?'done':'next',mode==='done'?'已处理':mode==='sent'?'已返回':'结果回传',complete?clockAt(mode==='done'?90:52):mode==='take'?'已暂停':stopped?'已终止':'待完成']
+  ];
+  return `<article class="dock"><div class="dock-heading between">
+    ${button('tray',icon(tray?'down':'up')+'协作 · 1','dock-toggle link')}
+    <div class="dock-title grow"><h3>核对账号状态写入逻辑</h3>${state()}</div>
+    ${button('inspect','透视'+icon('right'),'link clean')}
+    </div>
+    ${tray?`<div class="dock-body">${taskMeta(false)}
+    <div class="rail-map">${route.map(([sign,title,subtitle],i)=>`<div class="map-cell ${i===2&&!stopped&&!complete?'active pending':i===3&&!complete?'muted':''}">
+      ${sign==='live'?'<span class="icon"><span class="dot"></span></span>':icon(sign)}
+      <strong>${title}</strong><small>${subtitle}</small>
+    </div>`).join('')}</div>
+    <div class="between wrap"><div class="dock-note">${icon('route')}${summary()}</div>${actions(false)}</div></div>`:''}</article>`;
+}
+function policy(){
+  return `<section class="policy-group"><h3>执行控制</h3>
+    ${toggle('enabled','自主协作',cfg.enabled)}
+    ${button('resources','可用协作者<span class="end muted">'+cfg.allowed.filter(Boolean).length+' 个 Agent</span>'+icon('right'),'list-btn')}
+    ${toggle('relay','自动故障接力',cfg.relay)}
+    ${toggle('once','下一次委派前让我确认',cfg.once)}
+    ${cfg.once&&cfg.allowed[0]&&scenario!=='ask'?button('preflight','预览下一次确认'+icon('right'),'link list-btn'):''}
+    <div class="ghost-row"><span>本次自动恢复</span><span>${scenario==='ask'?'0':'1'} / 2 次</span></div>
+    <div class="ghost-row"><span>单链委派</span><span>1 / 6 次</span></div></section>`;
+}
+function reviewPolicy(){
+  const optionList=(index,excluded=-1)=>agentList.map((a,i)=>`<option value="${i}" ${i===index?'selected':''} ${i===excluded||!cfg.allowed[i]?'disabled':''}>${a.label} · ${a.model}</option>`).join('');
+  return `<section class="policy-group">${overlay==='review'?'':'<h3>交付复核</h3>'}
+    ${segments('review-mode',reviewOptions,cfg.review)}
+    ${cfg.review?`<select class="reviewer" aria-label="指定复核人" data-reviewer="reviewer">${optionList(cfg.reviewer,cfg.review===2?cfg.other:-1)}</select>
+    ${cfg.review===2?`<select class="reviewer" aria-label="第二位复核人" data-reviewer="other">${optionList(cfg.other,cfg.reviewer)}</select>`:''}
+    ${segments('scope',['仅本轮','持续生效'],cfg.scope)}`:''}
+    </section>`;
+}
+function focusView(){
+  const a=combinations[selected];
+  const held=notRun();
+  const facts=[
+    ['Agent','Codex',a.label],['模型','GPT-5.3-Codex<br>实际未确认',a.model],['推理强度','请求 xhigh',a.effort],
+    ['账号','本机默认',a.account],['渠道','xingchi · 中转',a.channel],['状态','403 · 客户端受限',state()]
+  ];
+  return `<section class="focus"><div class="focus-layout">
+  <div>
+    <div class="large-heading"><h2>核对账号状态写入逻辑</h2>${state()}</div>
+    <div class="task-meta">${brand('claude')}Claude <span>·</span>${scenario==='ask'?'用户指定':'自主发起'}<span>·</span>只读验证</div>
+    <p class="view-spacer">检查渠道拒绝是否误伤健康账号。给出写入路径、触发条件与修复建议。</p>
+    <h3 class="subhead">调用对照</h3>
+    <table class="matrix"><thead><tr><th></th><th>首次请求　<span class="muted">21:18:05</span></th><th>${held?'改派建议':`第 ${priorAttempts.length+2} 次　<span class="muted">${clockAt(25)}</span>`}</th></tr></thead>
+    <tbody>${facts.map(([k,first,last],i)=>`<tr><th scope="row">${k}</th><td>${i===0?`<span class="row">${brand('codex')}${first}</span>`:first}</td><td>${i===0?`<span class="row">${brand(held?'claude':a.id)}${held?'Claude':last}</span>`:held?['','Sonnet 4.6','high','工作账号','Anthropic 官方',state()][i]:last}</td></tr>`).join('')}</tbody></table>
+    <div class="why">${icon('route')}<p><strong>${held?'需要确认':'切换依据'}</strong>　${held?'你点名了 Codex，换到其他 Agent 前需要你同意。':'中转渠道拒绝当前客户端。原请求已停止，没有写入，保留账号状态。'}</p></div>
+    ${actions()}
+    ${mode==='done'?findings():''}
+  </div>
+  <aside class="aside">
+    ${policy()}${reviewPolicy()}
+    <section class="policy-group"><h3>控制权</h3><div class="between"><span class="line">${mode==='take'?icon('user')+'你':brand('claude')+'Claude'}</span><span class="muted">${mode==='take'?'自动回传已暂停':'主会话'}</span></div>
+    ${mode==='take'?subForm():''}</section>
+  </aside>
+  </div></section>`;
+}
+function render(keep=false){
+  const read=app.querySelector('.read'),mainPos=app.querySelector('.focus')?.scrollTop??0;
+  if(!keep)lastReadTop=0;
+  else if(read?.clientHeight&&!app.classList.contains('with-detail'))lastReadTop=read.scrollTop;
+  const before=read?.clientHeight?read.scrollTop:lastReadTop;
+  const returning=fused()&&!detail&&app.classList.contains('with-detail');
+  preview();
+  app.className=focus?'focused':detail?'with-detail':'';
+  app.innerHTML=`${side()}<main class="workspace">${titlebar()}<div class="content">${focus?focusView():thread()+(detail?inspect():'')}</div></main>`;
+  if(keep&&app.querySelector('.read'))app.querySelector('.read').scrollTop=returning?lastReadTop:before;
+  if(keep&&app.querySelector('.focus'))app.querySelector('.focus').scrollTop=mainPos;
+}
+function closeBox(){
+  if(dialog.open)dialog.close();
+  overlay='';
+}
+function pop(id){
+  overlay=id;
+  const a=combinations[selected];
+  const titles={review:'交付复核',settings:'自主协作',resources:'可用协作者',pick:'改派本次任务',intervene:'干预本次任务',cancel:'停止这项协作？','send-result':'回传给主会话',evidence:'验证依据'};
+  let html='',footer=button('close','完成','strong end');
+  if(id==='settings')html=policy()+reviewPolicy();
+  if(id==='review')html=reviewPolicy()+`<p class="muted view-spacer">${cfg.review===0?'未指定强制复核。':cfg.review===1?'交付前需要所选 Agent 的独立结论。':'需要两个不同引擎对最终版本分别复核。'}</p>`;
+  if(id==='preflight'){
+    titles.preflight='委派前确认 · 示例';
+    html=`<section class="stack">
+      <h3>复检新的错误分类规则</h3>
+      <p>两处判断已修改，请 Codex 在独立会话中确认账号仍然可用。</p>
+      <dl class="info">${pair('拟用模型','Codex · GPT-5.3-Codex · xhigh')}${pair('账号与渠道','开发主号 · OpenAI 官方')}${pair('权限','只读 · L1 沙箱')}${pair('失败后',cfg.relay?'仅在已授权组合内接力':'不自动接力')}</dl>
+      <p class="muted">尚未发送任务内容。</p></section>`;
+    footer=button('settings','返回设置','quiet')+button('deny-demo','拒绝','soft end')+button('allow-demo','允许这一次','strong');
+  }
+  if(id==='resources'){
+    html=`<div class="stack resources">${agentList.map((ag,i)=>`<div class="policy-group"><div class="between">
+      <label><input type="checkbox" data-resource="${i}" ${cfg.allowed[i]?'checked':''}>${brand(ag.id)}<strong>${ag.label}</strong></label>
+      <span class="muted">${i===2?'L2 审批拦截':'L1 沙箱'}</span></div>
+      <div class="combo stack"><p class="muted">${ag.model} · ${ag.effort}<br>${ag.account} · ${ag.channel}</p>
+      ${i===0?`<label><input type="checkbox" data-setting="extraModel" ${cfg.extraModel?'checked':''} ${cfg.allowed[0]?'':'disabled'}>GPT-5.2 · high</label><span class="muted">本机默认 · xingchi（本链客户端受限）</span>`:''}</div>
+    </div>`).join('')}</div>`;
+    footer=button('settings',icon('back')+'协作设置','quiet')+footer;
+  }
+  if(id==='intervene'){
+    html=`<div class="stack list">
+      ${button('tell',icon('message')+'补充指令','list-btn')}
+      ${button('pick',icon('switch')+'更换模型或改派 Agent','list-btn')}
+      ${button('take',icon('user')+'临时接管','list-btn')}
+      ${cfg.relay?button('relay',icon('pause')+(relayStopped?'恢复自动接力':'停止后续接力'),'list-btn'):button('settings',icon('details')+'自动接力已关闭 · 查看设置','list-btn')}
+      ${button('cancel',icon('stop')+'取消任务','list-btn')}
+    </div>`;
+    footer='';
+  }
+  if(id==='pick'){
+    const invalid=i=>!cfg.allowed[i===3?0:i] || i===selected || (i===3&&!cfg.extraModel) || (scenario==='ask'&&combinations[i].id==='codex');
+    if(invalid(pending))pending=combinations.findIndex((_,i)=>!invalid(i));
+    const ag=combinations[pending];
+    html=`<div class="stack"><p>${mode==='ask'?'你指定的 Codex 没有可用渠道。':'确认后先停止当前尝试，再改派。'}仅本次生效。</p>
+    ${ag?`<label class="form-row">执行组合<select id="pick" aria-label="执行组合">${combinations.map((item,i)=>`<option value="${i}" ${pending===i?'selected':''} ${invalid(i)?'disabled':''}>${item.label} · ${item.model}</option>`).join('')}</select></label>
+    <dl class="info">${pair('推理强度',ag.effort)}${pair('账号',ag.account)}${pair('渠道',ag.channel)}${pair('保护等级',pending===2?'L2 · 需重新确认保护范围':'L1 · 只读')}</dl>`:'<p class="muted">没有其他已授权的执行组合。</p>'}</div>`;
+    footer=button('close','返回','quiet')+(ag&&pending!==2?button('redirect','确认改派','strong end'):button('resources','查看授权','soft'));
+  }
+  if(id==='cancel'){
+    html=`<p class="blurb">停止 ${a.label} 的只读检查和后续自动接力。执行记录会保留，主任务不会因此被取消。</p>`;
+    footer=button('close','返回','quiet')+button('end','确认停止','strong end');
+  }
+  if(id==='send-result'){
+    html='<p>已完成只读检查。两个入口都应先判断客户端限制，再处理认证失效。提交后由主 Agent 决定如何采用。</p>';
+    footer=button('close','继续接管','quiet')+button('deliver','确认回传','strong end');
+  }
+  if(id==='evidence')html='<p class="muted">模拟回归用例 · 同步核对会话提示与账号池</p>'+findings();
+  dialog.innerHTML=`<header class="between"><h2 id="dialog-name">${titles[id]}</h2>${button('close',icon('close'),'compact quiet','关闭')}</header>${html}${footer?`<footer class="row">${footer}</footer>`:''}`;
+  if(!dialog.open)dialog.showModal();
+}
+function openInspector(to=fused()?tab:0){focus=false;detail=true;tab=to}
+function closeDetail(){detail=false;focus=false;if(!fused())tab=0}
+function restoreOrigin(){
+  const target=app.querySelector(`[data-do="${inspectorOrigin}"]`)||app.querySelector('[data-do="inspect"]');
+  target?.focus({preventScroll:true});
+}
+function setLayout(next){
+  resetNotice();layout=next;detail=next==='B';focus=next==='D';tab=0;tray=true;
+  if(locationLayout()!==next)location.hash=next;
+}
+function loadScene(next){
+  priorAttempts=[];scenario=next;mode=next;selected=0;relayStopped=false;sceneReason='自动接力';pending=0;
+  compareOpen=false;inspectorOrigin='inspect';
+  original='';draft='';notes=[];messages=[];
+  cfg=defaultPolicy();
+  setLayout(layout);
+  if(fused()&&next==='take')openInspector(2);
+  render();
+}
+function applyReview(n) {
+  const available=cfg.allowed.map((yes,i)=>yes?i:-1).filter(i=>i!==-1);
+  if(available.length<n){
+    pop('resources');return;
+  }
+  if(!cfg.allowed[cfg.reviewer])cfg.reviewer=available[0]??0;
+  if(!cfg.allowed[cfg.other]||cfg.reviewer===cfg.other)cfg.other=available.find(i=>i!==cfg.reviewer)??1;
+  cfg.review=n;
+}
+function updateSettings(){render(true);if(overlay)pop(overlay)}
+function handle(action){
+  const [cmd,idx]=action.split(':');
+  if(['review-mode','scope'].includes(cmd)){
+    if(cmd==='scope')cfg.scope=+idx;else applyReview(+idx);
+    updateSettings();return;
+  }
+  if(['settings','resources','review','cancel','pick','intervene','evidence','send-result','preflight'].includes(cmd)){pop(cmd);return}
+  closeBox();
+  switch(cmd){
+    case 'close':return;
+    case 'allow-demo':case 'deny-demo':cfg.once=false;flash(cmd==='allow-demo'?'模拟已批准 · 仅此次生效':'模拟已拒绝 · 不会重试');break;
+    case 'layout':setLayout(idx);break;
+    case 'scene':loadScene(idx);return;
+    case 'theme':document.documentElement.dataset.theme=document.documentElement.dataset.theme==='dark'?'light':'dark';preview();return;
+    case 'reset':loadScene(scenario);return;
+    case 'tray':tray=!tray;break;
+    case 'inspect':openInspector(fused()&&mode==='take'?2:undefined);break;
+    case 'inspector':if(detail)closeDetail();else openInspector();break;
+    case 'open-task':
+      if(fused()){if(detail)closeDetail();else openInspector()}
+      else if(detail){tab=tab===1?0:1}
+      else if(layout==='D'){focus=!focus;if(!focus)openInspector()}
+      else openInspector();
+      break;
+    case 'tab':tab=+idx;break;
+    case 'return':closeDetail();break;
+    case 'relay':relayStopped=!relayStopped;flash(relayStopped?'本次执行继续，不再自动接力':'本次任务已恢复自动接力');break;
+    case 'take':priorControl=mode;mode='take';openInspector(2);flash('你已接管 · 自动接力和回传已暂停');break;
+    case 'give':
+      for(const message of messages)message.private=false;
+      mode=priorControl;tab=0;flash('已交还 Claude 继续');break;
+    case 'deliver':mode='sent';tab=0;break;
+    case 'consume':mode='done';tab=0;break;
+    case 'tell':openInspector(2);break;
+    case 'approve':
+      if(!cfg.allowed[1]){pop('resources');return}
+      pending=1;
+      // The button explicitly confirms the one-time Claude replacement.
+    case 'redirect':
+      if(!cfg.allowed[pending===3?0:pending]||pending===2)return;
+      if(!notRun())priorAttempts.push({why:sceneReason,target:combinations[selected],time:clockAt(25)});
+      compareOpen=false;
+      selected=pending;mode='run';sceneReason='你已改派';tab=0;flash('已改派给 '+combinations[selected].label+' · 仅本次');break;
+    case 'end':mode='cancel';tab=0;break;
+  }
+  render(cmd!=='layout');
+  if(cmd==='tell')document.querySelector('.sub-form input')?.focus();
+}
+document.addEventListener('click',e=>{
+  const el=e.target.closest('[data-do]');
+  if(el&&!el.disabled){
+    const wasOpen=detail;
+    const action=el.dataset.do;
+    if(fused()&&!detail&&['inspect','open-task','take','tell'].includes(action))
+      inspectorOrigin=action==='open-task'?'open-task':'inspect';
+    handle(el.dataset.do);
+    if(fused()&&wasOpen&&!detail&&(action==='return'||action==='open-task'))restoreOrigin();
+    else if(fused()&&detail&&action==='tell')app.querySelector('.detail input')?.focus();
+    else if(fused()&&detail&&(!wasOpen||action==='take')){
+      app.querySelector('.tabs [aria-pressed="true"]')?.focus({preventScroll:true});
+    }else if(e.detail===0){
+      const scope=dialog.open?dialog:document;
+      const next=[...scope.querySelectorAll('[data-do]')].find(n=>n.dataset.do===el.dataset.do);
+      (next||scope.querySelector('.tabs [aria-pressed="true"]')||scope.querySelector('button'))?.focus({preventScroll:true});
+    }
+  }
+  if(e.target===dialog){
+    const r=dialog.getBoundingClientRect();
+    if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)closeBox();
+  }
+});
+app.addEventListener('toggle',e=>{
+  if(!e.target.matches('.attempts')||!e.target.isConnected)return;
+  compareOpen=e.target.open;
+  if(compareOpen)e.target.scrollIntoView({block:'nearest'});
+},true);
+dialog.addEventListener('cancel',()=>overlay='');
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&!dialog.open&&(detail||focus)){closeDetail();render(true);if(fused())restoreOrigin()}
+});
+document.addEventListener('change',e=>{
+  const el=e.target,setting=el.dataset.setting;
+  if(el.id==='scene'){loadScene(el.value);return}
+  if(el.id==='pick'){pending=+el.value;pop('pick');return}
+  if(setting)cfg[setting]=el.checked;
+  if(el.dataset.reviewer)cfg[el.dataset.reviewer]=+el.value;
+  if(el.dataset.resource!==undefined){
+    const i=+el.dataset.resource;
+    if(!el.checked&&((cfg.review>0&&cfg.reviewer===i)||(cfg.review===2&&cfg.other===i))){
+      el.checked=true;const msg=document.createElement('p');msg.className='wait';msg.textContent='请先更换已指定的复核人。';
+      if(!dialog.querySelector('.wait'))dialog.querySelector('.resources').append(msg);return;
+    }
+    cfg.allowed[i]=el.checked;
+  }
+  if(setting||el.dataset.reviewer||el.dataset.resource!==undefined){
+    updateSettings();
+    const root=dialog.open?dialog:app;
+    if(setting)root.querySelector(`[data-setting="${setting}"]`)?.focus();
+    if(el.dataset.reviewer)root.querySelector(`[data-reviewer="${el.dataset.reviewer}"]`)?.focus();
+    if(el.dataset.resource!==undefined)root.querySelector(`[data-resource="${el.dataset.resource}"]`)?.focus();
+  }
+});
+document.addEventListener('input',e=>{
+  if(e.target.name!=='message')return;
+  if(e.target.form.dataset.form==='main')original=e.target.value;
+  else draft=e.target.value;
+  e.target.form.querySelector('.send').disabled=!e.target.value.trim();
+});
+document.addEventListener('submit',e=>{
+  e.preventDefault();
+  const message=e.target.elements.message.value.trim();
+  if(!message)return;
+  const sub=e.target.dataset.form==='sub';
+  if(sub){messages.push({text:message,private:mode==='take'});draft='';openInspector(2)}
+  else{notes.push(message);original=''}
+  render(true);const scroll=app.querySelector(sub?'.detail-view':'.read');
+  if(scroll)scroll.scrollTop=scroll.scrollHeight;
+  flash(sub?'已向子会话发送模拟指令':'已添加到演示对话');
+});
+window.addEventListener('hashchange',()=>{
+  const next=locationLayout();
+  if(next!==layout){setLayout(next);render()}
+});
+render();
+</script>
+</body>
+</html>

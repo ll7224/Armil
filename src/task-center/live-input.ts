@@ -273,6 +273,9 @@ export interface InboxEntry {
   kind?: string;
   /** Codex：这条 JSON-RPC 请求的方法，按 id 对回复时用 */
   method?: string;
+  /** 没有逐轮模型参数的 CLI：在不可变的输入记录上冻结当时的请求设置，绝不当成模型回执。 */
+  requestedModel?: string;
+  requestedEffort?: string;
   /** retry：重发的是哪一条 */
   retryOf?: number;
   requestId?: string;

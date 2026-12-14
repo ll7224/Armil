@@ -232,7 +232,7 @@ CREATE TABLE mobile_host_settings (
 | | `GET /api/v1/cockpit/sessions/:id/stream` | 单会话 SSE 流式推送（`:id` 同时支持 `workItemId` 与 `stageId`） |
 | | `GET /api/v1/events` | 全局 SSE 事件流（支持 `Last-Event-ID` 断点续传） |
 | | `GET /api/v1/stages/:stageId/session-history?attempt=N&beforeRound=M` | 历史轮次分页补读（推荐传 `attempt` 校验乐观锁，省略时默认当前最新尝试） |
-| 对话与打断 | `POST /api/v1/stages/:stageId/input?attempt=N` | 发送多行消息与附件 ID；`202` / `409` |
+| 对话与打断 | `POST /api/v1/stages/:stageId/input?attempt=N` | 发送多行消息与附件 ID；向 V3 协作子会话发补充指令需带 `clientMessageId` 与 `delegation: { revision, runNo, attemptNo }`；`202` / `409` |
 | | `POST /api/v1/stages/:stageId/command?attempt=N` | 执行斜杠命令；`202` / `409` |
 | | `POST /api/v1/stages/:stageId/interrupt?attempt=N` | 打断当前运行轮；`202` / `409` |
 | | `POST /api/v1/attachments` / `GET /api/v1/attachments/:id` | 原始字节上传（`X-Attachment-Name`）与带令牌下载 |
@@ -243,13 +243,20 @@ CREATE TABLE mobile_host_settings (
 | | `POST /api/v1/stages/:stageId/permission-mode?attempt=N` | 仅 `default` / `auto` / `bypassPermissions`；`202` / `400` / `409` |
 | | `POST /api/v1/cockpit/sessions/:stageId/switch-account` | 切换引擎账号；`200` / `409` |
 | | `POST / DELETE /api/v1/stages/:stageId/goal?attempt=N`（及 `/pause`, `/resume`） | 目标模式启停与 Codex 暂停恢复；`202` / `409` |
-| | `PATCH /api/v1/stages/:stageId/collaboration` | 协作复核开关；`200` / `409` |
+| | `PATCH /api/v1/stages/:stageId/collaboration` | 协作复核与 V3 策略（V3 会话须带 `version: 3` 与当前 `revision`）；`200` / `409` |
+| 协作 3.0 | `GET /api/v1/collaboration/routes?stageId=...` | 读取当前项目/会话已脱敏的可用协作组合（只读，不含凭据或地址，不开放账号增删）；`200` / `404` / `409` |
+| | `GET /api/v1/stages/:stageId/delegations` | 读取会话协作状态、`activeChainSummary` 与子任务摘要；`200` / `404` / `409` |
+| | `GET /api/v1/delegations/:id` | 读取子任务详情、子会话快照、`attempts`、`controls` 与 `chainSummary`；`200` / `404` / `409` |
+| | `POST /api/v1/delegations/:id/control` | V3 统一版本化控制（`approve / deny / takeover / handback / return / stop-relay / cancel / reassign / waive`，审计 `mobile:<deviceId>`）；`200` / `400` / `409` |
+| | `POST /api/v1/delegations/:id/(cancel\|reassign\|start-approval)` | 兼容旧版 V2 子任务操作（对 V3 任务返回 `409` 提示改走 `/control`）；`200` / `409` |
 | Diff 与验收 | `GET /api/v1/stages/:stageId/diffs?attempt=N` | 读取逐轮与累计 Diff |
-| | `POST /api/v1/stages/:stageId/accept?attempt=N` | 遵循 `canAccept` 门禁验收并冻结；`202` / `409` |
+| | `POST /api/v1/stages/:stageId/accept?attempt=N` | 遵循 `canAccept` 与 V3 `deliveryGap` 门禁验收并冻结；`202` / `409` |
 | | `POST /api/v1/cockpit/sessions/:workItemId/worktree/apply` | Worktree 改动应用回本地（非运行态）；`200` / `409` |
 | 新建任务 | `POST /api/v1/work-items` | 仅 `template: "session"`（本机驾驶舱）；`201` / `400` |
 | 家机与推送 | `GET / PATCH /api/v1/host/keep-awake` | `caffeinate -i -s` 状态、AC 电源与开关 |
 | | `GET / PATCH /api/v1/notifications/push` & `/test` | Push Relay 配置、隐私开关与连通测试 |
+
+> **自主协作 3.0 移动端分阶段对接指南**：完整的阶段 1～3 契约、字段定义、状态映射与验收清单见 [2026-12-13-cockpit-collaboration-v3-design.md §7.2](./2026-12-13-cockpit-collaboration-v3-design.md#72-移动端armil-ios协同契约与分阶段落地)。
 
 ---
 

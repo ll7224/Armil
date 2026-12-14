@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { openDatabase } from '../src/task-center/db.ts';
 import { EngineAccountRegistry } from '../src/task-center/engine-account-registry.ts';
 import { AccountPoolSelector, parseCooldownUntilFromError } from '../src/task-center/account-pool.ts';
-import { classifyRuntimeAlert } from '../src/task-center/session-model.ts';
+import { classifyRuntimeAlert, LocalModelCatalog } from '../src/task-center/session-model.ts';
 
 function setupPool(t, quotas = new Map()) {
   const dir = mkdtempSync(join(tmpdir(), 'agent-os-ap04-pool-'));
@@ -21,6 +21,7 @@ function setupPool(t, quotas = new Map()) {
     now: () => clock,
   });
   return {
+    dir,
     registry,
     selector,
     advanceMs: ms => { clock += ms; },
@@ -93,6 +94,35 @@ test('AP-04: priority sticky, quota strategy, preempt threshold, project blockRe
   assert.equal(selector.pickAccount({ engine: 'claude-code', sessionAccountPinned: true, sessionAccountId: c1.id }).kind, 'none');
   registry.updateEngine('claude-code', { rotationEnabled: true, acknowledgeTos: true });
   assert.equal(selector.pickAccount({ engine: 'claude-code' }).account.id, c2.id);
+});
+
+test('AC-01: provider rejection does not expire, cool down, or rotate a healthy account', t => {
+  const { dir, registry, selector } = setupPool(t);
+  const catalog = new LocalModelCatalog(dir, { env: { HOME: dir, CODEX_HOME: dir } });
+  t.after(() => catalog.stop());
+  const host = registry.ensureHostDefaultAccount('codex', { routeKind: 'relay', status: 'ready' });
+  for (const error of [
+    'unexpected status 403 Forbidden: xingchi (HTTP 403, client_not_allowed, request id: abc)',
+    'HTTP 403 Forbidden: access denied',
+    'HTTP 403 Unauthorized: blocked by workspace policy',
+    'HTTP 403 Forbidden: cannot read billing profile',
+    '⚠ PERMISSION_DENIED (code 403): policy restriction',
+    'unexpected status 404 Not Found: ChatGPT is switched off in Magpie, so "model-x" is not served',
+  ]) {
+    const outcome = selector.recordRuntimeFailure('codex', host.id, error);
+    catalog.recordRuntimeAlert('codex', error);
+    const alert = catalog.engineStatus('codex').lastRuntimeAlert;
+    assert.equal(alert.code, 'provider_error');
+    assert.equal(alert.summary, outcome.summary);
+    assert.equal(outcome.code, 'provider_error');
+    assert.equal(outcome.transitioned, 'none');
+    assert.equal(registry.getAccount(host.id).status, 'ready');
+    assert.equal(selector.pickAccount({ engine: 'codex' }).account.id, host.id);
+  }
+  const quota = { kind: 'quota', summary: '触发模型限额或频率限制' };
+  const truncated = '⚠ PERMISSION_DENIED (code 403): ...';
+  assert.equal(classifyRuntimeAlert(truncated, quota).code, 'quota_exceeded', '不要二次猜测回放器已确认的故障');
+  assert.equal(selector.recordRuntimeFailure('codex', host.id, 'HTTP 401 Unauthorized').transitioned, 'auth_expired');
 });
 
 test('relay auth_expired recovery: 403 quota errors cool down, and allowAuthExpiredRetry probes non-OAuth accounts without bypassing OAuth', t => {
