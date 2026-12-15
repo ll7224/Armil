@@ -21,6 +21,7 @@
     "center:backup": "tsx scripts/ops/backup.ts",
     "center:health": "tsx scripts/ops/health.ts",
     "center:migrate": "tsx scripts/ops/migrate.ts",
+    "map:check": "tsx scripts/ops/check-feature-map.ts",
     "desktop:dev": "pnpm --filter agent-os-desktop app:dev",
     "desktop:build": "sh scripts/desktop-build.sh",
     "app:deploy": "sh scripts/ops/deploy-app.sh",
