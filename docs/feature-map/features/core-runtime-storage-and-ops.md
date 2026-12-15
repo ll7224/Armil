@@ -1,0 +1,109 @@
+---
+id: core-runtime-storage-and-ops
+title: 控制核心运行时、存储迁移、平滑重启与防漂移运维
+status: active
+group: platform
+summary: 控制核心启动装配、SQLite 只追加迁移与单核心锁、配置覆盖、HTTP/SSE/OpenAPI 总线、运行时自省一键平滑重启、保留清理与部署运维
+keywords: [core, runtime, sqlite, db, migration, lock, config, setup, http, sse, openapi, restart, health, retention, deploy, feature-map]
+owns:
+  - src/task-center/main.ts
+  - src/task-center/db.ts
+  - src/task-center/store.ts
+  - src/task-center/scheduler.ts
+  - src/task-center/executor.ts
+  - src/task-center/templates.ts
+  - src/task-center/config.ts
+  - src/task-center/setup.ts
+  - src/task-center/setup-overrides.ts
+  - src/task-center/core-lock.ts
+  - src/task-center/core-runtime.ts
+  - src/task-center/http.ts
+  - src/task-center/api-contract.ts
+  - src/task-center/retention.ts
+  - src/task-center/token-cli.ts
+  - src/task-center/system-proxy.ts
+  - desktop/src/api.ts
+  - desktop/src/sse.ts
+  - desktop/src/live-board.ts
+  - desktop/src/core-sync.ts
+  - desktop/src/types.ts
+  - scripts/ops/backup.ts
+  - scripts/ops/health.ts
+  - scripts/ops/migrate.ts
+  - scripts/ops/deploy-app.sh
+  - scripts/ops/check-feature-map.ts
+touches:
+  - file: desktop/src-tauri/src/lib.rs
+    anchors:
+      - restart_local_launchd_core
+tests:
+  - tests/task-center.test.mjs
+  - tests/core-runtime-restart.test.mjs
+  - tests/desktop-core-sync-and-restart.test.mjs
+  - tests/setup.test.mjs
+  - tests/retention.test.mjs
+  - tests/ops-backup.test.mjs
+  - tests/system-proxy.test.mjs
+  - tests/feature-map.test.mjs
+specs:
+  - docs/superpowers/specs/2026-12-09-core-version-sync-and-restart-design.md
+  - docs/superpowers/specs/2026-12-15-feature-map-and-anti-drift-design.md
+---
+
+# 控制核心运行时、存储迁移、平滑重启与防漂移运维
+
+## 1. 功能边界（What Exists & Non-goals）
+
+- **当前提供**：
+  - **控制核心常驻进程**（`pnpm start:center`）：加载配置与桌面覆盖、执行 SQLite 只追加迁移与备份、获取基于进程启动身份的单核心锁、启动调度器与 HTTP/SSE/OpenAPI 3.1 总线。
+  - **运行时自省与一键平滑重启**：`GET /api/v1/health` 透出 `coreVersion / schemaVersion / buildCommit / pid / managedBy / codeUpdatePending / configRestartRequired`；`POST /api/v1/core/restart` 优雅退出由托管宿主（`launchd / systemd / docker / sidecar`）拉起新版本，桌面 `core-sync.ts` 驱动版本横幅、行内确认与旧核心降级重发。
+  - **桌面端通讯客户端**：`desktop/src/api.ts`（`CoreClient` Bearer 请求）、`sse.ts`（fetch 读 SSE + `Last-Event-ID` 补发）、`live-board.ts`（断线退避重连）、`types.ts`（公共前端协议类型）。
+  - **标准部署、保留清理与防漂移校验**：`pnpm app:deploy` 一站签名部署并重启核心、`center:{health,backup,migrate}`、`RetentionService` 分级清理与 `pnpm map:check` 架构防漂移检查。
+- **明确不管（Non-goals）**：
+  - 工厂流水线/门禁/容器 Worker/总协调的专用业务实现虽仍在 `main.ts / http.ts / store.ts` 挂载接线，但其专属模块归 [deprecated-factory-and-coordination.md](./deprecated-factory-and-coordination.md) 并受依赖棘轮约束。
+
+## 2. 架构不变量与防漂移红线（Architecture Invariants）
+
+1. **SQLite 唯一事实来源与只追加迁移**：禁止修改已发布历史 migration；打开高版本库必须拒绝（防降级损坏），升级迁移前必须检查旧核心锁并 `VACUUM INTO` 备份；状态变更与事件同事务写入。
+2. **单核心锁按进程身份防误抢**：`core-lock.ts` 记录启动身份（Linux 开机 id + 启动时刻，macOS `ps` 启动时间），仅确认旧进程退出后接管，绝不因心跳过期误抢活进程。
+3. **凭证与监听安全红线**：非本机监听必须配 TLS；`desktop-setup.json`（0600 原子写入）托管的 Key 绝不回显、绝不注入进程环境、`/api/v1/setup` 异常日志绝不打印请求体。
+4. **重启控制面安全边界**：`POST /api/v1/core/restart` 限桌面管理员（移动端 `403 DESKTOP_ONLY`、`manual` 模式 `409 CORE_MANUAL_MANAGED`、有运行中会话未带 `force` 返回 `409 ACTIVE_SESSIONS_RUNNING`），优雅退出释放锁并保留 detached `relay.cjs`。
+5. **共享 Hub 保持薄接线**：`http.ts` / `store.ts` / `api-contract.ts` / `main.ts` 仅作协议注册、事务存储与依赖装配，不得再向这四个文件塞入新的复杂业务编排，且严禁新增对 `deprecated-*` 域的 `import`。
+6. **防漂移门禁常驻测试**：`tests/feature-map.test.mjs` 随 `pnpm test` 执行，守护零死链、受管源码 100% 归属、Hub 锚点、隔离棘轮与上下文体积上限。
+
+## 3. 端到端代码导航（Code Map）
+
+- **后端核心骨架（`src/task-center/`）**：
+  - `main.ts`（进程生命周期装配）、`db.ts`（`LATEST_SCHEMA_VERSION` 与只追加迁移）、`store.ts`（`TaskStore` 事务与事件）、`core-lock.ts`、`scheduler.ts`、`executor.ts`、`templates.ts`。
+  - `config.ts`、`setup.ts`、`setup-overrides.ts`、`system-proxy.ts`、`core-runtime.ts`、`token-cli.ts`、`retention.ts`。
+  - `http.ts`（`/api/v1/health`、`/api/v1/core/restart`、`/api/v1/events`、`/api/v1/openapi.json` 及全局鉴权路由）、`api-contract.ts`（Zod/OpenAPI 3.1 契约）。
+- **桌面通讯与版本同步（`desktop/src/`）**：
+  - `api.ts`（`CoreClient`、`healthInfo`、`restartCore`、`cockpitSession`）、`sse.ts`、`live-board.ts`、`core-sync.ts`、`types.ts`；首次升级兜底调用 Tauri `restart_local_launchd_core`。
+- **运维与防漂移脚本（`scripts/ops/`）**：
+  - `deploy-app.sh`、`health.ts`、`backup.ts`、`migrate.ts`、`check-feature-map.ts`。
+
+## 4. 运行时如何到达（How to Reach It）
+
+- **启动核心**：`pnpm start:center`（默认监听 `127.0.0.1:7420`，读 `config/task-center.json` 或 `TASK_CENTER_CONFIG`；首次启动打印管理员令牌）。
+- **版本感知与重启入口**：桌面顶栏核心版本落后或磁盘代码更新时自动弹出非阻断横幅；也可在顶栏核心菜单或设置页点击「重启核心」；发版直接运行 `pnpm app:deploy`。
+- **关键观察点**：`curl http://127.0.0.1:7420/api/v1/health`（无需令牌）返回 `runtime.{coreVersion,schemaVersion,pid,managedBy,codeUpdatePending}`；`pnpm center:health` 报告核心健康与待处理摘要；`pnpm map:check` 输出全仓防漂移校验统计。
+
+## 5. 如何驱动与验证（How to Drive & Verify）
+
+- **核心底座与重启单测**：
+  ```bash
+  npx tsx --test tests/task-center.test.mjs tests/core-runtime-restart.test.mjs tests/desktop-core-sync-and-restart.test.mjs tests/setup.test.mjs tests/retention.test.mjs tests/ops-backup.test.mjs tests/system-proxy.test.mjs
+  ```
+- **防漂移校验与类型编译**：
+  ```bash
+  pnpm map:check
+  npx tsx --test tests/feature-map.test.mjs
+  pnpm build
+  ```
+- **全量回归**：改动调度器、执行器接口或 `store.ts` / `http.ts` 共享底座后，必须跑完整 `pnpm test` 防止假执行器或跨模块连带失败。
+
+## 6. 活坑记录（Gotchas）
+
+- **调度器未 `start()` 却自动跑完阶段，或接口新增方法击穿测试假执行器** → `controlWorkItem` 末尾无条件调用 `fill()` 且测试假执行器未同步补方法 → 立即补位只在 `start()` 后（`timer` 已设）才触发；新增执行器方法须同步补齐测试假执行器并跑完整 `tests/*.test.mjs`。
+- **Node 测试运行器偶发整个文件卡死不输出** → 多个 `t.after` 按注册顺序执行，删临时目录若跑在停进程/关服务前会报 `ENOTEMPTY` 导致后续收尾跳过、留活定时器/子进程 → 测试收尾集中在一个 `t.after` 内**倒序**清理（先停进程、再关服务、最后带重试删目录），单项失败继续执行；排查卡死用 `process.getActiveResourcesInfo()` 并校验无残留 `relay`/CLI PID。
+- **测试里 `listWorkItems` 同一毫秒创建的记录顺序抖动** → SQLite 毫秒级时间戳相同时按随机 UUID 排序 → 测试按标题或 id 取对象，列表业务需稳定插入序时按 `rowid` 排序。
