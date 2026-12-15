@@ -6917,15 +6917,69 @@ button.session-user-fault-dot:disabled { opacity: 0.45; cursor: default; }
 .cv-settings button.cv-switch[aria-checked="true"] { background: var(--accent); }
 .cv-settings .cv-switch[aria-checked="true"]::after { transform: translateX(16px); }
 @media (prefers-reduced-motion: no-preference) { .cv-switch::after { transition: transform 150ms var(--ease); } }
-.cv-settings .cv-link, .cv-settings .cv-choice button, .cv-gap button { color: var(--accent); }
+.cv-settings .cv-link, .cv-gap button { color: var(--accent); }
 .cv-check { cursor: pointer; min-height: 32px; flex: 1; }
-.cv-check input[type="checkbox"] { width: 16px; height: 16px; flex: none; accent-color: var(--accent); margin: 0; }
-.cv-choice { padding: 8px; margin-inline: -8px; border-radius: var(--radius-sm); }
-.cv-choice:hover, .cv-choice:focus-within { background: var(--surface); }
-.cv-choice button { flex: none; }
-@media (hover: hover) { .cv-choice:not(:hover, :focus-within) button { opacity: 0; } }
-.cv-sheet .cv-choice { padding-left: 32px; }
-.cv-slot { display: grid; gap: 4px; margin: 12px 0; min-width: 0; }
+.cv-check input[type="checkbox"], .cv-cb { width: 16px; height: 16px; flex: none; accent-color: var(--accent); margin: 0; cursor: pointer; }
+.cv-top-allow { min-height: 40px; padding: 4px 0 8px; }
+.cv-choice, .cv-item { margin-inline: -8px; border-radius: var(--radius-md); transition: background-color 160ms var(--ease); }
+.cv-item.is-expanded { background: var(--surface); }
+.cv-item:not(.is-expanded):hover, .cv-item:not(.is-expanded):focus-within { background: var(--surface); }
+.cv-item.is-disabled { opacity: 0.6; }
+.cv-row { display: flex; align-items: center; gap: 10px; padding: 8px; min-height: 52px; }
+.cv-row-main { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 2px; text-align: left; }
+.cv-settings button.cv-row-main { padding: 0; min-height: 0; border-radius: var(--radius-sm); background: transparent; color: inherit; font: inherit; text-align: left; }
+.cv-settings button.cv-row-main:hover { background: transparent; color: inherit; }
+.cv-model-name { font-size: 14px; font-weight: 500; line-height: 1.4; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cv-row-meta { font-size: 12.5px; line-height: 1.4; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cv-row-right { flex: none; display: inline-flex; align-items: center; gap: 6px; }
+.cv-badge-pref { font-size: 12px; font-weight: 500; color: var(--text-secondary); white-space: nowrap; }
+.cv-effort-readout { font-family: var(--mono); font-size: 12px; font-weight: 500; color: var(--text-secondary); padding: 2px 6px; border-radius: 6px; background: var(--surface); white-space: nowrap; }
+.cv-item.is-expanded .cv-effort-readout { color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+.cv-effort-fixed { font-family: var(--mono); font-size: 12px; color: var(--text-secondary); }
+.cv-settings button.cv-effort-trigger { display: inline-flex; align-items: center; gap: 4px; padding: 2px 2px; min-height: 24px; background: transparent; color: var(--text-secondary); }
+.cv-settings button.cv-effort-trigger:hover { background: transparent; color: var(--text-primary); }
+.cv-chev { width: 16px; height: 16px; display: inline-grid; place-items: center; color: var(--text-secondary); transition: transform 180ms var(--ease), color 140ms var(--ease); }
+.cv-item.is-expanded .cv-chev { transform: rotate(180deg); color: var(--accent); }
+.cv-settings button.cv-prefer-btn { flex: none; color: var(--accent); font: 500 12.5px/1.4 var(--ui); padding: 4px 8px; min-height: 28px; white-space: nowrap; transition: opacity 140ms var(--ease), background-color 140ms var(--ease); }
+.cv-settings button.cv-prefer-btn:hover { background: var(--accent-soft); color: var(--accent); }
+@media (hover: hover) {
+  .cv-row button.cv-prefer-btn { display: none; }
+  .cv-item:not(.is-expanded):hover .cv-row button.cv-prefer-btn,
+  .cv-item:not(.is-expanded):focus-within .cv-row button.cv-prefer-btn { display: inline-flex; }
+}
+.cv-inline-drawer { padding: 4px 12px 12px 36px; display: flex; flex-direction: column; gap: 8px; }
+.cv-inline-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 4px; }
+.cv-sheet .cv-item { margin-inline: 0; margin-left: 20px; }
+.cv-slot { display: grid; gap: 8px; margin: 12px 0; min-width: 0; }
+.cv-slot-label { display: grid; gap: 4px; min-width: 0; }
+.cv-slot-caliper { padding: 10px 12px 8px; border-radius: var(--radius-md); background: var(--surface); }
+.cv-caliper { display: flex; flex-direction: column; gap: 8px; }
+.cv-caliper-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.cv-caliper-label { font-size: 12px; font-weight: 500; color: var(--text-secondary); white-space: nowrap; }
+.cv-caliper-val { font-family: var(--mono); font-size: 14px; font-weight: 600; color: var(--accent); line-height: 1.2; letter-spacing: -0.01em; }
+.cv-caliper-track { position: relative; height: 28px; cursor: grab; user-select: none; touch-action: none; container-type: inline-size; border-radius: var(--radius-sm); }
+.cv-caliper-track:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.cv-caliper-track.is-dragging { cursor: grabbing; }
+.cv-caliper-track.is-disabled { opacity: 0.48; cursor: not-allowed; }
+.cv-caliper-rail { position: absolute; left: 8px; right: 8px; top: 50%; height: 2px; border-radius: 2px; background: var(--grid-strong); transform: translateY(-50%); pointer-events: none; }
+.cv-caliper-fill { position: absolute; left: 8px; right: 8px; top: 50%; height: 2px; border-radius: 2px; background: var(--accent); pointer-events: none; transform-origin: left center; transform: translateY(-50%) scaleX(var(--effort-p, 0)); transition: transform 160ms var(--ease); }
+.cv-caliper-track.is-dragging .cv-caliper-fill { transition: none; }
+.cv-caliper-stops { position: absolute; inset: 0; z-index: 2; pointer-events: none; }
+.cv-caliper-dot { position: absolute; top: 50%; left: calc(8px + (100% - 16px) * var(--stop-p, 0)); width: 1.5px; height: 10px; border-radius: 1px; background: var(--grid-strong); transform: translate(-50%, -50%); transition: background-color 120ms var(--ease), opacity 120ms var(--ease); }
+.cv-caliper-dot.is-filled { background: var(--accent); opacity: 0.72; }
+.cv-caliper-dot.is-current { opacity: 0; }
+.cv-caliper-thumb { position: absolute; top: 50%; left: 8px; z-index: 3; width: 14px; height: 14px; border-radius: 50%; background: var(--canvas); border: 2.5px solid var(--accent); box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18); transform: translate3d(calc((100cqi - 16px) * var(--effort-p, 0) - 50%), -50%, 0); pointer-events: none; transition: transform 160ms var(--ease), box-shadow 140ms var(--ease); }
+.cv-caliper-track:hover:not(.is-disabled) .cv-caliper-thumb { transform: translate3d(calc((100cqi - 16px) * var(--effort-p, 0) - 50%), -50%, 0) scale(1.1); }
+.cv-caliper-track.is-dragging .cv-caliper-thumb { transition: box-shadow 100ms var(--ease); transform: translate3d(calc((100cqi - 16px) * var(--effort-p, 0) - 50%), -50%, 0) scale(1.16); }
+.cv-caliper-labels { position: relative; height: 20px; margin-top: -2px; font-family: var(--mono); font-size: 11.5px; color: var(--text-secondary); }
+.cv-caliper-labels button.cv-effort-label, .cv-settings button.cv-effort-label { position: absolute; top: 0; left: calc(8px + (100% - 16px) * var(--stop-p, 0)); transform: translateX(-50%); border: 0; background: transparent; padding: 2px 4px; min-height: 0; border-radius: var(--radius-sm); color: inherit; font-family: var(--mono); font-size: 11.5px; font-weight: 400; line-height: 1.35; white-space: nowrap; cursor: pointer; transition: color 120ms var(--ease), background-color 120ms var(--ease); }
+.cv-caliper-labels button.cv-effort-label:first-child { left: 0; transform: none; padding-left: 0; }
+.cv-caliper-labels button.cv-effort-label:last-child { left: 100%; transform: translateX(-100%); padding-right: 0; }
+.cv-caliper-labels button.cv-effort-label:hover:not(:disabled) { color: var(--text-primary); background: var(--surface-hover); }
+.cv-caliper-labels button.cv-effort-label.is-current { color: var(--accent); font-weight: 600; }
+@media (prefers-reduced-motion: reduce) {
+  .cv-item, .cv-chev, .cv-caliper-fill, .cv-caliper-thumb, .cv-caliper-dot { transition: none; }
+}
 .cv-settings select, .cv-settings input[type="number"], .cv-slot select, .cv-slot input {
   min-width: 0; max-width: 100%; margin: 0; min-height: 32px; border: 1px solid var(--border); border-radius: var(--radius-sm);
   color: var(--text-primary); background: var(--surface); padding: 4px 8px; text-overflow: ellipsis; font: inherit;

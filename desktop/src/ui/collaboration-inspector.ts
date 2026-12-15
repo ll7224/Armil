@@ -1,9 +1,9 @@
-import { choices, handled, faultNames, type AttemptRecord, type ChainExecutionSummary, type CollaborationUsageSummary, type Route, type TaskCommand } from '../../../src/task-center/collaboration-v3.js';
+import { choices, groupRoutes, handled, faultNames, resolveGroupActiveRoute, routeGroupKey, type AttemptRecord, type ChainExecutionSummary, type CollaborationUsageSummary, type Route, type TaskCommand } from '../../../src/task-center/collaboration-v3.js';
 import { delegationStatusLabel, formatContextTokens, isActiveDelegationStatus, type DelegationRecord } from '../cockpit.js';
 import type { WorkbenchDelegationTab } from '../workbench.js';
 import type { SessionCollaborationPolicyInput } from '../types.js';
 import { clock, esc } from './dom.js';
-import { relayLabel, routeText } from './collaboration-settings.js';
+import { collabCaliperHtml, relayLabel, routeGroupText, routeText } from './collaboration-settings.js';
 
 const cmdLabels: Record<TaskCommand['action'], string> = { takeover: '接管', handback: '交还继续', return: '回传结果',
   'stop-relay': '停止接力', approve: '批准本次', deny: '拒绝', cancel: '终止任务', reassign: '确认改派', waive: '撤销要求', process: '记录处理结果' };
@@ -178,11 +178,19 @@ function tools(d: DelegationRecord, options: InspectorOptions, busy: boolean) {
   if (t.waived || d.deliveredToParent && (d.status === 'completed' || t.origin === 'auto')) return '';
   const canReturn = d.status === 'completed' && d.conclusion?.trim() && d.execution && !t.hold && (d.mode === 'write' || d.readonlyVerification === 'clean');
   const candidates = choices(options.policy, options.routes, t.slot === undefined ? {} : t.locks).filter(r => r.tier <= t.minProtection);
+  const candidateGroups = groupRoutes(candidates);
   const selected = candidates.find(r => r.id === options.selected) ?? candidates.find(r => r.id !== t.route.id) ?? candidates[0];
+  const selectedGroup = selected ? candidateGroups.find(g => g.key === routeGroupKey(selected)) : undefined;
+  const replaceCaliper = selectedGroup && selected && selectedGroup.routes.filter(r => Boolean(r.effort)).length > 1
+    ? `<div class="cv-slot-caliper">${collabCaliperHtml({ editKey: 'replace-effort', routes: selectedGroup.routes, active: selected, disabled: busy })}</div>`
+    : '';
   const change = !t.stopping && d.status !== 'cancelled' && d.status !== 'completed' && !d.deliveredToParent;
   const canWaive = terminal && (t.origin !== 'auto' || t.hold);
   const intervention = options.intervening ? `<section class="cv-intervene">
-    ${change ? options.loading ? '<p>正在读取授权组合…</p>' : `<label class="cv-slot">本次改派<select data-cv-replace="${esc(d.id)}">${candidates.map(r => `<option value="${esc(r.id)}"${selected === r ? ' selected' : ''}>${esc(routeText(r))}</option>`).join('')}</select></label>
+    ${change ? options.loading ? '<p>正在读取授权组合…</p>' : `<div class="cv-slot"><label class="cv-slot-label">本次改派<select data-cv-replace="${esc(d.id)}">${candidateGroups.map(g => {
+      const picked = selectedGroup === g && selected ? selected : resolveGroupActiveRoute(options.policy, g);
+      return `<option value="${esc(picked.id)}"${selectedGroup === g ? ' selected' : ''}>${esc(routeGroupText(g))}</option>`;
+    }).join('')}</select></label>${replaceCaliper}</div>
       ${selected ? `<p>${esc(routeText(selected))} · L${selected.tier} ${layers[selected.tier]}。${pending ? '原请求未启动。' : '先停原执行，再以摘要接续。'}${d.mode === 'write' ? '可写任务需重新批准。' : ''}</p>${btn('reassign')}` : '<p>暂无符合授权与保护等级的组合。</p>'}` : ''}
     ${options.error ? `<p role="alert">${esc(options.error)}</p>` : ''}
     ${!terminal && !t.relayStopped ? btn('stop-relay') : ''}${!terminal && !t.stopping ? btn('cancel') : ''}

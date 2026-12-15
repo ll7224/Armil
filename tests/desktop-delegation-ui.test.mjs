@@ -248,7 +248,7 @@ test('CD-05 pure renderers: feed single/parallel cards, dock bar, bubbling appro
   assert.match(procHtml, /30 分钟（默认）/);
 });
 
-async function mountDelegationApp(t, v3 = false) {
+async function mountDelegationApp(t, v3 = false, customRoutes = undefined) {
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/' });
   const keys = ['window', 'document', 'Node', 'Element', 'HTMLElement', 'FormData', 'AbortController', 'AbortSignal', 'fetch', 'localStorage', 'requestAnimationFrame', 'cancelAnimationFrame'];
   const originals = new Map(keys.map(k => [k, globalThis[k]]));
@@ -361,7 +361,7 @@ async function mountDelegationApp(t, v3 = false) {
   const collab = parentItem.session.collaboration;
   const route = { id: 'ready', agentId: 'codex', name: 'Codex', engine: 'codex', tier: 1, model: 'model-a', effort: 'high', accountLabel: '工作号', accountId: 'primary', channel: 'native', routeLabel: '官方' };
   const first = { ...route, id: 'relay', accountId: 'old', accountLabel: '旧账号', channel: 'relay', routeLabel: '中转' };
-  const routes = [{ ...first, unavailable: '本链受限 · client_not_allowed' }, route,
+  const routes = customRoutes ?? [{ ...first, unavailable: '本链受限 · client_not_allowed' }, route,
     { ...route, id: 'second', accountLabel: '备用号', accountId: 'secondary' },
     { ...route, agentId: 'claude', engine: 'claude-code', id: 'other', name: 'Claude', model: 'model-b' }];
   if (v3) {
@@ -2666,4 +2666,161 @@ test('Spec §3.2: collaboration inspector & timeline display per-attempt usage, 
   });
   assert.match(unknownOnlyHtml, /全链用量 未知/);
   assert.doesNotMatch(unknownOnlyHtml, /0 tokens/);
+});
+
+test('Scheme A inline accordion caliper: groups models, orders efforts canonically, updates policy/review/reassign cleanly', async t => {
+  const mkClaude = (model, effort, defaultEffort = false) => ({
+    id: `claude|${model}|${effort ?? ''}`,
+    agentId: 'claude',
+    name: 'Claude',
+    engine: 'claude-code',
+    tier: 1,
+    model,
+    ...(effort ? { effort } : {}),
+    ...(defaultEffort ? { defaultEffort: true } : {}),
+    accountId: 'acc-vm2api',
+    accountLabel: '本机默认',
+    channel: 'relay:vm2api',
+    routeLabel: '中转 · vm2api',
+  });
+  const mkCodex = (effort, defaultEffort = false) => ({
+    id: `codex|gpt-5|${effort}`,
+    agentId: 'codex',
+    name: 'Codex',
+    engine: 'codex',
+    tier: 1,
+    model: 'gpt-5',
+    effort,
+    ...(defaultEffort ? { defaultEffort: true } : {}),
+    accountId: 'acc-codex',
+    accountLabel: '工作号',
+    channel: 'native',
+    routeLabel: '官方渠道',
+  });
+  const multiRoutes = [
+    ...['low', 'medium', 'high', 'xhigh', 'max'].map(e => mkClaude('vm2api/claude-fable-5-2[1m]', e, e === 'high')),
+    ...['low', 'medium', 'high', 'xhigh'].map(e => mkClaude('vm2api/claude-haiku-5-5[1m]', e, e === 'high')),
+    mkClaude('claude-3-5-haiku', undefined, false),
+    ...['low', 'medium', 'high', 'xhigh'].map(e => mkCodex(e, e === 'high')),
+  ];
+
+  const { dom, root, calls, flush, collab } = await mountDelegationApp(t, true, multiRoutes);
+  const el = selector => root.querySelector(selector);
+  const els = selector => [...root.querySelectorAll(selector)];
+  const click = async selector => { assert.ok(el(selector), selector); el(selector).click(); await flush(); };
+
+  // 1) Open 自主协作 -> drill into < Claude
+  await click('[data-cv-open="root"]');
+  await click('[data-cv-agent="claude"]');
+  const groupRows = els('[data-cv-group-row]');
+  assert.equal(groupRows.length, 3, 'multi-effort models must collapse into 1 row per (account, model)');
+
+  // First multi-effort model (fable) auto-expands inline caliper with canonical order low -> max
+  const fableCaliper = el('[data-cv-caliper="effort"]');
+  assert.ok(fableCaliper, 'default multi-effort model should auto-expand caliper on agent page');
+  assert.equal(fableCaliper.getAttribute('aria-valuetext'), 'high');
+  assert.deepEqual(
+    els('[data-cv-drawer] [data-cv-caliper-label]').map(b => b.textContent),
+    ['low', 'medium', 'high', 'xhigh', 'max'],
+  );
+
+  // 2) Click 'medium' stop -> narrows fable to medium while keeping haiku & fixed intact
+  await click('[data-cv-drawer] [data-cv-edit="effort"][value="claude|vm2api/claude-fable-5-2[1m]|medium"]');
+  assert.equal(el('[data-cv-caliper="effort"]').getAttribute('aria-valuetext'), 'medium');
+  const fableAllowed = collab.policy.allowedRoutes.claude.filter(id => id.includes('claude-fable'));
+  assert.deepEqual(fableAllowed, ['claude|vm2api/claude-fable-5-2[1m]|medium']);
+  assert.equal(collab.policy.allowedRoutes.claude.filter(id => id.includes('claude-haiku')).length, 4);
+
+  // 3) Click haiku row -> accordion collapses fable (showing 'medium' readout) and expands haiku
+  const fableKey = groupRows[0].dataset.cvGroupRow;
+  const haikuKey = groupRows[1].dataset.cvGroupRow;
+  await click(`[data-cv-group-row="${haikuKey}"] .cv-row-main`);
+  assert.equal(els('[data-cv-drawer]').length, 1, 'accordion must keep at most one drawer open');
+  assert.equal(el(`[data-cv-group-row="${fableKey}"]`)?.classList.contains('is-expanded'), false);
+  assert.equal(el(`[data-cv-group-row="${fableKey}"] .cv-effort-readout`)?.textContent, 'medium');
+  assert.deepEqual(
+    els('[data-cv-drawer] [data-cv-caliper-label]').map(b => b.textContent),
+    ['low', 'medium', 'high', 'xhigh'],
+  );
+
+  // 4) Keyboard ArrowRight on caliper advances haiku high -> xhigh and preserves focus
+  const haikuTrack = el('[data-cv-caliper="effort"]');
+  haikuTrack.focus();
+  haikuTrack.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+  await flush();
+  assert.equal(el('[data-cv-caliper="effort"]').getAttribute('aria-valuetext'), 'xhigh');
+  assert.equal(dom.window.document.activeElement, el('[data-cv-caliper="effort"]'));
+
+  // 5) Prefer haiku, then change haiku effort -> preferredRoutes stays synced
+  await click('[data-cv-drawer] [data-cv-edit="prefer"]');
+  assert.equal(collab.policy.preferredRoutes.claude, 'claude|vm2api/claude-haiku-5-5[1m]|xhigh');
+  await click('[data-cv-drawer] [data-cv-edit="effort"][value="claude|vm2api/claude-haiku-5-5[1m]|low"]');
+  assert.equal(collab.policy.preferredRoutes.claude, 'claude|vm2api/claude-haiku-5-5[1m]|low');
+
+  // 6) Uncheck haiku removes all haiku routes & collapses drawer; re-check restores remembered 'low' & re-expands
+  const haikuCb = el(`[data-cv-group-row="${haikuKey}"] input[data-cv-edit="route"]`);
+  haikuCb.checked = false;
+  haikuCb.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await flush();
+  assert.equal(collab.policy.allowedRoutes.claude.some(id => id.includes('claude-haiku')), false);
+  assert.equal(el('[data-cv-drawer]'), null);
+
+  const haikuCbAgain = el(`[data-cv-group-row="${haikuKey}"] input[data-cv-edit="route"]`);
+  haikuCbAgain.checked = true;
+  haikuCbAgain.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await flush();
+  assert.deepEqual(
+    collab.policy.allowedRoutes.claude.filter(id => id.includes('claude-haiku')),
+    ['claude|vm2api/claude-haiku-5-5[1m]|low'],
+  );
+  assert.equal(el('[data-cv-caliper="effort"]')?.getAttribute('aria-valuetext'), 'low');
+
+  // 7) 全部设置 sheet counts model groups (3 可用 for Claude) and starts collapsed
+  await click('[data-cv-page="all"]');
+  assert.match(el('.cv-sheet').textContent, /3 可用 · L1/);
+  assert.equal(el('.cv-sheet [data-cv-drawer]'), null, 'all-settings sheet drawers should start collapsed');
+
+  // 8) 交付复核 <select> deduplicates multi-effort models and shows caliper below for Codex (4 efforts allowed)
+  await click('[data-cv-open="review"]');
+  await click('.cv-popover [data-cv-edit="strategy"][value="verify"]');
+  const reviewSelect = el('.cv-popover select[data-cv-edit="review0"]');
+  assert.ok(reviewSelect);
+  // Options: @claude, @codex, + 4 grouped models (claude fable, claude haiku, claude fixed, codex gpt-5) = 6
+  const codexOpts = [...reviewSelect.options].filter(o => o.textContent.includes('gpt-5'));
+  assert.equal(codexOpts.length, 1, 'review <select> must deduplicate multi-effort models to 1 option');
+  reviewSelect.value = codexOpts[0].value;
+  reviewSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await flush();
+  const reviewCaliper = el('.cv-popover [data-cv-caliper="reviewEffort0"]');
+  assert.ok(reviewCaliper, 'selecting a multi-effort reviewer model must reveal inline effort caliper');
+  assert.deepEqual(
+    els('.cv-popover [data-cv-caliper-label]').map(b => b.textContent),
+    ['low', 'medium', 'high', 'xhigh'],
+  );
+  await click('.cv-popover [data-cv-edit="reviewEffort0"][value="codex|gpt-5|xhigh"]');
+  assert.equal(collab.policy.reviewers[0].effort, 'xhigh');
+
+  // 8b) Reviewer slot with focus metadata still matches its route and keeps caliper visible
+  collab.policy.reviewers = [{ ...collab.policy.reviewers[0], focus: '边界校验' }];
+  await click('[data-cv-open="review"]');
+  await click('[data-cv-open="review"]');
+  assert.equal(el('.cv-popover [data-cv-caliper="reviewEffort0"]')?.getAttribute('aria-valuetext'), 'xhigh');
+
+  // 9) 本次改派 in inspector groups candidates and adjusts effort via replace-effort caliper
+  await click('[data-dlg-card="d_dom_1"] .dlg-inspect-btn');
+  await click('[data-cv-tools]');
+  const replaceSelect = el('[data-cv-replace]');
+  assert.ok(replaceSelect);
+  const replaceCodexOpts = [...replaceSelect.options].filter(o => o.textContent.includes('gpt-5'));
+  assert.equal(replaceCodexOpts.length, 1, 'reassign <select> must deduplicate multi-effort models');
+  replaceSelect.value = replaceCodexOpts[0].value;
+  replaceSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await flush();
+  assert.ok(el('[data-cv-caliper="replace-effort"]'), 'reassign should render caliper for multi-effort candidate');
+  await click('[data-cv-replace-effort][value="codex|gpt-5|xhigh"]');
+  assert.match(el('.cv-intervene p').textContent, /gpt-5 · xhigh/);
+  await click('[data-cv-command="reassign"]');
+  const reassignCall = calls.filter(c => c.path.endsWith('d_dom_1/control')).at(-1);
+  assert.equal(reassignCall?.body?.action, 'reassign');
+  assert.equal(reassignCall?.body?.routeId, 'codex|gpt-5|xhigh');
 });

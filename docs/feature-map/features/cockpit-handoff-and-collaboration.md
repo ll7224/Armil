@@ -42,6 +42,7 @@ touches:
       - setDelegationHooks
       - delegationDiff
       - ensureCollabBinDir
+      - collaborationRoutes
   - file: src/task-center/store.ts
     anchors:
       - createSessionHandoff
@@ -131,3 +132,4 @@ specs:
 - **`git rebase` 冲突游离 HEAD 时触发原地交接导致对话断链** → 登记与轮末停进程前均校验 rebase/merge/cherry-pick/revert/bisect（登记 409、轮末写 `pendingSwitch.blocked`）；无 `local.json` 的失败尝试一律回退上一有效尝试（`tests/cockpit-inplace-switch.test.mjs`）。
 - **只读子任务 `HTTP 403 client_not_allowed` 误伤健康账号** → 由结构化故障事实统一驱动健康态与接力，先确认无副作用且旧尝试已停再换候选，失败尝试留在同一张卡（`tests/cockpit-collaboration-v3.test.mjs`）。
 - **Codex `workspace-write` 下 Loopback HTTP/UDS 均 `EPERM`** → 协作通信必须保持零网络 File-Box IPC + `writableRoots` 放行，切勿改为本机监听端口回调（`codex-delegation.mjs`）。
+- **多档推理强度平铺乱序与非 Codex `reportedEffort` 死锁** → `collaborationRoutes` 必须按 `normalizeEffortLevels` 规范序输出并显式标 `defaultEffort: true`、过滤 `modelPrefs.hiddenModels`；UI 侧按 `(agentId, accountId, channel, model)` 经 `groupRoutes()` 收口并就地展开卡尺；`reviewEvidence` 对非 Codex 引擎在缺省 `reportedEffort` 时回退核验 `requestedEffort`（`tests/cockpit-collaboration-v3.test.mjs`、`tests/desktop-delegation-ui.test.mjs`）。

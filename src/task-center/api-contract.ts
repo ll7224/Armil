@@ -1356,6 +1356,7 @@ export const CollaborationRouteSchema = z.object({
   tier: z.union([z.literal(1), z.literal(2), z.literal(3)]),
   model: z.string(),
   effort: z.string().optional(),
+  defaultEffort: z.boolean().optional(),
   accountId: z.string().optional(),
   accountLabel: z.string(),
   routeLabel: z.string(),

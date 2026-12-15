@@ -1,4 +1,4 @@
-import { CollaborationPanel, newPolicy, settingsButtons, type Scope } from './collaboration-settings.js';
+import { applyCollabCaliperVisual, CollaborationPanel, newPolicy, parseCollabCaliperStops, settingsButtons, type Scope } from './collaboration-settings.js';
 import type { TaskCommand } from '../../../src/task-center/collaboration-v3.js';
 import { Marked } from 'marked';
 import DOMPurify from 'dompurify';
@@ -5804,15 +5804,29 @@ export class CockpitApp {
     const current = slot.querySelector<HTMLElement>('[data-cv-settings]')?.dataset.cvSettings;
     const sig = contentSignature(html);
     if (slot.dataset.cvKey === sig && slot.querySelector(sheet ? '.cv-sheet' : '.cv-buttons')) return;
-    const focused = document.activeElement as HTMLInputElement | null;
-    const restore = focused && slot.contains(focused) && focused.dataset.cvEdit ? focused : undefined;
+    const focused = document.activeElement as HTMLElement | null;
+    const restore = focused && slot.contains(focused)
+      ? (focused.dataset.cvEdit
+        ? { kind: 'edit' as const, key: focused.dataset.cvEdit, value: (focused as HTMLInputElement).value, isSelect: focused.tagName === 'SELECT' }
+        : focused.dataset.cvCaliper
+          ? { kind: 'caliper' as const, key: focused.dataset.cvCaliper }
+          : focused.dataset.cvToggleGroup
+            ? { kind: 'group' as const, key: focused.dataset.cvToggleGroup }
+            : undefined)
+      : undefined;
     slot.dataset.cvKey = sig;
     slot.innerHTML = html;
     const el = slot.querySelector<HTMLElement>(selector);
     if (!sheet && open) this.positionCollabPopover(panel.scope);
     if (el && current === slot.querySelector<HTMLElement>('[data-cv-settings]')?.dataset.cvSettings) {
       el.scrollTop = old?.scrollTop ?? 0;
-      if (restore) [...el.querySelectorAll<HTMLInputElement>('[data-cv-edit]')].find(e => e.dataset.cvEdit === restore.dataset.cvEdit && (e.tagName === 'SELECT' || e.value === restore.value))?.focus({ preventScroll: true });
+      if (restore?.kind === 'edit') {
+        [...el.querySelectorAll<HTMLInputElement>('[data-cv-edit]')].find(e => e.dataset.cvEdit === restore.key && (restore.isSelect ? e.tagName === 'SELECT' : e.value === restore.value))?.focus({ preventScroll: true });
+      } else if (restore?.kind === 'caliper') {
+        [...el.querySelectorAll<HTMLElement>('[data-cv-caliper]')].find(e => e.dataset.cvCaliper === restore.key)?.focus({ preventScroll: true });
+      } else if (restore?.kind === 'group') {
+        [...el.querySelectorAll<HTMLElement>('[data-cv-toggle-group]')].find(e => e.dataset.cvToggleGroup === restore.key)?.focus({ preventScroll: true });
+      }
     }
   }
 
@@ -5846,6 +5860,7 @@ export class CockpitApp {
     const same = this.collabPopoverScope === scope && panel.page === page;
     this.closeComposerAddPopover();
     panel.page = page;
+    if (!same) panel.expandedGroup = '';
     this.collabPopoverScope = openingSheet || same ? null : scope;
     if (openingSheet) {
       this.setWorkbenchState(upsertWorkbenchTab(this.workbench, { id: 'collab:settings', kind: 'collab_timeline', settings: true, parentWorkItemId: openingSheet.workItem.id }));
@@ -5886,7 +5901,16 @@ export class CockpitApp {
       this.refreshPanel(panel); return;
     }
     if (el.type === 'number' && !el.checkValidity()) { el.reportValidity(); return; }
-    const patch = panel.edit(policy, key, el.value, this.collaborationPresets);
+    await this.applyCollabEdit(key, el.value);
+  }
+
+  private async applyCollabEdit(key: string, value: string): Promise<void> {
+    const panel = this.collabPanel;
+    if (!panel || panel.saving || !key || !this.online || this.busy) return;
+    const project = panel.scope === 'new' ? panel.key : this.current?.workItem.projectId;
+    if (!project) return;
+    const policy = this.v3Policy(panel.scope);
+    const patch = panel.edit(policy, key, value, this.collaborationPresets);
     if (!patch) { this.refreshPanel(panel); return; }
     if (panel.scope === 'new') {
       const next = newPolicy(policy, patch);
@@ -5912,11 +5936,76 @@ export class CockpitApp {
     } finally { panel.saving = false; this.refreshPanel(panel); }
   }
 
+  private commitCollabCaliper(editKey: string, routeId: string): void {
+    if (editKey === 'replace-effort') {
+      if (!this.collabIntervention) return;
+      this.collabIntervention.selected = routeId;
+      this.renderWorkbench();
+      this.root.querySelector<HTMLElement>('[data-cv-caliper="replace-effort"]')?.focus({ preventScroll: true });
+      return;
+    }
+    void this.applyCollabEdit(editKey, routeId);
+  }
+
+  private startCollabCaliperDrag(track: HTMLElement, event: PointerEvent): void {
+    if (event.button !== 0 || track.dataset.cvCaliperDisabled === 'true') return;
+    const editKey = track.dataset.cvCaliper;
+    const stops = parseCollabCaliperStops(track.dataset.cvCaliperRoutes);
+    if (!editKey || stops.length < 2) return;
+    const rect = track.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    event.preventDefault();
+    const startIdx = Math.max(0, Math.min(stops.length - 1, Number(track.getAttribute('aria-valuenow') ?? 0)));
+    const progressOf = (clientX: number) => {
+      const inset = Math.min(8, rect.width / 2);
+      const usable = Math.max(1, rect.width - inset * 2);
+      return Math.max(0, Math.min(1, (clientX - (rect.left + inset)) / usable));
+    };
+    let activeIdx = Math.round(progressOf(event.clientX) * (stops.length - 1));
+    track.classList.add('is-dragging');
+    try { track.setPointerCapture?.(event.pointerId); } catch {}
+    applyCollabCaliperVisual(track, stops, progressOf(event.clientX), activeIdx);
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== event.pointerId) return;
+      const p = progressOf(ev.clientX);
+      activeIdx = Math.round(p * (stops.length - 1));
+      applyCollabCaliperVisual(track, stops, p, activeIdx);
+    };
+    const finish = (ev: PointerEvent, cancelled: boolean) => {
+      if (ev.pointerId !== event.pointerId) return;
+      document.removeEventListener('pointermove', onMove);
+      document.removeEventListener('pointerup', onUp);
+      document.removeEventListener('pointercancel', onCancel);
+      try { track.releasePointerCapture?.(event.pointerId); } catch {}
+      track.classList.remove('is-dragging');
+      const finalIdx = cancelled ? startIdx : Math.round(progressOf(ev.clientX) * (stops.length - 1));
+      applyCollabCaliperVisual(track, stops, finalIdx / (stops.length - 1), finalIdx);
+      this.suppressNextClick = true;
+      setTimeout(() => { this.suppressNextClick = false; }, 0);
+      if (!cancelled && finalIdx !== startIdx) {
+        const picked = stops[finalIdx];
+        if (picked) this.commitCollabCaliper(editKey, picked.routeId);
+      }
+    };
+    const onUp = (ev: PointerEvent) => finish(ev, false);
+    const onCancel = (ev: PointerEvent) => finish(ev, true);
+    document.addEventListener('pointermove', onMove);
+    document.addEventListener('pointerup', onUp);
+    document.addEventListener('pointercancel', onCancel);
+  }
+
   private handleCollabNavigation(target: HTMLButtonElement): boolean {
     const data = target.dataset;
     if (data.cvOpen) {
       const scope = target.closest('[data-collab-control="new"]') ? 'new' : 'session';
       this.openCollabSettings(scope,data.cvOpen as 'root' | 'review' | 'all'); return true;
+    }
+    if (data.cvReplaceEffort !== undefined && this.collabIntervention) {
+      this.commitCollabCaliper('replace-effort', target.value); return true;
+    }
+    if (data.cvToggleGroup && this.collabPanel) {
+      this.collabPanel.toggleGroup(data.cvToggleGroup);
+      this.refreshPanel(this.collabPanel); return true;
     }
     if (data.cvEdit) { void this.editCollabSettings(target); return true; }
     const panel = this.collabPanel;
@@ -14552,6 +14641,25 @@ export class CockpitApp {
         if (event.isComposing || event.keyCode === 229) return;
         if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); this.confirmHandoffCustomModel(); }
         else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); this.cancelHandoffCustomModel(); }
+      } else if (target?.matches('[data-cv-caliper]')) {
+        const track = target as HTMLElement;
+        if (track.dataset.cvCaliperDisabled !== 'true') {
+          const editKey = track.dataset.cvCaliper;
+          const stops = parseCollabCaliperStops(track.dataset.cvCaliperRoutes);
+          const currentIdx = Math.max(0, Number(track.getAttribute('aria-valuenow') ?? 0));
+          if (editKey && stops.length > 1) {
+            let nextIdx: number | undefined;
+            if (event.key === 'ArrowRight' || event.key === 'ArrowUp') nextIdx = Math.min(stops.length - 1, currentIdx + 1);
+            else if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') nextIdx = Math.max(0, currentIdx - 1);
+            else if (event.key === 'Home') nextIdx = 0;
+            else if (event.key === 'End') nextIdx = stops.length - 1;
+            if (nextIdx !== undefined && nextIdx !== currentIdx) {
+              event.preventDefault();
+              applyCollabCaliperVisual(track, stops, nextIdx / (stops.length - 1), nextIdx);
+              this.commitCollabCaliper(editKey, stops[nextIdx].routeId);
+            }
+          }
+        }
       } else if (target?.matches('[data-effort-track]')) {
         const scope = target.getAttribute('data-effort-track') as 'new' | 'session' | 'handoff';
         const levels = (target.getAttribute('data-effort-levels') ?? '').split(',').filter(Boolean);
@@ -14630,6 +14738,11 @@ export class CockpitApp {
       const target = event.target as Element | null;
       if (target?.closest('[data-slash-popover]')) {
         event.preventDefault();
+        return;
+      }
+      const cvTrack = target?.closest<HTMLElement>('[data-cv-caliper]');
+      if (cvTrack) {
+        this.startCollabCaliperDrag(cvTrack, event);
         return;
       }
       const track = target?.closest<HTMLElement>('[data-effort-track]');

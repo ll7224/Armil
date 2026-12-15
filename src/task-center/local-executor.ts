@@ -18,6 +18,7 @@ import {
   DEFAULT_AGENT_CATALOG,
   PI_RPC_STATE_FILE,
   PiRpcDriver,
+  applyModelPreferences,
   createPiRpcReplayParser,
   mapPermissionToAcpMode,
   piAbortLine,
@@ -59,7 +60,7 @@ import { AgyNativeSubagentTracker, ClaudeNativeSubagentTracker, extractAgyNative
 import { withSystemProxyEnv } from './system-proxy.js';
 import { buildRoundError, buildSessionSystemEventsState, classifyProviderFault, classifySessionFault, claudeResultText, cloneSessionGoalState, CODEX_THREAD_STATUS_PROMPT, createClaudeReplayParser, goalCapabilitiesForEngine, inputActor, inputAttachments, inputClientId, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, publicSessionError, redactSessionSecrets, rpcErrorText, roundHasSideEffects, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type NativeSubagentRecord, type SessionContextUsage, type SessionFault, type SessionGoalState, type SessionInput, type SessionRound, type SessionRoundError, type SessionRoundHandoff, type SessionRoundRetrySource, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode, type UnifiedCockpitPermissionMode } from './permission.js';
-import { adaptEffortForModel, adaptServiceTierForModel, classifyRuntimeAlert, codexConfigFingerprint, codexConfigWatchFiles, isSessionModelEngine, normalizeRequestedEffort, normalizeRequestedModel, normalizeRequestedServiceTier, readCodexConfiguredDefault, readCodexConfiguredEffort, validateSessionEffort, validateSessionModel, validateSessionServiceTier, type LocalModelCatalog, type SessionModelEngine, type SessionModelOption, type SessionServiceTierOption } from './session-model.js';
+import { adaptEffortForModel, adaptServiceTierForModel, classifyRuntimeAlert, codexConfigFingerprint, codexConfigWatchFiles, isSessionModelEngine, normalizeEffortLevels, normalizeRequestedEffort, normalizeRequestedModel, normalizeRequestedServiceTier, readCodexConfiguredDefault, readCodexConfiguredEffort, validateSessionEffort, validateSessionModel, validateSessionServiceTier, type LocalModelCatalog, type SessionModelEngine, type SessionModelOption, type SessionServiceTierOption } from './session-model.js';
 import type { EngineAccountRegistry } from './engine-account-registry.js';
 import type { AccountPoolSelector } from './account-pool.js';
 import { applyAccountEnvironment, prepareAccountEnvironment } from './account-isolation.js';
@@ -6867,8 +6868,11 @@ export class LocalStageExecutor implements StageExecutor {
       if (a && (!a.enabled || (policy && policy.mode !== 'inherit' && !policy.allowedAccountIds.includes(a.id))
         || (policy?.blockRelays && isRelayAccount(a)))) continue;
       const acct = a && this.options.modelCatalog?.accountCatalog(engine, a.id);
-      const explicit = a?.config?.models?.length ? a.config.models : acct?.options.map(o => o.value);
-      const configured = a?.config?.defaultModel ?? acct?.detectedDefault;
+      const acctOptions = acct?.options.length
+        ? applyModelPreferences(acct.options, eng?.modelPrefs, modelId => ({ value: modelId, label: modelId })).options
+        : undefined;
+      const explicit = a?.config?.models?.length ? a.config.models : acctOptions?.map(o => o.value);
+      const configured = a?.config?.defaultModel ?? eng?.modelPrefs?.defaultModel ?? acct?.detectedDefault;
       const preferred = configured ?? (agent.model && agent.model !== 'default' ? agent.model : catalog?.resolvedDefaultModel);
       const models = explicit?.length ? [...explicit] : a && isRelayAccount(a) ? [configured ?? 'default']
         : [...(catalog?.options.map(o => o.value) ?? agent.models ?? [])];
@@ -6880,14 +6884,25 @@ export class LocalStageExecutor implements StageExecutor {
       const channel = a && isRelayAccount(a) ? `relay:${group ?? routeLabel}` : 'native';
       for (const model of capabilities.modelSwitch === 'none' || !known.length ? ['default'] : known) {
         const opt = acct?.options.find(o => o.value === model) ?? catalog?.options.find(o => o.value === model);
-        const efforts = capabilities.effort ? [...new Set([opt?.defaultEffort, ...(opt?.supportedEfforts ?? [])])] : [undefined];
+        const supported = capabilities.effort
+          ? normalizeEffortLevels([
+            ...(opt?.supportedEfforts ?? []),
+            ...(opt?.defaultEffort ? [opt.defaultEffort] : []),
+          ])
+          : undefined;
+        const efforts: Array<string | undefined> = supported?.length ? supported : [undefined];
+        const defaultEffort = supported?.length
+          ? (opt?.defaultEffort && supported.includes(opt.defaultEffort) ? opt.defaultEffort
+            : supported.includes('high') ? 'high' : supported.includes('medium') ? 'medium' : supported[0])
+          : undefined;
         for (const effort of efforts) {
           const id = [agent.id, engine, model, effort ?? '', a?.id ?? '', channel].map(encodeURIComponent).join('|');
           const unavailable = a && a.status !== 'ready' ? (a.status === 'cooling' ? `冷却中${a.cooldownUntil ? ` · ${a.cooldownUntil}` : ''}`
             : a.status === 'auth_expired' ? '认证失效' : '未登录') : undefined;
           const displayName = engine === 'agy' && agent.role.trim().toLowerCase() === 'agy' ? 'Antigravity' : (agent.role || agent.id);
-          routes.push({ id, agentId: agent.id, name: displayName, engine, tier, model, effort, accountId: a?.id,
-            accountLabel, channel, routeLabel, unavailable, unverified: !acct?.probedAt || !!acct?.error,
+          routes.push({ id, agentId: agent.id, name: displayName, engine, tier, model, effort,
+            ...(defaultEffort && effort === defaultEffort ? { defaultEffort: true } : {}),
+            accountId: a?.id, accountLabel, channel, routeLabel, unavailable, unverified: !acct?.probedAt || !!acct?.error,
             ...(capabilities.modelSwitch === 'none' ? { cannotPinModel: true } : {}),
             fixedAccount: !!eng && !eng.rotationEnabled });
         }
