@@ -16,6 +16,7 @@ import type {
   CockpitRotationStrategy,
 } from '../cockpit.js';
 import { isLoopbackCoreUrl, type NativeOpener } from '../native-open.js';
+import { consumeImeKeyEvent, eventTargetElement, markComposerCompositionEnd } from './composer-editor.js';
 import {
   renderEnginesAccountsModal,
   renderEnginesAccountsPageBody,
@@ -812,17 +813,27 @@ export class EnginesAccountsController {
       }
     });
 
+    host.addEventListener('compositionend', event => {
+      markComposerCompositionEnd(eventTargetElement(event.target) ?? event.target);
+    });
+
     host.addEventListener('keydown', event => {
-      const target = event.target as HTMLInputElement | null;
+      const target = eventTargetElement(event.target) as HTMLInputElement | null;
       if (!target) return;
-      if (target.hasAttribute('data-ea-pty-input') && event.key === 'Enter' && !event.isComposing && this.modal?.login) {
-        event.preventDefault();
-        const text = target.value;
-        target.value = '';
-        void this.sendPtyInput(this.modal.login.loginId, text);
-      } else if (target.hasAttribute('data-ea-custom-model-input') && event.key === 'Enter' && !event.isComposing) {
-        event.preventDefault();
-        void this.addCustomModel();
+      if (target.hasAttribute('data-ea-pty-input')) {
+        if (consumeImeKeyEvent(event, { target })) return;
+        if (event.key === 'Enter' && this.modal?.login) {
+          event.preventDefault();
+          const text = target.value;
+          target.value = '';
+          void this.sendPtyInput(this.modal.login.loginId, text);
+        }
+      } else if (target.hasAttribute('data-ea-custom-model-input')) {
+        if (consumeImeKeyEvent(event, { target })) return;
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          void this.addCustomModel();
+        }
       } else if (target.hasAttribute('data-ea-toggle-expand') && (event.key === 'Enter' || event.key === ' ')) {
         if (target === event.target) {
           event.preventDefault();

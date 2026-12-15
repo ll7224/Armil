@@ -179,18 +179,18 @@ export function composerButton(input: { state: SessionState; hasContent: boolean
   if (input.queuedTarget) return { mode: 'switch-queued', type: 'button', title: `这一轮结束后交给 ${input.queuedTarget} · 点击取消`, ariaLabel: `取消交给 ${input.queuedTarget}` };
   if (input.target) {
     if (input.fork) {
-      return { mode: 'switch', type: 'submit', title: `另开会话交给 ${input.target}（⌘↩）`, ariaLabel: `另开会话交给 ${input.target}` };
+      return { mode: 'switch', type: 'submit', title: `另开会话交给 ${input.target}（↩ 发送 · ⇧↩ 换行）`, ariaLabel: `另开会话交给 ${input.target}` };
     }
     const when = input.state === 'running' ? '，这一轮结束后交接' : '';
-    return { mode: 'switch', type: 'submit', title: `交给 ${input.target}${when}（⌘↩）`, ariaLabel: `交给 ${input.target}` };
+    return { mode: 'switch', type: 'submit', title: `交给 ${input.target}${when}（↩ 发送 · ⇧↩ 换行）`, ariaLabel: `交给 ${input.target}` };
   }
   if (input.goalArmed) {
-    if (input.hasContent) return { mode: 'send', type: 'submit', title: '设置目标（⌘↩）', ariaLabel: '设置目标' };
+    if (input.hasContent) return { mode: 'send', type: 'submit', title: '设置目标（↩ 发送 · ⇧↩ 换行）', ariaLabel: '设置目标' };
     return { mode: 'idle', type: 'submit', title: '填写目标描述后发送，开启目标模式', ariaLabel: '设置目标' };
   }
-  if (input.state === 'running' && input.hasContent) return { mode: 'append', type: 'submit', title: '追加要求，它做完当前这一步后看到（⌘↩）', ariaLabel: '追加' };
+  if (input.state === 'running' && input.hasContent) return { mode: 'append', type: 'submit', title: '追加要求，它做完当前这一步后看到（↩ 发送 · ⇧↩ 换行）', ariaLabel: '追加' };
   if (input.state === 'running' && input.canInterrupt) return { mode: 'interrupt', type: 'button', title: '打断这一轮', ariaLabel: '打断' };
-  if (input.hasContent) return { mode: 'send', type: 'submit', title: '发送（⌘↩）', ariaLabel: '发送' };
+  if (input.hasContent) return { mode: 'send', type: 'submit', title: '发送（↩ 发送 · ⇧↩ 换行）', ariaLabel: '发送' };
   return { mode: 'idle', type: 'submit', title: '写点什么再发送', ariaLabel: '发送' };
 }
 

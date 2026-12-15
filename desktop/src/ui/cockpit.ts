@@ -114,13 +114,17 @@ import {
 import { createLazyCodeMirrorPatchDiffHost, defaultFileEditorHostFactory, isJsdomEnvironment, type FileEditorHostFactory, type FileEditorHostInstance, type PatchDiffHostInstance } from './file-editor-loader.js';
 import { extractMatchedSkills, parseLeadingGoalCommand, parseLeadingNativeCommand, recordRecentModel } from '../slash.js';
 import {
+  consumeImeKeyEvent,
   enforceComposerMaxLength,
+  eventTargetElement,
   getComposerSelection,
   handleComposerCopyOrCut,
   handleComposerKeydown,
   handleComposerPasteText,
   handleComposerTokenClick,
   isComposerDisabled,
+  isImeKeyEvent,
+  markComposerCompositionEnd,
   readComposerValue,
   recordComposerUndo,
   resetComposerUndo,
@@ -2074,7 +2078,10 @@ export class CockpitApp {
     this.wbTreeOpen = loadWorkbenchTreeOpen();
     for (const id of CockpitApp.loadCollapsedProjects(client.baseUrl)) this.collapsedProjects.add(id);
     this.dismissedSystemEvents = CockpitApp.loadDismissedSystemEvents();
-    this.attachments = new ComposerAttachments((file, name) => this.client.uploadAttachment(file, name), scope => this.renderComposerAttachments(scope));
+    this.attachments = new ComposerAttachments((file, name) => this.client.uploadAttachment(file, name), scope => {
+      this.renderComposerAttachments(scope);
+      if (scope !== 'new' && scope === this.selected) this.syncPrimaryButton();
+    });
     this.notificationTracker = notificationTracker ?? new CockpitNotificationTracker(client.baseUrl);
     if (initial) this.notificationTracker.seed(initial);
     this.slashCtrl = new SlashController({
@@ -2082,6 +2089,7 @@ export class CockpitApp {
       client: this.client,
       signal: this.lifetime.signal,
       isOnline: () => this.online,
+      isComposing: () => this.composerComposing,
       capabilities: scope => this.slashLiveCapabilities(scope),
       readDraft: scope => scope === 'new' ? this.newGoal : (this.current ? this.drafts.get(this.current.workItem.id) ?? '' : ''),
       writeDraft: (scope, value) => {
@@ -2093,6 +2101,7 @@ export class CockpitApp {
           this.setSessionDraft(this.selected, value);
           const nextArmed = this.current ? this.isSessionGoalArmed(this.current) : false;
           if (this.current && prevArmed !== nextArmed) this.syncSessionComposerAddAndGoal(this.current);
+          this.syncPrimaryButton();
         }
       },
       closeCompetingPopovers: () => this.closeCompetingPopovers(),
@@ -4508,6 +4517,7 @@ export class CockpitApp {
     target: Element,
     opts: { toggleSelector: string; popoverSelector: string; itemSelector: string; close: () => void },
   ): void {
+    if (consumeImeKeyEvent(event, { target })) return;
     if (target.matches(opts.toggleSelector) && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
       event.preventDefault(); event.stopPropagation();
       (target as HTMLButtonElement).click();
@@ -6280,7 +6290,7 @@ export class CockpitApp {
         <div class="cockpit-local-concurrency-banner" data-local-concurrency-notice role="status" hidden></div>
         <p class="session-interrupted" data-new-agent-empty role="status" hidden></p>
         <div class="collab-nudge-slot" data-new-collab-nudge hidden></div>
-        <form data-session-new><div class="cockpit-composer"><div class="composer-attachments-slot" data-composer-attachments="new"></div><div class="composer-editor-wrap"><div id="cockpit-new-goal-editor" class="composer-editor" data-composer-editor="new" data-placeholder="描述要做的改动、排查的问题，或输入 / 调用技能与命令…" data-empty="true" data-maxlength="10000" role="textbox" aria-multiline="true" aria-label="目标" contenteditable="true"></div><textarea id="cockpit-new-goal" class="composer-value-mirror" name="goal" rows="4" maxlength="10000" tabindex="-1" aria-hidden="true">${esc(this.newGoal)}</textarea></div><div class="cockpit-composer-bar"><div class="cockpit-composer-controls"><span class="cockpit-picker-anchor composer-add-anchor" data-composer-add-wrap="new"></span><input type="file" multiple hidden data-attach-input aria-hidden="true" tabindex="-1"><span class="cockpit-me-control" data-new-agent-wrap></span><span class="cockpit-ws-slot" data-new-workspace-wrap></span><span class="cockpit-collab-new-wrap" data-new-collab-wrap></span><span class="cockpit-goal-new-wrap" data-new-goal-wrap hidden></span></div><div class="cockpit-composer-submit"><span class="cockpit-me-control" data-new-permission-wrap></span><span class="cockpit-me-control" data-new-model-wrap>${this.renderNewModelEffortControl(selectedAgent, controlsDisabled)}</span><span class="cockpit-me-control" data-new-service-tier-wrap></span><button class="composer-round-btn" type="submit" data-mode="send" aria-label="开始会话" title="开始会话（⌘↩）">${ROUND_BUTTON_ICONS.send}</button></div></div></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form>
+        <form data-session-new><div class="cockpit-composer"><div class="composer-attachments-slot" data-composer-attachments="new"></div><div class="composer-editor-wrap"><div id="cockpit-new-goal-editor" class="composer-editor" data-composer-editor="new" data-placeholder="描述要做的改动、排查的问题，或输入 / 调用技能与命令…" data-empty="true" data-maxlength="10000" role="textbox" aria-multiline="true" aria-label="目标" contenteditable="true"></div><textarea id="cockpit-new-goal" class="composer-value-mirror" name="goal" rows="4" maxlength="10000" tabindex="-1" aria-hidden="true">${esc(this.newGoal)}</textarea></div><div class="cockpit-composer-bar"><div class="cockpit-composer-controls"><span class="cockpit-picker-anchor composer-add-anchor" data-composer-add-wrap="new"></span><input type="file" multiple hidden data-attach-input aria-hidden="true" tabindex="-1"><span class="cockpit-me-control" data-new-agent-wrap></span><span class="cockpit-ws-slot" data-new-workspace-wrap></span><span class="cockpit-collab-new-wrap" data-new-collab-wrap></span><span class="cockpit-goal-new-wrap" data-new-goal-wrap hidden></span></div><div class="cockpit-composer-submit"><span class="cockpit-me-control" data-new-permission-wrap></span><span class="cockpit-me-control" data-new-model-wrap>${this.renderNewModelEffortControl(selectedAgent, controlsDisabled)}</span><span class="cockpit-me-control" data-new-service-tier-wrap></span><button class="composer-round-btn" type="submit" data-mode="send" aria-label="开始会话" title="开始会话（↩ 发送 · ⇧↩ 换行）">${ROUND_BUTTON_ICONS.send}</button></div></div></div><p class="session-feedback" data-cockpit-feedback role="alert" hidden></p></form>
         <div class="cockpit-engine-strip" data-new-engine-strip hidden></div></div></div></div>`;
       const newEditor = content.querySelector<HTMLElement>('[data-composer-editor="new"]');
       if (newEditor) {
@@ -6348,7 +6358,9 @@ export class CockpitApp {
     if (newEditor) syncComposerDisabled(newEditor, newComposerDisabled);
     this.renderComposerAttachments('new');
     this.slashCtrl.prefetch('new');
-    this.slashCtrl.syncComposerTokens('new');
+    if (!this.composerComposing) {
+      this.slashCtrl.syncComposerTokens('new');
+    }
   }
 
   private renderSession(item: CockpitItem): void {
@@ -13936,11 +13948,12 @@ export class CockpitApp {
       }
       if (targetEl?.hasAttribute?.('data-agent-search')) {
         this.agentSearchQuery = targetEl.value;
-        this.syncNewAgentControl();
+        if (!(event as InputEvent).isComposing) this.syncNewAgentControl();
         return;
       }
       if (targetEl?.hasAttribute?.('data-handoff-search')) {
         this.handoffSearchQuery = targetEl.value;
+        if ((event as InputEvent).isComposing) return;
         if (this.current) {
           const refs = this.getSessionRefs(this.current.workItem.id);
           if (refs) this.renderSwitch(this.current, refs.switchSlot, refs.switchStrip, refs.handoffPaletteHost);
@@ -14088,24 +14101,50 @@ export class CockpitApp {
       if (!el.closest?.('[data-composer-editor]') && el.closest?.('[data-session-compose]')) this.syncPrimaryButton();
     }, { signal });
     this.root.addEventListener('compositionstart', event => {
-      const el = event.target as HTMLElement | null;
+      const el = eventTargetElement(event.target);
       if (el?.closest?.('[data-composer-editor]')) this.composerComposing = true;
     }, { signal });
     this.root.addEventListener('compositionend', event => {
       this.composerComposing = false;
-      const el = event.target as HTMLElement | null;
-      const editor = el?.closest?.<HTMLElement>('[data-composer-editor]');
-      if (editor) {
-        const scope = editor.dataset.composerEditor === 'new' ? 'new' : 'session';
-        enforceComposerMaxLength(editor, this.slashCtrl.skillsForScope(scope));
-        this.slashCtrl.updateFromEditor(editor, scope, { allowTokenSpacing: true });
-        const val = readComposerValue(editor);
-        const sel = getComposerSelection(editor);
-        recordComposerUndo(editor, val, sel.start, sel.end, false);
-        return;
+      const el = eventTargetElement(event.target) as HTMLElement | null;
+      const editor = el?.closest?.<HTMLElement>('[data-composer-editor]') ?? null;
+      try {
+        if (editor) {
+          const scope = editor.dataset.composerEditor === 'new' ? 'new' : 'session';
+          enforceComposerMaxLength(editor, this.slashCtrl.skillsForScope(scope));
+          this.slashCtrl.updateFromEditor(editor, scope, { allowTokenSpacing: true });
+          const val = readComposerValue(editor);
+          const sel = getComposerSelection(editor);
+          recordComposerUndo(editor, val, sel.start, sel.end, false);
+          if (scope === 'new') this.syncNewCollabControl();
+          else this.syncPrimaryButton();
+          return;
+        }
+        if (el?.hasAttribute?.('data-agent-search')) {
+          this.agentSearchQuery = (el as HTMLInputElement).value;
+          this.syncNewAgentControl();
+          return;
+        }
+        if (el?.hasAttribute?.('data-handoff-search')) {
+          this.handoffSearchQuery = (el as HTMLInputElement).value;
+          if (this.current) {
+            const refs = this.getSessionRefs(this.current.workItem.id);
+            if (refs) this.renderSwitch(this.current, refs.switchSlot, refs.switchStrip, refs.handoffPaletteHost);
+            const nextSearch = this.root.querySelector<HTMLInputElement>('[data-handoff-search]');
+            if (nextSearch) {
+              nextSearch.focus();
+              const len = nextSearch.value.length;
+              try { nextSearch.setSelectionRange(len, len); } catch { /* ignore */ }
+            }
+          }
+          return;
+        }
+        if (el?.matches?.('textarea[name="goal"]')) this.slashCtrl.syncFromMirrorTextarea(el as HTMLTextAreaElement, 'new');
+        else if (el?.matches?.('textarea[name="input"]')) this.slashCtrl.syncFromMirrorTextarea(el as HTMLTextAreaElement, 'session');
+      } finally {
+        // 必须在同步 DOM 协调与浮层渲染结束后再开始 20ms 守卫计时，避免重负载处理自身耗尽窗口
+        markComposerCompositionEnd(editor ?? el ?? event.target);
       }
-      if (el?.matches?.('textarea[name="goal"]')) this.slashCtrl.syncFromMirrorTextarea(el as HTMLTextAreaElement, 'new');
-      else if (el?.matches?.('textarea[name="input"]')) this.slashCtrl.syncFromMirrorTextarea(el as HTMLTextAreaElement, 'session');
     }, { signal });
     this.root.addEventListener('focusout', event => {
       const editor = (event.target as Element | null)?.closest?.<HTMLElement>('[data-composer-editor]');
@@ -14581,17 +14620,20 @@ export class CockpitApp {
       }
     }, { signal });
     this.root.addEventListener('keydown', event => {
-      const target = event.target as Element | null;
+      const target = eventTargetElement(event.target);
       const composerEditor = target?.closest?.<HTMLElement>('[data-composer-editor]') ?? null;
-      if (this.slashCtrl.isOpen && !event.isComposing && (composerEditor || target?.matches?.('textarea[name="goal"], textarea[name="input"]'))) {
+      if (this.slashCtrl.isOpen && !consumeImeKeyEvent(event, { target: composerEditor ?? target }) && (composerEditor || target?.matches?.('textarea[name="goal"], textarea[name="input"]'))) {
         if (this.slashCtrl.handleKeydown(event)) return;
       }
-      if (composerEditor && !event.isComposing) {
+      if (composerEditor) {
         const scope = composerEditor.dataset.composerEditor === 'new' ? 'new' : 'session';
         if (handleComposerKeydown(composerEditor, event, {
           getSkills: () => this.slashCtrl.skillsForScope(scope),
           onChange: (_value, opts) => {
             this.slashCtrl.updateFromEditor(composerEditor, scope, opts);
+          },
+          onSubmit: () => {
+            this.submitComposerFromEnter(composerEditor, scope);
           },
         })) return;
       }
@@ -14632,15 +14674,19 @@ export class CockpitApp {
           });
         }
       } else if (target?.matches('[data-new-model-input]')) {
+        if (consumeImeKeyEvent(event, { target })) return;
         if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); this.confirmNewCustomModel(); }
         else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); this.cancelNewCustomModel(); }
       } else if (target?.matches('[data-session-model-input]')) {
+        if (consumeImeKeyEvent(event, { target })) return;
         if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); this.confirmSessionCustomModel(); }
         else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); this.cancelSessionCustomModel(); }
       } else if (target?.matches('[data-handoff-custom-input]')) {
-        if (event.isComposing || event.keyCode === 229) return;
+        if (consumeImeKeyEvent(event, { target })) return;
         if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); this.confirmHandoffCustomModel(); }
         else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); this.cancelHandoffCustomModel(); }
+      } else if (target?.matches('[data-wb-dlg-input]')) {
+        if (consumeImeKeyEvent(event, { target })) return;
       } else if (target?.matches('[data-cv-caliper]')) {
         const track = target as HTMLElement;
         if (track.dataset.cvCaliperDisabled !== 'true') {
@@ -15206,8 +15252,12 @@ export class CockpitApp {
       }
     }, { signal });
     document.addEventListener('keydown', event => {
-      if (event.key === 'Enter' && (event.target as Element).matches('[data-session-palette] input')) {
-        event.preventDefault(); this.root.querySelector<HTMLButtonElement>('[data-jump-session]')?.click();
+      const targetEl = eventTargetElement(event.target);
+      if (targetEl?.matches?.('[data-session-palette] input')) {
+        if (consumeImeKeyEvent(event, { target: targetEl })) return;
+        if (event.key === 'Enter') {
+          event.preventDefault(); this.root.querySelector<HTMLButtonElement>('[data-jump-session]')?.click();
+        }
       }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'n') {
         event.preventDefault();
@@ -15219,14 +15269,14 @@ export class CockpitApp {
       }
       // ⇧⌘O 添加本地项目；输入法组字中或已有弹窗时不响应
       if ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'o') {
-        if (event.isComposing || event.keyCode === 229) return;
+        if (isImeKeyEvent(event)) return;
         event.preventDefault();
         if (!this.root.querySelector('dialog[open]')) void this.addProjects();
         return;
       }
       // 键盘重排：聚焦项目行时 ⌥⇧↑ / ⌥⇧↓
       if (event.altKey && event.shiftKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
-        const row = (event.target as Element).closest?.<HTMLElement>('[data-project-drag]');
+        const row = targetEl?.closest?.<HTMLElement>('[data-project-drag]');
         if (row) {
           event.preventDefault();
           const id = row.dataset.projectDrag!;
@@ -15242,17 +15292,30 @@ export class CockpitApp {
         }
       }
       if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
-        if (this.handoffPalette && (event.target as Element | null)?.closest?.('[data-handoff-palette]')) {
+        const composerEditor = targetEl?.closest?.<HTMLElement>('[data-composer-editor]') ?? null;
+        if (consumeImeKeyEvent(event, { target: composerEditor ?? targetEl })) return;
+        if (this.handoffPalette && targetEl?.closest?.('[data-handoff-palette]')) {
           event.preventDefault();
           if (this.handoffPalette.customOpen) this.confirmHandoffCustomModel();
           else this.commitHandoffFromPalette();
           return;
         }
-        const form = (event.target as Element).closest<HTMLFormElement>('form');
-        if (form) { event.preventDefault(); this.slashCtrl.close(); if (!form.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled) form.requestSubmit(); }
+        if (composerEditor) {
+          event.preventDefault();
+          const scope = composerEditor.dataset.composerEditor === 'new' ? 'new' : 'session';
+          this.submitComposerFromEnter(composerEditor, scope, { allowEmptySubmit: true });
+          return;
+        }
+        const form = targetEl?.closest?.<HTMLFormElement>('form');
+        const submitBtn = form?.querySelector<HTMLButtonElement>('button[type="submit"]');
+        if (form && submitBtn && !submitBtn.disabled) {
+          event.preventDefault();
+          this.slashCtrl.close();
+          form.requestSubmit();
+        }
       }
       if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
-        const currentButton = (event.target as Element).closest<HTMLButtonElement>('[data-cockpit-nav] [data-session]');
+        const currentButton = targetEl?.closest?.<HTMLButtonElement>('[data-cockpit-nav] [data-session]');
         if (currentButton) {
           const buttons = [...this.root.querySelectorAll<HTMLButtonElement>('[data-cockpit-nav] [data-session]')];
           const index = buttons.indexOf(currentButton);
@@ -15269,7 +15332,8 @@ export class CockpitApp {
         }
       }
       if (event.key === 'Escape') {
-        if (event.isComposing || event.keyCode === 229) return;
+        const imeTarget = targetEl?.closest?.('[data-composer-editor]') ?? targetEl;
+        if (isImeKeyEvent(event, { target: imeTarget })) return;
         if (this.slashCtrl.handleEscape()) return;
         if (this.current && (this.goalEditing.has(this.current.workItem.id) || this.goalConfirmAgyClear.has(this.current.workItem.id))) {
           this.goalEditing.delete(this.current.workItem.id);
@@ -15400,6 +15464,27 @@ export class CockpitApp {
         this.updateWorkbenchWidth(WORKBENCH_DEFAULT_WIDTH_PCT, true);
       }
     }, { signal });
+  }
+  /** Enter / ⌘↩ 发送：先校准会话主按钮状态，仅当主按钮是可点击 submit 时触发，避免过期按钮态导致漏发或误触打断 */
+  private submitComposerFromEnter(
+    editor: HTMLElement,
+    scope: 'new' | 'session',
+    options?: { allowEmptySubmit?: boolean },
+  ): void {
+    const form = editor.closest<HTMLFormElement>('form');
+    if (!form) return;
+    if (scope === 'session') this.syncPrimaryButton();
+    const submitBtn = form.querySelector<HTMLButtonElement>('button[type="submit"]');
+    if (!submitBtn || submitBtn.disabled) return;
+    if (!options?.allowEmptySubmit) {
+      const text = serializeComposerForSubmit(editor).trim();
+      const attachScope = scope === 'new' ? 'new' : this.selected;
+      const hasAttachments = attachScope ? this.attachments.list(attachScope).length > 0 : false;
+      const hasSwitchTarget = scope === 'session' && this.selected ? this.switchTargets.has(this.selected) : false;
+      if (!text && !hasAttachments && !hasSwitchTarget) return;
+    }
+    this.slashCtrl.close();
+    form.requestSubmit();
   }
   /** 元素所在输入框的附件范围：新建会话为 'new'，会话里为当前工作项 id；不在输入框里返回 undefined */
   private composerScope(element: Element): string | undefined {
