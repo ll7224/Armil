@@ -55,6 +55,7 @@ export interface SlashControllerHost {
   readonly client: CoreClient;
   readonly signal: AbortSignal;
   isOnline(): boolean;
+  isComposing?(): boolean;
   capabilities(scope: 'new' | 'session'): SlashCapabilities;
   readDraft(scope: 'new' | 'session'): string;
   writeDraft(scope: 'new' | 'session', value: string): void;
@@ -180,6 +181,7 @@ export class SlashController {
   }
 
   syncComposerTokens(scope: 'new' | 'session', options?: { forceAll?: boolean; allowTokenSpacing?: boolean }): void {
+    if (this.host.isComposing?.()) return;
     const editor = this.activeEditor(scope);
     if (!editor) return;
     const skills = this.skillsForScope(scope);
@@ -416,10 +418,17 @@ export class SlashController {
       this.moveActive(-1);
       return true;
     }
-    if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.shiftKey) {
+    if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
       if (state.rows.length) {
         event.preventDefault(); event.stopPropagation();
         this.executeRow(state.activeIndex, 'enter');
+        return true;
+      }
+      // 目录仍在首次加载中时消费 Enter 并保留浮层，避免把未完成的 `/model` / `/grill` 直接当普通消息发出
+      const caps = this.host.capabilities(state.scope);
+      const key = this.catalogKey(state.scope, caps.agentId, caps.projectId, caps.stageId, caps.attempt);
+      if (this.loading.has(key) && !this.catalogs.has(key)) {
+        event.preventDefault(); event.stopPropagation();
         return true;
       }
       this.close();

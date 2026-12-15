@@ -56,6 +56,7 @@ tests:
   - tests/desktop-links.test.mjs
   - tests/desktop-native-open.test.mjs
   - tests/desktop-composer-add-menu-dom.test.mjs
+  - tests/desktop-composer-ime-enter-dom.test.mjs
 probes:
   - scripts/probes/cockpit/attachments.mjs
 specs:
@@ -114,7 +115,7 @@ specs:
   ```
 - **桌面工作台、斜杠与链接 DOM 单测**：
   ```bash
-  npx tsx --test tests/desktop-cockpit-workbench-dom.test.mjs tests/desktop-cockpit-workbench-nx08-dom.test.mjs tests/desktop-cockpit-workbench-unsaved-nav.test.mjs tests/cockpit-skills-version-dom.test.mjs tests/cockpit-skills-slash-dom.test.mjs tests/desktop-cockpit-attachments-dom.test.mjs tests/desktop-links.test.mjs tests/desktop-native-open.test.mjs
+  npx tsx --test tests/desktop-cockpit-workbench-dom.test.mjs tests/desktop-cockpit-workbench-nx08-dom.test.mjs tests/desktop-cockpit-workbench-unsaved-nav.test.mjs tests/cockpit-skills-version-dom.test.mjs tests/cockpit-skills-slash-dom.test.mjs tests/desktop-composer-ime-enter-dom.test.mjs tests/desktop-cockpit-attachments-dom.test.mjs tests/desktop-links.test.mjs tests/desktop-native-open.test.mjs
   ```
 - **附件三引擎隔离探针**：`node scripts/probes/cockpit/attachments.mjs`。
 - **真机验证点**：打包签名 `.app` 内实测 Finder 拖放文件、剪贴板粘贴图片、「在 Finder / VS Code / Cursor 打开」及 820px–1279px 中屏自动折叠左栏行为。
@@ -124,3 +125,4 @@ specs:
 - **卸载本机技能后驾驶舱仍显示旧技能，或清空缓存把输入框技能胶囊降级成纯文本** → 技能快照曾只在首次拉取，而清空 `/` 缓存会触发 `syncComposerTokens` 把已插入胶囊变回纯文本 → 核心在 1.5 秒引擎状态轮询带内容哈希 `skillVersion`，桌面端变化时后台重拉、仅标脏不清空 `/` 目录且内容未变不重建 DOM（`tests/cockpit-skills-version-dom.test.mjs`）。
 - **WebView 拿不到 Finder 拖放的文件** → Tauri 原生 `dragDropEnabled` 开启时会截走拖放事件 → `tauri.conf.json` 必须关闭原生 `dragDropEnabled`，CSP `img-src` 显式放行 `blob:`。
 - **WKWebView 点击网页链接把整个应用导航走** → WKWebView 默认不处理 `target=_blank` → 所有外部链接统一经 `links.ts` 分类并由 `installExternalLinks` / `open_external_url` 交给系统浏览器（`tests/desktop-native-open.test.mjs`）。
+- **macOS WKWebView 输入法按 Enter 上屏后多插换行/误发，或取消组字留下幽灵 `\n`** → WebKit 在 `compositionend` 后 0～1ms 补发 `isComposing=false, keyCode=229` 的 `keydown`，且删空/胶囊后取消组字会留下裸占位 `<br>` → 统一经 `isImeKeyEvent`（`isComposing / Process / keyCode=229` + 20ms `compositionend` 兜底）放行 IME，`Enter` 发送、`Shift/Option+Enter` 换行、`⌘↩` 兼容，并忽略空编辑区及胶囊后尾随占位 `<br>`（`tests/desktop-composer-ime-enter-dom.test.mjs`）。

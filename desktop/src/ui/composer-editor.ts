@@ -26,6 +26,78 @@ interface EditorUndoState {
 }
 
 const undoStates = new WeakMap<HTMLElement, EditorUndoState>();
+const IME_COMPOSITION_END_GUARD_MS = 20;
+const lastCompositionEndAt = new WeakMap<EventTarget, number>();
+const consumedImeEvents = new WeakSet<KeyboardEvent>();
+const postCompositionGhostEnters = new WeakSet<KeyboardEvent>();
+
+function nowTimestamp(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+/** 将 DOM 事件 target 归一化为 Element（兼容 Text 节点派发的事件，避免 closest/matches 抛错或守卫失配） */
+export function eventTargetElement(target: EventTarget | null | undefined): Element | null {
+  if (!target || typeof target !== 'object') return null;
+  const node = target as Node;
+  if (node.nodeType === 1) return target as Element;
+  if (node.nodeType === 3) return node.parentElement ?? null;
+  return null;
+}
+
+/** 记录编辑区刚结束一次输入法组字，用于兜底拦截极端第三方 IME 在 compositionend 后同帧发出的伴随 Enter */
+export function markComposerCompositionEnd(target: EventTarget | null | undefined, now = nowTimestamp()): void {
+  if (target) lastCompositionEndAt.set(target, now);
+}
+
+/**
+ * 判定键盘事件是否处于输入法（IME）组字/上屏周期内：
+ * - 标准：`event.isComposing` 或 `event.key === 'Process'`；
+ * - macOS Safari / WKWebView：`compositionend` 后 0～1ms 补发的伴随 `keydown` 会携带 `keyCode === 229` 且 `isComposing === false`；
+ * - 极端第三方 IME 兜底：若刚在 ≤ 20ms 内完成 `compositionend` 且尚未消费伴随 `keydown`，拦截该次伴随 `Enter`。
+ */
+export function isImeKeyEvent(
+  event: KeyboardEvent,
+  options?: { target?: EventTarget | null; now?: number },
+): boolean {
+  if (consumedImeEvents.has(event)) return true;
+  const target = options?.target ?? eventTargetElement(event.target) ?? event.target;
+  if (event.isComposing || event.key === 'Process' || event.keyCode === 229) {
+    consumedImeEvents.add(event);
+    // 消费掉紧随 compositionend 的伴随 229 事件后清除时间戳，避免干扰后续极快普通按键（含 rollover）
+    if (target && (event.keyCode === 229 || event.key === 'Process')) {
+      lastCompositionEndAt.delete(target);
+    }
+    return true;
+  }
+  if (target && event.key === 'Enter' && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) {
+    const endedAt = lastCompositionEndAt.get(target);
+    if (endedAt !== undefined) {
+      const now = options?.now ?? nowTimestamp();
+      lastCompositionEndAt.delete(target);
+      if (now >= endedAt && now - endedAt <= IME_COMPOSITION_END_GUARD_MS) {
+        consumedImeEvents.add(event);
+        postCompositionGhostEnters.add(event);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * 与 `isImeKeyEvent` 一致，并在命中「compositionend 后泄漏的 keyCode=13 伴随 Enter」时
+ * 立即调用 `event.preventDefault()`，同时阻断业务动作与浏览器默认的表单提交 / insertParagraph 换行。
+ */
+export function consumeImeKeyEvent(
+  event: KeyboardEvent,
+  options?: { target?: EventTarget | null; now?: number },
+): boolean {
+  if (!isImeKeyEvent(event, options)) return false;
+  if (postCompositionGhostEnters.has(event)) event.preventDefault();
+  return true;
+}
 
 export interface ComposerSelection {
   start: number;
@@ -35,6 +107,7 @@ export interface ComposerSelection {
 export interface ComposerEditHooks {
   getSkills(): readonly SlashSkillItem[];
   onChange(value: string, options?: { allowTokenSpacing?: boolean; forceAll?: boolean }): void;
+  onSubmit?: () => void;
 }
 
 function normalizeText(text: string): string {
@@ -63,6 +136,33 @@ function isTextNode(node: Node | null | undefined): node is Text {
 
 function isSentinelBr(node: Node | null | undefined): node is HTMLBRElement {
   return Boolean(node && node.nodeType === 1 && (node as HTMLElement).tagName === 'BR' && (node as HTMLElement).hasAttribute('data-composer-sentinel'));
+}
+
+function hasMeaningfulContent(node: Node): boolean {
+  if (isSentinelBr(node)) return false;
+  if (node.nodeType === 3) return (node.nodeValue ?? '').length > 0;
+  return node.nodeType === 1;
+}
+
+/**
+ * 识别 WebKit / 浏览器在删除最后字符或取消输入法组字后自动残留于编辑区根节点的裸占位 `<br>`（无 data-composer-sentinel）：
+ * - 空编辑区里唯一一个 `<br>`（如 `editor.innerHTML === '<br>'`）；
+ * - 紧接在行内原子胶囊（`contenteditable="false"`）之后的唯一尾随 `<br>`。
+ * 严格限定 `parent === editor`，避免误吞嵌套行内元素（如 `A<span><br></span>B`）中的合法换行。
+ */
+function isTrailingPlaceholderBr(br: HTMLElement, parent: Node | null | undefined, editor: HTMLElement): boolean {
+  if (br.tagName !== 'BR' || isSentinelBr(br) || !parent || parent !== editor) return false;
+  for (let next = br.nextSibling; next; next = next.nextSibling) {
+    if (hasMeaningfulContent(next)) return false;
+  }
+  let prevMeaningful: Node | null = null;
+  for (let prev = br.previousSibling; prev; prev = prev.previousSibling) {
+    if (hasMeaningfulContent(prev)) {
+      prevMeaningful = prev;
+      break;
+    }
+  }
+  return !prevMeaningful || isInlineTokenElement(prevMeaningful);
 }
 
 function tokenRawText(tokenEl: HTMLElement): string {
@@ -165,7 +265,7 @@ export function syncMirrorTextarea(editor: HTMLElement, value?: string): HTMLTex
   return mirror;
 }
 
-function serializeNode(node: Node, out: { text: string }, isFirstChild: boolean): void {
+function serializeNode(node: Node, out: { text: string }, isFirstChild: boolean, editor: HTMLElement): void {
   if (node.nodeType === 3) {
     out.text += normalizeText(node.nodeValue ?? '');
     return;
@@ -177,7 +277,7 @@ function serializeNode(node: Node, out: { text: string }, isFirstChild: boolean)
     return;
   }
   if (el.tagName === 'BR') {
-    if (!isSentinelBr(el)) out.text += '\n';
+    if (!isSentinelBr(el) && !isTrailingPlaceholderBr(el, node.parentNode, editor)) out.text += '\n';
     return;
   }
   if (BLOCK_TAGS.has(el.tagName)) {
@@ -190,10 +290,10 @@ function serializeNode(node: Node, out: { text: string }, isFirstChild: boolean)
       if (isFirstChild && out.text.length === 0) out.text += '\n';
       return;
     }
-    children.forEach((child, idx) => serializeNode(child, out, idx === 0));
+    children.forEach((child, idx) => serializeNode(child, out, idx === 0, editor));
     return;
   }
-  [...el.childNodes].forEach((child, idx) => serializeNode(child, out, isFirstChild && idx === 0));
+  [...el.childNodes].forEach((child, idx) => serializeNode(child, out, isFirstChild && idx === 0, editor));
 }
 
 /** 读取编辑区当前的纯文本值（行内技能节点序列化为 `/skill-name`） */
@@ -212,7 +312,7 @@ export function readComposerValue(editor: HTMLElement): string {
   const out = { text: '' };
   let idx = 0;
   for (let child: ChildNode | null = first; child; child = child.nextSibling, idx++) {
-    serializeNode(child, out, idx === 0);
+    serializeNode(child, out, idx === 0, editor);
   }
   return out.text;
 }
@@ -245,7 +345,7 @@ export function serializeComposerForSubmit(editor: HTMLElement): string {
         return;
       }
       if (el.tagName === 'BR') {
-        if (!isSentinelBr(el)) out += '\n';
+        if (!isSentinelBr(el) && !isTrailingPlaceholderBr(el, parent, editor)) out += '\n';
         return;
       }
       if (BLOCK_TAGS.has(el.tagName)) {
@@ -265,9 +365,9 @@ export function serializeComposerForSubmit(editor: HTMLElement): string {
   return out;
 }
 
-function nodeSerializedLength(node: Node, isFirstChild: boolean): number {
+function nodeSerializedLength(node: Node, isFirstChild: boolean, editor: HTMLElement): number {
   const out = { text: '' };
-  serializeNode(node, out, isFirstChild);
+  serializeNode(node, out, isFirstChild, editor);
   return out.text.length;
 }
 
@@ -301,7 +401,7 @@ function domPointToOffset(editor: HTMLElement, targetNode: Node, targetOffset: n
       const children = [...node.childNodes];
       const limit = Math.min(targetOffset, children.length);
       for (let i = 0; i < limit; i++) {
-        offset += nodeSerializedLength(children[i], i === 0);
+        offset += nodeSerializedLength(children[i], i === 0, editor);
       }
       found = true;
       return;
@@ -317,7 +417,7 @@ function domPointToOffset(editor: HTMLElement, targetNode: Node, targetOffset: n
       return;
     }
     if (el.tagName === 'BR') {
-      if (!isSentinelBr(el)) offset += 1;
+      if (!isSentinelBr(el) && !isTrailingPlaceholderBr(el, node.parentNode, editor)) offset += 1;
       return;
     }
     if (BLOCK_TAGS.has(el.tagName)) {
@@ -406,6 +506,13 @@ function offsetToDomPoint(editor: HTMLElement, target: number): { node: Node; of
       continue;
     }
     if (child.nodeType === 1 && (child as HTMLElement).tagName === 'BR') {
+      if (isTrailingPlaceholderBr(child as HTMLElement, editor, editor)) {
+        if (i > 0 && children[i - 1].nodeType === 3) {
+          const prev = children[i - 1] as Text;
+          return { node: prev, offset: prev.data.length };
+        }
+        return { node: editor, offset: i };
+      }
       if (target <= pos) return { node: editor, offset: i };
       pos += 1;
       if (target === pos) {
@@ -534,7 +641,7 @@ function flattenUnexpectedNodes(editor: HTMLElement): boolean {
         return;
       }
       if (el.tagName === 'BR') {
-        pushText('\n');
+        if (!isRoot || !isTrailingPlaceholderBr(el, parent, editor)) pushText('\n');
         return;
       }
       if (BLOCK_TAGS.has(el.tagName)) {
@@ -897,7 +1004,11 @@ export function handleComposerKeydown(
   event: KeyboardEvent,
   hooks: ComposerEditHooks,
 ): boolean {
-  if (event.isComposing || isComposerDisabled(editor)) return false;
+  if (consumeImeKeyEvent(event, { target: editor })) {
+    // 极端第三方 IME 泄漏的 keyCode=13 伴随 Enter 已被 consumeImeKeyEvent preventDefault，返回 true 终止后续分发
+    return postCompositionGhostEnters.has(event);
+  }
+  if (isComposerDisabled(editor)) return false;
 
   // Undo / Redo（覆盖原生 contenteditable 在原子技能节点上的撤销异常）
   if ((event.metaKey || event.ctrlKey) && !event.altKey) {
@@ -984,10 +1095,17 @@ export function handleComposerKeydown(
     }
   }
 
-  // Enter / Shift+Enter（非 Cmd/Ctrl 且未由 `/` 浮层消费时）：插入纯 `\n` 换行
-  if (event.key === 'Enter' && !event.altKey) {
+  // Shift+Enter / Option+Enter（非 Cmd/Ctrl）：插入纯 `\n` 换行
+  if (event.key === 'Enter' && (event.shiftKey || event.altKey) && !event.metaKey && !event.ctrlKey) {
     event.preventDefault();
     replaceSelectionWithText(editor, '\n', hooks, false);
+    return true;
+  }
+
+  // 普通 Enter（无修饰键、非 IME 且未由 `/` 浮层消费时）：触发发送
+  if (event.key === 'Enter' && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) {
+    event.preventDefault();
+    hooks.onSubmit?.();
     return true;
   }
 
