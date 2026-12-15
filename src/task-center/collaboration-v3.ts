@@ -10,6 +10,7 @@ export interface Route {
   tier: 1 | 2 | 3;
   model: string;
   effort?: string;
+  defaultEffort?: boolean;
   accountId?: string;
   accountLabel: string;
   routeLabel: string;
@@ -20,6 +21,70 @@ export interface Route {
   cannotPinModel?: boolean;
   fixedAccount?: boolean;
   restrictedSince?: string;
+}
+export interface RouteGroup {
+  key: string;
+  agentId: string;
+  name: string;
+  engine: string;
+  tier: 1 | 2 | 3;
+  model: string;
+  accountId?: string;
+  accountLabel: string;
+  routeLabel: string;
+  channel: string;
+  unavailable?: string;
+  unverified?: boolean;
+  cannotPinModel?: boolean;
+  fixedAccount?: boolean;
+  restrictedSince?: string;
+  routes: Route[];
+}
+const ROUTE_EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
+const ROUTE_EFFORT_RANK = new Map<string, number>(ROUTE_EFFORT_ORDER.map((lv, idx) => [lv, idx]));
+export function routeEffortRank(effort?: string): number {
+  const clean = effort?.trim().toLowerCase();
+  if (!clean) return -1;
+  return ROUTE_EFFORT_RANK.get(clean) ?? ROUTE_EFFORT_ORDER.length;
+}
+export function routeGroupKey(r: Pick<Route, 'agentId' | 'accountId' | 'channel' | 'model'>): string {
+  return [r.agentId, r.accountId ?? '', r.channel, r.model].map(encodeURIComponent).join('|');
+}
+export function groupRoutes(routes: readonly Route[]): RouteGroup[] {
+  const groups: RouteGroup[] = [];
+  const byKey = new Map<string, RouteGroup>();
+  for (const r of routes) {
+    const key = routeGroupKey(r);
+    let group = byKey.get(key);
+    if (!group) {
+      group = {
+        key, agentId: r.agentId, name: r.name, engine: r.engine, tier: r.tier, model: r.model,
+        accountId: r.accountId, accountLabel: r.accountLabel, routeLabel: r.routeLabel, channel: r.channel,
+        unavailable: r.unavailable, unverified: r.unverified, cannotPinModel: r.cannotPinModel,
+        fixedAccount: r.fixedAccount, restrictedSince: r.restrictedSince, routes: [],
+      };
+      byKey.set(key, group);
+      groups.push(group);
+    }
+    group.routes.push(r);
+  }
+  for (const g of groups) {
+    g.routes.sort((a, b) => {
+      const ra = routeEffortRank(a.effort);
+      const rb = routeEffortRank(b.effort);
+      if (ra !== rb) return ra - rb;
+      return (a.effort ?? '').localeCompare(b.effort ?? '');
+    });
+  }
+  return groups;
+}
+export function resolveGroupActiveRoute(p: CollaborationSettings, group: RouteGroup): Route {
+  const prefId = p.preferredRoutes?.[group.agentId];
+  const pref = prefId ? group.routes.find(r => r.id === prefId && allowedRoute(p, r)) : undefined;
+  if (pref) return pref;
+  const allowed = group.routes.filter(r => allowedRoute(p, r));
+  const pool = allowed.length ? allowed : group.routes;
+  return pool.find(r => r.defaultEffort) ?? pool.find(r => r.effort === 'high') ?? pool[0];
 }
 export interface CollaborationSettings {
   version?: 3;
@@ -149,8 +214,9 @@ export function allowedRoute(p: CollaborationSettings, r: Route): boolean {
   const ids = p.allowedRoutes?.[r.agentId];
   return allowedAgent(p, r.agentId) && (!ids || ids.includes(r.id));
 }
+const LOCK_KEYS: readonly (keyof RouteLock)[] = ['agentId', 'model', 'effort', 'accountId', 'routeLabel'];
 export function matchesLocks(r: Route, locks: RouteLock): boolean {
-  return (Object.keys(locks) as (keyof RouteLock)[]).every(key => !locks[key] || locks[key] === 'default' || r[key] === locks[key]);
+  return LOCK_KEYS.every(key => !locks[key] || locks[key] === 'default' || r[key] === locks[key]);
 }
 export function confirmRoute(p: CollaborationSettings, r: Route): boolean {
   return p.confirmation === 'always' || p.confirmation === 'next'
@@ -158,8 +224,19 @@ export function confirmRoute(p: CollaborationSettings, r: Route): boolean {
 }
 export function choices(p: CollaborationSettings, routes: readonly Route[], locks: RouteLock = {}): Route[] {
   const preferred = (r: Route) => Number(p.preferredRoutes?.[r.agentId] === r.id);
-  return routes.filter(r => !r.unavailable && allowedRoute(p, r) && matchesLocks(r, locks))
-    .sort((a, b) => preferred(b) - preferred(a));
+  const filtered = routes.filter(r => !r.unavailable && allowedRoute(p, r) && matchesLocks(r, locks));
+  const groupOrder = new Map<string, number>();
+  for (const r of filtered) {
+    const key = routeGroupKey(r);
+    if (!groupOrder.has(key)) groupOrder.set(key, groupOrder.size);
+  }
+  return filtered.sort((a, b) => {
+    const prefDiff = preferred(b) - preferred(a);
+    if (prefDiff !== 0) return prefDiff;
+    const groupDiff = (groupOrder.get(routeGroupKey(a)) ?? 0) - (groupOrder.get(routeGroupKey(b)) ?? 0);
+    if (groupDiff !== 0) return groupDiff;
+    return Number(!!b.defaultEffort) - Number(!!a.defaultEffort);
+  });
 }
 export function changeStep(a: Route, b: Route): number {
   if (a.agentId !== b.agentId) return 4;

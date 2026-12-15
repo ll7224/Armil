@@ -8,7 +8,9 @@ export function reviewEvidence(d: DelegationRecord, slot: CollaborationReviewerS
   if (d.mode !== 'readonly' || d.status !== 'completed' || !d.deliveredToParent || !d.conclusion?.trim() || !d.execution) return false;
   if (d.readonlyVerification !== 'clean' || !tree || d.beforeTree !== tree || d.afterTree !== tree) return false;
   if (slot.focus && !t.expected.includes(slot.focus)) return false;
-  if (slot.model && d.execution.reportedModel !== slot.model || slot.effort && d.execution.reportedEffort !== slot.effort) return false;
+  const verifiedEffort = d.execution.reportedEffort
+    ?? (d.targetEngine !== 'codex' ? d.execution.requestedEffort : undefined);
+  if (slot.model && d.execution.reportedModel !== slot.model || slot.effort && verifiedEffort !== slot.effort) return false;
   return t.reviewKey === reviewSlotKey(slot)
     && matchesLocks(t.route, { agentId: slot.agentId, accountId: slot.accountId, routeLabel: slot.routeLabel });
 }

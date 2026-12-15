@@ -9,7 +9,9 @@ import { DelegationCoordinator } from '../src/task-center/delegation-coordinator
 import { createCockpitDelegationCoordinator } from '../src/task-center/delegation-runtime.ts';
 import { sendFileBoxRequest } from '../src/task-center/delegation-ipc.ts';
 import { handleCollabMcpRpcRequest } from '../src/task-center/collab-mcp-server.ts';
-import { summarizeChainExecution } from '../src/task-center/collaboration-v3.ts';
+import { choices, groupRoutes, summarizeChainExecution } from '../src/task-center/collaboration-v3.ts';
+import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
+import { EngineAccountRegistry } from '../src/task-center/engine-account-registry.ts';
 import { childExecution } from '../src/task-center/delegation-outcome.ts';
 import { createClaudeReplayParser } from '../src/task-center/session.ts';
 import { createCodexReplayParser } from '../src/task-center/codex-session.ts';
@@ -892,4 +894,178 @@ test('Spec §3.2: engine replay parsers capture per-round input/output tokens an
   assert.equal(unknownExec.inputTokens, undefined);
   assert.equal(unknownExec.outputTokens, undefined);
   assert.equal(unknownExec.durationMs, undefined);
+});
+
+test('collaborationRoutes: canonical effort order, no undefined leak, modelPrefs filter, and choices() group stability', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'armil-collab-routes-'));
+  const { db } = openDatabase(join(dir, 'center.db'));
+  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  const engineAccounts = new EngineAccountRegistry({ db, dataDir: dir });
+  const acct = engineAccounts.ensureHostDefaultAccount('claude-code', {
+    routeKind: 'relay',
+    routeLabel: '中转 · vm2api',
+    status: 'ready',
+  });
+  engineAccounts.updateModelPrefs('claude-code', {
+    hiddenModels: ['vm2api/claude-hidden-1'],
+    modelOrder: ['vm2api/claude-fable-5-2[1m]', 'vm2api/claude-haiku-5-5[1m]', 'vm2api/claude-no-default-effort'],
+  });
+
+  const modelCatalog = {
+    catalogForAgent: () => ({
+      resolvedDefaultModel: 'vm2api/claude-fable-5-2[1m]',
+      options: [],
+    }),
+    accountCatalog: () => ({
+      probedAt: '2026-12-15T08:00:00.000Z',
+      routeLabel: '中转 · vm2api',
+      detectedDefault: 'vm2api/claude-fable-5-2[1m]',
+      options: [
+        {
+          value: 'vm2api/claude-hidden-1',
+          label: 'claude-hidden-1',
+          defaultEffort: 'high',
+          supportedEfforts: ['low', 'medium', 'high'],
+        },
+        {
+          value: 'vm2api/claude-haiku-5-5[1m]',
+          label: 'claude-haiku-5-5[1m]',
+          defaultEffort: 'high',
+          supportedEfforts: ['xhigh', 'low', 'high', 'medium'],
+        },
+        {
+          value: 'vm2api/claude-fable-5-2[1m]',
+          label: 'claude-fable-5-2[1m]',
+          defaultEffort: 'high',
+          supportedEfforts: ['max', 'low', 'xhigh', 'high', 'medium'],
+        },
+        {
+          value: 'vm2api/claude-no-default-effort',
+          label: 'claude-no-default-effort',
+          supportedEfforts: ['high', 'low', 'medium'],
+        },
+      ],
+    }),
+  };
+
+  const executor = new LocalStageExecutor({
+    dataDir: dir,
+    worktreeDir: dir,
+    engineAccounts,
+    modelCatalog,
+  });
+
+  const routes = executor.collaborationRoutes({
+    id: 'claude',
+    role: 'Claude',
+    engine: 'claude-code',
+    permissionMode: 'auto',
+  }, 'demo');
+
+  // Hidden model excluded; remaining 3 models follow modelOrder
+  const groups = groupRoutes(routes);
+  assert.deepEqual(groups.map(g => g.model), [
+    'vm2api/claude-fable-5-2[1m]',
+    'vm2api/claude-haiku-5-5[1m]',
+    'vm2api/claude-no-default-effort',
+  ]);
+  assert.equal(groups.every(g => g.accountId === acct.id), true);
+
+  // Strict canonical effort ordering with zero undefined leaks and defaultEffort flag set
+  assert.deepEqual(groups[0].routes.map(r => r.effort), ['low', 'medium', 'high', 'xhigh', 'max']);
+  assert.equal(groups[0].routes.find(r => r.defaultEffort)?.effort, 'high');
+  assert.deepEqual(groups[1].routes.map(r => r.effort), ['low', 'medium', 'high', 'xhigh']);
+  assert.equal(groups[1].routes.find(r => r.defaultEffort)?.effort, 'high');
+  assert.deepEqual(groups[2].routes.map(r => r.effort), ['low', 'medium', 'high']);
+  assert.equal(groups[2].routes.every(r => r.effort !== undefined), true);
+  assert.equal(groups[2].routes.find(r => r.defaultEffort)?.effort, 'high');
+
+  // choices() picks fable · high by default, and respects fable · medium when user narrows fable in allowedRoutes
+  const defaultTop = choices({ version: 3, processEnabled: true }, routes)[0];
+  assert.equal(defaultTop.model, 'vm2api/claude-fable-5-2[1m]');
+  assert.equal(defaultTop.effort, 'high');
+
+  const fableMedium = groups[0].routes.find(r => r.effort === 'medium');
+  const customizedIds = [fableMedium.id, ...groups[1].routes.map(r => r.id), ...groups[2].routes.map(r => r.id)];
+  const customTop = choices({ version: 3, processEnabled: true, allowedRoutes: { claude: customizedIds } }, routes)[0];
+  assert.equal(customTop.model, 'vm2api/claude-fable-5-2[1m]', 'later model defaultEffort must NOT hijack earlier model');
+  assert.equal(customTop.effort, 'medium');
+});
+
+test('reviewEvidence: non-Codex reviewer locked effort falls back to requestedEffort while Codex still requires reportedEffort', async t => {
+  const claudeFableMed = {
+    id: 'claude-fable-med', agentId: 'claude', name: 'Claude', engine: 'claude-code', tier: 1,
+    model: 'vm2api/claude-fable-5-2[1m]', effort: 'medium',
+    accountId: 'acc1', channel: 'relay:vm2api', accountLabel: '本机默认', routeLabel: '中转 · vm2api',
+  };
+  const codexHigh = {
+    id: 'codex-high', agentId: 'codex', name: 'Codex', engine: 'codex', tier: 1,
+    model: 'gpt-5', effort: 'high',
+    accountId: 'acc2', channel: 'native', accountLabel: '工作号', routeLabel: '官方渠道',
+  };
+
+  // 1) Claude reviewer with effort='medium' passes when requestedEffort='medium' and reportedEffort is absent
+  const hClaude = fixture(t, {
+    strategy: 'verify',
+    strategyScope: 'session',
+    reviewers: [{ agentId: 'claude', model: 'vm2api/claude-fable-5-2[1m]', effort: 'medium' }],
+  }, [claudeFableMed]);
+  const dClaude = await hClaude.start({ to: 'claude', intent: '验证' });
+  await hClaude.settle(dClaude, {
+    sessionState: 'review',
+    conclusion: '独立核对通过',
+    execution: {
+      stageAttempt: 1,
+      inputSeq: 1,
+      requestedModel: 'vm2api/claude-fable-5-2[1m]',
+      requestedEffort: 'medium',
+      reportedModel: 'vm2api/claude-fable-5-2[1m]',
+    },
+  });
+  await hClaude.receipt(hClaude.get(dClaude));
+  assert.equal(hClaude.gap(), undefined, 'Claude reviewer should not deadlock when CLI omits reportedEffort');
+
+  // 2) Claude reviewer with mismatched requestedEffort still fails deliveryGap
+  const hClaudeMismatch = fixture(t, {
+    strategy: 'verify',
+    strategyScope: 'session',
+    reviewers: [{ agentId: 'claude', model: 'vm2api/claude-fable-5-2[1m]', effort: 'medium' }],
+  }, [claudeFableMed]);
+  const dClaudeMismatch = await hClaudeMismatch.start({ to: 'claude', intent: '验证' });
+  await hClaudeMismatch.settle(dClaudeMismatch, {
+    sessionState: 'review',
+    conclusion: '独立核对通过',
+    execution: {
+      stageAttempt: 1,
+      inputSeq: 1,
+      requestedModel: 'vm2api/claude-fable-5-2[1m]',
+      requestedEffort: 'low',
+      reportedModel: 'vm2api/claude-fable-5-2[1m]',
+    },
+  });
+  await hClaudeMismatch.receipt(hClaudeMismatch.get(dClaudeMismatch));
+  assert.ok(hClaudeMismatch.gap(), 'mismatched requestedEffort on Claude reviewer must still fail verification');
+
+  // 3) Codex reviewer still requires reportedEffort === slot.effort
+  const hCodex = fixture(t, {
+    strategy: 'verify',
+    strategyScope: 'session',
+    reviewers: [{ agentId: 'codex', model: 'gpt-5', effort: 'high' }],
+  }, [codexHigh]);
+  const dCodex = await hCodex.start({ to: 'codex', intent: '验证' });
+  await hCodex.settle(dCodex, {
+    sessionState: 'review',
+    conclusion: '独立核对通过',
+    execution: {
+      stageAttempt: 1,
+      inputSeq: 1,
+      requestedModel: 'gpt-5',
+      requestedEffort: 'high',
+      reportedModel: 'gpt-5',
+      reportedEffort: 'low',
+    },
+  });
+  await hCodex.receipt(hCodex.get(dCodex));
+  assert.ok(hCodex.gap(), 'Codex reviewer with mismatched reportedEffort must fail verification');
 });

@@ -1,6 +1,7 @@
 import {
-  allowedAgent, allowedRoute, choices, confirmRoute, decideRelay, faultNames, matchesLocks, relaySteps,
-  type RelayFault, type Route, type RouteLock,
+  allowedAgent, allowedRoute, choices, confirmRoute, decideRelay, faultNames, groupRoutes, matchesLocks,
+  relaySteps, resolveGroupActiveRoute, routeGroupKey,
+  type RelayFault, type Route, type RouteGroup, type RouteLock,
 } from '../../../src/task-center/collaboration-v3.js';
 import type { CollaborationPresetRecord, StageCollaborationPatch } from '../cockpit.js';
 import type { CollaborationReviewerSpec, CollaborationStrategy, SessionCollaborationPolicyInput as Policy } from '../types.js';
@@ -13,20 +14,95 @@ type Page = keyof typeof titles;
 const confirms = { never: '不打扰', next: '下一次委派', model: '用到指定模型时', always: '每次委派' };
 const strategies = { auto: '自主判断', verify: '指定复核', dual_review: '双引擎复核' };
 const origins = { auto: '自主发起', agent: '点名 Agent', model: '点名模型' };
+const SVG_CHEV_DOWN = '<svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5.5 7 3.5 3.5L12.5 7"/></svg>';
 const entries = <T extends object>(obj: T) => Object.entries(obj) as [keyof T, string][];
 const unique = (a: string[]) => [...new Set(a)];
 const checked = (v: boolean) => v ? ' checked' : '';
 const disabled = (v: boolean) => v ? ' disabled' : '';
 const option = (v: string, label: string, picked: boolean, off = false) => `<option value="${esc(v)}"${picked ? ' selected' : ''}${disabled(off)}>${esc(label)}</option>`;
-const text = (r: Route) => [r.model === 'default' ? '引擎默认' : r.model, r.effort].filter(Boolean).join(' · ');
+const modelLabel = (model: string) => model === 'default' ? '引擎默认' : model;
+const text = (r: Route) => [modelLabel(r.model), r.effort].filter(Boolean).join(' · ');
 export const routeText = (r: Route) => `${r.name} · ${text(r)} · ${r.accountLabel} · ${r.routeLabel}`;
-const icon = (r: Route) => `<span class="agent-engine-mark ${agentEngineClass(r.engine)}" aria-hidden="true">${agentEngineIcon(r.engine)}</span>`;
+export const routeGroupText = (g: Pick<RouteGroup, 'name' | 'model' | 'accountLabel' | 'routeLabel'>) => `${g.name} · ${modelLabel(g.model)} · ${g.accountLabel} · ${g.routeLabel}`;
+const icon = (r: Pick<Route, 'engine'>) => `<span class="agent-engine-mark ${agentEngineClass(r.engine)}" aria-hidden="true">${agentEngineIcon(r.engine)}</span>`;
 const link = (page: Page, label: string, summary: string) => `<button type="button" class="cv-line" data-cv-page="${page}"><span>${label}</span><span>${esc(summary)}　›</span></button>`;
 const toggle = (key: string, label: string, value: boolean) => `<button type="button" class="cv-switch" role="switch" aria-label="${esc(label)}" aria-checked="${value}" data-cv-edit="${key}"></button>`;
-const formatAgent = (r: Route) => `${icon(r)}<span>${esc(r.name)}</span>`;
+const formatAgent = (r: Pick<Route, 'engine' | 'name'>) => `${icon(r)}<span>${esc(r.name)}</span>`;
 const check = (key: string, value: string, label: string, selected: boolean) => `<label class="cv-check"><input type="checkbox" data-cv-edit="${key}" value="${esc(value)}"${checked(selected)}>${label}</label>`;
 const countOf = (s?: CollaborationStrategy) => s === 'dual_review' ? 2 : s === 'verify' ? 1 : 0;
 export function processOn(p: Policy): boolean { return p.processEnabled ?? (p.enabled && (!p.strategy || p.strategy === 'auto')); }
+
+export interface CaliperStop { level: string; routeId: string }
+
+export function parseCollabCaliperStops(raw: string | undefined): CaliperStop[] {
+  if (!raw) return [];
+  return raw.split(',').map(part => {
+    const sep = part.indexOf(':');
+    if (sep <= 0) return undefined;
+    try {
+      return { level: decodeURIComponent(part.slice(0, sep)), routeId: decodeURIComponent(part.slice(sep + 1)) };
+    } catch { return undefined; }
+  }).filter((s): s is CaliperStop => Boolean(s?.level && s?.routeId));
+}
+
+export function applyCollabCaliperVisual(track: HTMLElement, stops: readonly CaliperStop[], progress: number, snapIdx: number): void {
+  const clamped = Math.max(0, Math.min(1, progress));
+  const active = stops[snapIdx] ?? stops[0];
+  if (!active) return;
+  track.style.setProperty('--effort-p', clamped.toFixed(4));
+  track.setAttribute('aria-valuenow', String(snapIdx));
+  track.setAttribute('aria-valuetext', active.level);
+  for (const dot of track.querySelectorAll<HTMLElement>('[data-cv-caliper-dot]')) {
+    const i = Number(dot.dataset.cvCaliperDot);
+    dot.classList.toggle('is-filled', i < snapIdx);
+    dot.classList.toggle('is-current', i === snapIdx);
+  }
+  const box = track.closest<HTMLElement>('[data-cv-caliper-box]');
+  if (!box) return;
+  const valEl = box.querySelector<HTMLElement>('[data-cv-caliper-val]');
+  if (valEl) valEl.textContent = active.level;
+  for (const lbl of box.querySelectorAll<HTMLElement>('[data-cv-caliper-label]')) {
+    lbl.classList.toggle('is-current', Number(lbl.dataset.cvCaliperLabel) === snapIdx);
+  }
+}
+
+export interface CollabCaliperOptions {
+  editKey: string;
+  routes: readonly Route[];
+  active: Route;
+  label?: string;
+  disabled?: boolean;
+}
+
+export function collabCaliperHtml(opts: CollabCaliperOptions): string {
+  const items = opts.routes.filter(r => Boolean(r.effort));
+  if (items.length < 2) return '';
+  const idx = Math.max(0, items.findIndex(r => r.id === opts.active.id));
+  const active = items[idx] ?? items[0];
+  const progress = idx / (items.length - 1);
+  const routePairs = items.map(r => `${encodeURIComponent(r.effort!)}:${encodeURIComponent(r.id)}`).join(',');
+  const isReplace = opts.editKey === 'replace-effort';
+  const btnAttr = isReplace ? 'data-cv-replace-effort' : `data-cv-edit="${esc(opts.editKey)}"`;
+  return `<div class="cv-caliper" data-cv-caliper-box>
+    <div class="cv-caliper-head"><span class="cv-caliper-label">${esc(opts.label ?? '推理强度')}</span><span class="cv-caliper-val" data-cv-caliper-val>${esc(active.effort!)}</span></div>
+    <div class="cv-caliper-track${opts.disabled ? ' is-disabled' : ''}" tabindex="${opts.disabled ? '-1' : '0'}" role="slider" aria-label="${esc(opts.label ?? '推理强度')}"
+      aria-valuemin="0" aria-valuemax="${items.length - 1}" aria-valuenow="${idx}" aria-valuetext="${esc(active.effort!)}"
+      data-cv-caliper="${esc(opts.editKey)}" data-cv-caliper-routes="${esc(routePairs)}" data-cv-caliper-disabled="${opts.disabled ? 'true' : 'false'}"
+      style="--effort-p:${progress.toFixed(4)}">
+      <div class="cv-caliper-rail" aria-hidden="true"></div>
+      <div class="cv-caliper-fill" aria-hidden="true"></div>
+      <div class="cv-caliper-stops" aria-hidden="true">${items.map((_, i) => {
+        const sp = i / (items.length - 1);
+        return `<span class="cv-caliper-dot${i < idx ? ' is-filled' : ''}${i === idx ? ' is-current' : ''}" data-cv-caliper-dot="${i}" style="--stop-p:${sp.toFixed(4)}"></span>`;
+      }).join('')}</div>
+      <div class="cv-caliper-thumb" aria-hidden="true"></div>
+    </div>
+    <div class="cv-caliper-labels">${items.map((r, i) => {
+      const sp = i / (items.length - 1);
+      return `<button type="button" class="cv-effort-label${i === idx ? ' is-current' : ''}" ${btnAttr} value="${esc(r.id)}" data-cv-caliper-label="${i}" style="--stop-p:${sp.toFixed(4)}"${disabled(!!opts.disabled)}>${esc(r.effort!)}</button>`;
+    }).join('')}</div>
+  </div>`;
+}
 
 /** 只拷贝用户可配置项，不将旧会话的绑定、恢复目标、版本号或历史带到新会话。 */
 export function newPolicy(p: Policy, patch: StageCollaborationPatch = {}): Policy {
@@ -64,7 +140,7 @@ export function reviewChange(p: Policy, routes: Route[], strategy: Collaboration
   if (reviewers) return { strategy, strategyScope: preset?.defaultScope ?? 'turn', reviewers };
 }
 
-/** 编辑器只持有导航、模拟和候选，不在此维护第二份会话授权。 */
+/** 编辑器只持有导航、模拟、手风琴展开态和候选，不在此维护第二份会话授权。 */
 export class CollaborationPanel {
   page: Page = 'root';
   agent = '';
@@ -79,12 +155,19 @@ export class CollaborationPanel {
   origin: keyof typeof origins = 'auto';
   source = '';
   expanded = false;
+  expandedGroup = '';
+  private rememberedEffort = new Map<string, string>();
   constructor(readonly scope: Scope, readonly key: string) {}
 
   openAgent(id: string): void {
     this.agentParent = this.page;
     this.agent = id;
+    this.expandedGroup = '';
     this.page = 'agent';
+  }
+
+  toggleGroup(groupKey: string): void {
+    this.expandedGroup = this.expandedGroup === groupKey ? '__none__' : groupKey;
   }
 
   back(): void { this.page = this.page === 'agent' ? this.agentParent : 'root'; }
@@ -110,8 +193,40 @@ export class CollaborationPanel {
           excludedAgentIds: allow ? (p.excludedAgentIds ?? []).filter(id => id !== value) : unique([...(p.excludedAgentIds ?? []), value]) };
       }
       case 'route': if (route) {
-        const ids = p.allowedRoutes?.[route.agentId] ?? routes.filter(r => r.agentId === route.agentId).map(r => r.id);
-        return { allowedRoutes: { ...p.allowedRoutes, [route.agentId]: flip(ids, value) } };
+        const agentRoutes = routes.filter(r => r.agentId === route.agentId);
+        const group = groupRoutes(agentRoutes).find(g => g.key === routeGroupKey(route));
+        const groupIds = new Set((group?.routes ?? [route]).map(r => r.id));
+        const ids = p.allowedRoutes?.[route.agentId] ?? agentRoutes.map(r => r.id);
+        const wasAllowed = [...groupIds].some(id => ids.includes(id));
+        if (wasAllowed) {
+          if (group) {
+            const allowedInGroup = group.routes.filter(r => ids.includes(r.id));
+            if (allowedInGroup.length === 1) this.rememberedEffort.set(group.key, allowedInGroup[0].id);
+            if (this.expandedGroup === group.key) this.expandedGroup = '__none__';
+          }
+          return { allowedRoutes: { ...p.allowedRoutes, [route.agentId]: ids.filter(x => !groupIds.has(x)) } };
+        }
+        const rememberedId = group ? this.rememberedEffort.get(group.key) : undefined;
+        const addIds = rememberedId && groupIds.has(rememberedId) ? [rememberedId] : [...groupIds];
+        if (group && group.routes.length > 1 && !group.unavailable) this.expandedGroup = group.key;
+        return { allowedRoutes: { ...p.allowedRoutes, [route.agentId]: unique([...ids, ...addIds]) } };
+      } break;
+      case 'effort': if (route) {
+        const agentRoutes = routes.filter(r => r.agentId === route.agentId);
+        const group = groupRoutes(agentRoutes).find(g => g.key === routeGroupKey(route));
+        const groupIds = new Set((group?.routes ?? [route]).map(r => r.id));
+        const ids = p.allowedRoutes?.[route.agentId] ?? agentRoutes.map(r => r.id);
+        const nextIds = unique([...ids.filter(x => !groupIds.has(x)), route.id]);
+        if (group) {
+          this.rememberedEffort.set(group.key, route.id);
+          this.expandedGroup = group.key;
+        }
+        const prevPref = p.preferredRoutes?.[route.agentId];
+        const updatePref = Boolean(prevPref && groupIds.has(prevPref));
+        return {
+          allowedRoutes: { ...p.allowedRoutes, [route.agentId]: nextIds },
+          ...(updatePref ? { preferredRoutes: { ...p.preferredRoutes, [route.agentId]: route.id } } : {}),
+        };
       } break;
       case 'prefer': if (route) return { preferredRoutes: { ...p.preferredRoutes, [route.agentId]: value } }; break;
       case 'relay': return { relayLimit: (p.relayLimit ?? 4) >= 0 ? -1 : 4 };
@@ -134,6 +249,20 @@ export class CollaborationPanel {
           effort: route.effort, accountId: route.accountId, routeLabel: route.routeLabel } : {}) };
         return { reviewers };
       }
+      case 'reviewEffort0': case 'reviewEffort1': {
+        const i = key === 'reviewEffort0' ? 0 : 1;
+        if (!route) break;
+        const reviewers = [...(p.reviewers ?? [])];
+        reviewers[i] = {
+          ...(reviewers[i] ?? { agentId: route.agentId }),
+          agentId: route.agentId,
+          model: route.model === 'default' ? undefined : route.model,
+          effort: route.effort,
+          accountId: route.accountId,
+          routeLabel: route.routeLabel,
+        };
+        return { reviewers };
+      }
     }
   }
 
@@ -141,28 +270,65 @@ export class CollaborationPanel {
     const agents = [...new Map(this.routes.map(r => [r.agentId, r])).values()];
     const rows = agents.map(r => {
       const on = allowedAgent(p, r.agentId);
-      const count = choices(p, this.routes, { agentId: r.agentId }).length;
+      const count = groupRoutes(choices(p, this.routes, { agentId: r.agentId })).length;
       const row = `${check('agent', r.agentId, formatAgent(r), on)}<span>${count} 可用 · L${r.tier}</span>`;
-      return all ? `<div class="cv-line">${row}</div>${on ? this.combinations(p, r.agentId) : ''}`
+      return all ? `<div class="cv-line">${row}</div>${on ? this.combinations(p, r.agentId, true) : ''}`
         : `<div class="cv-line">${row}<button type="button" data-cv-agent="${esc(r.agentId)}">组合 ›</button></div>`;
     }).join('');
     return `<div class="cv-line"><strong>新启用的 Agent 自动加入</strong>${toggle('inherit', '新启用的 Agent 自动加入', !p.allowedAgentIds)}</div>${rows}`;
   }
 
-  private combinations(p: Policy, id: string): string {
-    const routes = this.routes.filter(r => r.agentId === id);
-    if (!routes.length) return '<p>当前项目没有该 Agent 的可用配置。</p>';
-    const first = choices(p, routes)[0];
-    const header = this.page === 'agent' ? `<div class="cv-line">${check('agent', id, '允许调用', allowedAgent(p, id))}<span>L${routes[0].tier} · ${['','沙箱','主机拦截','事后核验'][routes[0].tier]}</span></div>` : '';
-    const rows = routes.map(r => {
-      const preferred = p.preferredRoutes?.[id] === r.id;
-      const details = `${esc(r.accountLabel)} · ${esc(r.routeLabel)}${r.unverified ? ' · 未验证' : ''}${r.cannotPinModel ? ' · 无法指定模型' : ''}`;
-      const extra = r.unavailable ? `<span class="cv-note">${esc(r.unavailable)}${r.restrictedSince ? ` · ${esc(new Date(r.restrictedSince).toLocaleString())}` : ''}</span>` : '';
-      const label = `<span>${esc(text(r))}<small>${details}</small>${extra}</span>`;
-      const badge = preferred ? '首选' : first === r ? '默认请求' : '';
-      return `<div class="cv-line cv-choice">${check('route', r.id, label, p.allowedRoutes?.[id]?.includes(r.id) ?? true)}${badge ? `<small>${badge}</small>` : ''}${!preferred && allowedRoute(p, r) && !r.unavailable ? `<button type="button" data-cv-edit="prefer" value="${esc(r.id)}">设为默认</button>` : ''}</div>`;
+  private combinations(p: Policy, id: string, inSheet = false): string {
+    const agentRoutes = this.routes.filter(r => r.agentId === id);
+    if (!agentRoutes.length) return '<p>当前项目没有该 Agent 的可用配置。</p>';
+    const groups = groupRoutes(agentRoutes);
+    const first = choices(p, agentRoutes)[0];
+    const firstGroupKey = first ? routeGroupKey(first) : undefined;
+    const expandable = (g: RouteGroup) => g.routes.filter(r => Boolean(r.effort)).length > 1 && !g.unavailable;
+    let activeExpandedKey: string | undefined;
+    if (this.expandedGroup && this.expandedGroup !== '__none__') {
+      if (groups.some(g => g.key === this.expandedGroup && expandable(g))) {
+        activeExpandedKey = this.expandedGroup;
+      }
+    } else if (!inSheet && this.page === 'agent' && this.expandedGroup !== '__none__') {
+      const preferredGroup = groups.find(g => g.key === firstGroupKey && expandable(g)) ?? groups.find(expandable);
+      if (preferredGroup) activeExpandedKey = preferredGroup.key;
+    }
+
+    const header = !inSheet && this.page === 'agent'
+      ? `<div class="cv-line cv-top-allow">${check('agent', id, '允许调用', allowedAgent(p, id))}<span>L${agentRoutes[0].tier} · ${['','沙箱','主机拦截','事后核验'][agentRoutes[0].tier]}</span></div>`
+      : '';
+    const rows = groups.map(g => {
+      const active = resolveGroupActiveRoute(p, g);
+      const isAllowed = g.routes.some(r => allowedRoute(p, r));
+      const isPreferred = g.routes.some(r => p.preferredRoutes?.[id] === r.id);
+      const canExpand = expandable(g);
+      const isExpanded = canExpand && activeExpandedKey === g.key;
+      const canPrefer = !isPreferred && isAllowed && !g.unavailable;
+      const badge = isPreferred ? '首选' : firstGroupKey === g.key ? '默认请求' : '';
+      const name = modelLabel(g.model);
+      const details = `${esc(g.accountLabel)} · ${esc(g.routeLabel)}${g.unverified ? ' · 未验证' : ''}${g.cannotPinModel ? ' · 无法指定模型' : ''}`;
+      const extra = g.unavailable ? `<span class="cv-note">${esc(g.unavailable)}${g.restrictedSince ? ` · ${esc(new Date(g.restrictedSince).toLocaleString())}` : ''}</span>` : '';
+      const mainBody = `<span class="cv-model-name">${esc(name)}</span><small class="cv-row-meta">${details}</small>${extra}`;
+      const mainEl = canExpand
+        ? `<button type="button" class="cv-row-main" data-cv-toggle-group="${esc(g.key)}" aria-expanded="${isExpanded}">${mainBody}</button>`
+        : `<span class="cv-row-main">${mainBody}</span>`;
+      const effortTrigger = canExpand
+        ? `<button type="button" class="cv-effort-trigger" data-cv-toggle-group="${esc(g.key)}" aria-expanded="${isExpanded}" aria-label="${esc(name)} 推理强度 ${esc(active.effort ?? '')}">${!isExpanded && active.effort ? `<span class="cv-effort-readout">${esc(active.effort)}</span>` : ''}<span class="cv-chev" aria-hidden="true">${SVG_CHEV_DOWN}</span></button>`
+        : active.effort
+          ? `<span class="cv-effort-readout">${esc(active.effort)}</span>`
+          : !g.unavailable ? '<span class="cv-effort-fixed">固定</span>' : '';
+      const drawer = isExpanded
+        ? `<div class="cv-inline-drawer" data-cv-drawer="${esc(g.key)}">${collabCaliperHtml({ editKey: 'effort', routes: g.routes, active })}${canPrefer ? `<div class="cv-inline-foot"><button type="button" class="cv-prefer-btn" data-cv-edit="prefer" value="${esc(active.id)}">设为默认请求</button></div>` : ''}</div>`
+        : '';
+      return `<div class="cv-item cv-choice${isExpanded ? ' is-expanded' : ''}${g.unavailable ? ' is-disabled' : ''}" data-cv-group-row="${esc(g.key)}">
+        <div class="cv-row">
+          <input type="checkbox" class="cv-cb" data-cv-edit="route" value="${esc(active.id)}"${checked(isAllowed)} aria-label="允许 ${esc(name)}">
+          ${mainEl}
+          <span class="cv-row-right">${badge ? `<small class="cv-badge-pref">${badge}</small>` : ''}${canPrefer && !isExpanded ? `<button type="button" class="cv-prefer-btn" data-cv-edit="prefer" value="${esc(active.id)}">设为默认</button>` : ''}${effortTrigger}</span>
+        </div>${drawer}</div>`;
     }).join('');
-    return header + rows + `<button type="button" class="cv-link" data-open-engines-view="${esc(routes[0].engine)}">在接入中心管理 ${esc(routes[0].name)} 账号 ↗</button>`;
+    return header + rows + `<button type="button" class="cv-link" data-open-engines-view="${esc(agentRoutes[0].engine)}">在接入中心管理 ${esc(agentRoutes[0].name)} 账号 ↗</button>`;
   }
 
   private root(p: Policy) {
@@ -182,7 +348,8 @@ export class CollaborationPanel {
   private relay(p: Policy) {
     const limit = p.relayLimit ?? 4;
     const options = choices(p, this.routes);
-    const source = options.find(r => r.id === this.source) ?? options[0];
+    const grouped = groupRoutes(options).map(g => options.find(r => routeGroupKey(r) === g.key) ?? g.routes[0]);
+    const source = grouped.find(r => r.id === this.source) ?? options.find(r => r.id === this.source) ?? grouped[0];
     const locks: RouteLock = this.origin === 'agent' ? { agentId: source?.agentId } : this.origin === 'model' ? { model: source?.model } : {};
     const plan = this.simulate && source ? decideRelay(p, this.routes, source, this.fault, locks) : undefined;
     const table = relaySteps.map((name, i) => {
@@ -200,7 +367,7 @@ export class CollaborationPanel {
       <small>点名列已锁定。未锁定的维度仍受预确认与授权限制。</small>
       ${numberInput('maxRecoveries','每轮自动恢复次数',p.maxRecoveries ?? 2,0,6)}
       <button type="button" class="cv-line" data-cv-edit="sim" aria-expanded="${this.simulate}">模拟一次故障<span>${this.simulate ? '收起' : '展开'} ›</span></button>
-      ${this.simulate ? `<div class="cv-sim"><select aria-label="模拟起点" data-cv-edit="source">${options.map(r => option(r.id, routeText(r), r === source)).join('')}</select>
+      ${this.simulate ? `<div class="cv-sim"><select aria-label="模拟起点" data-cv-edit="source">${grouped.map(r => option(r.id, routeText(r), r === source)).join('')}</select>
       <div class="cv-line"><select aria-label="故障类型" data-cv-edit="fault">${entries(faultNames).map(([k,v]) => option(k,v,this.fault === k)).join('')}</select><select aria-label="发起来源" data-cv-edit="origin">${entries(origins).map(([k,v]) => option(k,v,this.origin === k)).join('')}</select></div>
       <p role="status">${esc(plan?.reason ?? '没有获准且可用的起点')}${plan?.next?.effort ? ` · ${esc(plan.next.effort)}` : ''}</p><small>假定只读执行已安全停止，无副作用。模拟不发出请求。</small></div>` : ''}`;
   }
@@ -208,16 +375,24 @@ export class CollaborationPanel {
   private review(p: Policy, presets: CollaborationPresetRecord[]) {
     const strategy = p.strategy ?? 'auto';
     const available = choices(p, this.routes);
+    const groups = groupRoutes(available);
     const slots = Array.from({ length: countOf(strategy) }, (_, i) => {
       const spec = p.reviewers?.[i];
       const other = countOf(strategy) === 2 ? available.find(r => r.agentId === p.reviewers?.[1 - i]?.agentId)?.engine : undefined;
       const restricted = spec && (spec.model || spec.effort || spec.accountId || spec.routeLabel);
       const selected = spec && available.find(r => matchesLocks(r, spec));
+      const selectedGroup = restricted && selected ? groups.find(g => g.key === routeGroupKey(selected)) : undefined;
       const agents = [...new Map(available.map(r => [r.agentId, r])).values()];
-      return `<label class="cv-slot">复核 ${i + 1}${spec?.focus ? ' · ' + esc(spec.focus) : ''}<select data-cv-edit="review${i}">
+      const caliper = selectedGroup && selected && selectedGroup.routes.filter(r => Boolean(r.effort)).length > 1
+        ? `<div class="cv-slot-caliper">${collabCaliperHtml({ editKey: `reviewEffort${i}`, routes: selectedGroup.routes, active: selected })}</div>`
+        : '';
+      return `<div class="cv-slot"><label class="cv-slot-label">复核 ${i + 1}${spec?.focus ? ' · ' + esc(spec.focus) : ''}<select data-cv-edit="review${i}">
         ${!selected ? option('', `${spec?.agentId ?? '未指定'} · 请选择可用对象`, true, true) : ''}
         ${agents.map(r => option('@'+r.agentId, `${r.name} · 按授权选模型`, !restricted && spec?.agentId === r.agentId, r.engine === other)).join('')}
-        ${available.map(r => option(r.id, routeText(r), !!restricted && selected === r, r.engine === other)).join('')}</select></label>`;
+        ${groups.map(g => {
+          const picked = selectedGroup === g && selected ? selected : resolveGroupActiveRoute(p, g);
+          return option(picked.id, routeGroupText(g), !!restricted && selectedGroup === g, g.engine === other);
+        }).join('')}</select></label>${caliper}</div>`;
     }).join('');
     return `<div class="cv-options">${entries(strategies).map(([k,v]) => `<button type="button" data-cv-edit="strategy" value="${k}" aria-pressed="${strategy === k}"${disabled(!pickReviewers(p, this.routes, k))}>${v}</button>`).join('')}</div>
       ${slots ? `${slots}<div class="cv-options"><button type="button" data-cv-edit="scope" value="turn" aria-pressed="${p.strategyScope !== 'session'}">仅本轮</button><button type="button" data-cv-edit="scope" value="session" aria-pressed="${p.strategyScope === 'session'}">持续生效</button></div>` : '<p>由主 Agent 判断是否需要独立复核。</p>'}
