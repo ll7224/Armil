@@ -1220,7 +1220,7 @@
 .cockpit-composer-submit .composer-round-btn { margin-left: 4px; }
 /* 圆形按钮：发送 / 追加 / 打断 / 交接合一，只用图标 */
 .composer-round-btn { position: relative; flex: none; display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 50%; background: var(--ink); color: var(--paper); cursor: pointer; transition: background-color 140ms var(--ease), opacity 140ms var(--ease); }
-@container (max-width: 640px) {
+@container (max-width: 780px) {
   .cockpit-composer-bar { flex-wrap: wrap; row-gap: 8px; }
   .cockpit-composer-controls { flex: 1 1 100%; flex-wrap: wrap; }
   .cockpit-composer-submit { flex: 1 1 100%; justify-content: flex-end; }
@@ -5871,7 +5871,7 @@ button.session-switch-chip:focus-visible { outline: 2px solid var(--accent); out
 .session-ov-foot-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 
 .session-collab-slot,
-.cockpit-collab-new-wrap { min-width: 0; flex: 0 1 auto; max-width: 100%; display: inline-flex; align-items: center; }
+.cockpit-collab-new-wrap { min-width: 0; flex: none; max-width: 100%; display: inline-flex; align-items: center; }
 
 /* 输入框底部单枚协作触发胶囊与策略 + SOTA 校验模型配置气泡 */
 .collab-control-wrap { position: relative; display: inline-flex; align-items: center; min-width: 0; max-width: 100%; }
@@ -6861,7 +6861,10 @@ button.session-user-fault-dot:disabled { opacity: 0.45; cursor: default; }
   gap: 8px;
   min-width: 0;
 }
-.cv-buttons { gap: 4px; flex-wrap: wrap; }
+.cv-buttons { gap: 4px; flex-wrap: nowrap; }
+@container (max-width: 440px) {
+  .cv-buttons { flex-wrap: wrap; }
+}
 .cv-buttons > button, .cv-settings button, .cv-nav button, .cv-gap button {
   padding: 4px 8px;
   min-height: 28px;
@@ -6872,7 +6875,7 @@ button.session-user-fault-dot:disabled { opacity: 0.45; cursor: default; }
   font: 500 13px/1.45 var(--ui);
   cursor: pointer;
 }
-.cv-buttons > button { gap: 4px; flex: none; white-space: nowrap; }
+.cv-buttons > button { height: 28px; padding: 0 8px; gap: 4px; flex: none; white-space: nowrap; font: 500 12.5px/1 var(--ui); }
 .cv-buttons > button[aria-pressed="true"], .cv-buttons > button[aria-expanded="true"],
 .cv-settings button[aria-pressed="true"], .cv-nav button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
 .cv-buttons > button:hover, .cv-settings button:not(:disabled, .cv-switch):hover, .cv-nav button:hover { background: var(--surface-hover); color: var(--text-primary); }

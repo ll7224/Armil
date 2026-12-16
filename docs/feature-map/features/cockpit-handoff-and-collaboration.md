@@ -15,6 +15,7 @@ owns:
   - src/task-center/delegation-outcome.ts
   - src/task-center/delegation-runtime.ts
   - src/task-center/delegation-safety.ts
+  - src/task-center/collaboration-defaults.ts
   - src/task-center/collaboration-delivery.ts
   - src/task-center/collaboration-presets.ts
   - src/task-center/collaboration-v3.ts
@@ -26,6 +27,7 @@ owns:
   - desktop/src/ui/delegation-ui.ts
   - desktop/src/ui/collaboration-inspector.ts
   - desktop/src/ui/collaboration-settings.ts
+  - desktop/src/ui/collaboration-defaults-sync.ts
 touches:
   - file: src/task-center/http.ts
     anchors:
@@ -35,6 +37,7 @@ touches:
       - delegationMatch
       - /api/v1/cockpit/collaboration-presets
       - /api/v1/collaboration/routes
+      - /api/v1/collaboration/defaults
   - file: src/task-center/local-executor.ts
     anchors:
       - requestSwitch
@@ -51,6 +54,7 @@ touches:
     anchors:
       - session_delegations
       - collaboration_presets
+      - collaboration_defaults
   - file: desktop/src/ui/cockpit.ts
     anchors:
       - data-collab-control
@@ -72,6 +76,7 @@ tests:
   - tests/cockpit-collaboration-v2-briefing.test.mjs
   - tests/cockpit-collaboration-v2-scope.test.mjs
   - tests/cockpit-collaboration-v3.test.mjs
+  - tests/cockpit-collaboration-defaults.test.mjs
   - tests/cockpit-multi-agent-collab-handoff.test.mjs
   - tests/desktop-delegation-ui.test.mjs
   - tests/desktop-delegation-workbench.test.mjs
@@ -108,10 +113,10 @@ specs:
 
 ## 3. 端到端代码导航（Code Map）
 
-- **桌面 UI**：`desktop/src/session-switch.ts`、`desktop/src/ui/delegation-ui.ts`、`collaboration-inspector.ts`、`collaboration-settings.ts`；在 `desktop/src/ui/cockpit.ts` 经 `data-collab-control` / `openDelegationTab` / `openCollabTimelineTab` 接线；样式 `.wb-dlg`。
-- **API 路由**：`src/task-center/http.ts`（`/stages/:id/{handoff,switch}`、`handoffPreflightMatch`、`stageCollabMatch`、`stageDelegationsMatch`、`delegationMatch`、`/api/v1/cockpit/collaboration-presets`、`/api/v1/collaboration/routes`）。
-- **核心编排与 IPC**：`handoff-briefing.ts`、`handoff-preflight.ts`、`delegation*.ts`、`collaboration-{delivery,presets,v3}.ts`、`collab-mcp-server.ts`、`native-subagents.ts`、`scripts/cockpit/yanshi-collab*.cjs`；联动 `local-executor.ts`（`requestSwitch / prepareSessionHandoff / setDelegationHooks / delegationDiff / ensureCollabBinDir`）。
-- **持久化**：SQLite `work_items`（`collaboration_json / parent_work_item_id / session_source`）、`session_delegations`、`session_collaboration_chains`、`collaboration_presets`。
+- **桌面 UI**：`desktop/src/session-switch.ts`、`desktop/src/ui/delegation-ui.ts`、`collaboration-inspector.ts`、`collaboration-settings.ts`、`collaboration-defaults-sync.ts`；在 `desktop/src/ui/cockpit.ts` 经 `data-collab-control` / `openDelegationTab` / `openCollabTimelineTab` 接线；样式 `.wb-dlg`。
+- **API 路由**：`src/task-center/http.ts`（`/stages/:id/{handoff,switch}`、`handoffPreflightMatch`、`stageCollabMatch`、`stageDelegationsMatch`、`delegationMatch`、`/api/v1/cockpit/collaboration-presets`、`/api/v1/collaboration/routes`、`/api/v1/collaboration/defaults`）。
+- **核心编排与 IPC**：`handoff-briefing.ts`、`handoff-preflight.ts`、`delegation*.ts`、`collaboration-{defaults,delivery,presets,v3}.ts`、`collab-mcp-server.ts`、`native-subagents.ts`、`scripts/cockpit/yanshi-collab*.cjs`；联动 `local-executor.ts`（`requestSwitch / prepareSessionHandoff / setDelegationHooks / delegationDiff / ensureCollabBinDir`）。
+- **持久化**：SQLite `work_items`（`collaboration_json / parent_work_item_id / session_source`）、`session_delegations`、`session_collaboration_chains`、`collaboration_presets`、`collaboration_defaults`。
 
 ## 4. 运行时如何到达（How to Reach It）
 
@@ -123,13 +128,14 @@ specs:
 
 - **交接与协作单测**：
   ```bash
-  npx tsx --test tests/cockpit-handoff.test.mjs tests/cockpit-inplace-switch.test.mjs tests/handoff-briefing.test.mjs tests/cockpit-delegation-store.test.mjs tests/cockpit-delegation-coordinator.test.mjs tests/cockpit-delegation-http.test.mjs tests/cockpit-delegation-safety.test.mjs tests/cockpit-delegation-write-gate.test.mjs tests/cockpit-collaboration-v3.test.mjs tests/desktop-delegation-ui.test.mjs tests/desktop-delegation-workbench.test.mjs
+  npx tsx --test tests/cockpit-handoff.test.mjs tests/cockpit-inplace-switch.test.mjs tests/handoff-briefing.test.mjs tests/cockpit-delegation-store.test.mjs tests/cockpit-delegation-coordinator.test.mjs tests/cockpit-delegation-http.test.mjs tests/cockpit-delegation-safety.test.mjs tests/cockpit-delegation-write-gate.test.mjs tests/cockpit-collaboration-v3.test.mjs tests/cockpit-collaboration-defaults.test.mjs tests/desktop-delegation-ui.test.mjs tests/desktop-delegation-workbench.test.mjs
   ```
 - **三引擎协作隔离探针（CLI 升级必重跑）**：`scripts/probes/cockpit/{codex,claude,agy}-delegation.mjs`。
 
 ## 6. 活坑记录（Gotchas）
 
-- **`git rebase` 冲突游离 HEAD 时触发原地交接导致对话断链** → 登记与轮末停进程前均校验 rebase/merge/cherry-pick/revert/bisect（登记 409、轮末写 `pendingSwitch.blocked`）；无 `local.json` 的失败尝试一律回退上一有效尝试（`tests/cockpit-inplace-switch.test.mjs`）。
-- **只读子任务 `HTTP 403 client_not_allowed` 误伤健康账号** → 由结构化故障事实统一驱动健康态与接力，先确认无副作用且旧尝试已停再换候选，失败尝试留在同一张卡（`tests/cockpit-collaboration-v3.test.mjs`）。
-- **Codex `workspace-write` 下 Loopback HTTP/UDS 均 `EPERM`** → 协作通信必须保持零网络 File-Box IPC + `writableRoots` 放行，切勿改为本机监听端口回调（`codex-delegation.mjs`）。
-- **多档推理强度平铺乱序与非 Codex `reportedEffort` 死锁** → `collaborationRoutes` 必须按 `normalizeEffortLevels` 规范序输出并显式标 `defaultEffort: true`、过滤 `modelPrefs.hiddenModels`；UI 侧按 `(agentId, accountId, channel, model)` 经 `groupRoutes()` 收口并就地展开卡尺；`reviewEvidence` 对非 Codex 引擎在缺省 `reportedEffort` 时回退核验 `requestedEffort`（`tests/cockpit-collaboration-v3.test.mjs`、`tests/desktop-delegation-ui.test.mjs`）。
+- **`git rebase` 游离 HEAD 原地交接断链** → 登记与轮末停进程前校验 rebase/merge/cherry-pick/revert/bisect（登记 409、轮末写 `pendingSwitch.blocked`）；无 `local.json` 的失败尝试回退上一有效尝试（`cockpit-inplace-switch.test.mjs`）。
+- **只读子任务 `HTTP 403` 误伤健康账号** → 由结构化故障事实驱动健康态与接力，确认无副作用且旧尝试已停再换候选，失败尝试留原卡（`cockpit-collaboration-v3.test.mjs`）。
+- **Codex `workspace-write` 下 Loopback/UDS 均 `EPERM`** → 保持零网络 File-Box IPC + `writableRoots` 放行，切勿改为本机监听端口回调（`codex-delegation.mjs`）。
+- **多档推理强度乱序与非 Codex `reportedEffort` 死锁** → `collaborationRoutes` 按 `normalizeEffortLevels` 排序、标 `defaultEffort` 并过滤 `hiddenModels`；UI 经 `groupRoutes()` 收口展开卡尺；`reviewEvidence` 对非 Codex 缺省 `reportedEffort` 回退核验 `requestedEffort`。
+- **默认策略并发、迟到 GET 与能力降级** → `collaboration-defaults-sync.ts` 串行队列保存并维护 `gen`/`resetEpoch`：迟到 GET 仅更新项目覆盖、不污染已确认全局默认；默认保存失败或能力降级中止未编辑提交；单轮复核与嵌套 `returnAfterTurn` 永不升级为 `session`（`cockpit-collaboration-defaults.test.mjs`、`desktop-delegation-ui.test.mjs`）。

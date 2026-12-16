@@ -124,12 +124,22 @@ export function normalizeCollaborationStrategyScope(
   return fallback;
 }
 
-function normalizeCollaborationReturnTarget(raw?: unknown): CollaborationReturnTarget | undefined {
+function normalizeCollaborationReturnTarget(
+  raw?: unknown,
+  opts: { defaultStrategyScope?: CollaborationStrategyScope } = {},
+): CollaborationReturnTarget | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const obj = raw as { enabled?: unknown; strategy?: unknown; strategyScope?: unknown; reviewers?: unknown };
   const enabled = Boolean(obj.enabled);
-  const strategy = enabled ? normalizeCollaborationStrategy(obj.strategy) : 'auto';
-  const reviewers = normalizeCollaborationReviewers(obj.reviewers as CollaborationReviewerSpec[] | undefined);
+  const rawStrategy = enabled ? normalizeCollaborationStrategy(obj.strategy) : 'auto';
+  const targetScope = rawStrategy !== 'auto'
+    ? normalizeCollaborationStrategyScope(obj.strategyScope, opts.defaultStrategyScope ?? 'session')
+    : undefined;
+  // 只有显式长期复核（session）才可作为恢复目标；嵌套 turn 或默认 turn 下缺省范围均降级为 auto，防止升级为持续复核
+  const strategy = rawStrategy !== 'auto' && targetScope === 'session' ? rawStrategy : 'auto';
+  const reviewers = strategy !== 'auto'
+    ? normalizeCollaborationReviewers(obj.reviewers as CollaborationReviewerSpec[] | undefined)
+    : undefined;
   return {
     enabled,
     strategy,
@@ -218,7 +228,7 @@ export function normalizeCollaborationPolicy(
     ? normalizeCollaborationStrategyScope(raw?.strategyScope, opts.defaultStrategyScope ?? 'session')
     : undefined;
   const returnAfterTurn = hasScopedStrategy && strategyScope === 'turn'
-    ? (normalizeCollaborationReturnTarget(raw?.returnAfterTurn) ?? { enabled: v3 ? processEnabled : true, strategy: 'auto' as const })
+    ? (normalizeCollaborationReturnTarget(raw?.returnAfterTurn, opts) ?? { enabled: v3 ? processEnabled : true, strategy: 'auto' as const })
     : undefined;
   const turnBinding = hasScopedStrategy && strategyScope === 'turn'
     ? normalizeCollaborationTurnBinding(raw?.turnBinding)

@@ -15,6 +15,7 @@ export interface HealthCapabilitiesResponse {
     pushRelay?: boolean;
     collaborationV2?: boolean;
     collaborationV3?: boolean;
+    collaborationDefaults?: boolean;
     coreRestart?: boolean;
     dynamicEngines?: boolean;
     mcpCollaboration?: boolean;
@@ -643,6 +644,15 @@ export class CoreClient {
   /** 驾驶舱三引擎自主协作与主从子会话编排接口（CD-04） */
   collaborationRoutes(query: { stageId: string } | { projectId: string }): Promise<{ routes: Route[] }> {
     return this.request(`/api/v1/collaboration/routes?${new URLSearchParams(query)}`);
+  }
+  collaborationDefault(projectId?: string): Promise<{ policy: import('./types.js').SessionCollaborationPolicy | null; scope: 'project' | 'global' | 'none' }> {
+    const qs = projectId ? `?${new URLSearchParams({ projectId })}` : '';
+    return this.request(`/api/v1/collaboration/defaults${qs}`);
+  }
+  saveCollaborationDefault(
+    policy: import('./types.js').SessionCollaborationPolicyInput & { scope?: 'global' | 'project'; projectId?: string },
+  ): Promise<{ policy: import('./types.js').SessionCollaborationPolicy; scope: 'project' | 'global' }> {
+    return this.request('/api/v1/collaboration/defaults', { method: 'PUT', body: JSON.stringify(policy) });
   }
   controlDelegation(id: string, command: TaskCommand): Promise<{ delegation: import('./cockpit.js').DelegationRecord; collaboration: import('./cockpit.js').SessionCollaborationState }> {
     return this.request(`/api/v1/delegations/${encodeURIComponent(id)}/control`, { method: 'POST', body: JSON.stringify(command) });
