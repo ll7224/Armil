@@ -99,7 +99,7 @@ export const GLOBAL_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       shortName: 'Grok',
       vendor: 'xAI',
       category: 'global',
-      iconKey: 'custom',
+      iconKey: 'grok',
       docsUrl: 'https://x.ai',
       installHint: {
         command: 'brew install xai/tap/grok',
@@ -127,7 +127,7 @@ export const GLOBAL_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       shortName: 'Kiro',
       vendor: 'AWS',
       category: 'global',
-      iconKey: 'custom',
+      iconKey: 'kiro',
       docsUrl: 'https://kiro.dev',
       installHint: {
         command: 'brew install kiro-cli',
@@ -155,7 +155,7 @@ export const GLOBAL_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       shortName: 'Devin',
       vendor: 'Cognition',
       category: 'global',
-      iconKey: 'custom',
+      iconKey: 'devin',
       docsUrl: 'https://cognition.ai',
       installHint: {
         command: 'npm install -g @cognition/devin-cli',
@@ -183,7 +183,7 @@ export const GLOBAL_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       shortName: 'Droid',
       vendor: 'Factory',
       category: 'global',
-      iconKey: 'custom',
+      iconKey: 'droid',
       docsUrl: 'https://factory.ai',
       installHint: {
         command: 'curl -fsSL https://app.factory.ai/cli | sh',
@@ -211,7 +211,7 @@ export const GLOBAL_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       shortName: 'Auggie',
       vendor: 'Augment Code',
       category: 'global',
-      iconKey: 'custom',
+      iconKey: 'auggie',
       docsUrl: 'https://www.augmentcode.com',
       installHint: {
         command: 'npm install -g @augmentcode/auggie',
@@ -239,7 +239,7 @@ export const GLOBAL_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       shortName: 'Junie',
       vendor: 'JetBrains',
       category: 'global',
-      iconKey: 'custom',
+      iconKey: 'junie',
       docsUrl: 'https://www.jetbrains.com/junie',
       installHint: {
         command: 'brew install jetbrains/tap/junie',
@@ -267,7 +267,7 @@ export const GLOBAL_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       shortName: 'Vibe',
       vendor: 'Mistral',
       category: 'global',
-      iconKey: 'custom',
+      iconKey: 'vibe',
       docsUrl: 'https://mistral.ai',
       installHint: {
         command: 'uv tool install mistral-vibe',
@@ -295,7 +295,7 @@ export const GLOBAL_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       shortName: 'Muse',
       vendor: 'Meta',
       category: 'global',
-      iconKey: 'custom',
+      iconKey: 'muse',
       docsUrl: 'https://ai.meta.com',
       installHint: {
         command: 'npm install -g @meta/muse-code',
@@ -323,7 +323,7 @@ export const GLOBAL_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       shortName: 'Amp',
       vendor: 'Sourcegraph',
       category: 'global',
-      iconKey: 'custom',
+      iconKey: 'amp',
       docsUrl: 'https://ampcode.com',
       installHint: {
         command: 'npm install -g @sourcegraph/amp amp-acp',

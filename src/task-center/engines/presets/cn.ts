@@ -127,7 +127,7 @@ export const CN_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       shortName: 'Qoder',
       vendor: 'Alibaba',
       category: 'cn',
-      iconKey: 'qwen',
+      iconKey: 'qoder',
       docsUrl: 'https://qoder.com',
       installHint: {
         command: 'curl -fsSL https://qoder.com/install.sh | sh',
@@ -211,7 +211,7 @@ export const CN_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       shortName: 'MiMo',
       vendor: 'Xiaomi',
       category: 'cn',
-      iconKey: 'mcode',
+      iconKey: 'mimo',
       docsUrl: 'https://mimo.xiaomi.com',
       installHint: {
         command: 'npm install -g @mimo-ai/cli',
@@ -239,7 +239,7 @@ export const CN_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       shortName: 'iFlow',
       vendor: 'iFlow',
       category: 'cn',
-      iconKey: 'opencode',
+      iconKey: 'iflow',
       docsUrl: 'https://iflow.cn',
       installHint: {
         command: 'npm install -g @iflow-ai/iflow-cli',
@@ -267,7 +267,7 @@ export const CN_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       shortName: 'Trae',
       vendor: 'ByteDance',
       category: 'cn',
-      iconKey: 'custom',
+      iconKey: 'trae',
       docsUrl: 'https://www.trae.ai',
       installHint: {
         command: 'npm install -g @trae/cli',

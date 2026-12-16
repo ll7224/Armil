@@ -46,7 +46,7 @@ export const OSS_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       shortName: 'Pi',
       vendor: 'Open Source',
       category: 'oss',
-      iconKey: 'omp',
+      iconKey: 'pi',
       docsUrl: 'https://github.com/badlogic/pi-mono',
       installHint: {
         command: 'npm install -g @mariozechner/pi-coding-agent',
@@ -108,7 +108,7 @@ export const OSS_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       shortName: 'Cline',
       vendor: 'Cline',
       category: 'oss',
-      iconKey: 'opencode',
+      iconKey: 'cline',
       docsUrl: 'https://cline.bot',
       installHint: {
         command: 'npm install -g cline',
@@ -136,7 +136,7 @@ export const OSS_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       shortName: 'Kilo',
       vendor: 'Kilo Code',
       category: 'oss',
-      iconKey: 'opencode',
+      iconKey: 'kilo',
       docsUrl: 'https://kilo.ai',
       installHint: {
         command: 'npm install -g @kilocode/cli',
@@ -164,7 +164,7 @@ export const OSS_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       shortName: 'Goose',
       vendor: 'Block',
       category: 'oss',
-      iconKey: 'custom',
+      iconKey: 'goose',
       docsUrl: 'https://block.github.io/goose',
       installHint: {
         command: 'brew install block/tap/goose',
@@ -192,7 +192,7 @@ export const OSS_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       shortName: 'Hermes',
       vendor: 'Nous Research',
       category: 'oss',
-      iconKey: 'custom',
+      iconKey: 'hermes',
       docsUrl: 'https://nousresearch.com',
       installHint: {
         command: 'uv tool install hermes-agent',
@@ -220,7 +220,7 @@ export const OSS_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       shortName: 'OpenClaw',
       vendor: 'Open Source',
       category: 'oss',
-      iconKey: 'custom',
+      iconKey: 'openclaw',
       docsUrl: 'https://openclaw.ai',
       installHint: {
         command: 'npm install -g openclaw',

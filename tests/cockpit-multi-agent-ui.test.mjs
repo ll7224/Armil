@@ -34,13 +34,16 @@ test('MA-05 catalog completeness: all 33 presets satisfy schema, icon mapping, p
     assert.ok(spec.meta.installHint.docsUrl.startsWith('https://'), `${spec.id} docsUrl must be https`);
     assert.ok(DEFAULT_AGENT_CATALOG.has(spec.id), `${spec.id} missing from DEFAULT_AGENT_CATALOG`);
 
-    // Monochrome currentColor SVG exists for both spec.meta.iconKey and spec.id
+    // Monochrome currentColor SVG exists for both spec.meta.iconKey and spec.id, and never falls back to 'custom'
     const resolvedKey = resolveBrandIconKey(spec.meta.iconKey);
+    assert.notEqual(resolvedKey, 'custom', `${spec.id} iconKey "${spec.meta.iconKey}" must map to a dedicated brand icon, not "custom"`);
+    assert.equal(resolveBrandIconKey(spec.id), resolvedKey, `${spec.id} should resolve to the same brand icon key as spec.meta.iconKey "${spec.meta.iconKey}"`);
     assert.ok(BRAND_ICON_PATHS[resolvedKey], `${spec.id} iconKey "${spec.meta.iconKey}" missing in BRAND_ICON_PATHS`);
     const svg = agentEngineIcon(spec.meta.iconKey);
     assert.match(svg, /^<svg\b[^>]*viewBox="0 0 24 24"/);
     assert.match(svg, /currentColor/);
     assert.doesNotMatch(svg, /linearGradient|radialGradient/);
+    assert.doesNotMatch(svg, /\bid="/, `${spec.id} icon SVG must not contain DOM id attributes that collide when rendered multiple times`);
   }
 
   // Explicitly verify all requested mainstream domestic + global + Pi/OMP agents exist
