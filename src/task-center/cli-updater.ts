@@ -680,34 +680,257 @@ async function fetchLatestFromSource(
   }
 }
 
+const DEFAULT_ERROR_RETRY_MS = 60_000;
+
+export function versionSourceKey(source: AgentVersionSource): string | undefined {
+  if (source.kind === 'unsupported') return undefined;
+  if (source.kind === 'npm') return `npm:${source.package}`;
+  if (source.kind === 'brew-formula') return `brew-formula:${source.name}`;
+  if (source.kind === 'brew-cask') return `brew-cask:${source.name}`;
+  return `pypi:${source.package}`;
+}
+
+export type RemoteVersionRecord =
+  | { ok: true; latestVersion: string; checkedAt: string; at: number; ttlMs: number }
+  | { ok: false; unsupported?: boolean; error: string; checkedAt: string; at: number; ttlMs: number };
+
+/**
+ * 远端版本事实缓存：严格只缓存「上游包 → 最新版本 / 错误」的远端事实，
+ * 绝不混入本机安装来源或升级命令推导；自带按 sourceKey 的 single-flight 并发合并与显式错误短 TTL。
+ */
+export class RemoteVersionCache {
+  private readonly cache = new Map<string, RemoteVersionRecord>();
+  private readonly inFlight = new Map<string, { promise: Promise<RemoteVersionRecord>; force: boolean }>();
+  private readonly cacheTtlMs: number;
+  private readonly errorRetryMs: number;
+  private readonly timeoutMs: number;
+  private readonly fetchFn: typeof fetch;
+  private readonly now: () => number;
+  private lastCheckedAt?: string;
+
+  constructor(options: {
+    cacheTtlMs?: number;
+    errorRetryMs?: number;
+    timeoutMs?: number;
+    fetchFn?: typeof fetch;
+    now?: () => number;
+  } = {}) {
+    this.cacheTtlMs = Math.max(1_000, options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS);
+    this.errorRetryMs = Math.max(1_000, Math.min(options.errorRetryMs ?? DEFAULT_ERROR_RETRY_MS, this.cacheTtlMs));
+    this.timeoutMs = Math.max(500, Math.min(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, 20_000));
+    this.fetchFn = options.fetchFn ?? fetch;
+    this.now = options.now ?? Date.now;
+  }
+
+  get(source: AgentVersionSource): RemoteVersionRecord | undefined {
+    const key = versionSourceKey(source);
+    if (!key) return undefined;
+    const entry = this.cache.get(key);
+    if (!entry) return undefined;
+    if (this.now() - entry.at >= entry.ttlMs) return undefined;
+    return entry;
+  }
+
+  getLastCheckedAt(): string | undefined {
+    return this.lastCheckedAt;
+  }
+
+  invalidate(source?: AgentVersionSource): void {
+    if (!source) {
+      this.cache.clear();
+      return;
+    }
+    const key = versionSourceKey(source);
+    if (key) this.cache.delete(key);
+  }
+
+  async fetch(source: AgentVersionSource, options: { force?: boolean } = {}): Promise<RemoteVersionRecord> {
+    const key = versionSourceKey(source);
+    const nowMs = this.now();
+    const checkedAt = new Date(nowMs).toISOString();
+    if (!key) {
+      return {
+        ok: false,
+        unsupported: true,
+        error: '该安装方式暂不提供公开远端版本接口',
+        checkedAt,
+        at: nowMs,
+        ttlMs: this.cacheTtlMs,
+      };
+    }
+
+    const force = Boolean(options.force);
+    if (!force) {
+      const cached = this.get(source);
+      if (cached) return cached;
+    }
+
+    const active = this.inFlight.get(key);
+    if (active && (!force || active.force)) {
+      return active.promise;
+    }
+
+    const run = fetchLatestFromSource(source, this.fetchFn, this.timeoutMs).then(fetched => {
+      const doneMs = this.now();
+      const doneIso = new Date(doneMs).toISOString();
+      this.lastCheckedAt = doneIso;
+      const record: RemoteVersionRecord = fetched.ok
+        ? {
+          ok: true,
+          latestVersion: fetched.latestVersion,
+          checkedAt: doneIso,
+          at: doneMs,
+          ttlMs: this.cacheTtlMs,
+        }
+        : {
+          ok: false,
+          ...(fetched.unsupported ? { unsupported: true } : {}),
+          error: fetched.error,
+          checkedAt: doneIso,
+          at: doneMs,
+          ttlMs: fetched.unsupported ? this.cacheTtlMs : this.errorRetryMs,
+        };
+      this.cache.set(key, record);
+      return record;
+    }).finally(() => {
+      if (this.inFlight.get(key)?.promise === run) {
+        this.inFlight.delete(key);
+      }
+    });
+
+    this.inFlight.set(key, { promise: run, force });
+    return run;
+  }
+}
+
 export class CliUpdateManager {
   private readonly catalog: AgentCatalog;
   private readonly env: NodeJS.ProcessEnv;
   private readonly cacheTtlMs: number;
-  private readonly timeoutMs: number;
   private readonly maxConcurrency: number;
-  private readonly fetchFn: typeof fetch;
   private readonly now: () => number;
   private readonly readBrewTap?: (cellarVersionDir: string) => string | undefined;
-  private readonly cache = new Map<EngineId, { result: CliUpdateCheckResult; at: number; hasCustomCommand: boolean }>();
+  readonly remoteCache: RemoteVersionCache;
+  /** 记录最近一次检查过的引擎元数据，供不支持远端源的引擎回显与向后兼容 getCached(engine, match) */
+  private readonly lastCheckedByEngine = new Map<EngineId, {
+    result: CliUpdateCheckResult;
+    at: number;
+    hasCustomCommand: boolean;
+    sourceKey?: string;
+  }>();
 
   constructor(options: CliUpdateManagerOptions = {}) {
     this.catalog = options.catalog ?? DEFAULT_AGENT_CATALOG;
     this.env = options.env ?? process.env;
     this.cacheTtlMs = Math.max(1_000, options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS);
-    this.timeoutMs = Math.max(500, Math.min(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, 20_000));
     this.maxConcurrency = Math.max(1, Math.min(options.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY, 12));
-    this.fetchFn = options.fetchFn ?? fetch;
     this.now = options.now ?? Date.now;
     this.readBrewTap = options.readBrewTap;
+    this.remoteCache = new RemoteVersionCache({
+      cacheTtlMs: this.cacheTtlMs,
+      timeoutMs: options.timeoutMs,
+      fetchFn: options.fetchFn,
+      now: this.now,
+    });
   }
 
-  /** 读取未过期且与当前本机版本/自定义命令状态一致的缓存结果 */
+  getLastCheckedAt(): string | undefined {
+    let latest = this.remoteCache.getLastCheckedAt();
+    for (const entry of this.lastCheckedByEngine.values()) {
+      if (!latest || entry.result.checkedAt > latest) latest = entry.result.checkedAt;
+    }
+    return latest;
+  }
+
+  /** 将远端缓存事实与实时本机升级方案纯函数组合为 CliUpdateCheckResult（零缓存污染，切换渠道立即生效） */
+  private combinePlanAndRemote(
+    target: CliUpdateCheckTarget,
+    plan: CliUpgradePlan,
+    remote: RemoteVersionRecord,
+  ): CliUpdateCheckResult {
+    const normalizedInputVer = target.installedVersion?.trim().replace(/^v/i, '') || undefined;
+    if (!remote.ok) {
+      return {
+        engine: target.engine,
+        status: remote.unsupported ? 'unsupported' : 'error',
+        ...(normalizedInputVer ? { installedVersion: normalizedInputVer } : {}),
+        installOrigin: plan.installOrigin,
+        ...(plan.originPackage ? { originPackage: plan.originPackage } : {}),
+        canUpgradeInApp: plan.canUpgradeInApp,
+        ...(plan.upgradeCommand ? { upgradeCommand: plan.upgradeCommand } : {}),
+        reason: plan.reason ?? remote.error,
+        checkedAt: remote.checkedAt,
+      };
+    }
+
+    const latestVersion = remote.latestVersion;
+    let status: CliUpdateStatus;
+    let reason = plan.reason;
+    if (!normalizedInputVer) {
+      status = 'unsupported';
+      reason = reason ?? `远端最新 v${latestVersion}（未能读出本机版本号）`;
+    } else {
+      const cmp = compareCliVersion(normalizedInputVer, latestVersion);
+      if (cmp === null) {
+        status = 'unsupported';
+        reason = reason ?? `本机 ${normalizedInputVer} / 远端 ${latestVersion}（版本格式无法自动比对）`;
+      } else if (cmp < 0) {
+        status = 'update-available';
+      } else {
+        status = 'up-to-date';
+      }
+    }
+
+    return {
+      engine: target.engine,
+      status,
+      ...(normalizedInputVer ? { installedVersion: normalizedInputVer } : {}),
+      latestVersion,
+      installOrigin: plan.installOrigin,
+      ...(plan.originPackage ? { originPackage: plan.originPackage } : {}),
+      canUpgradeInApp: plan.canUpgradeInApp,
+      ...(plan.upgradeCommand ? { upgradeCommand: plan.upgradeCommand } : {}),
+      ...(reason ? { reason } : {}),
+      checkedAt: remote.checkedAt,
+    };
+  }
+
+  /**
+   * 推荐读路径：按当前实时的本机目标（selectedPath / realPath / candidates / installedVersion / hasCustomCommand）
+   * 实时推导升级方案，并与 RemoteVersionCache 中的远端事实纯组合；
+   * 用户切换安装渠道或升级本地版本后，无需等 15 分钟即可立刻看到正确的 installOrigin / upgradeCommand。
+   */
+  projectCached(target: CliUpdateCheckTarget): CliUpdateCheckResult | undefined {
+    if (!target.installed) return undefined;
+    const plan = this.resolvePlanForTarget(target);
+    const normalizedInputVer = target.installedVersion?.trim().replace(/^v/i, '') || undefined;
+    if (plan.versionSource.kind === 'unsupported') {
+      const meta = this.lastCheckedByEngine.get(target.engine);
+      if (!meta || this.now() - meta.at >= this.cacheTtlMs) return undefined;
+      return {
+        engine: target.engine,
+        status: 'unsupported',
+        ...(normalizedInputVer ? { installedVersion: normalizedInputVer } : {}),
+        installOrigin: plan.installOrigin,
+        ...(plan.originPackage ? { originPackage: plan.originPackage } : {}),
+        canUpgradeInApp: plan.canUpgradeInApp,
+        ...(plan.upgradeCommand ? { upgradeCommand: plan.upgradeCommand } : {}),
+        reason: plan.reason ?? (plan.canUpgradeInApp ? '官方脚本安装方式不提供版本比对，可直接重新运行官方脚本更新' : '暂不支持自动检查版本'),
+        checkedAt: meta.result.checkedAt,
+      };
+    }
+
+    const remote = this.remoteCache.get(plan.versionSource);
+    if (!remote) return undefined;
+    return this.combinePlanAndRemote(target, plan, remote);
+  }
+
+  /** 读取未过期且与当前本机版本/自定义命令状态一致的缓存结果（保留供已有单测与轻量调用兼容） */
   getCached(
     engine: EngineId,
     match?: { installedVersion?: string; hasCustomCommand?: boolean },
   ): CliUpdateCheckResult | undefined {
-    const entry = this.cache.get(engine);
+    const entry = this.lastCheckedByEngine.get(engine);
     if (!entry) return undefined;
     if (this.now() - entry.at >= this.cacheTtlMs) return undefined;
     if (match?.hasCustomCommand !== undefined && entry.hasCustomCommand !== match.hasCustomCommand) {
@@ -723,15 +946,24 @@ export class CliUpdateManager {
   listCached(): CliUpdateCheckResult[] {
     const out: CliUpdateCheckResult[] = [];
     const nowMs = this.now();
-    for (const entry of this.cache.values()) {
+    for (const entry of this.lastCheckedByEngine.values()) {
       if (nowMs - entry.at < this.cacheTtlMs) out.push({ ...entry.result });
     }
     return out;
   }
 
   invalidate(engine?: EngineId): void {
-    if (engine) this.cache.delete(engine);
-    else this.cache.clear();
+    if (engine) {
+      const prev = this.lastCheckedByEngine.get(engine);
+      this.lastCheckedByEngine.delete(engine);
+      if (prev?.sourceKey) {
+        const spec = this.catalog.get(engine);
+        if (spec) this.remoteCache.invalidate(inferVersionSourceFromCommand(spec.meta.installHint));
+      }
+    } else {
+      this.lastCheckedByEngine.clear();
+      this.remoteCache.invalidate();
+    }
   }
 
   resolvePlanForTarget(target: CliUpdateCheckTarget): CliUpgradePlan {
@@ -754,14 +986,6 @@ export class CliUpdateManager {
     const nowMs = this.now();
     const normalizedInputVer = target.installedVersion?.trim().replace(/^v/i, '') || undefined;
     const hasCustomCommand = Boolean(target.hasCustomCommand);
-    if (!options.force) {
-      const cached = this.getCached(target.engine, {
-        installedVersion: normalizedInputVer,
-        hasCustomCommand,
-      });
-      if (cached) return cached;
-    }
-
     const checkedAt = new Date(nowMs).toISOString();
     const plan = this.resolvePlanForTarget(target);
 
@@ -788,63 +1012,18 @@ export class CliUpdateManager {
         reason: plan.reason ?? (plan.canUpgradeInApp ? '官方脚本安装方式不提供版本比对，可直接重新运行官方脚本更新' : '暂不支持自动检查版本'),
         checkedAt,
       };
-      this.cache.set(target.engine, { result, at: nowMs, hasCustomCommand });
+      this.lastCheckedByEngine.set(target.engine, { result, at: nowMs, hasCustomCommand });
       return { ...result };
     }
 
-    const fetched = await fetchLatestFromSource(plan.versionSource, this.fetchFn, this.timeoutMs);
-    if (!fetched.ok) {
-      const result: CliUpdateCheckResult = {
-        engine: target.engine,
-        status: fetched.unsupported ? 'unsupported' : 'error',
-        ...(normalizedInputVer ? { installedVersion: normalizedInputVer } : {}),
-        installOrigin: plan.installOrigin,
-        ...(plan.originPackage ? { originPackage: plan.originPackage } : {}),
-        canUpgradeInApp: plan.canUpgradeInApp,
-        ...(plan.upgradeCommand ? { upgradeCommand: plan.upgradeCommand } : {}),
-        reason: plan.reason ?? fetched.error,
-        checkedAt,
-      };
-      // 网络失败短缓存（60 秒），避免反复打满超时；不支持项正常缓存
-      this.cache.set(target.engine, {
-        result,
-        at: fetched.unsupported ? nowMs : nowMs - Math.max(0, this.cacheTtlMs - 60_000),
-        hasCustomCommand,
-      });
-      return { ...result };
-    }
-
-    const latestVersion = fetched.latestVersion;
-    let status: CliUpdateStatus;
-    let reason = plan.reason;
-    if (!normalizedInputVer) {
-      status = 'unsupported';
-      reason = reason ?? `远端最新 v${latestVersion}（未能读出本机版本号）`;
-    } else {
-      const cmp = compareCliVersion(normalizedInputVer, latestVersion);
-      if (cmp === null) {
-        status = 'unsupported';
-        reason = reason ?? `本机 ${normalizedInputVer} / 远端 ${latestVersion}（版本格式无法自动比对）`;
-      } else if (cmp < 0) {
-        status = 'update-available';
-      } else {
-        status = 'up-to-date';
-      }
-    }
-
-    const result: CliUpdateCheckResult = {
-      engine: target.engine,
-      status,
-      ...(normalizedInputVer ? { installedVersion: normalizedInputVer } : {}),
-      latestVersion,
-      installOrigin: plan.installOrigin,
-      ...(plan.originPackage ? { originPackage: plan.originPackage } : {}),
-      canUpgradeInApp: plan.canUpgradeInApp,
-      ...(plan.upgradeCommand ? { upgradeCommand: plan.upgradeCommand } : {}),
-      ...(reason ? { reason } : {}),
-      checkedAt,
-    };
-    this.cache.set(target.engine, { result, at: nowMs, hasCustomCommand });
+    const remote = await this.remoteCache.fetch(plan.versionSource, { force: options.force });
+    const result = this.combinePlanAndRemote(target, plan, remote);
+    this.lastCheckedByEngine.set(target.engine, {
+      result,
+      at: remote.at,
+      hasCustomCommand,
+      sourceKey: versionSourceKey(plan.versionSource),
+    });
     return { ...result };
   }
 

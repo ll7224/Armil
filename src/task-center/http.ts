@@ -55,6 +55,7 @@ import {
 import type { CliScanner } from './cli-scanner.js';
 import { CliInstallManager } from './cli-installer.js';
 import { CliUpdateManager } from './cli-updater.js';
+import { EngineLifecycleCoordinator } from './engine-lifecycle-coordinator.js';
 import type { AccountAuthManager } from './account-auth.js';
 import type { AccountPoolSelector } from './account-pool.js';
 import { collectAccountUsageSummaries } from './account-usage.js';
@@ -234,6 +235,7 @@ export interface TaskCenterApiDeps {
     registrySync?: AcpRegistrySyncService;
     cliInstaller?: CliInstallManager;
     cliUpdater?: CliUpdateManager;
+    engineCoordinator?: EngineLifecycleCoordinator;
     collaborationPresets?: CollaborationPresetStore;
   };
   /** 驾驶舱会话的附件存储；没有时上传接口返回 409，发布与发消息不接受附件 */
@@ -619,6 +621,20 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
   const cliUpdater = deps.cockpit
     ? (deps.cockpit.cliUpdater ?? new CliUpdateManager({ catalog: deps.cockpit.engineAccounts?.catalog }))
     : undefined;
+  const engineCoordinator = deps.cockpit?.engineCoordinator
+    ?? (deps.cockpit?.engineAccounts && deps.cockpit.cliScanner && cliUpdater
+      ? new EngineLifecycleCoordinator({
+        engineAccounts: deps.cockpit.engineAccounts,
+        cliScanner: deps.cockpit.cliScanner,
+        cliUpdater,
+        cliInstaller,
+        modelCatalog: deps.cockpit.modelCatalog,
+        executor: deps.cockpit.executor,
+        store,
+        backgroundUpdateIntervalMs: 0,
+        warmUpdatesOnStart: false,
+      })
+      : undefined);
   const collaborationPresets = deps.cockpit
     ? (deps.cockpit.collaborationPresets ?? new CollaborationPresetStore(store.getDatabase()))
     : undefined;
@@ -2366,6 +2382,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         registrySync,
         cliInstaller,
         cliUpdater,
+        engineCoordinator,
         collaborationPresets,
         pricing: deps.cockpit.pricing,
         defaultProject: () => cockpitProjectConfig(getCockpitDefaultProjectId()),
@@ -4904,7 +4921,12 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     handler.__disposeKeepAwake = () => hostKeepAwake.stop();
   }
   if (cliInstaller && !deps.cockpit?.cliInstaller) {
-    handler.__disposeCliInstaller = () => cliInstaller.stopAll();
+    handler.__disposeCliInstaller = () => {
+      if (engineCoordinator && !deps.cockpit?.engineCoordinator) engineCoordinator.stop();
+      cliInstaller.stopAll();
+    };
+  } else if (engineCoordinator && !deps.cockpit?.engineCoordinator) {
+    handler.__disposeCliInstaller = () => engineCoordinator.stop();
   }
   return handler;
 }

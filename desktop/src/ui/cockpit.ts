@@ -2192,6 +2192,14 @@ export class CockpitApp {
     return this.skillsCtrlLoading;
   }
 
+  private setActiveView(view: 'sessions' | 'skills' | 'engines'): void {
+    const prev = this.activeView;
+    this.activeView = view;
+    if (prev === 'engines' && view !== 'engines') {
+      this.enginesCtrl?.deactivate();
+    }
+  }
+
   private ensureEnginesCtrl(): Promise<EnginesAccountsController> {
     if (this.enginesCtrl) return Promise.resolve(this.enginesCtrl);
     if (!this.enginesCtrlLoading) {
@@ -2202,8 +2210,9 @@ export class CockpitApp {
           client: this.client,
           opener: this.opener,
           isOnline: () => this.online,
+          isActiveView: () => this.activeView === 'engines',
           onClose: () => {
-            this.activeView = 'sessions';
+            this.setActiveView('sessions');
             this.render();
           },
           onMutated: () => {
@@ -2386,8 +2395,8 @@ export class CockpitApp {
             }
           }
         }
-        if (ev && (ev.type === 'cockpit.engines.updated' || ev.type === 'cockpit.accounts.updated') && this.activeView === 'engines') {
-          void this.enginesCtrl?.load();
+        if (ev && (ev.type === 'cockpit.engines.updated' || ev.type === 'cockpit.accounts.updated')) {
+          this.enginesCtrl?.notifyEvent(ev);
         }
         void this.refresh();
       },
@@ -3112,7 +3121,7 @@ export class CockpitApp {
       this.closeContextMenu();
       this.closeProjectMenu();
       if (this.activeView !== 'sessions') {
-        this.activeView = 'sessions';
+        this.setActiveView('sessions');
         this.render();
       }
       options?.onAfterSelect?.();
@@ -3132,7 +3141,7 @@ export class CockpitApp {
     });
   }
   private select(id?: string): void {
-    this.activeView = 'sessions';
+    this.setActiveView('sessions');
     this.slashCtrl.close();
     const shellMain = this.getShellRefs()?.main;
     if (shellMain) {
@@ -4207,11 +4216,11 @@ export class CockpitApp {
       if (silent) {
         this.renderRailState(true);
         this.syncNewEngineStrip();
-        if (this.activeView === 'engines') void this.enginesCtrl?.load();
+        if (this.activeView === 'engines') this.enginesCtrl?.requestSync('command-followup');
       } else {
         this.render();
         this.renderRailState(true);
-        if (this.activeView === 'engines') void this.enginesCtrl?.load();
+        if (this.activeView === 'engines') this.enginesCtrl?.requestSync('command-followup');
       }
     }
   }
@@ -10510,7 +10519,7 @@ export class CockpitApp {
       if (!ok) {
         this.closeConfirmDialog();
         if (this.activeView !== 'sessions') {
-          this.activeView = 'sessions';
+          this.setActiveView('sessions');
           this.render();
         }
         this.activateWorkbenchTab(tab.id);
@@ -10523,7 +10532,7 @@ export class CockpitApp {
     if (remainingDirty.length > 0) {
       this.closeConfirmDialog();
       if (this.activeView !== 'sessions') {
-        this.activeView = 'sessions';
+        this.setActiveView('sessions');
         this.render();
       }
       this.activateWorkbenchTab(remainingDirty[0].id);
@@ -12798,7 +12807,7 @@ export class CockpitApp {
       }
       if (target.hasAttribute('data-rail-engines')) {
         if (this.activeView === 'engines') {
-          this.activeView = 'sessions';
+          this.setActiveView('sessions');
           this.render();
         } else {
           this.openEnginesView();
@@ -13089,7 +13098,7 @@ export class CockpitApp {
       }
       if (target.hasAttribute('data-rail-toggle-nav')) {
         if (this.activeView === 'skills' || this.activeView === 'engines') {
-          this.activeView = 'sessions';
+          this.setActiveView('sessions');
           this.render();
         } else {
           this.navAutoCollapsedByWorkbench = false;
@@ -18450,7 +18459,7 @@ export class CockpitApp {
   // ===== 技能管理视图与 `/` 补全控制器桥接 =====
 
   private openSkillsView(tab?: SkillsViewTab, focusSkillName?: string, focusSkillId?: string): void {
-    this.activeView = 'skills';
+    this.setActiveView('skills');
     this.railPopover = null;
     this.modelEffortPopover = null;
     this.permissionPopover = null;
@@ -18475,7 +18484,7 @@ export class CockpitApp {
   }
 
   private openEnginesView(engine?: CockpitEngineId): void {
-    this.activeView = 'engines';
+    this.setActiveView('engines');
     this.railPopover = null;
     this.modelEffortPopover = null;
     this.permissionPopover = null;

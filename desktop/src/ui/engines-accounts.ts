@@ -108,12 +108,21 @@ export interface EnginesAccountsViewState {
   canOpenProcesses?: boolean;
   commandDraft?: string;
   envDraft?: string;
+  draftExternalConflict?: boolean;
+  updatesCheckedAt?: string;
   customModelDraft?: string;
   confirmDeleteCustom?: string;
   updateGuideEngine?: CockpitEngineId;
   testResult?: { ok: boolean; message: string };
   modal?: EnginesViewModalState;
   online: boolean;
+}
+
+export interface EnginesAccountsPageSlots {
+  header: string;
+  notice: string;
+  rail: string;
+  detail: string;
 }
 
 const NATIVE_FULL_ISOLATED = new Set(['claude-code', 'codex', 'agy']);
@@ -1312,7 +1321,7 @@ function renderEngineMetaLinks(
   return parts.join('');
 }
 
-export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): string {
+export function renderEnginesAccountsSlots(state: EnginesAccountsViewState): EnginesAccountsPageSlots {
   const isAll = state.selectedTab === 'all';
   const dis = state.online ? '' : ' disabled';
   const railQuery = (state.railSearch ?? '').trim().toLowerCase();
@@ -1404,6 +1413,7 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
   let totalAccounts = 0;
   const global7d: Aggregate7dSummary = { costUsd: 0, tokens: 0, hasPriced: false, hasUnknown: false };
   const probeTimestamps: string[] = [];
+  if (state.updatesCheckedAt) probeTimestamps.push(state.updatesCheckedAt);
   for (const eng of state.engines) {
     totalReady += eng.poolSummary.ready;
     totalAccounts += eng.poolSummary.total;
@@ -1414,6 +1424,7 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
     if (s.hasUnknown) global7d.hasUnknown = true;
     const st = resolveEngineStatus(eng, state.liveEngineStatuses);
     if (st?.probedAt) probeTimestamps.push(st.probedAt);
+    if (eng.updateInfo?.checkedAt) probeTimestamps.push(eng.updateInfo.checkedAt);
   }
   const latestProbeLabel = formatAgeLabel(probeTimestamps.sort().at(-1));
 
@@ -1682,7 +1693,7 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
     </div>` : ''}`;
 
     const engCatalog = catalogById.get(eng.engine);
-    const standaloneCmd = !eng.installHint.manualOnly ? eng.installHint.command?.trim() : '';
+    const standaloneCmd = !eng.installHint?.manualOnly ? eng.installHint?.command?.trim() ?? '' : '';
     const supportsStandaloneSwitch = Boolean(
       updateInfo?.installOrigin === 'app-bundle'
       && !updateInfo.canUpgradeInApp
@@ -1714,10 +1725,18 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
         </div>`
       : '';
 
+    const draftConflictHtml = state.draftExternalConflict
+      ? `<div class="ea-draft-conflict" data-ea-draft-conflict role="status">
+          <span>服务端配置已更新，当前保留你的未保存草稿</span>
+          <button type="button" class="btn-ghost ea-btn-xs" data-ea-reset-draft>载入最新</button>
+        </div>`
+      : '';
+
     const cliDrawerHtml = `<details class="ea-cli-drawer"${updateGuideOpen ? ' open' : ''}>
       <summary class="ea-cli-summary">${EA_ICONS.sliders}<span>二进制路径、版本来源与环境变量覆盖（免重启生效）</span></summary>
       <div class="ea-cli-panel">
         ${cliUpdateRowHtml}
+        ${draftConflictHtml}
         ${eng.candidates.length > 1 ? `<div class="ea-candidates"><span>已发现安装：</span>${eng.candidates.map(c => `<button type="button" class="btn-ghost ea-btn-sm" data-ea-pick-candidate="${esc(c.path)}">${esc(c.path)}${c.version ? ` (v${esc(c.version)})` : ''}</button>`).join('')}</div>` : ''}
         <div class="ea-cli-grid">
           <label class="cockpit-branch-field"><span>自定义启动命令（空格分隔，留空恢复自动扫描）</span>
@@ -1775,7 +1794,7 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
             </div>
           </div>
 
-          ${!eng.installed ? `<div class="ea-install-card">
+          ${!eng.installed && eng.installHint?.command ? `<div class="ea-install-card">
             <span class="ea-install-title">官方安装命令</span>
             <code class="ea-install-cmd">${esc(eng.installHint.command)}</code>
             <button type="button" class="btn-ink ea-btn-xs" data-ea-start-install="${esc(eng.engine)}"${dis}>下载并启用</button>
@@ -1805,12 +1824,12 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
       mainBody = `${heroHtml}
         ${state.testResult ? `<p class="${state.testResult.ok ? 'ea-ok' : 'ea-error'}" role="status">${esc(state.testResult.message)}</p>` : ''}
         <div class="ea-toolbar-group">
-          ${!eng.installed && !isCustom ? `<div class="ea-install-card">
+          ${!eng.installed && !isCustom && eng.installHint?.command ? `<div class="ea-install-card">
             <span class="ea-install-title">${eng.installHint.manualOnly ? '手动安装指引' : '安装命令'}</span>
             <code class="ea-install-cmd">${esc(eng.installHint.command)}</code>
             <button type="button" class="btn-line ea-btn-xs" data-ea-copy-cmd="${esc(eng.installHint.command)}">复制</button>
             ${eng.installHint.manualOnly
-              ? `<button type="button" class="btn-ink ea-btn-xs" data-ea-open-docs="${esc(eng.installHint.docsUrl)}">官方文档</button>`
+              ? `<button type="button" class="btn-ink ea-btn-xs" data-ea-open-docs="${esc(eng.installHint.docsUrl ?? '')}">官方文档</button>`
               : `<button type="button" class="btn-ink ea-btn-xs" data-ea-start-install="${esc(eng.engine)}"${dis}>下载并启用</button>`}
           </div>` : ''}
           ${cliDrawerHtml}
@@ -1822,8 +1841,7 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
 
   const showAddAccountBtn = !selectedUninstalled && (isAll || (current && resolveAccountPoolMode(current) === 'full-isolated'));
 
-  return `<header class="ea-header">
-      <div class="ea-header-left">
+  const header = `<div class="ea-header-left">
         <button type="button" class="btn-ghost ea-back-btn" data-ea-close>${EA_ICONS.back}<span>返回会话</span></button>
         <h1>Agent 接入中心</h1>
       </div>
@@ -1832,14 +1850,13 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
         <button type="button" class="btn-line ea-top-btn" data-ea-check-updates${dis || (state.checkingUpdates ? ' disabled' : '')}>${EA_ICONS.upgrade}<span>${state.checkingUpdates ? '检查中…' : '检查更新'}</span></button>
         <button type="button" class="btn-line ea-top-btn" data-ea-scan${dis || (state.scanning ? ' disabled' : '')}>${EA_ICONS.scan}<span>${state.scanning ? '扫描中…' : '扫描本机'}</span></button>
         ${showAddAccountBtn ? `<button type="button" class="btn-ink ea-top-btn" data-ea-open-add="oauth"${dis}>${EA_ICONS.plus}<span>添加账号</span></button>` : ''}
-      </div>
-    </header>
+      </div>`;
 
-    ${state.notice ? `<div class="ea-notice${state.notice.tone === 'error' ? ' is-error' : ''}" role="status">${esc(state.notice.text)}</div>` : ''}
+  const notice = state.notice
+    ? `<div class="ea-notice${state.notice.tone === 'error' ? ' is-error' : ''}" role="status">${esc(state.notice.text)}</div>`
+    : '';
 
-    <div class="ea-content ea-master-detail">
-      <aside class="ea-master-rail" aria-label="Agent 引擎列表">
-        <div class="ea-rail-top">
+  const rail = `<div class="ea-rail-top">
           <input type="search" class="ea-rail-search" data-ea-rail-search value="${esc(state.railSearch ?? '')}" placeholder="筛选 Agent…">
           ${allCatHtml}
         </div>
@@ -1854,11 +1871,18 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
             <button type="button" class="btn-ghost ea-rail-foot-link" data-ea-open-discovery="custom">${EA_ICONS.plus}<span>自定义 ACP</span></button>
             <button type="button" class="btn-ghost ea-rail-foot-link" data-ea-open-discovery="catalog">${EA_ICONS.search}<span>发现 / Registry</span></button>
           </div>
-        </div>
-      </aside>
-      <section class="ea-detail-pane">
-        ${mainBody}
-      </section>
+        </div>`;
+
+  return { header, notice, rail, detail: mainBody };
+}
+
+export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): string {
+  const slots = renderEnginesAccountsSlots(state);
+  return `<header class="ea-header" data-ea-header-slot>${slots.header}</header>
+    <div class="ea-notice-slot" data-ea-notice-slot>${slots.notice}</div>
+    <div class="ea-content ea-master-detail">
+      <aside class="ea-master-rail" aria-label="Agent 引擎列表" data-ea-rail-slot>${slots.rail}</aside>
+      <section class="ea-detail-pane" data-ea-detail-slot>${slots.detail}</section>
     </div>`;
 }
 

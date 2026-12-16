@@ -30,10 +30,12 @@ import { extractCockpitPushCandidate, PushRelayService } from './push-relay.js';
 import { LocalSkillCatalog } from './session-skills.js';
 import { EngineAccountRegistry, extractLocalCommandsFromConfig } from './engine-account-registry.js';
 import { CliScanner } from './cli-scanner.js';
+import { CliInstallManager } from './cli-installer.js';
+import { CliUpdateManager } from './cli-updater.js';
+import { EngineLifecycleCoordinator } from './engine-lifecycle-coordinator.js';
 import { AccountAuthManager } from './account-auth.js';
 import { AccountPoolSelector } from './account-pool.js';
 import { applyAccountEnvironment, prepareAccountEnvironment } from './account-isolation.js';
-import { runScanAndSyncRegistry } from './cockpit-engines-routes.js';
 import { AttachmentStore } from './attachments.js';
 import { MachineStore } from './machines.js';
 import { SharedCliSlots } from '../cli/shared-slots.js';
@@ -117,6 +119,8 @@ const engineAccounts = nativeLocal ? new EngineAccountRegistry({
   store,
 }) : undefined;
 const cliScanner = nativeLocal ? new CliScanner({ catalog: engineAccounts?.catalog }) : undefined;
+const cliInstaller = nativeLocal ? new CliInstallManager({ catalog: engineAccounts?.catalog }) : undefined;
+const cliUpdater = nativeLocal ? new CliUpdateManager({ catalog: engineAccounts?.catalog }) : undefined;
 /**
  * Agent 池与执行器：direct 引擎经代理直连模型 API；CLI 引擎按配置在 Docker Worker 中运行，或用模拟执行器。
  * Docker 不可用时 CLI 类阶段停在就绪并展示原因，绝不退回宿主机直接执行；每分钟重新自检一次。
@@ -425,6 +429,17 @@ const stopPushSubscription = localCli instanceof LocalStageExecutor && nativeLoc
 const coreRuntime = createCoreRuntimeInspector({
   isConfigRestartRequired: () => setup.view().restartRequired,
 });
+const engineCoordinator = nativeLocal && engineAccounts && cliScanner && cliUpdater && localCli instanceof LocalStageExecutor
+  ? new EngineLifecycleCoordinator({
+    engineAccounts,
+    cliScanner,
+    cliUpdater,
+    cliInstaller,
+    modelCatalog,
+    executor: localCli,
+    store,
+  })
+  : undefined;
 const server = createTaskCenterServer({
   store, tokens, projects: config.projects, projectRegistry, ledger,
   setup,
@@ -455,6 +470,9 @@ const server = createTaskCenterServer({
     ...(skillCatalog ? { skillCatalog } : {}),
     ...(engineAccounts ? { engineAccounts } : {}),
     ...(cliScanner ? { cliScanner } : {}),
+    ...(cliInstaller ? { cliInstaller } : {}),
+    ...(cliUpdater ? { cliUpdater } : {}),
+    ...(engineCoordinator ? { engineCoordinator } : {}),
     ...(authManager ? { authManager } : {}),
     ...(accountPool ? { accountPool } : {}),
     ...(config.pricing.length ? { pricing: config.pricing } : {}),
@@ -529,14 +547,13 @@ if (modelCatalog || skillCatalog) {
       }
     }
   };
-  if (engineAccounts && cliScanner) {
-    // 驾驶舱零配置冷启动自动 Preflight 扫描（AP-01 / AP-02）：先扫本机已安装 CLI 再启动监视与预热
-    void runScanAndSyncRegistry(
-      { engineAccounts, cliScanner, modelCatalog },
-      { autoToggleIfUnconfigured: config.agents.length === 0 },
-    ).catch(() => {}).finally(() => {
-      startWarm(engineAccounts.enabledEngines());
-    });
+  if (engineCoordinator && engineAccounts) {
+    // 驾驶舱零配置冷启动自动 Preflight 扫描 + 异步远端版本缓存预热（禁用引擎默认跳过，零 SSE 噪声）
+    void engineCoordinator.start({ autoToggleIfUnconfigured: config.agents.length === 0 })
+      .catch(() => {})
+      .finally(() => {
+        startWarm(engineAccounts.enabledEngines());
+      });
   } else {
     const configuredEngines = [...new Set(config.agents.map(agent => agent.engine).filter(isSessionModelEngine))];
     startWarm(configuredEngines);
@@ -593,6 +610,7 @@ async function shutdown(signal: string): Promise<void> {
   clearInterval(lockHeartbeat);
   clearInterval(dockerTimer);
   intake.stop();
+  engineCoordinator?.stop();
   authManager?.stop();
   modelCatalog?.stop();
   skillCatalog?.stop();
