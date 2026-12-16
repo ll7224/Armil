@@ -307,6 +307,7 @@ export type CockpitCliInstallOrigin =
   | 'homebrew-formula'
   | 'homebrew-cask'
   | 'uv'
+  | 'standalone'
   | 'app-bundle'
   | 'script'
   | 'custom'

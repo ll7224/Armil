@@ -3131,7 +3131,7 @@ button.session-switch-chip:focus-visible { outline: 2px solid var(--accent); out
 .ea-hero-title-group h2 { margin: 0; font: 600 16px/1.35 var(--ui); color: var(--text-primary); }
 .ea-hero-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .ea-hero-ver { font-family: var(--mono); font-size: 12px; color: var(--text-secondary); }
-.ea-hero-ver.is-upgradable { padding: 2px 8px; border-radius: var(--radius-sm); background: var(--accent-soft); color: var(--accent); font-weight: 500; }
+.ea-hero-ver.is-upgradable { display: inline-flex; align-items: center; height: 24px; padding: 0 8px; border-radius: var(--radius-sm); background: var(--accent-soft); color: var(--accent); font-weight: 500; }
 .ea-hero-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .ea-cap-strip {
   display: flex;
@@ -3359,8 +3359,9 @@ button.session-switch-chip:focus-visible { outline: 2px solid var(--accent); out
 .ea-cli-summary:hover { color: var(--text-primary); }
 .ea-cli-panel { display: grid; gap: 12px; padding: 4px 0 16px; border-top: 1px solid var(--border); }
 .ea-cli-update-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding-top: 8px; font-size: 13px; color: var(--text-secondary); }
+.ea-cli-update-row.is-highlighted { margin-top: 8px; padding: 12px 16px; border: 1px solid var(--accent); border-radius: var(--radius-sm); background: var(--accent-soft); color: var(--text-primary); }
 .ea-cli-update-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.ea-cli-update-meta code { font-family: var(--mono); font-size: 12px; color: var(--text-primary); }
+.ea-cli-update-meta code { display: inline-flex; align-items: center; height: 24px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--canvas); font-family: var(--mono); font-size: 12px; color: var(--text-primary); }
 .ea-cli-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin-top: 8px; }
 .ea-candidates { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 8px; font-size: 14px; color: var(--text-secondary); }
 
@@ -3836,6 +3837,7 @@ button.session-switch-chip:focus-visible { outline: 2px solid var(--accent); out
 .ea-install-note-row { padding-top: 4px; }
 .ea-install-progress { display: flex; flex-direction: column; gap: 12px; padding-top: 8px; }
 .ea-install-stage-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; }
+.ea-install-stage-right { display: inline-flex; align-items: center; gap: 8px; flex: none; }
 .ea-install-stage { font-weight: 600; color: var(--text-primary); }
 .ea-install-stage.is-ok { color: var(--ea-ok); }
 .ea-install-stage.is-error { color: var(--stop); }

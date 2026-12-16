@@ -110,6 +110,7 @@ export interface EnginesAccountsViewState {
   envDraft?: string;
   customModelDraft?: string;
   confirmDeleteCustom?: string;
+  updateGuideEngine?: CockpitEngineId;
   testResult?: { ok: boolean; message: string };
   modal?: EnginesViewModalState;
   online: boolean;
@@ -743,43 +744,45 @@ function renderModelPrefsSection(eng: CockpitEngineFullView, state: EnginesAccou
   </section>`;
 }
 
-function formatInstallOriginLabel(origin: CockpitCliInstallOrigin, pkg?: string): string {
+function formatInstallOriginLabel(origin: CockpitCliInstallOrigin, pkg?: string, selectedPath?: string): string {
   if (origin === 'homebrew-cask') return pkg ? `Homebrew Cask (${pkg})` : 'Homebrew Cask';
   if (origin === 'homebrew-formula') return pkg ? `Homebrew (${pkg})` : 'Homebrew';
   if (origin === 'npm') return pkg ? `npm (${pkg})` : 'npm';
   if (origin === 'pnpm') return pkg ? `pnpm (${pkg})` : 'pnpm';
   if (origin === 'bun') return pkg ? `bun (${pkg})` : 'bun';
   if (origin === 'uv') return pkg ? `uv (${pkg})` : 'uv';
-  if (origin === 'app-bundle') return '桌面应用内置';
+  if (origin === 'standalone') return '官方独立安装器';
+  if (origin === 'app-bundle') {
+    const appName = /(?:^|\/)([^/]+\.app)\/Contents\//i.exec((selectedPath ?? '').replace(/\\/g, '/'))?.[1];
+    return appName ? `桌面应用内置 (${appName})` : '桌面应用内置';
+  }
   if (origin === 'script') return '官方安装脚本';
   if (origin === 'custom') return '自定义命令';
   return '本机路径';
 }
 
 function renderInlineUpgradePanel(session: CockpitInstallSessionView): string {
-  const pct = session.status === 'succeeded'
-    ? 100
-    : session.status === 'verifying'
-      ? 90
-      : session.status === 'failed'
-        ? 100
-        : 56;
+  const isInstall = session.action !== 'upgrade';
+  const pct = session.status === 'verifying'
+    ? 90
+    : session.status === 'failed'
+      ? 100
+      : 56;
   const statusText = session.status === 'running'
-    ? '升级中…'
+    ? (isInstall ? '安装中…' : '升级中…')
     : session.status === 'verifying'
-      ? '校验版本并回收旧进程…'
-      : session.status === 'succeeded'
-        ? '已完成'
-        : session.status === 'cancelled'
-          ? '已取消'
-          : '已中止';
+      ? (isInstall ? '校验版本并切换 CLI…' : '校验版本并回收旧进程…')
+      : '已中止';
   return `<div class="ea-upgrade-panel" data-ea-upgrade-panel="${esc(session.engine)}" data-ea-install-status="${esc(session.status)}">
     <div class="ea-install-stage-row">
-      <span class="ea-install-stage${session.status === 'failed' ? ' is-error' : session.status === 'succeeded' ? ' is-ok' : ''}">${esc(session.stage)}</span>
-      <span class="ea-muted-sm">${statusText}</span>
+      <span class="ea-install-stage${session.status === 'failed' ? ' is-error' : ''}">${esc(session.stage)}</span>
+      <span class="ea-install-stage-right">
+        <span class="ea-muted-sm">${statusText}</span>
+        ${session.status === 'failed' ? `<button type="button" class="btn-ghost ea-btn-xs" data-ea-dismiss-upgrade="${esc(session.engine)}">收起</button>` : ''}
+      </span>
     </div>
     <div class="ea-install-bar${session.status === 'running' || session.status === 'verifying' ? ' is-active' : ''}">
-      <div class="ea-install-bar-fill${session.status === 'succeeded' ? ' is-ok' : session.status === 'failed' ? ' is-stop' : ''}" style="width:${pct}%"></div>
+      <div class="ea-install-bar-fill${session.status === 'failed' ? ' is-stop' : ''}" style="width:${pct}%"></div>
     </div>
     ${session.error ? `<p class="ea-error" role="alert">${esc(session.error)}</p>` : ''}
     <pre class="ea-install-log">${esc(session.outputTail || `$ ${session.command}`)}</pre>
@@ -1267,6 +1270,7 @@ interface InstalledRailItem {
   version?: string;
   latestVersion?: string;
   hasUpdate?: boolean;
+  canUpgradeInApp?: boolean;
   enabled: boolean;
   installed: boolean;
   isFullIsolated: boolean;
@@ -1337,6 +1341,7 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
       version: eng.version ?? liveStatus?.version,
       latestVersion: eng.updateInfo?.status === 'update-available' ? eng.updateInfo.latestVersion : undefined,
       hasUpdate: eng.updateInfo?.status === 'update-available',
+      canUpgradeInApp: Boolean(eng.updateInfo?.canUpgradeInApp),
       enabled: eng.enabled,
       installed: eng.installed,
       isFullIsolated: isFull,
@@ -1450,7 +1455,7 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
       : item.hasWarn
         ? '<i class="ea-rail-dot is-warn" title="存在冷却或异常账号" aria-hidden="true"></i>'
         : item.hasUpdate
-          ? `<i class="ea-rail-dot is-accent" title="可升级至 v${esc(item.latestVersion ?? '')}" aria-hidden="true"></i>`
+          ? `<i class="ea-rail-dot is-accent" title="${esc(item.canUpgradeInApp ? `可一键升级至 v${item.latestVersion ?? ''}` : `发现新版本 v${item.latestVersion ?? ''}（点击查看更新方式）`)}" aria-hidden="true"></i>`
           : '';
     return `<div class="ea-rail-row is-brand-${brand}${active}${item.enabled ? '' : ' is-off'}" data-ea-rail-engine="${esc(item.engine)}" data-ea-select-engine="${esc(item.engine)}"${item.draggable ? ` data-ea-drag-engine="${esc(item.engine)}" draggable="true"` : ''}>
       <span class="ea-rail-icon ${agentEngineClass(item.engine)}" aria-hidden="true">${agentEngineIcon(item.iconKey)}</span>
@@ -1621,8 +1626,8 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
     const metaLinks = renderEngineMetaLinks(eng, liveStatus, Boolean(state.canOpenSkills));
     const updateInfo = eng.updateInfo;
     const upgradeSession = state.installsByEngine?.get(eng.engine) ?? eng.activeInstall;
-    const isUpgradeSession = upgradeSession?.action === 'upgrade';
-    const isUpgrading = Boolean(isUpgradeSession && (upgradeSession?.status === 'running' || upgradeSession?.status === 'verifying'));
+    const isInlineSession = Boolean(upgradeSession && (upgradeSession.action === 'upgrade' || eng.installed));
+    const isUpgrading = Boolean(isInlineSession && (upgradeSession?.status === 'running' || upgradeSession?.status === 'verifying'));
     const hasNewVersion = Boolean(eng.installed && updateInfo?.status === 'update-available' && updateInfo.latestVersion);
     const displayVersion = eng.version ?? updateInfo?.installedVersion;
     const versionBadgeHtml = hasNewVersion
@@ -1631,11 +1636,15 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
         ? `<code class="ea-hero-ver">v${esc(displayVersion)}</code>`
         : '';
     const upgradeHeroBtnHtml = isUpgrading && upgradeSession
-      ? `<button type="button" class="btn-line ea-btn-sm" data-ea-cancel-install="${esc(upgradeSession.installId)}"${dis}>取消升级</button>`
+      ? `<button type="button" class="btn-line ea-btn-sm" data-ea-cancel-install="${esc(upgradeSession.installId)}"${dis}>${upgradeSession.action === 'upgrade' ? '取消升级' : '取消安装'}</button>`
       : hasNewVersion && updateInfo?.canUpgradeInApp
         ? `<button type="button" class="btn-ink ea-btn-sm" data-ea-start-upgrade="${esc(eng.engine)}"${dis}>${EA_ICONS.upgradeSm}<span>升级到 v${esc(updateInfo.latestVersion ?? '')}</span></button>`
-        : '';
-    const upgradePanelHtml = isUpgradeSession && upgradeSession
+        : hasNewVersion
+          ? `<button type="button" class="btn-line ea-btn-sm" data-ea-show-update-guide="${esc(eng.engine)}" title="${esc(updateInfo?.reason ?? '查看更新方式')}">${EA_ICONS.upgradeSm}<span>更新方式</span></button>`
+          : '';
+    const upgradePanelHtml = isInlineSession
+      && upgradeSession
+      && (upgradeSession.status === 'running' || upgradeSession.status === 'verifying' || upgradeSession.status === 'failed')
       ? renderInlineUpgradePanel(upgradeSession)
       : '';
 
@@ -1672,26 +1681,40 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
       ${capTags.map(tag => `<span class="ea-cap-item"><i class="ea-cap-dot" aria-hidden="true"></i><span>${esc(tag)}</span></span>`).join('')}
     </div>` : ''}`;
 
+    const engCatalog = catalogById.get(eng.engine);
+    const standaloneCmd = !eng.installHint.manualOnly ? eng.installHint.command?.trim() : '';
+    const supportsStandaloneSwitch = Boolean(
+      updateInfo?.installOrigin === 'app-bundle'
+      && !updateInfo.canUpgradeInApp
+      && standaloneCmd
+      && (eng.engine === 'codex' || eng.engine === 'agy'),
+    );
+    const standalonePrereqOk = !engCatalog?.installPrereq || engCatalog.installPrereq.available;
+    const updateGuideOpen = state.updateGuideEngine === eng.engine;
+    const displayCmd = updateInfo?.upgradeCommand || (supportsStandaloneSwitch ? standaloneCmd : '');
     const cliUpdateRowHtml = eng.installed && updateInfo
-      ? `<div class="ea-cli-update-row" data-ea-update-row="${esc(eng.engine)}">
+      ? `<div class="ea-cli-update-row${updateGuideOpen ? ' is-highlighted' : ''}" data-ea-update-row="${esc(eng.engine)}">
           <div class="ea-cli-update-meta">
-            <span>来源：${esc(formatInstallOriginLabel(updateInfo.installOrigin, updateInfo.originPackage))}</span>
+            <span>来源：${esc(formatInstallOriginLabel(updateInfo.installOrigin, updateInfo.originPackage, eng.selectedPath))}</span>
             ${updateInfo.status === 'up-to-date' && updateInfo.latestVersion ? `<span class="ea-chip is-ok">已是最新 v${esc(updateInfo.latestVersion)}</span>` : ''}
-            ${updateInfo.upgradeCommand ? `<code>${esc(updateInfo.upgradeCommand)}</code>` : ''}
             ${updateInfo.reason ? `<span>${esc(updateInfo.reason)}</span>` : ''}
+            ${displayCmd ? `<code>${esc(displayCmd)}</code>` : ''}
           </div>
           <div class="ea-inline-actions">
+            ${supportsStandaloneSwitch && standalonePrereqOk && !isUpgrading
+              ? `<button type="button" class="btn-ink ea-btn-sm" data-ea-start-install="${esc(eng.engine)}"${dis}>${EA_ICONS.downloadSm}<span>安装独立版${updateInfo.latestVersion ? ` v${esc(updateInfo.latestVersion)}` : ''}</span></button>`
+              : ''}
             ${updateInfo.canUpgradeInApp && !isUpgrading && !hasNewVersion && updateInfo.installOrigin === 'script'
               ? `<button type="button" class="btn-line ea-btn-sm" data-ea-start-upgrade="${esc(eng.engine)}"${dis}>运行官方脚本更新</button>`
               : ''}
-            ${updateInfo.upgradeCommand
-              ? `<button type="button" class="btn-ghost ea-btn-sm" data-ea-copy-cmd="${esc(updateInfo.upgradeCommand)}">复制升级命令</button>`
+            ${displayCmd
+              ? `<button type="button" class="btn-ghost ea-btn-sm" data-ea-copy-cmd="${esc(displayCmd)}">${updateInfo.upgradeCommand ? '复制升级命令' : '复制安装命令'}</button>`
               : ''}
           </div>
         </div>`
       : '';
 
-    const cliDrawerHtml = `<details class="ea-cli-drawer">
+    const cliDrawerHtml = `<details class="ea-cli-drawer"${updateGuideOpen ? ' open' : ''}>
       <summary class="ea-cli-summary">${EA_ICONS.sliders}<span>二进制路径、版本来源与环境变量覆盖（免重启生效）</span></summary>
       <div class="ea-cli-panel">
         ${cliUpdateRowHtml}

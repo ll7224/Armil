@@ -10,7 +10,7 @@
  */
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { accessSync, constants as fsConstants } from 'node:fs';
+import { accessSync, constants as fsConstants, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -100,17 +100,32 @@ const SHELL_META_RE = /[|&;<>`$()]/;
 const SAFE_UPGRADE_NPM_RE = /^npm install -g (?:(?:@[a-z0-9._-]+\/)?[a-z0-9][a-z0-9@._+-]*(?:\s+|$))+$/i;
 const SAFE_UPGRADE_BREW_RE = /^brew upgrade (?:--cask )?[a-z0-9][a-z0-9@._+-]{0,63}$/i;
 const SAFE_UPGRADE_UV_RE = /^uv tool upgrade [a-z0-9][a-z0-9._+-]{0,127}$/i;
+const CODEX_STANDALONE_BIN_RE = /\/packages\/standalone\/(?:current|releases\/[^/]+)\/bin\/codex(?:\.exe)?$/i;
 
 function isAllowedUpgradeCommand(
   command: string,
   spec: AgentLaunchSpec,
   verifiedBrewPackage?: string,
+  verifiedStandaloneBinary?: string,
 ): boolean {
   const trimmed = command.trim();
   if (!trimmed) return false;
   if (trimmed === spec.meta.installHint.command?.trim()) return true;
   if (spec.meta.installHint.upgradeCommand && trimmed === spec.meta.installHint.upgradeCommand.trim()) return true;
   if (SHELL_META_RE.test(trimmed)) return false;
+  if (spec.id === 'codex' && verifiedStandaloneBinary) {
+    const cleanBin = verifiedStandaloneBinary.trim();
+    if (cleanBin && !SHELL_META_RE.test(cleanBin)) {
+      let resolvedBin = cleanBin;
+      try { resolvedBin = realpathSync(cleanBin); } catch { /* mock path in tests */ }
+      const standaloneOk = CODEX_STANDALONE_BIN_RE.test(cleanBin.replace(/\\/g, '/'))
+        || CODEX_STANDALONE_BIN_RE.test(resolvedBin.replace(/\\/g, '/'));
+      const expectedCmd = /\s/.test(cleanBin) ? `"${cleanBin}" update` : `${cleanBin} update`;
+      if (standaloneOk && (trimmed === 'codex update' || trimmed === expectedCmd)) {
+        return true;
+      }
+    }
+  }
   if (SAFE_UPGRADE_NPM_RE.test(trimmed)) {
     const hintCmd = spec.meta.installHint.command?.trim() ?? '';
     if (!hintCmd.startsWith('npm install -g ')) return false;
@@ -436,6 +451,7 @@ export class CliInstallManager {
       previousVersion?: string;
       targetVersion?: string;
       verifiedBrewPackage?: string;
+      verifiedStandaloneBinary?: string;
       onSucceeded?: (engine: EngineId, ctx: { isCancelled: () => boolean }) => Promise<CliInstallVerifyResult>;
     },
   ): CliInstallSessionView {
@@ -450,7 +466,7 @@ export class CliInstallManager {
       throw new EngineAccountError(400, `${spec.meta.displayName} 暂不支持应用内一键升级，请按官方文档手动更新`);
     }
     const command = options.command?.trim();
-    if (!command || !isAllowedUpgradeCommand(command, spec, options.verifiedBrewPackage)) {
+    if (!command || !isAllowedUpgradeCommand(command, spec, options.verifiedBrewPackage, options.verifiedStandaloneBinary)) {
       throw new EngineAccountError(400, `${spec.meta.displayName} 的升级命令未通过安全白名单校验`);
     }
 
@@ -460,6 +476,7 @@ export class CliInstallManager {
       command,
       previousVersion: options.previousVersion,
       targetVersion: options.targetVersion,
+      verifiedStandaloneBinary: options.verifiedStandaloneBinary,
       onSucceeded: options.onSucceeded,
     });
   }
@@ -470,21 +487,29 @@ export class CliInstallManager {
     command: string;
     previousVersion?: string;
     targetVersion?: string;
+    verifiedStandaloneBinary?: string;
     onSucceeded?: (engine: EngineId, ctx: { isCancelled: () => boolean }) => Promise<CliInstallVerifyResult>;
   }): CliInstallSessionView {
     const { spec, action, command } = input;
     const isUpgrade = action === 'upgrade';
     const verb = isUpgrade ? '升级' : '安装';
 
-    const prereq = detectInstallPrereq(command, this.baseEnv);
+    const standaloneBin = isUpgrade && spec.id === 'codex' ? input.verifiedStandaloneBinary?.trim() : undefined;
+    const prereq = standaloneBin
+      ? detectInstallPrereq(standaloneBin, this.baseEnv)
+      : detectInstallPrereq(command, this.baseEnv);
     if (!this.spawnRunner && !prereq.available) {
       throw new EngineAccountError(409, prereq.detail);
     }
 
-    const useShell = SHELL_META_RE.test(command);
-    const parts = useShell ? [] : splitSimpleCommand(command);
-    const resolvedBin = useShell ? '/bin/sh' : (prereq.binaryPath ?? parts[0] ?? prereq.binary);
-    const args = useShell ? ['-c', command] : parts.slice(1);
+    const useShell = standaloneBin ? false : SHELL_META_RE.test(command);
+    const parts = useShell || standaloneBin ? [] : splitSimpleCommand(command);
+    const resolvedBin = standaloneBin
+      ? standaloneBin
+      : (useShell ? '/bin/sh' : (prereq.binaryPath ?? parts[0] ?? prereq.binary));
+    const args = standaloneBin
+      ? ['update']
+      : (useShell ? ['-c', command] : parts.slice(1));
 
     const searchPath = buildInstallSearchDirs(this.baseEnv).join(delimiter);
     // 升级 Homebrew 包时不默认注入 HOMEBREW_NO_AUTO_UPDATE=1，避免 brew 命中本地旧索引空跑退出 0
@@ -608,7 +633,7 @@ export class CliInstallManager {
             }
           } else {
             internal.view.stage = result.installed
-              ? `已安装${result.version ? ` v${result.version}` : ''} 并自动启用`
+              ? (result.note || `已安装${result.version ? ` v${result.version}` : ''} 并自动启用`)
               : (result.note || '安装命令已退出 0，请点击「扫描本机」或在命令覆盖中指定路径');
           }
           internal.view.finishedAt = new Date().toISOString();

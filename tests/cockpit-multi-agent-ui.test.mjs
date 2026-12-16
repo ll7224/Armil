@@ -428,6 +428,37 @@ test('Agent Center UI renders update badges, inline upgrade flow, and manualOnly
   assert.match(upgradeHtml, /Homebrew Cask \(claude-code\)/);
   assert.match(upgradeHtml, /ea-rail-dot is-accent/);
 
+  const standaloneCodexHtml = renderEnginesAccountsView({
+    engines: [{
+      engine: 'codex', kind: 'native', displayName: 'Codex', enabled: true, installed: true,
+      selectedPath: '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex', version: '0.178.0-alpha.5',
+      rotationEnabled: false, rotationStrategy: 'priority', candidates: [],
+      installHint: { command: 'npm install -g @openai/codex', docsUrl: 'https://github.com/openai/codex', note: '' },
+      poolSummary: { total: 1, enabled: 1, ready: 1, cooling: 0, authExpired: 0, unauthenticated: 0, rotationEnabled: false, rotationStrategy: 'priority' },
+      accounts: [],
+      updateInfo: {
+        engine: 'codex',
+        status: 'update-available',
+        installedVersion: '0.178.0-alpha.5',
+        latestVersion: '0.178.0',
+        installOrigin: 'standalone',
+        canUpgradeInApp: true,
+        upgradeCommand: 'codex update',
+        checkedAt: '2026-12-16T10:00:00Z',
+      },
+    }],
+    selectedTab: 'codex',
+    selectedEngine: 'codex',
+    loading: false,
+    scanning: false,
+    refreshingAccounts: false,
+    online: true,
+  });
+  assert.match(standaloneCodexHtml, /data-ea-start-upgrade="codex"/);
+  assert.match(standaloneCodexHtml, /升级到 v0\.178\.0/);
+  assert.match(standaloneCodexHtml, /官方独立安装器/);
+  assert.match(standaloneCodexHtml, /codex update/);
+
   const runningUpgradeHtml = renderEnginesAccountsView({
     engines: [{
       engine: 'claude-code', kind: 'native', displayName: 'Claude Code', enabled: true, installed: true,
@@ -459,6 +490,74 @@ test('Agent Center UI renders update badges, inline upgrade flow, and manualOnly
   assert.match(runningUpgradeHtml, /data-ea-upgrade-panel="claude-code"/);
   assert.match(runningUpgradeHtml, /data-ea-cancel-install="upg_123456"/);
   assert.match(runningUpgradeHtml, /取消升级/);
+
+  // Completed or cancelled upgrade sessions must not leave lingering upgrade panels on screen
+  for (const terminalStatus of ['succeeded', 'cancelled']) {
+    const doneUpgradeHtml = renderEnginesAccountsView({
+      engines: [{
+        engine: 'claude-code', kind: 'native', displayName: 'Claude Code', enabled: true, installed: true,
+        selectedPath: '/opt/homebrew/bin/claude', version: '2.1.345',
+        rotationEnabled: false, rotationStrategy: 'priority', candidates: [],
+        installHint: { command: 'npm install -g @anthropic-ai/claude-code', docsUrl: 'https://docs.anthropic.com', note: '' },
+        poolSummary: { total: 1, enabled: 1, ready: 1, cooling: 0, authExpired: 0, unauthenticated: 0, rotationEnabled: false, rotationStrategy: 'priority' },
+        accounts: [],
+      }],
+      installsByEngine: new Map([['claude-code', {
+        installId: 'upg_123456',
+        engine: 'claude-code',
+        displayName: 'Claude Code',
+        action: 'upgrade',
+        command: 'brew upgrade --cask claude-code',
+        manager: 'brew',
+        status: terminalStatus,
+        stage: terminalStatus === 'succeeded' ? '已从 v2.1.332 升级至 v2.1.345' : '已取消升级',
+        outputTail: '==> Fetching downloads for: claude-code',
+        startedAt: '2026-12-16T09:00:00Z',
+        finishedAt: '2026-12-16T09:01:00Z',
+      }]]),
+      selectedTab: 'claude-code',
+      selectedEngine: 'claude-code',
+      loading: false,
+      scanning: false,
+      refreshingAccounts: false,
+      online: true,
+    });
+    assert.doesNotMatch(doneUpgradeHtml, /data-ea-upgrade-panel="claude-code"/, `upgrade panel must hide when status=${terminalStatus}`);
+  }
+
+  // Failed upgrade stays visible with a dismiss action so user can inspect and close the error log
+  const failedUpgradeHtml = renderEnginesAccountsView({
+    engines: [{
+      engine: 'claude-code', kind: 'native', displayName: 'Claude Code', enabled: true, installed: true,
+      selectedPath: '/opt/homebrew/bin/claude', version: '2.1.332',
+      rotationEnabled: false, rotationStrategy: 'priority', candidates: [],
+      installHint: { command: 'npm install -g @anthropic-ai/claude-code', docsUrl: 'https://docs.anthropic.com', note: '' },
+      poolSummary: { total: 1, enabled: 1, ready: 1, cooling: 0, authExpired: 0, unauthenticated: 0, rotationEnabled: false, rotationStrategy: 'priority' },
+      accounts: [],
+    }],
+    installsByEngine: new Map([['claude-code', {
+      installId: 'upg_fail',
+      engine: 'claude-code',
+      displayName: 'Claude Code',
+      action: 'upgrade',
+      command: 'brew upgrade --cask claude-code',
+      manager: 'brew',
+      status: 'failed',
+      stage: '升级失败',
+      error: '升级命令退出异常（exit 1）',
+      outputTail: 'Error: network unreachable',
+      startedAt: '2026-12-16T09:00:00Z',
+      finishedAt: '2026-12-16T09:01:00Z',
+    }]]),
+    selectedTab: 'claude-code',
+    selectedEngine: 'claude-code',
+    loading: false,
+    scanning: false,
+    refreshingAccounts: false,
+    online: true,
+  });
+  assert.match(failedUpgradeHtml, /data-ea-upgrade-panel="claude-code"/);
+  assert.match(failedUpgradeHtml, /data-ea-dismiss-upgrade="claude-code"/);
 
   const manualHtml = renderEnginesAccountsView({
     engines: [],
@@ -492,4 +591,214 @@ test('Agent Center UI renders update badges, inline upgrade flow, and manualOnly
   assert.match(manualHtml, /data-ea-open-docs="https:\/\/github\.com\/bytedance\/trae-agent"/);
   assert.match(manualHtml, /打开官方文档/);
   assert.doesNotMatch(manualHtml, /data-ea-start-install="trae"/);
+});
+
+test('EnginesAccountsController hides upgrade log panel on completion and allows dismissing failed upgrade log', async () => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="host"></div></body></html>');
+  globalThis.document = dom.window.document;
+  globalThis.HTMLElement = dom.window.HTMLElement;
+  globalThis.HTMLInputElement = dom.window.HTMLInputElement;
+  globalThis.HTMLSelectElement = dom.window.HTMLSelectElement;
+  globalThis.HTMLTextAreaElement = dom.window.HTMLTextAreaElement;
+
+  const claudeCaps = DEFAULT_AGENT_CATALOG.capabilitiesFor('claude-code');
+  let currentVersion = '2.1.332';
+  let upgradeStatus = 'succeeded';
+  const makeEngine = () => ({
+    engine: 'claude-code', kind: 'native', displayName: 'Claude Code', shortName: 'Claude', iconKey: 'claude',
+    protocol: 'claude-stream', category: 'native', safetyTier: claudeCaps.collaboration.safetyTier, capabilities: claudeCaps,
+    enabled: true, installed: true, selectedPath: '/opt/homebrew/bin/claude', version: currentVersion,
+    rotationEnabled: false, rotationStrategy: 'priority', candidates: [],
+    installHint: { command: 'npm install -g @anthropic-ai/claude-code', docsUrl: 'https://docs.anthropic.com', note: '' },
+    poolSummary: { total: 1, enabled: 1, ready: 1, cooling: 0, authExpired: 0, unauthenticated: 0, rotationEnabled: false, rotationStrategy: 'priority' },
+    accounts: [],
+    updateInfo: currentVersion === '2.1.345'
+      ? {
+        engine: 'claude-code', status: 'up-to-date', installedVersion: '2.1.345', latestVersion: '2.1.345',
+        installOrigin: 'homebrew-cask', originPackage: 'claude-code', canUpgradeInApp: true,
+        upgradeCommand: 'brew upgrade --cask claude-code', checkedAt: '2026-12-16T10:01:00Z',
+      }
+      : {
+        engine: 'claude-code', status: 'update-available', installedVersion: '2.1.332', latestVersion: '2.1.345',
+        installOrigin: 'homebrew-cask', originPackage: 'claude-code', canUpgradeInApp: true,
+        upgradeCommand: 'brew upgrade --cask claude-code', checkedAt: '2026-12-16T10:00:00Z',
+      },
+  });
+
+  const fakeClient = {
+    baseUrl: 'http://127.0.0.1:7420',
+    cockpitEngines: async () => ({ engines: [makeEngine()] }),
+    cockpitCatalog: async () => ({ items: [] }),
+    upgradeCockpitEngine: async () => ({
+      install: {
+        installId: 'upg_claude_1',
+        engine: 'claude-code',
+        displayName: 'Claude Code',
+        action: 'upgrade',
+        command: 'brew upgrade --cask claude-code',
+        manager: 'brew',
+        status: 'running',
+        stage: '正在通过 brew 升级 Claude Code…',
+        outputTail: '$ brew upgrade --cask claude-code',
+        startedAt: '2026-12-16T10:00:00Z',
+      },
+    }),
+    getCockpitInstall: async installId => {
+      if (upgradeStatus === 'succeeded') {
+        currentVersion = '2.1.345';
+        return {
+          install: {
+            installId,
+            engine: 'claude-code',
+            displayName: 'Claude Code',
+            action: 'upgrade',
+            command: 'brew upgrade --cask claude-code',
+            manager: 'brew',
+            status: 'succeeded',
+            stage: '已从 v2.1.332 升级至 v2.1.345',
+            outputTail: 'Cask claude-code (2.1.345)',
+            installedVersion: '2.1.345',
+            startedAt: '2026-12-16T10:00:00Z',
+            finishedAt: '2026-12-16T10:00:30Z',
+          },
+          engines: [makeEngine()],
+        };
+      }
+      return {
+        install: {
+          installId,
+          engine: 'claude-code',
+          displayName: 'Claude Code',
+          action: 'upgrade',
+          command: 'brew upgrade --cask claude-code',
+          manager: 'brew',
+          status: 'failed',
+          stage: '升级失败',
+          error: 'brew 升级退出码 1',
+          outputTail: 'Error: download failed',
+          startedAt: '2026-12-16T10:00:00Z',
+          finishedAt: '2026-12-16T10:00:30Z',
+        },
+      };
+    },
+  };
+
+  const host = dom.window.document.getElementById('host');
+  const ctrl = new EnginesAccountsController({
+    host: () => host,
+    client: fakeClient,
+    opener: {},
+    isOnline: () => true,
+    onClose: () => {},
+    onMutated: () => {},
+  });
+
+  await ctrl.open('claude-code');
+  host.querySelector('[data-ea-start-upgrade="claude-code"]').click();
+  await new Promise(r => setTimeout(r, 20));
+  assert.ok(host.querySelector('[data-ea-upgrade-panel="claude-code"]'), 'upgrade panel visible while running');
+
+  // Wait for scheduled poll (600ms) to complete with status=succeeded
+  await new Promise(r => setTimeout(r, 700));
+  assert.equal(host.querySelector('[data-ea-upgrade-panel="claude-code"]'), null, 'upgrade panel automatically hides after completion');
+  assert.match(host.querySelector('.ea-notice')?.textContent ?? '', /已从 v2\.1\.332 升级至 v2\.1\.345/);
+  assert.match(host.querySelector('.ea-hero-ver')?.textContent ?? '', /v2\.1\.345/);
+
+  // Failed upgrade stays visible until user clicks dismiss
+  currentVersion = '2.1.332';
+  upgradeStatus = 'failed';
+  await ctrl.open('claude-code');
+  host.querySelector('[data-ea-start-upgrade="claude-code"]').click();
+  await new Promise(r => setTimeout(r, 700));
+  assert.ok(host.querySelector('[data-ea-upgrade-panel="claude-code"]'), 'failed upgrade panel remains visible');
+  host.querySelector('[data-ea-dismiss-upgrade="claude-code"]').click();
+  assert.equal(host.querySelector('[data-ea-upgrade-panel="claude-code"]'), null, 'clicking dismiss hides failed upgrade panel');
+
+  ctrl.destroy();
+});
+
+test('App-bundle engine with update-available shows update-guide button in hero, expands drawer with standalone install option, and reports accurate check-updates notice', async () => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="host"></div></body></html>');
+  globalThis.document = dom.window.document;
+  globalThis.HTMLElement = dom.window.HTMLElement;
+  globalThis.HTMLInputElement = dom.window.HTMLInputElement;
+  globalThis.HTMLSelectElement = dom.window.HTMLSelectElement;
+  globalThis.HTMLTextAreaElement = dom.window.HTMLTextAreaElement;
+
+  const codexCaps = DEFAULT_AGENT_CATALOG.capabilitiesFor('codex');
+  const codexEngine = {
+    engine: 'codex', kind: 'native', displayName: 'Codex', shortName: 'Codex', iconKey: 'codex',
+    protocol: 'codex-rpc', category: 'native', safetyTier: codexCaps.collaboration.safetyTier, capabilities: codexCaps,
+    enabled: true, installed: true,
+    selectedPath: '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
+    version: '0.178.0-alpha.5',
+    rotationEnabled: false, rotationStrategy: 'priority', candidates: [],
+    installHint: { command: 'npm install -g @openai/codex', docsUrl: 'https://github.com/openai/codex', note: '' },
+    poolSummary: { total: 1, enabled: 1, ready: 1, cooling: 0, authExpired: 0, unauthenticated: 0, rotationEnabled: false, rotationStrategy: 'priority' },
+    accounts: [],
+    updateInfo: {
+      engine: 'codex',
+      status: 'update-available',
+      installedVersion: '0.178.0-alpha.5',
+      latestVersion: '0.178.0',
+      installOrigin: 'app-bundle',
+      canUpgradeInApp: false,
+      reason: '当前 CLI 来自桌面应用 ChatGPT.app 内置二进制，请在对应桌面应用内更新',
+      checkedAt: '2026-12-16T10:00:00Z',
+    },
+  };
+
+  const fakeClient = {
+    baseUrl: 'http://127.0.0.1:7420',
+    cockpitEngines: async () => ({ engines: [codexEngine] }),
+    cockpitCatalog: async () => ({
+      items: [{
+        engine: 'codex', displayName: 'Codex', shortName: 'Codex', iconKey: 'codex', category: 'native', protocol: 'codex-rpc',
+        safetyTier: codexCaps.collaboration.safetyTier, capabilities: codexCaps,
+        installHint: codexEngine.installHint,
+        installPrereq: { manager: 'npm', binary: 'npm', available: true, detail: 'npm 已就绪' },
+        installed: true, enabled: true,
+      }],
+    }),
+    checkCockpitEngineUpdates: async () => ({
+      updates: [codexEngine.updateInfo],
+      engines: [codexEngine],
+    }),
+  };
+
+  const host = dom.window.document.getElementById('host');
+  const ctrl = new EnginesAccountsController({
+    host: () => host,
+    client: fakeClient,
+    opener: {},
+    isOnline: () => true,
+    onClose: () => {},
+    onMutated: () => {},
+  });
+
+  await ctrl.open('codex');
+  // Hero has an explicit update-guide button instead of leaving the new version badge without any button
+  const guideBtn = host.querySelector('[data-ea-show-update-guide="codex"]');
+  assert.ok(guideBtn, 'hero must render update-guide button when update-available but cannot upgrade in-app');
+  assert.match(guideBtn.textContent ?? '', /更新方式/);
+  assert.equal(host.querySelector('.ea-cli-drawer')?.hasAttribute('open'), false);
+
+  // Clicking the hero button opens the drawer, highlights the update row, and surfaces both ChatGPT.app source & standalone install action
+  guideBtn.click();
+  assert.equal(host.querySelector('.ea-cli-drawer')?.hasAttribute('open'), true, 'clicking 更新方式 expands CLI drawer');
+  const updateRow = host.querySelector('[data-ea-update-row="codex"]');
+  assert.ok(updateRow?.classList.contains('is-highlighted'), 'update row is highlighted');
+  assert.match(updateRow?.textContent ?? '', /桌面应用内置 \(ChatGPT\.app\)/);
+  assert.ok(updateRow?.querySelector('[data-ea-start-install="codex"]'), 'standalone install button offered for app-bundle Codex');
+  assert.match(updateRow?.querySelector('[data-ea-start-install="codex"]')?.textContent ?? '', /安装独立版 v0\.178\.0/);
+  assert.ok(updateRow?.querySelector('[data-ea-copy-cmd="npm install -g @openai/codex"]'), 'copy install command button offered');
+
+  // Manual check-updates notice honestly says 查看更新方式 instead of 一键升级 when none are in-app upgradable
+  host.querySelector('[data-ea-check-updates]').click();
+  await new Promise(r => setTimeout(r, 20));
+  const noticeText = host.querySelector('.ea-notice')?.textContent ?? '';
+  assert.match(noticeText, /查看更新方式/);
+  assert.doesNotMatch(noticeText, /一键升级/);
+
+  ctrl.destroy();
 });
