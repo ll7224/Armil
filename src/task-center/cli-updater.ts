@@ -4,7 +4,7 @@
  * 设计与安全边界：
  * - 零子进程纯 HTTP 只读探测（npm registry / Homebrew Formulae & Casks API / PyPI），绝不执行外部代码；
  * - 15 分钟内存 TTL 缓存 + 并发上限控制，绝不阻塞核心冷启动或常规 /api/v1/cockpit 请求；
- * - 通过 selectedPath / realPath 识别本机真实安装来源（npm / pnpm / bun / brew formula / brew cask / uv / app-bundle / script / unknown），
+ * - 通过 selectedPath / realPath 识别本机真实安装来源（npm / pnpm / bun / brew formula / brew cask / uv / standalone / app-bundle / script / unknown），
  *   严禁跨渠道或来源不明时盲目覆盖安装（如 Homebrew / App Bundle / pnpm / bun / 旧迁移包绝不用 npm 装出双份阴影）。
  */
 import { readFileSync, realpathSync } from 'node:fs';
@@ -17,7 +17,7 @@ import {
   type AgentVersionSource,
   type EngineId,
 } from './engines/index.js';
-import { detectInstallPrereq } from './cli-installer.js';
+import { detectInstallPrereq, resolveExecutableOnHost } from './cli-installer.js';
 
 export type CliInstallOrigin =
   | 'npm'
@@ -26,6 +26,7 @@ export type CliInstallOrigin =
   | 'homebrew-formula'
   | 'homebrew-cask'
   | 'uv'
+  | 'standalone'
   | 'app-bundle'
   | 'script'
   | 'custom'
@@ -42,6 +43,8 @@ export interface CliUpgradePlan {
   originPackage?: string;
   /** 仅当本机来自已校验的 Homebrew Formula/Cask 时填充，供 CliInstallManager 纵深校验 */
   verifiedBrewPackage?: string;
+  /** 仅当本机来自已校验的官方独立安装器（如 Codex ~/.codex/packages/standalone）时填充 */
+  verifiedStandaloneBinary?: string;
   versionSource: AgentVersionSource;
   canUpgradeInApp: boolean;
   upgradeCommand?: string;
@@ -61,12 +64,19 @@ export interface CliUpdateCheckResult {
   checkedAt: string;
 }
 
+export interface CliUpdateCheckCandidate {
+  path: string;
+  realPath?: string;
+  version?: string;
+}
+
 export interface CliUpdateCheckTarget {
   engine: EngineId;
   installed: boolean;
   installedVersion?: string;
   selectedPath?: string;
   realPath?: string;
+  candidates?: readonly CliUpdateCheckCandidate[];
   hasCustomCommand?: boolean;
 }
 
@@ -87,6 +97,7 @@ const DEFAULT_TIMEOUT_MS = 5_000;
 const DEFAULT_MAX_CONCURRENCY = 6;
 const SAFE_PKG_NAME_RE = /^(?:@[a-z0-9._-]+\/)?[a-z0-9][a-z0-9@._+-]{0,127}$/i;
 const SAFE_BREW_NAME_RE = /^[a-z0-9][a-z0-9@._+-]{0,63}$/i;
+const CODEX_STANDALONE_RE = /\/packages\/standalone\/(?:current|releases\/[^/]+)\/bin\/codex(?:\.exe)?$/i;
 
 function safeRealpath(target: string | undefined): string | undefined {
   if (!target?.trim()) return undefined;
@@ -179,6 +190,14 @@ export function detectInstallOrigin(input: {
   const uvMatch = /\/\.local\/share\/uv\/tools\/([^/]+)\//.exec(normalizedReal);
   if (uvMatch?.[1] && SAFE_PKG_NAME_RE.test(uvMatch[1])) {
     return { origin: 'uv', packageName: uvMatch[1] };
+  }
+
+  // 6.5. Codex 官方独立安装器（~/.codex/packages/standalone/{current,releases/*}/bin/codex）
+  if (
+    (!input.spec || input.spec.id === 'codex')
+    && (CODEX_STANDALONE_RE.test(normalizedReal) || CODEX_STANDALONE_RE.test(normalizedSelected))
+  ) {
+    return { origin: 'standalone' };
   }
 
   // 7. 官方 curl 脚本安装到 ~/.local/bin 等常规路径
@@ -280,6 +299,7 @@ export function resolveUpgradePlan(input: {
   spec?: AgentLaunchSpec;
   selectedPath?: string;
   realPath?: string;
+  candidates?: readonly CliUpdateCheckCandidate[];
   hasCustomCommand?: boolean;
   env?: NodeJS.ProcessEnv;
   readBrewTap?: (cellarVersionDir: string) => string | undefined;
@@ -326,21 +346,47 @@ export function resolveUpgradePlan(input: {
   }
 
   if (origin === 'app-bundle') {
+    // Codex 运行时会按 SemVer 自动优先选用版本号更高的可执行文件：
+    // 若本机除 ChatGPT.app / Codex.app 外已存在可安全升级的 npm / Homebrew 候选，直接同源升级该候选即可无冲突切至新版。
+    if (spec.id === 'codex' && input.candidates?.length) {
+      for (const cand of input.candidates) {
+        if (!cand.path || cand.path === input.selectedPath) continue;
+        const altPlan = resolveUpgradePlan({
+          spec,
+          selectedPath: cand.path,
+          realPath: cand.realPath,
+          hasCustomCommand: false,
+          env,
+          readBrewTap: input.readBrewTap,
+        });
+        if (altPlan.canUpgradeInApp && altPlan.upgradeCommand) {
+          return altPlan;
+        }
+      }
+    }
+    const appMatch = /(?:^|\/)([^/]+\.app)\/Contents\//i.exec((input.realPath ?? input.selectedPath ?? '').replace(/\\/g, '/'));
+    const appLabel = appMatch?.[1];
     return {
       installOrigin: 'app-bundle',
       versionSource: presetVersionSource,
       canUpgradeInApp: false,
-      reason: '当前 CLI 来自本机桌面应用内置二进制，请在对应桌面应用内更新',
+      reason: appLabel
+        ? `当前 CLI 来自桌面应用 ${appLabel} 内置二进制，请在对应桌面应用内更新`
+        : '当前 CLI 来自本机桌面应用内置二进制，请在对应桌面应用内更新',
     };
   }
 
-  // pnpm / bun 全局安装：禁止用 npm 覆盖，防止装出双份冲突
+  // pnpm / bun 全局安装：禁止用 npm 覆盖，防止装出双份冲突（仅提供同源手动命令供复制）
   if (origin === 'pnpm' || origin === 'bun') {
+    const manualUpgradeCommand = packageName
+      ? `${origin} add -g ${appendNpmLatestTag(packageName)}`
+      : undefined;
     return {
       installOrigin: origin,
       ...(packageName ? { originPackage: packageName } : {}),
       versionSource: presetVersionSource,
       canUpgradeInApp: false,
+      ...(manualUpgradeCommand ? { upgradeCommand: manualUpgradeCommand } : {}),
       reason: `当前 CLI 通过 ${origin} 全局安装，请使用 ${origin} 手动更新以避免双份冲突`,
     };
   }
@@ -354,6 +400,7 @@ export function resolveUpgradePlan(input: {
         originPackage: packageName,
         versionSource: { kind: 'unsupported' },
         canUpgradeInApp: false,
+        upgradeCommand: `brew upgrade ${packageName}`,
         reason: `当前 CLI 来自第三方 Homebrew Tap（${brewTap}），请在终端手动运行 brew upgrade`,
       };
     }
@@ -385,6 +432,38 @@ export function resolveUpgradePlan(input: {
     };
   }
 
+  // 同源优先：Codex 官方独立安装器（~/.codex/packages/standalone/... -> codex update）
+  if (origin === 'standalone' && spec.id === 'codex') {
+    const rawSelected = input.selectedPath?.trim() ?? '';
+    const resolvedSelected = safeRealpath(rawSelected) ?? '';
+    const rawReal = input.realPath?.trim() || resolvedSelected || rawSelected;
+    const selectedMatchesOnDisk = Boolean(
+      rawSelected
+      && (CODEX_STANDALONE_RE.test(rawSelected.replace(/\\/g, '/')) || CODEX_STANDALONE_RE.test(resolvedSelected.replace(/\\/g, '/'))),
+    );
+    const verifiedBin = selectedMatchesOnDisk ? rawSelected : rawReal;
+    if (
+      verifiedBin
+      && !/[|&;<>`$()]/.test(verifiedBin)
+      && (CODEX_STANDALONE_RE.test(rawReal.replace(/\\/g, '/')) || CODEX_STANDALONE_RE.test(verifiedBin.replace(/\\/g, '/')))
+    ) {
+      const resolvedOnPath = resolveExecutableOnHost('codex', env);
+      const pathMatchesStandalone = Boolean(
+        resolvedOnPath && safeRealpath(resolvedOnPath) === (safeRealpath(verifiedBin) ?? rawReal),
+      );
+      const upgradeCommand = pathMatchesStandalone
+        ? 'codex update'
+        : (/\s/.test(verifiedBin) ? `"${verifiedBin}" update` : `${verifiedBin} update`);
+      return {
+        installOrigin: 'standalone',
+        verifiedStandaloneBinary: verifiedBin,
+        versionSource: presetVersionSource,
+        canUpgradeInApp: true,
+        upgradeCommand,
+      };
+    }
+  }
+
   const cmd = hint.command.trim();
   const presetNpmPkgs = extractNpmPresetPackages(cmd);
   const presetIsNpm = presetNpmPkgs.length > 0;
@@ -395,11 +474,13 @@ export function resolveUpgradePlan(input: {
   // 跨渠道冲突或 npm 迁包冲突检查（避免 EEXIST / 装出双份 / 拿旧包版本比新包最新）
   if (origin === 'npm') {
     if (!presetIsNpm) {
+      const manualNpmCmd = packageName ? `npm install -g ${appendNpmLatestTag(packageName)}` : undefined;
       return {
         installOrigin: 'npm',
         ...(packageName ? { originPackage: packageName } : {}),
         versionSource: presetVersionSource,
         canUpgradeInApp: false,
+        ...(manualNpmCmd ? { upgradeCommand: manualNpmCmd } : {}),
         reason: '当前 CLI 通过 npm 安装，与最新官方安装渠道不一致，请手动更新以避免双份冲突',
       };
     }
@@ -432,6 +513,7 @@ export function resolveUpgradePlan(input: {
       installOrigin: 'unknown',
       versionSource: presetVersionSource,
       canUpgradeInApp: false,
+      ...(claudeNativeHint ? { upgradeCommand: 'claude update' } : {}),
       reason: claudeNativeHint
         ? '当前 Claude Code 为原生独立安装版，请在终端运行 claude update 升级'
         : '无法确认本机 CLI 的安装来源，为避免装出双份冲突，请按原安装渠道手动更新',
@@ -658,6 +740,7 @@ export class CliUpdateManager {
       spec,
       selectedPath: target.selectedPath,
       realPath: target.realPath,
+      candidates: target.candidates,
       hasCustomCommand: target.hasCustomCommand,
       env: this.env,
       readBrewTap: this.readBrewTap,

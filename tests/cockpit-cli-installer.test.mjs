@@ -71,6 +71,7 @@ test('CliInstallManager enforces built-in whitelist, redacts output, supports ca
   let dshInstalled = false;
   let dshVersion = '0.9.1';
   let codexInstalled = true;
+  let codexStandaloneVersion = null;
   const retiredCalls = [];
   const cliScanner = new CliScanner({
     catalog: engineAccounts.catalog,
@@ -92,6 +93,19 @@ test('CliInstallManager enforces built-in whitelist, redacts output, supports ca
         };
       }
       if (entry.engine === 'codex' && codexInstalled) {
+        if (codexStandaloneVersion) {
+          return {
+            ...entry,
+            installed: true,
+            selectedPath: '/Users/dev/.nvm/versions/node/v24/bin/codex',
+            candidates: [
+              { path: '/Users/dev/.nvm/versions/node/v24/bin/codex', realPath: '/Users/dev/.nvm/versions/node/v24/lib/node_modules/@openai/codex/bin/codex.js', source: 'path', version: codexStandaloneVersion },
+              { path: '/Applications/Codex.app/Contents/Resources/codex', realPath: '/Applications/Codex.app/Contents/Resources/codex', source: 'app-bundle', version: '0.170.0' },
+            ],
+            version: codexStandaloneVersion,
+            hostAuthDetected: 'oauth',
+          };
+        }
         return {
           ...entry,
           installed: true,
@@ -119,6 +133,21 @@ test('CliInstallManager enforces built-in whitelist, redacts output, supports ca
       };
     }
     if (engine === 'codex' && codexInstalled) {
+      if (codexStandaloneVersion) {
+        return {
+          engine: 'codex',
+          installed: true,
+          selectedPath: '/Users/dev/.nvm/versions/node/v24/bin/codex',
+          candidates: [
+            { path: '/Users/dev/.nvm/versions/node/v24/bin/codex', realPath: '/Users/dev/.nvm/versions/node/v24/lib/node_modules/@openai/codex/bin/codex.js', source: 'path', version: codexStandaloneVersion },
+            { path: '/Applications/Codex.app/Contents/Resources/codex', realPath: '/Applications/Codex.app/Contents/Resources/codex', source: 'app-bundle', version: '0.170.0' },
+          ],
+          version: codexStandaloneVersion,
+          hostAuthDetected: 'oauth',
+          installHint: engineAccounts.catalog.get('codex').meta.installHint,
+          scannedAt: new Date().toISOString(),
+        };
+      }
       return {
         engine: 'codex',
         installed: true,
@@ -423,4 +452,54 @@ test('CliInstallManager enforces built-in whitelist, redacts output, supports ca
     () => cliInstaller.startUpgrade('dsh', { command: 'brew upgrade arbitrary-formula' }),
     err => err.status === 400,
   );
+
+  // Codex standalone upgrade requires verifiedStandaloneBinary matching packages/standalone layout and executes directly without shell
+  assert.throws(
+    () => cliInstaller.startUpgrade('codex', { command: 'codex update' }),
+    err => err.status === 400,
+  );
+  assert.throws(
+    () => cliInstaller.startUpgrade('codex', {
+      command: '/tmp/evil update',
+      verifiedStandaloneBinary: '/tmp/evil',
+    }),
+    err => err.status === 400,
+  );
+  const standaloneBin = '/Users/dev/.codex/packages/standalone/releases/0.177.4-aarch64-apple-darwin/bin/codex';
+  const codexStandaloneUpgrade = cliInstaller.startUpgrade('codex', {
+    command: 'codex update',
+    verifiedStandaloneBinary: standaloneBin,
+  });
+  assert.equal(codexStandaloneUpgrade.status, 'running');
+  const codexHandle = controlled.handles[controlled.handles.length - 1];
+  assert.equal(codexHandle.input.useShell, false);
+  assert.equal(codexHandle.input.binary, standaloneBin);
+  assert.deepEqual(codexHandle.input.args, ['update']);
+  cliInstaller.cancelInstall(codexStandaloneUpgrade.installId);
+
+  // 9. Explicit standalone install on an already-installed app-bundle Codex switches to newer npm version, retires sessions, and refreshes updateInfo
+  const standaloneRes = await fetch(`${baseUrl}/api/v1/cockpit/engines/codex/install`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: '{}',
+  });
+  assert.equal(standaloneRes.status, 202);
+  const { install: standaloneSess } = await standaloneRes.json();
+  codexStandaloneVersion = '0.178.0';
+  controlled.handles[controlled.handles.length - 1].emitExit(0);
+  let standaloneFinal;
+  for (let i = 0; i < 30; i++) {
+    standaloneFinal = await (await fetch(`${baseUrl}/api/v1/cockpit/installs/${standaloneSess.installId}`, { headers: adminHeaders })).json();
+    if (standaloneFinal.install.status === 'succeeded') break;
+    await new Promise(r => setTimeout(r, 15));
+  }
+  assert.equal(standaloneFinal.install.status, 'succeeded');
+  assert.equal(standaloneFinal.install.installedVersion, '0.178.0');
+  assert.match(standaloneFinal.install.stage, /已安装独立版.*v0\.170\.0.*v0\.178\.0/);
+  assert.equal(retiredCalls.length, 2);
+  assert.deepEqual(retiredCalls[1], { eng: 'codex', ver: '0.178.0' });
+  const switchedCodex = standaloneFinal.engines.find(e => e.engine === 'codex');
+  assert.equal(switchedCodex.version, '0.178.0');
+  assert.equal(switchedCodex.updateInfo?.status, 'up-to-date');
+  assert.equal(switchedCodex.updateInfo?.installOrigin, 'npm');
 });

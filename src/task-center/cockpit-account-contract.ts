@@ -59,7 +59,7 @@ const updateInfo = z.object({
   status: z.enum(['up-to-date', 'update-available', 'unsupported', 'error']),
   installedVersion: str.optional(),
   latestVersion: str.optional(),
-  installOrigin: z.enum(['npm', 'pnpm', 'bun', 'homebrew-formula', 'homebrew-cask', 'uv', 'app-bundle', 'script', 'custom', 'unknown']),
+  installOrigin: z.enum(['npm', 'pnpm', 'bun', 'homebrew-formula', 'homebrew-cask', 'uv', 'standalone', 'app-bundle', 'script', 'custom', 'unknown']),
   originPackage: str.optional(),
   canUpgradeInApp: flag,
   upgradeCommand: str.optional(),

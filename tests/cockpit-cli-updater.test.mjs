@@ -77,6 +77,15 @@ test('detectInstallOrigin accurately classifies Homebrew, npm, uv, App Bundle, s
 
   assert.deepEqual(
     detectInstallOrigin({
+      selectedPath: '/Users/dev/.local/bin/codex',
+      realPath: '/Users/dev/.codex/packages/standalone/releases/0.177.4-aarch64-apple-darwin/bin/codex',
+      spec: getBuiltinAgentSpec('codex'),
+    }),
+    { origin: 'standalone' },
+  );
+
+  assert.deepEqual(
+    detectInstallOrigin({
       selectedPath: '/Users/dev/.local/bin/agy',
       realPath: '/Users/dev/.local/bin/agy',
       spec: getBuiltinAgentSpec('agy'),
@@ -156,7 +165,7 @@ test('resolveUpgradePlan prevents cross-channel dual installs and respects Homeb
   assert.equal(brewClaude.upgradeCommand, 'brew upgrade --cask claude-code');
   assert.deepEqual(brewClaude.versionSource, { kind: 'brew-cask', name: 'claude-code' });
 
-  // App Bundle Codex cannot be overwritten in-app
+  // App Bundle Codex cannot be overwritten in-app when no package-managed candidate exists
   const appCodex = resolveUpgradePlan({
     spec: getBuiltinAgentSpec('codex'),
     selectedPath: '/Applications/Codex.app/Contents/Resources/codex',
@@ -165,7 +174,56 @@ test('resolveUpgradePlan prevents cross-channel dual installs and respects Homeb
   });
   assert.equal(appCodex.installOrigin, 'app-bundle');
   assert.equal(appCodex.canUpgradeInApp, false);
+  assert.match(appCodex.reason, /Codex\.app/);
   assert.match(appCodex.reason, /桌面应用/);
+
+  // Multi-candidate Codex (ChatGPT.app selected for newer alpha + existing npm/brew candidate) upgrades the existing package cleanly
+  const multiCandCodex = resolveUpgradePlan({
+    spec: getBuiltinAgentSpec('codex'),
+    selectedPath: '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
+    realPath: '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
+    candidates: [
+      {
+        path: '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
+        realPath: '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
+        version: '0.178.0-alpha.5',
+      },
+      {
+        path: '/Users/dev/.nvm/versions/node/v24/bin/codex',
+        realPath: '/Users/dev/.nvm/versions/node/v24/lib/node_modules/@openai/codex/bin/codex.js',
+        version: '0.177.0',
+      },
+    ],
+    env: { PATH: process.env.PATH },
+  });
+  assert.equal(multiCandCodex.installOrigin, 'npm');
+  assert.equal(multiCandCodex.canUpgradeInApp, true);
+  assert.equal(multiCandCodex.upgradeCommand, 'npm install -g @openai/codex@latest');
+
+  // Multi-candidate Codex (ChatGPT.app alpha + official standalone ~/.codex/packages/standalone) upgrades via codex update
+  const standaloneReal = '/Users/dev/.codex/packages/standalone/releases/0.177.4-aarch64-apple-darwin/bin/codex';
+  const standaloneCandCodex = resolveUpgradePlan({
+    spec: getBuiltinAgentSpec('codex'),
+    selectedPath: '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
+    realPath: '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
+    candidates: [
+      {
+        path: '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
+        realPath: '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
+        version: '0.178.0-alpha.5',
+      },
+      {
+        path: '/Users/dev/.local/bin/codex',
+        realPath: standaloneReal,
+        version: '0.177.4',
+      },
+    ],
+    env: { PATH: '' },
+  });
+  assert.equal(standaloneCandCodex.installOrigin, 'standalone');
+  assert.equal(standaloneCandCodex.canUpgradeInApp, true);
+  assert.equal(standaloneCandCodex.verifiedStandaloneBinary, standaloneReal);
+  assert.equal(standaloneCandCodex.upgradeCommand, `${standaloneReal} update`);
 
   // Legacy uv Kimi CLI blocks cross-channel overwrite against new npm preset
   const legacyUvKimi = resolveUpgradePlan({
@@ -188,7 +246,7 @@ test('resolveUpgradePlan prevents cross-channel dual installs and respects Homeb
   assert.equal(manualZcode.canUpgradeInApp, false);
   assert.match(manualZcode.reason, /手动更新/);
 
-  // M1: unknown origin (e.g. Claude native binary) must NOT overwrite via npm
+  // M1: unknown origin (e.g. Claude native binary) must NOT overwrite via npm, but exposes claude update for manual copy
   const nativeClaude = resolveUpgradePlan({
     spec: getBuiltinAgentSpec('claude-code'),
     selectedPath: '/Users/dev/.local/bin/claude',
@@ -197,6 +255,7 @@ test('resolveUpgradePlan prevents cross-channel dual installs and respects Homeb
   });
   assert.equal(nativeClaude.installOrigin, 'unknown');
   assert.equal(nativeClaude.canUpgradeInApp, false);
+  assert.equal(nativeClaude.upgradeCommand, 'claude update');
   assert.match(nativeClaude.reason, /claude update/);
 
   // M2: migrated npm package (legacy @mariozechner/pi-coding-agent vs new @earendil-works/pi-coding-agent) blocks upgrade & version mismatch
@@ -225,7 +284,7 @@ test('resolveUpgradePlan prevents cross-channel dual installs and respects Homeb
   assert.deepEqual(tapGoose.versionSource, { kind: 'unsupported' });
   assert.match(tapGoose.reason, /block\/tap/);
 
-  // L2: bun / pnpm global install must NOT upgrade via npm
+  // L2: bun / pnpm global install must NOT upgrade via npm, but exposes same-manager manual command for copy
   const bunPi = resolveUpgradePlan({
     spec: getBuiltinAgentSpec('pi'),
     selectedPath: '/Users/dev/.bun/bin/pi',
@@ -234,6 +293,7 @@ test('resolveUpgradePlan prevents cross-channel dual installs and respects Homeb
   });
   assert.equal(bunPi.installOrigin, 'bun');
   assert.equal(bunPi.canUpgradeInApp, false);
+  assert.equal(bunPi.upgradeCommand, 'bun add -g @earendil-works/pi-coding-agent@latest');
   assert.match(bunPi.reason, /bun/);
 });
 

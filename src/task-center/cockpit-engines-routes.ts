@@ -879,6 +879,7 @@ export async function handleCockpitEnginesRoute(
           ...(installedVersion ? { installedVersion } : {}),
           ...(selectedPath ? { selectedPath } : {}),
           ...(matchedCand?.realPath ? { realPath: matchedCand.realPath } : {}),
+          ...(scan?.candidates.length ? { candidates: scan.candidates } : {}),
           hasCustomCommand: Boolean(freshRec.customCommand?.length),
         });
       }
@@ -927,6 +928,7 @@ export async function handleCockpitEnginesRoute(
         ...(previousVersion ? { installedVersion: previousVersion } : {}),
         ...(selectedPath ? { selectedPath } : {}),
         ...(matchedCand?.realPath ? { realPath: matchedCand.realPath } : {}),
+        ...(scan?.candidates.length ? { candidates: scan.candidates } : {}),
         hasCustomCommand: Boolean(rec.customCommand?.length),
       });
       if (!plan.canUpgradeInApp || !plan.upgradeCommand) {
@@ -939,6 +941,7 @@ export async function handleCockpitEnginesRoute(
         ...(previousVersion ? { previousVersion } : {}),
         ...(targetVersion ? { targetVersion } : {}),
         ...(plan.verifiedBrewPackage ? { verifiedBrewPackage: plan.verifiedBrewPackage } : {}),
+        ...(plan.verifiedStandaloneBinary ? { verifiedStandaloneBinary: plan.verifiedStandaloneBinary } : {}),
         onSucceeded: async (targetEngine, { isCancelled }) => {
           ctx.cliUpdater?.invalidate(targetEngine);
           const scanned = await runScanAndSyncRegistry(ctx, { engines: [targetEngine], force: true });
@@ -959,6 +962,7 @@ export async function handleCockpitEnginesRoute(
               ...(entry.version ? { installedVersion: entry.version } : {}),
               ...(postPath ? { selectedPath: postPath } : {}),
               ...(postCand?.realPath ? { realPath: postCand.realPath } : {}),
+              ...(entry.candidates.length ? { candidates: entry.candidates } : {}),
               hasCustomCommand: Boolean(updatedRec?.customCommand?.length),
             }, { force: true }).catch(() => {});
           }
@@ -995,8 +999,13 @@ export async function handleCockpitEnginesRoute(
     }
     const engine = decodeURIComponent(engineInstallMatch[1]);
     try {
+      const scanBefore = ctx.cliScanner.getCached(engine);
+      const recBefore = ctx.engineAccounts.hasEngine(engine) ? ctx.engineAccounts.getEngine(engine) : undefined;
+      const wasInstalled = Boolean(scanBefore?.installed || recBefore?.lastDetectedPath);
+      const previousVersion = scanBefore?.version ?? recBefore?.lastDetectedVersion ?? ctx.modelCatalog?.engineStatus(engine)?.version;
       const install = ctx.cliInstaller.startInstall(engine, {
         onSucceeded: async (targetEngine, { isCancelled }) => {
+          ctx.cliUpdater?.invalidate(targetEngine);
           const scanned = await runScanAndSyncRegistry(ctx, { engines: [targetEngine], force: true });
           const entry = scanned.find(item => item.engine === targetEngine);
           if (isCancelled()) return { installed: Boolean(entry?.installed) };
@@ -1009,12 +1018,43 @@ export async function handleCockpitEnginesRoute(
           } else if (ctx.engineAccounts.hasEngine(targetEngine)) {
             ctx.engineAccounts.updateEngine(targetEngine, { enabled: true });
           }
+          const versionChanged = Boolean(wasInstalled && entry?.version && (!previousVersion || entry.version !== previousVersion));
+          const retiredSessions = versionChanged
+            ? (ctx.executor.reconcileEngineVersionChange?.(targetEngine, entry?.version) ?? 0)
+            : 0;
           ctx.modelCatalog?.updateMonitoredEngines(ctx.engineAccounts.enabledEngines());
+          const updatedRec = ctx.engineAccounts.hasEngine(targetEngine) ? ctx.engineAccounts.getEngine(targetEngine) : undefined;
+          const postPath = entry?.selectedPath ?? updatedRec?.lastDetectedPath;
+          const postCand = postPath ? entry?.candidates.find(c => c.path === postPath) : entry?.candidates[0];
+          if (ctx.cliUpdater && entry?.installed) {
+            await ctx.cliUpdater.checkOne({
+              engine: targetEngine,
+              installed: true,
+              ...(entry.version ? { installedVersion: entry.version } : {}),
+              ...(postPath ? { selectedPath: postPath } : {}),
+              ...(postCand?.realPath ? { realPath: postCand.realPath } : {}),
+              ...(entry.candidates.length ? { candidates: entry.candidates } : {}),
+              hasCustomCommand: Boolean(updatedRec?.customCommand?.length),
+            }, { force: true }).catch(() => {});
+          }
+          const retiredHint = retiredSessions > 0 ? `，已回收 ${retiredSessions} 个旧版常驻进程` : '';
+          const switchNote = wasInstalled && entry?.installed
+            ? (previousVersion && entry.version && entry.version !== previousVersion
+              ? `已安装独立版并从 v${previousVersion} 切换至 v${entry.version}${retiredHint}`
+              : entry.version
+                ? `已安装独立版（当前 v${entry.version}）${retiredHint}`
+                : undefined)
+            : undefined;
           return {
             installed: Boolean(entry?.installed),
             ...(entry?.selectedPath ? { selectedPath: entry.selectedPath } : {}),
             ...(entry?.version ? { version: entry.version } : {}),
-            ...(!entry?.installed ? { note: '安装命令已退出 0，已启用条目；若尚未识别到可执行文件，请点「扫描本机」或在命令覆盖中指定路径' } : {}),
+            ...(retiredSessions > 0 ? { retiredSessions } : {}),
+            ...(switchNote
+              ? { note: switchNote }
+              : !entry?.installed
+                ? { note: '安装命令已退出 0，已启用条目；若尚未识别到可执行文件，请点「扫描本机」或在命令覆盖中指定路径' }
+                : {}),
           };
         },
       });
