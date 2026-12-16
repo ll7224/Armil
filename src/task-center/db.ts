@@ -1876,6 +1876,50 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       );
     `,
   },
+  {
+    // v71：驾驶舱运行中引导队列与接力控制状态表（MF-01）
+    version: 71,
+    sql: `
+      CREATE TABLE session_queued_inputs (
+        id TEXT PRIMARY KEY,
+        work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        stage_id TEXT NOT NULL REFERENCES stage_tasks(id) ON DELETE CASCADE,
+        sort_order INTEGER NOT NULL,
+        text TEXT NOT NULL DEFAULT '',
+        attachments_json TEXT,
+        skills_json TEXT,
+        actor TEXT NOT NULL DEFAULT 'admin',
+        client_message_id TEXT,
+        status TEXT NOT NULL DEFAULT 'queued'
+          CHECK (status IN ('queued', 'steering', 'dispatched', 'cancelled')),
+        dispatch_mode TEXT NOT NULL DEFAULT 'queue'
+          CHECK (dispatch_mode IN ('queue', 'steer', 'interrupt_redirect')),
+        pause_reason TEXT,
+        last_error TEXT,
+        dispatched_attempt INTEGER,
+        dispatched_seq INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX idx_session_queued_inputs_active
+        ON session_queued_inputs (stage_id, sort_order, created_at)
+        WHERE status IN ('queued', 'steering');
+
+      CREATE UNIQUE INDEX idx_session_queued_inputs_client_idem
+        ON session_queued_inputs (stage_id, client_message_id)
+        WHERE client_message_id IS NOT NULL AND status != 'cancelled';
+
+      CREATE TABLE session_queue_state (
+        stage_id TEXT PRIMARY KEY REFERENCES stage_tasks(id) ON DELETE CASCADE,
+        paused_reason TEXT
+          CHECK (paused_reason IS NULL OR paused_reason IN ('approval', 'error', 'interrupted', 'switch_pending', 'manual')),
+        redirect_queue_id TEXT,
+        redirect_started_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

@@ -188,7 +188,7 @@ export function composerButton(input: { state: SessionState; hasContent: boolean
     if (input.hasContent) return { mode: 'send', type: 'submit', title: '设置目标（↩ 发送 · ⇧↩ 换行）', ariaLabel: '设置目标' };
     return { mode: 'idle', type: 'submit', title: '填写目标描述后发送，开启目标模式', ariaLabel: '设置目标' };
   }
-  if (input.state === 'running' && input.hasContent) return { mode: 'append', type: 'submit', title: '追加要求，它做完当前这一步后看到（↩ 发送 · ⇧↩ 换行）', ariaLabel: '追加' };
+  if (input.state === 'running' && input.hasContent) return { mode: 'append', type: 'submit', title: '加入上方引导队列（↩ 排队 · ⌥↩ 立即引导 · ⇧↩ 换行）', ariaLabel: '加入队列' };
   if (input.state === 'running' && input.canInterrupt) return { mode: 'interrupt', type: 'button', title: '打断这一轮', ariaLabel: '打断' };
   if (input.hasContent) return { mode: 'send', type: 'submit', title: '发送（↩ 发送 · ⇧↩ 换行）', ariaLabel: '发送' };
   return { mode: 'idle', type: 'submit', title: '写点什么再发送', ariaLabel: '发送' };

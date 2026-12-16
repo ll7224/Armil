@@ -781,13 +781,27 @@ export const StageLogSchema = z.object({
 export const TokenSchema = z.object({ token: z.string() }).meta({ id: 'Token' });
 
 /** 给执行中的 Agent 补充一条消息（PC-07 第一片） */
+export const FollowUpDeliveryModeSchema = z.enum(['auto', 'queue', 'steer', 'interrupt_redirect']).meta({ id: 'FollowUpDeliveryMode' });
 export const StageInputSchema = z.object({
   delegation: TaskCommandSchema.pick({ revision: true, runNo: true, attemptNo: true }).strict().optional(),
   body: z.string().trim().max(8000),
   attachments: z.array(AttachmentIdSchema).max(10).optional().describe('随这条消息送达的附件；只适用于本机驾驶舱会话'),
   skills: z.array(RequestedSkillSchema).max(20).optional().describe('随这条消息显式调用的 Skill；仅本机驾驶舱会话可用'),
   clientMessageId: z.string().trim().min(1).max(128).optional().describe('客户端生成的幂等消息 ID，用于网络回包丢失重试去重与 SSE 对账'),
+  deliveryMode: FollowUpDeliveryModeSchema.optional().describe('运行中消息投递模式：queue（进入输入框上方引导队列）、steer（立即引导）、interrupt_redirect（打断并引导）、auto（兼容默认）'),
 }).strict().refine(input => input.body.length > 0 || (input.attachments?.length ?? 0) > 0, { message: '请输入内容或附上文件' }).meta({ id: 'StageInput' });
+export const StageQueueUpdateSchema = z.object({
+  body: z.string().trim().max(8000).optional(),
+  attachments: z.array(AttachmentIdSchema).max(10).optional(),
+  skills: z.array(RequestedSkillSchema).max(20).optional(),
+  moveToTop: z.boolean().optional(),
+}).strict().refine(
+  input => input.body !== undefined || input.attachments !== undefined || input.skills !== undefined || input.moveToTop === true,
+  { message: '请提供要更新的内容或排序操作' },
+).meta({ id: 'StageQueueUpdate' });
+export const StageQueueSteerSchema = z.object({
+  expectedMode: z.enum(['native-steer', 'interrupt-redirect']).optional(),
+}).strict().meta({ id: 'StageQueueSteer' });
 export const StageCommandSchema = z.object({
   name: z.string().trim().min(1).max(64),
   args: z.string().trim().max(4000).optional(),
@@ -1097,7 +1111,20 @@ export const StageActivitySchema = z.object({
     .describe('能否接着这次执行的会话重新执行（PC-07 第五片）：只在阶段受阻、看的是最近一次尝试时给出'),
 }).meta({ id: 'StageActivity' });
 
-const SessionInputSchema = z.object({ seq: z.number().int(), text: z.string(), at: z.string(), delivered: z.boolean(), attempt: z.number().int().positive().optional(), attachments: z.array(AttachmentSchema).optional(), skills: z.array(SessionInputSkillSchema).optional(), actor: z.string().optional(), clientMessageId: z.string().optional() });
+const SessionInputSchema = z.object({ seq: z.number().int(), text: z.string(), at: z.string(), delivered: z.boolean(), attempt: z.number().int().positive().optional(), attachments: z.array(AttachmentSchema).optional(), skills: z.array(SessionInputSkillSchema).optional(), actor: z.string().optional(), clientMessageId: z.string().optional(), injectedMidTurn: z.boolean().optional(), insertedAfterStepId: z.string().optional(), injectionKind: z.enum(['native-steer', 'interrupt-redirect']).optional() });
+export const SessionQueuedInputSchema = z.object({
+  id: z.string(),
+  sortOrder: z.number().int(),
+  text: z.string(),
+  at: z.string(),
+  actor: z.string().optional(),
+  attachments: z.array(AttachmentSchema).optional(),
+  skills: z.array(SessionInputSkillSchema).optional(),
+  clientMessageId: z.string().optional(),
+  status: z.enum(['queued', 'steering']),
+  dispatchMode: z.enum(['queue', 'steer', 'interrupt_redirect']),
+  lastError: z.string().optional(),
+}).meta({ id: 'SessionQueuedInput' });
 export const InterventionCategorySchema = z.enum(['called', 'proactive', 'acceptance', 'handoff', 'escape', 'auto_delegation']);
 export const InterventionCorrectionSchema = z.object({ category: InterventionCategorySchema, subtype: z.string().trim().min(1).max(100), reason: z.string().trim().max(2000).optional() }).strict().meta({ id: 'InterventionCorrection' });
 export const SessionEscapeSchema = z.object({ mode: z.enum(['now', 'wait', 'interrupt']) }).strict().meta({ id: 'SessionEscape' });
@@ -1586,6 +1613,9 @@ export const SessionSchema = z.object({
     effort: z.string().optional(),
   })).optional().describe('本会话尝试链上各参与过且保留原生会话的 Agent 最近一次记录（含上次使用的模型与推理强度）'),
   pendingInputs: z.array(SessionInputSchema), approvals: z.array(StageApprovalSchema),
+  queuedInputs: z.array(SessionQueuedInputSchema).optional().describe('输入框上方核心托管引导队列（支持编辑、撤回与一键引导）'),
+  queuePausedReason: z.enum(['approval', 'error', 'interrupted', 'switch_pending', 'manual']).optional().describe('队列自动排空暂停原因'),
+  midTurnInputCapability: z.enum(['native-steer', 'interrupt-redirect', 'queue-only']).optional().describe('当前会话引擎运行中引导能力分层'),
   rounds: z.array(SessionRoundSchema),
   systemEvents: z.array(SessionSystemEventSchema).optional(),
   fault: SessionFaultSchema.optional().describe('当前会话的网络/账号/限额等结构化故障摘要'),
@@ -2423,7 +2453,7 @@ const SCHEMAS = [
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
   IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
-  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, SessionArchiveSchema, SessionArchiveResultSchema, SessionWorkspaceSchema, WorktreeChangeStatusSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryItemSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicySettingsSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryItemSchema, ProcessInventorySummarySchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionDeleteResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, SessionEffortStateSchema, SessionEffortChangeSchema, CockpitEngineStatusSchema, CockpitEngineRefreshSchema, CockpitEngineRefreshResponseSchema, SessionSystemEventSchema, StageCommandSchema, StageCommandResultSchema, StageRetryInputSchema, StageRetryInputResultSchema, WorkItemGoalModeSchema, SessionGoalCapabilitiesSchema, SessionGoalStateSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageGoalActionResultSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, DiscoveredSkillSchema, CockpitSkillsSnapshotSchema, SkillContentResultSchema, SkillToggleResultSchema, CockpitSlashCatalogSchema, CollaborationStrategySchema, CollaborationStrategyScopeSchema, CollaborationReturnTargetSchema, CollaborationTurnBindingSchema, CollaborationReviewerSpecSchema, SafetyRedlineCodeSchema, SafetyRedlineHitSchema, SessionCollaborationPolicyInputSchema, SessionCollaborationPolicySchema, CollaborationDefaultUpdateSchema, CollaborationDefaultResponseSchema, CollaborationRouteSchema, CollaborationRoutesResponseSchema, CollaborationUsageSummarySchema, ChainExecutionSummarySchema, DelegationRecordSchema, DelegationPendingApprovalSchema, SessionCollaborationStateSchema, StageCollaborationPatchSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, TaskCommandSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema, DelegationDetailResponseSchema, DelegationActionResponseSchema,
+  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, SessionArchiveSchema, SessionArchiveResultSchema, SessionWorkspaceSchema, WorktreeChangeStatusSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryItemSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicySettingsSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryItemSchema, ProcessInventorySummarySchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionDeleteResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, SessionEffortStateSchema, SessionEffortChangeSchema, CockpitEngineStatusSchema, CockpitEngineRefreshSchema, CockpitEngineRefreshResponseSchema, SessionSystemEventSchema, StageCommandSchema, StageCommandResultSchema, StageRetryInputSchema, StageRetryInputResultSchema, FollowUpDeliveryModeSchema, StageQueueUpdateSchema, StageQueueSteerSchema, SessionQueuedInputSchema, WorkItemGoalModeSchema, SessionGoalCapabilitiesSchema, SessionGoalStateSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageGoalActionResultSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, DiscoveredSkillSchema, CockpitSkillsSnapshotSchema, SkillContentResultSchema, SkillToggleResultSchema, CockpitSlashCatalogSchema, CollaborationStrategySchema, CollaborationStrategyScopeSchema, CollaborationReturnTargetSchema, CollaborationTurnBindingSchema, CollaborationReviewerSpecSchema, SafetyRedlineCodeSchema, SafetyRedlineHitSchema, SessionCollaborationPolicyInputSchema, SessionCollaborationPolicySchema, CollaborationDefaultUpdateSchema, CollaborationDefaultResponseSchema, CollaborationRouteSchema, CollaborationRoutesResponseSchema, CollaborationUsageSummarySchema, ChainExecutionSummarySchema, DelegationRecordSchema, DelegationPendingApprovalSchema, SessionCollaborationStateSchema, StageCollaborationPatchSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, TaskCommandSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema, DelegationDetailResponseSchema, DelegationActionResponseSchema,
 ];
 
 /** OpenAPI 引用与常用响应片段的简写 */
@@ -2434,7 +2464,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([CoreRestartRequestSchema, PairChallengeRequestSchema, PairRedeemRequestSchema, HostKeepAwakePatchSchema, PushRelayPatchSchema, DesktopActivityRequestSchema, SessionForkSummarySchema, WorktreeFileWriteSchema, CockpitProjectsAddSchema, CockpitProjectInspectSchema, CockpitProjectPatchSchema, CockpitProjectsOrderSchema, CockpitProjectRemoveSchema, SessionHandoffSchema, StageInputSchema, StageCommandSchema, StageRetryInputSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageCollaborationPatchSchema, CollaborationDefaultUpdateSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, TaskCommandSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, ProcessPolicyPatchSchema, SessionParkRequestSchema, SessionDeleteSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([CoreRestartRequestSchema, PairChallengeRequestSchema, PairRedeemRequestSchema, HostKeepAwakePatchSchema, PushRelayPatchSchema, DesktopActivityRequestSchema, SessionForkSummarySchema, WorktreeFileWriteSchema, CockpitProjectsAddSchema, CockpitProjectInspectSchema, CockpitProjectPatchSchema, CockpitProjectsOrderSchema, CockpitProjectRemoveSchema, SessionHandoffSchema, StageInputSchema, StageQueueUpdateSchema, StageQueueSteerSchema, StageCommandSchema, StageRetryInputSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageCollaborationPatchSchema, CollaborationDefaultUpdateSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, TaskCommandSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, ProcessPolicyPatchSchema, SessionParkRequestSchema, SessionDeleteSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.

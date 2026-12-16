@@ -482,7 +482,7 @@ function pump() {
     if (delivered.has(seq)) continue;
     let parsed; try { parsed = JSON.parse(candidate.line); } catch {}
     if (snapshots && isAcpProtocol && promptId !== undefined && parsed?.method === 'session/prompt') { blocked = true; continue; }
-    if (snapshots && isPiRpcProtocol && piPromptSeq !== undefined && parsed?.type === 'prompt') { blocked = true; continue; }
+    if (snapshots && isPiRpcProtocol && piPromptSeq !== undefined && parsed?.type === 'prompt' && parsed?.streamingBehavior !== 'steer') { blocked = true; continue; }
     message = candidate; protocol = parsed; break;
   }
   if (message) {
@@ -494,9 +494,11 @@ function pump() {
       agyReqIdx = 0;
       agyOpenTools.clear();
     } else if (snapshots && isPiRpcProtocol && protocol?.type === 'prompt') {
-      piPromptSeq = message.seq;
+      if (piPromptSeq === undefined || protocol?.streamingBehavior !== 'steer') {
+        piPromptSeq = message.seq;
+        reqStartMs = Date.now();
+      }
       promptOffsets[String(message.seq)] = outputOffset;
-      reqStartMs = Date.now();
     } else if (snapshots && localRecord?.engine === 'codex' && protocol && typeof protocol === 'object') {
       const reqThreadId = protocol.params?.threadId;
       if (!codexPrimaryThreadId && typeof reqThreadId === 'string' && reqThreadId) {

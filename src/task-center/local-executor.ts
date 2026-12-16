@@ -29,8 +29,10 @@ import {
   piSetThinkingLevelLine,
   readPiRpcState,
   type EngineProtocol,
+  type MidTurnInputCapability,
   type PiRpcState,
 } from './engines/index.js';
+import { resolveMidTurnInputCapability, type FollowUpQueueSnapshot } from './session-followup-queue.js';
 import { codexBusy, codexClearGoal, codexCompact, CodexDriver, codexApprovalLine, codexEndedRequests, codexNeedsServiceTierSync, codexPauseGoal, codexResumeGoal, codexSetGoal, isCodexRolloutFile, readCodexPrompt, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexStartReview, codexTurnSettings, readCodexState, saveCodexPrompt, type CodexSkillInput, type CodexWakeupGoalAction } from './codex-live.js';
 import { readCodexBinaryVersion, resolveCodexBinary, resolveCodexCommand } from './codex-bin.js';
 import {
@@ -58,7 +60,7 @@ import { buildAcpCollabMcpServerSpec, ensureCollabMcpScript } from './collab-mcp
 import { createCodexReplayParser, parseCodexRolloutContextUsage, parseCodexRolloutRounds, type CodexReplayParser } from './codex-session.js';
 import { AgyNativeSubagentTracker, ClaudeNativeSubagentTracker, extractAgyNativeSubagents, extractCodexNativeSubagents, type AgyNativeSubagentsResult } from './native-subagents.js';
 import { withSystemProxyEnv } from './system-proxy.js';
-import { buildRoundError, buildSessionSystemEventsState, classifyProviderFault, classifySessionFault, claudeResultText, cloneSessionGoalState, CODEX_THREAD_STATUS_PROMPT, createClaudeReplayParser, goalCapabilitiesForEngine, inputActor, inputAttachments, inputClientId, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, publicSessionError, redactSessionSecrets, rpcErrorText, roundHasSideEffects, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type NativeSubagentRecord, type SessionContextUsage, type SessionFault, type SessionGoalState, type SessionInput, type SessionRound, type SessionRoundError, type SessionRoundHandoff, type SessionRoundRetrySource, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
+import { buildRoundError, buildSessionSystemEventsState, classifyProviderFault, classifySessionFault, claudeResultText, cloneSessionGoalState, CODEX_THREAD_STATUS_PROMPT, createClaudeReplayParser, goalCapabilitiesForEngine, inputActor, inputAttachments, inputClientId, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, publicSessionError, redactSessionSecrets, rpcErrorText, roundHasSideEffects, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type NativeSubagentRecord, type SessionContextUsage, type SessionFault, type SessionGoalState, type SessionInput, type SessionQueuedInput, type SessionQueuePausedReason, type SessionRound, type SessionRoundError, type SessionRoundHandoff, type SessionRoundRetrySource, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode, type UnifiedCockpitPermissionMode } from './permission.js';
 import { adaptEffortForModel, adaptServiceTierForModel, classifyRuntimeAlert, codexConfigFingerprint, codexConfigWatchFiles, isSessionModelEngine, normalizeEffortLevels, normalizeRequestedEffort, normalizeRequestedModel, normalizeRequestedServiceTier, readCodexConfiguredDefault, readCodexConfiguredEffort, validateSessionEffort, validateSessionModel, validateSessionServiceTier, type LocalModelCatalog, type SessionModelEngine, type SessionModelOption, type SessionServiceTierOption } from './session-model.js';
 import type { EngineAccountRegistry } from './engine-account-registry.js';
@@ -294,6 +296,12 @@ function roundAccountMeta(record: LocalRecord): Pick<SessionRoundError, 'account
   if (!record.accountId) return {};
   const label = record.accountName ?? record.authAccountLabel;
   return { accountId: record.accountId, accountLabel: record.isDelegationChild ? publicExecutionLabel(label) : label ?? record.accountId };
+}
+
+export interface LocalFollowUpHooks {
+  snapshot(stageId: string): FollowUpQueueSnapshot;
+  hasActiveItems(stageId: string): boolean;
+  onRoundSettled(stageId: string): void;
 }
 
 export interface LocalDelegationHooks {
@@ -640,6 +648,9 @@ interface LocalCockpitSession {
   rounds: SessionRound[];
   systemEvents?: SessionSystemEvent[];
   pendingInputs: SessionInput[];
+  queuedInputs?: SessionQueuedInput[];
+  queuePausedReason?: SessionQueuePausedReason;
+  midTurnInputCapability?: MidTurnInputCapability;
   contextUsage?: SessionContextUsage;
   goal?: SessionGoalState;
   handoffReady: { available: boolean; round?: number; reason?: string };
@@ -947,9 +958,22 @@ export class LocalStageExecutor implements StageExecutor {
   private processGovernanceTimer?: ReturnType<typeof setInterval>;
   private codexConfigWatchTimer?: ReturnType<typeof setInterval>;
   private delegationHooks?: LocalDelegationHooks;
+  private followUpHooks?: LocalFollowUpHooks;
 
   setDelegationHooks(hooks: LocalDelegationHooks | undefined): void {
     this.delegationHooks = hooks;
+  }
+
+  setFollowUpHooks(hooks: LocalFollowUpHooks | undefined): void {
+    this.followUpHooks = hooks;
+  }
+
+  /** 解析该阶段当前引擎的运行中引导能力分层（支持 ACP 动态探测扩展升级） */
+  midTurnInputCapabilityForStage(stage: StageTask, fallbackEngine?: string): MidTurnInputCapability {
+    const record = this.record(stage);
+    const engine = record?.engine ?? fallbackEngine ?? 'claude-code';
+    const caps = this.engineCatalog().capabilitiesFor(engine);
+    return resolveMidTurnInputCapability(caps);
   }
 
   /** 使用本轮输入对应的请求行，而非运行时模型选择器上的“下一轮”设置。 */
@@ -1741,7 +1765,7 @@ export class LocalStageExecutor implements StageExecutor {
     if (existsSync(join(dir, 'handoff-request.json'))) return '正在交出到外部终端';
     if (view.goal && (view.goal.status === 'active' || view.goal.status === 'cancelling')) return '目标模式执行中';
     if (view.approvals.some(approval => approval.status === 'pending')) return '有工具调用等待审批';
-    if (view.pendingInputs.length > 0) return '有待送达的用户消息';
+    if (view.pendingInputs.length > 0 || (view.queuedInputs?.length ?? 0) > 0 || this.followUpHooks?.hasActiveItems(view.stageId)) return '有待送达的用户消息';
     if (view.systemEvents?.some(event => event.status === 'running')) return '原生维护命令执行中';
     const lastRound = view.rounds.at(-1);
     if (view.state === 'running' || lastRound?.steps.some(step => step.status === 'running' && step.input?.IsDaemon !== true)) {
@@ -4437,6 +4461,7 @@ export class LocalStageExecutor implements StageExecutor {
       if (turnSettledInBatch) {
         void this.enforceHotProcessLru().catch(() => {});
         notifyDelegationTurnSettled();
+        this.followUpHooks?.onRoundSettled(stage.id);
       } else if (modelReceiptInBatch) {
         const lastRound = this.session(stage).rounds.at(-1);
         if (lastRound?.state === 'running' && lastRound.reportedModel) {
@@ -4652,6 +4677,7 @@ export class LocalStageExecutor implements StageExecutor {
                   this.sessionCache.delete(stage.id);
                   lastActivityAt = Date.now();
                   notifyDelegationTurnSettled();
+                  this.followUpHooks?.onRoundSettled(stage.id);
                 }
               }
             }
@@ -4917,21 +4943,40 @@ export class LocalStageExecutor implements StageExecutor {
     const chain = this.sessionChain(stage);
     const key = stage.id;
     const signature = this.sessionSignature(stage, initialPermissionMode, initialModel, initialEffort, chain, workspaceMeta, initialServiceTier);
-    const attachChangeStatus = (view: LocalCockpitSession): LocalCockpitSession => {
-      if (!workspaceMeta?.includeChangeStatus) return view;
+    const attachLiveOverlays = (view: LocalCockpitSession): LocalCockpitSession => {
+      let next = view;
       const latestRecord = chain.at(-1)?.record;
-      const changeStatus = this.cachedWorktreeChangeStatus(stage, latestRecord, workspaceMeta);
-      if (!view.workspace || changeStatus === view.workspace.changeStatus) return view;
-      if (changeStatus) {
-        return { ...view, workspace: { ...view.workspace, changeStatus } };
+      const engineForCap = latestRecord?.engine;
+      if (engineForCap) {
+        const cap = resolveMidTurnInputCapability(this.engineCatalog().capabilitiesFor(engineForCap));
+        if (next.midTurnInputCapability !== cap) next = { ...next, midTurnInputCapability: cap };
       }
-      const { changeStatus: _stale, ...restWorkspace } = view.workspace;
-      return { ...view, workspace: restWorkspace };
+      if (this.followUpHooks) {
+        const qSnap = this.followUpHooks.snapshot(stage.id);
+        const queuedInputs = qSnap.queuedInputs.length ? qSnap.queuedInputs : undefined;
+        const queuePausedReason = qSnap.queuePausedReason;
+        if (queuedInputs !== next.queuedInputs || queuePausedReason !== next.queuePausedReason) {
+          const { queuedInputs: _oldQ, queuePausedReason: _oldP, ...rest } = next;
+          next = {
+            ...rest,
+            ...(queuedInputs ? { queuedInputs } : {}),
+            ...(queuePausedReason ? { queuePausedReason } : {}),
+          };
+        }
+      }
+      if (!workspaceMeta?.includeChangeStatus) return next;
+      const changeStatus = this.cachedWorktreeChangeStatus(stage, latestRecord, workspaceMeta);
+      if (!next.workspace || changeStatus === next.workspace.changeStatus) return next;
+      if (changeStatus) {
+        return { ...next, workspace: { ...next.workspace, changeStatus } };
+      }
+      const { changeStatus: _stale, ...restWorkspace } = next.workspace;
+      return { ...next, workspace: restWorkspace };
     };
     const cached = this.sessionCache.get(key);
     if (cached?.signature === signature) {
       this.sessionCache.delete(key);
-      const updated = attachChangeStatus(cached.value);
+      const updated = attachLiveOverlays(cached.value);
       cached.value = updated;
       this.sessionCache.set(key, cached);
       if (stage.status === 'needs_attention' || stage.status === 'failed') {
@@ -4950,7 +4995,7 @@ export class LocalStageExecutor implements StageExecutor {
       }
     }
     const { value: uncachedValue, currentAttemptRounds } = this.sessionUncached(stage, initialPermissionMode, chain, initialModel, initialEffort, workspaceMeta, initialServiceTier);
-    const value = attachChangeStatus(uncachedValue);
+    const value = attachLiveOverlays(uncachedValue);
     this.sessionCache.delete(key);
     this.sessionCache.set(key, { signature, value, currentAttemptRounds });
     if (this.sessionCache.size > 100) this.sessionCache.delete(this.sessionCache.keys().next().value!);
@@ -8801,6 +8846,7 @@ export class LocalStageExecutor implements StageExecutor {
     goalAction?: CodexWakeupGoalAction,
     deliveryKey?: string,
     replay = false,
+    steerOptions?: { midTurnSteer?: boolean; injectionKind?: 'native-steer' | 'interrupt-redirect' },
   ): Promise<number> {
     if (deliveryKey) {
       const existing = this.inbox(stage).findByDeliveryKey(deliveryKey);
@@ -8880,6 +8926,8 @@ export class LocalStageExecutor implements StageExecutor {
       ...publicSkills,
       ...(clientMessageId ? { clientMessageId } : {}),
       ...(deliveryKey ? { deliveryKey } : {}),
+      ...(steerOptions?.midTurnSteer ? { midTurnSteer: true } : {}),
+      ...(steerOptions?.injectionKind ? { injectionKind: steerOptions.injectionKind } : {}),
     };
     let seq: number;
     let goalPendingSeq: number | undefined;
@@ -8925,7 +8973,8 @@ export class LocalStageExecutor implements StageExecutor {
             } catch { /* best-effort clear before normal turn */ }
           }
         }
-        seq = codexSendText(this.inbox(stage), this.dir(stage), record.statusInThread ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered, record.requestedEffort, skills, clientMessageId, deliveryKey, record.requestedServiceTier, false, this.codexTurnDefaults(record));
+        const forceNewTurn = steerOptions?.midTurnSteer === false;
+        seq = codexSendText(this.inbox(stage), this.dir(stage), record.statusInThread ? body : `${body}\n\n${SESSION_STATUS_PROMPT}`, actor, codexTurn.approvalPolicy, text, codexTurn.sandboxPolicy, record.requestedModel, delivered, record.requestedEffort, skills, clientMessageId, deliveryKey, record.requestedServiceTier, forceNewTurn, this.codexTurnDefaults(record));
       }
     } else if (sendProto === 'acp') {
       const sid = record?.sessionId ?? (record ? this.acpState(record.controlDir, record.engine)?.sessionId : undefined);
@@ -8935,7 +8984,8 @@ export class LocalStageExecutor implements StageExecutor {
       seq = this.inbox(stage).send(nextSeq => agyPromptLine(nextSeq, sid, agyBody, images), { text, actor, method: 'session/prompt', ...shown });
     } else if (sendProto === 'pi-rpc') {
       const piBody = `${body}\n\n${SESSION_STATUS_PROMPT}`;
-      seq = this.inbox(stage).send(nextSeq => piPromptLine(nextSeq, piBody, inlineImages(delivered)), { text, actor, method: 'prompt', ...shown });
+      const piBehavior = steerOptions?.midTurnSteer ? 'steer' : undefined;
+      seq = this.inbox(stage).send(nextSeq => piPromptLine(nextSeq, piBody, inlineImages(delivered), piBehavior), { text, actor, method: 'prompt', ...shown });
     } else {
       seq = this.inbox(stage).send(claudeUserLine(body, inlineImages(delivered)), { text, actor, ...shown });
     }

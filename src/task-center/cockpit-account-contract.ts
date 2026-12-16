@@ -22,6 +22,7 @@ export const accountPreview = z.object({ id: str, label: str, kind, enabled: fla
 export const engineCapabilities = z.object({
   streaming: flag,
   interrupt: flag,
+  midTurnInput: z.enum(['native-steer', 'interrupt-redirect', 'queue-only']),
   nativeResume: z.enum(['native', 'none']),
   images: z.enum(['native', 'path-fallback']),
   modelSwitch: z.enum(['live', 'next-turn', 'startup-only', 'none']),

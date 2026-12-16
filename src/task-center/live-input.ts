@@ -294,6 +294,10 @@ export interface InboxEntry {
   deliveryKey?: string;
   /** relay 将该 prompt 写入 CLI stdin 时 stdout 日志已落盘的字节偏移；用于重放时区分更早的后台唤醒输出。agy 的 session/cancel 记的是核心发出时日志的大小 */
   logOffset?: number;
+  /** MF-01：是否作为运行中轮内引导（mid-turn steer）直通下发 */
+  midTurnSteer?: boolean;
+  /** MF-01：该输入的引导插入方式（供回放时间线渲染轻量微标） */
+  injectionKind?: 'native-steer' | 'interrupt-redirect';
 }
 
 /** 审批请求的状态：等人决定、允许、拒绝、已作废 */

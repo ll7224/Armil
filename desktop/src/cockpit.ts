@@ -6,8 +6,25 @@ import { isImagePath, stepFilePaths } from './links.js';
 export type SessionState = 'running' | 'question' | 'review' | 'waiting' | 'interrupted' | 'elsewhere' | 'accepted';
 /** 会话附件的公开信息（核心 AttachmentSchema）；内容按 id 经 GET /api/v1/attachments/<id> 读取 */
 export interface SessionAttachment { id: string; name: string; mediaType: string; size: number; kind: 'image' | 'file' }
+export type MidTurnInputCapability = 'native-steer' | 'interrupt-redirect' | 'queue-only';
+export type FollowUpDeliveryMode = 'auto' | 'queue' | 'steer' | 'interrupt_redirect';
+export type SessionQueueItemStatus = 'queued' | 'steering';
+export type SessionQueuePausedReason = 'approval' | 'error' | 'interrupted' | 'switch_pending' | 'manual';
+export interface SessionQueuedInput {
+  id: string;
+  sortOrder: number;
+  text: string;
+  at: string;
+  actor?: string;
+  attachments?: SessionAttachment[];
+  skills?: SessionInputSkill[];
+  clientMessageId?: string;
+  status: SessionQueueItemStatus;
+  dispatchMode: 'queue' | 'steer' | 'interrupt_redirect';
+  lastError?: string;
+}
 export interface SessionInputSkill { name: string; displayName?: string; scope?: string }
-export interface SessionInput { seq: number; text: string; at: string; delivered: boolean; attempt?: number; attachments?: SessionAttachment[]; skills?: SessionInputSkill[]; actor?: string; clientMessageId?: string }
+export interface SessionInput { seq: number; text: string; at: string; delivered: boolean; attempt?: number; attachments?: SessionAttachment[]; skills?: SessionInputSkill[]; actor?: string; clientMessageId?: string; injectedMidTurn?: boolean; insertedAfterStepId?: string; injectionKind?: 'native-steer' | 'interrupt-redirect' }
 export interface SessionSystemEvent {
   id: string;
   seq: number;
@@ -265,6 +282,7 @@ export type CollaborationParentChannel = 'mcp' | 'cli' | 'host-tool' | 'both' | 
 export interface EngineCapabilities {
   streaming: boolean;
   interrupt: boolean;
+  midTurnInput?: MidTurnInputCapability;
   nativeResume: 'native' | 'none';
   images: 'native' | 'path-fallback';
   modelSwitch: 'live' | 'next-turn' | 'startup-only' | 'none';
@@ -1079,6 +1097,9 @@ export interface SessionNativeAgentInfo {
 
 export interface Session {
   stageId: string; attempt: number; state: SessionState; rounds: SessionRound[]; systemEvents?: SessionSystemEvent[]; pendingInputs: SessionInput[];
+  queuedInputs?: SessionQueuedInput[];
+  queuePausedReason?: SessionQueuePausedReason;
+  midTurnInputCapability?: MidTurnInputCapability;
   sessionId?: string; worktree?: string; branch?: string; workspace?: SessionWorkspace; waitingSince?: string; lastActivityAt?: string; permissionMode: PermissionMode; canAccept: boolean; approvals: StageApproval[];
   model?: SessionModelState;
   effort?: SessionEffortState;
@@ -1275,6 +1296,9 @@ export interface SessionStreamPatch {
   round: SessionRoundPatch;
   totalRounds: number;
   pendingInputs: SessionInput[];
+  queuedInputs?: SessionQueuedInput[];
+  queuePausedReason?: SessionQueuePausedReason | null;
+  midTurnInputCapability?: MidTurnInputCapability;
   approvals: StageApproval[];
   model?: SessionModelState;
   effort?: SessionEffortState;
@@ -1355,6 +1379,17 @@ export function applySessionStreamPatch(item: CockpitItem, patch: SessionStreamP
     approvals: patch.approvals,
     ...(history ? { history } : {}),
   };
+  if (patch.queuedInputs !== undefined) {
+    if (patch.queuedInputs.length) nextSession.queuedInputs = patch.queuedInputs;
+    else delete nextSession.queuedInputs;
+  }
+  if (patch.queuePausedReason !== undefined) {
+    if (patch.queuePausedReason === null) delete nextSession.queuePausedReason;
+    else nextSession.queuePausedReason = patch.queuePausedReason;
+  }
+  if (patch.midTurnInputCapability !== undefined) {
+    nextSession.midTurnInputCapability = patch.midTurnInputCapability;
+  }
   if (patch.model !== undefined) nextSession.model = patch.model;
   if (patch.effort !== undefined) nextSession.effort = patch.effort;
   if (patch.serviceTier !== undefined) nextSession.serviceTier = patch.serviceTier;
