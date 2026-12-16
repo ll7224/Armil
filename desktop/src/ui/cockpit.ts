@@ -1,4 +1,5 @@
 import { applyCollabCaliperVisual, CollaborationPanel, newPolicy, parseCollabCaliperStops, settingsButtons, type Scope } from './collaboration-settings.js';
+import { CollaborationDefaultsSync } from './collaboration-defaults-sync.js';
 import type { TaskCommand } from '../../../src/task-center/collaboration-v3.js';
 import { Marked } from 'marked';
 import DOMPurify from 'dompurify';
@@ -1988,7 +1989,11 @@ export class CockpitApp {
   private delegationRequest = 0;
   /** CD-05 / CD2-02：自主协作开关、生效范围、气泡、侧栏子任务折叠态与 409 活跃子任务行内确认 */
   private collabPanel?: CollaborationPanel;
-  private readonly newCollabPolicies = new Map<string, SessionCollaborationPolicyInput>();
+  private readonly collabDefaults: CollaborationDefaultsSync;
+  private get collaborationDefault(): SessionCollaborationPolicy | undefined { return this.collabDefaults.currentDefault; }
+  private get confirmedCollaborationDefault(): SessionCollaborationPolicy | undefined { return this.collabDefaults.confirmedDefault; }
+  private get newCollabPolicies(): Map<string, SessionCollaborationPolicyInput> { return this.collabDefaults.newPolicies; }
+  private get newCollabAlsoDefault(): Map<string, boolean> { return this.collabDefaults.newAlsoDefault; }
   private collabIntervention?: { id: string; selected?: string };
   private collabRequest?: { key: string; requestId: string };
   private readonly childMessageIds = new Map<string,{ text: string; id: string }>();
@@ -2071,6 +2076,33 @@ export class CockpitApp {
     private readonly opener: NativeOpener = desktopOpener(),
     private readonly editorHostFactory: FileEditorHostFactory = defaultFileEditorHostFactory()) {
     this.data = initial;
+    this.collabDefaults = new CollaborationDefaultsSync({
+      baseUrl: client.baseUrl,
+      supportsDefaults: () => this.supportsCollaborationDefaults(),
+      canSyncCore: () => this.coreHealth?.capabilities?.collaborationDefaults !== false,
+      saveRemote: typeof client.saveCollaborationDefault === 'function'
+        ? input => this.client.saveCollaborationDefault(input)
+        : undefined,
+      getActivePanel: () => this.collabPanel,
+      onSaved: panel => {
+        if (this.collabPanel && this.collabPanel === panel && this.collabPanel.error) {
+          this.collabPanel.error = '';
+          this.refreshPanel(this.collabPanel);
+        } else if (!this.current) {
+          this.syncNewCollabControl();
+        }
+      },
+      onError: (panel, message) => {
+        if (this.collabPanel && this.collabPanel === panel) {
+          this.collabPanel.error = `默认策略未保存：${message}`;
+          this.refreshPanel(this.collabPanel);
+        } else {
+          this.error = `默认协作策略未保存：${message}`;
+          this.render();
+        }
+      },
+    });
+    this.collabDefaults.seed(initial);
     if (initial) this.initialFreshUntil = Date.now() + 2500;
     this.workbenchWidthPct = loadWorkbenchWidthPct();
     this.navWidthPx = loadNavWidthPx();
@@ -3304,6 +3336,7 @@ export class CockpitApp {
     this.reading = true;
     const streamSeqAtStart = this.sessionStreamSeq ?? 0;
     const collabVersionsAtStart = new Map(this.collabStageVersion);
+    const collabDefaultGenAtStart = this.collabDefaults.captureGeneration();
     const prevCollabByStage = new Map(
       (this.data?.items ?? []).map(candidate => [candidate.stage.id, candidate.session.collaboration]),
     );
@@ -3403,6 +3436,7 @@ export class CockpitApp {
       for (const sid of this.collabNeedsReconcile) {
         if (!validStageIds.has(sid) && !this.collabPatchInFlight.has(sid)) this.collabNeedsReconcile.delete(sid);
       }
+      this.collabDefaults.pruneSessions(validStageIds);
       this.sessionLru?.prune(validWorkItemIds);
       if (this.sessionLogDomCache) {
         for (const key of this.sessionLogDomCache.keys()) {
@@ -3416,6 +3450,7 @@ export class CockpitApp {
         data.projects = [...data.projects].sort((a, b) => rank(a.id) - rank(b.id));
       }
       this.data = data; this.loadError = '';
+      this.collabDefaults.applySnapshot(data, collabDefaultGenAtStart, this.coreHealth?.capabilities?.collaborationV3 !== false);
       this.syncSkillCatalog?.(data.engines);
       this.notifyWaiting(data);
       this.render();
@@ -3872,13 +3907,26 @@ export class CockpitApp {
       if (health) {
         const prevLegacy = this.isLegacyCollabCore();
         const prevV3 = this.supportsCollaborationV3();
+        const prevDefaults = this.supportsCollaborationDefaults();
         this.coreHealth = health;
         if (health.capabilities?.collaborationV2 === true && health.runtime) {
           this.legacyCollabFallbackHit = false;
         }
+        if (health.capabilities?.collaborationDefaults === true) {
+          this.collabDefaults.clearRemoteUnsupported();
+        }
         this.renderRailState();
         this.renderCoreSyncBanner();
-        if (prevLegacy !== this.isLegacyCollabCore() || prevV3 !== this.supportsCollaborationV3()) {
+        if (prevLegacy !== this.isLegacyCollabCore() || prevV3 !== this.supportsCollaborationV3() || prevDefaults !== this.supportsCollaborationDefaults()) {
+          if ((prevV3 && !this.supportsCollaborationV3()) || (prevDefaults && !this.supportsCollaborationDefaults())) {
+            this.collabDefaults.handleCapabilityReset({ clearDrafts: prevV3 && !this.supportsCollaborationV3() });
+          }
+          if (prevV3 && !this.supportsCollaborationV3()) {
+            const newWrap = this.root.querySelector<HTMLElement>('[data-new-collab-wrap]');
+            if (newWrap) { delete newWrap.dataset.cvKey; delete newWrap.dataset.collabControlKey; }
+            const sessWrap = this.root.querySelector<HTMLElement>('[data-session-collab]');
+            if (sessWrap) { delete sessWrap.dataset.cvKey; delete sessWrap.dataset.collabSlotKey; }
+          }
           if (this.current) this.renderSession(this.current);
           else this.syncNewCollabControl();
         }
@@ -5778,30 +5826,38 @@ export class CockpitApp {
   }
 
   private supportsCollaborationV3(): boolean {
-    return this.coreHealth?.capabilities?.collaborationV3 === true;
+    if (this.coreHealth) return this.coreHealth.capabilities?.collaborationV3 === true;
+    return Boolean(this.data?.collaborationDefault || Object.keys(this.data?.collaborationProjectDefaults ?? {}).length);
+  }
+
+  private supportsCollaborationDefaults(): boolean {
+    if (this.coreHealth) return this.coreHealth.capabilities?.collaborationDefaults === true;
+    return Boolean(this.data?.collaborationDefault || Object.keys(this.data?.collaborationProjectDefaults ?? {}).length);
   }
 
   private panelFor(scope: Scope): CollaborationPanel {
     const key = (scope === 'session' ? this.current?.stage.id : this.newProject()?.id) ?? '';
-    if (this.collabPanel?.key !== key || this.collabPanel.scope !== scope) this.collabPanel = new CollaborationPanel(scope, key);
+    if (this.collabPanel?.key !== key || this.collabPanel.scope !== scope) {
+      this.collabPanel = new CollaborationPanel(scope, key);
+      const remembered = this.collabDefaults.alsoDefaultFor(scope, key);
+      if (remembered !== undefined) this.collabPanel.alsoDefault = remembered;
+    }
     return this.collabPanel;
   }
 
   private v3Policy(scope: Scope): SessionCollaborationPolicyInput {
     if (scope === 'session') return this.current?.session.collaboration?.policy ?? { enabled: false };
     const key = this.newProject()?.id ?? '';
-    if (!this.newCollabPolicies.has(key)) {
-      const defaults = loadPreference<Record<string,SessionCollaborationPolicyInput>>('collaborationDefaults', {});
-      this.newCollabPolicies.set(key, newPolicy(defaults[`${this.client.baseUrl}:${key}`] ?? { enabled: false }));
-    }
-    return this.newCollabPolicies.get(key)!;
+    return this.collabDefaults.newPolicies.get(key) ?? newPolicy(this.collabDefaults.resolvedDefault(key));
   }
 
-  private saveCollabDefault(projectId: string, policy: SessionCollaborationPolicyInput): void {
-    const defaults = loadPreference<Record<string,SessionCollaborationPolicyInput>>('collaborationDefaults', {});
-    const next = newPolicy(policy);
-    savePreference('collaborationDefaults', { ...defaults, [`${this.client.baseUrl}:${projectId}`]: next });
-    this.newCollabPolicies.set(projectId, next);
+  private saveCollabDefault(
+    projectId: string,
+    policy: SessionCollaborationPolicyInput,
+    _fromScope: Scope = 'session',
+    options: { preserveExistingReview?: boolean } = {},
+  ): void {
+    this.collabDefaults.saveGlobal(projectId, policy, options);
   }
 
   private renderV3Panel(slot: HTMLElement, panel: CollaborationPanel, sheet = false): void {
@@ -5907,7 +5963,8 @@ export class CockpitApp {
     const policy = this.v3Policy(panel.scope);
     if (key === 'defaults') {
       panel.alsoDefault = (el as HTMLInputElement).checked;
-      if (panel.alsoDefault) this.saveCollabDefault(project, policy);
+      this.collabDefaults.setAlsoDefault(panel.scope, panel.key, panel.alsoDefault);
+      if (panel.alsoDefault) this.saveCollabDefault(project, policy, panel.scope);
       this.refreshPanel(panel); return;
     }
     if (el.type === 'number' && !el.checkValidity()) { el.reportValidity(); return; }
@@ -5922,10 +5979,18 @@ export class CockpitApp {
     const policy = this.v3Policy(panel.scope);
     const patch = panel.edit(policy, key, value, this.collaborationPresets);
     if (!patch) { this.refreshPanel(panel); return; }
+    const reviewKeys = ['strategy', 'scope', 'preset', 'review0', 'review1', 'reviewEffort0', 'reviewEffort1'];
+    const isReviewKey = reviewKeys.includes(key);
+    const wasTurnOnlyReview = Boolean(policy.strategy && policy.strategy !== 'auto' && policy.strategyScope !== 'session');
     if (panel.scope === 'new') {
       const next = newPolicy(policy, patch);
       this.newCollabPolicies.set(project, next);
-      if (panel.alsoDefault) this.saveCollabDefault(project, next);
+      this.newCollabAlsoDefault.set(project, panel.alsoDefault);
+      const nextIsTurnOnlyReview = Boolean(next.strategy && next.strategy !== 'auto' && next.strategyScope !== 'session');
+      const skipDefaultSync = isReviewKey && (nextIsTurnOnlyReview || (wasTurnOnlyReview && next.strategy === 'auto'));
+      if (panel.alsoDefault && !skipDefaultSync) {
+        this.saveCollabDefault(project, next, 'new', { preserveExistingReview: !isReviewKey });
+      }
       this.refreshPanel(panel); return;
     }
     if (panel.key !== this.current?.stage.id) return;
@@ -5938,7 +6003,11 @@ export class CockpitApp {
     };
     try {
       const { collaboration } = await this.client.patchStageCollaboration(panel.key, { ...patch, version: 3, revision: policy.revision ?? 0 });
-      if (panel.alsoDefault) this.saveCollabDefault(project, collaboration.policy);
+      const nextIsTurnOnlyReview = Boolean(collaboration.policy.strategy && collaboration.policy.strategy !== 'auto' && collaboration.policy.strategyScope !== 'session');
+      const skipDefaultSync = isReviewKey && (nextIsTurnOnlyReview || (wasTurnOnlyReview && collaboration.policy.strategy === 'auto'));
+      if (panel.alsoDefault && !skipDefaultSync) {
+        this.saveCollabDefault(project, collaboration.policy, 'session', { preserveExistingReview: !isReviewKey });
+      }
       update(collaboration);
     } catch (err) {
       panel.error = (err as Error).message;
@@ -7077,7 +7146,7 @@ export class CockpitApp {
     const { scope, policy, agents, parentAgentId, popoverOpen, focusedReviewerSlot, envReady, pendingRestartNotice, disabled, activeCount, legacyCollabMode = false, presetsCount = 0 } = opts;
     const toggleBtn = slot.querySelector<HTMLButtonElement>(`[data-collab-open-popover="${scope}"]`);
     const popover = slot.querySelector<HTMLElement>(`[data-collab-popover="${scope}"]`);
-    if (!toggleBtn || popoverOpen !== Boolean(popover)) return false;
+    if (slot.querySelector('.cv-buttons') || !toggleBtn || popoverOpen !== Boolean(popover)) return false;
     if (popover && (presetsCount > 0) !== Boolean(popover.querySelector('[data-collab-presets]'))) return false;
 
     const toggleMeta = collaborationToggleMeta({ policy, agents, parentAgentId, activeCount, legacyCollabMode });
@@ -14888,7 +14957,17 @@ export class CockpitApp {
           const selectedWorkspaceMode = this.newProject()?.isGitRepo === false ? 'local' : this.newWorkspaceMode;
           const selectedBaseRef = selectedWorkspaceMode === 'worktree' ? this.newWorkspaceBaseRef.trim() : '';
           const knownLegacyCore = this.isLegacyCollabCore();
-          const collabInput: SessionCollaborationPolicyInput | undefined = this.supportsCollaborationV3() ? this.v3Policy('new') : this.newCollabEnabled
+          const hasLocalNewCollabEdit = this.collabDefaults.newPolicies.has(projectId);
+          const pendingDefaultFlush = !hasLocalNewCollabEdit ? this.collabDefaults.awaitFlushIfPending() : undefined;
+          if (pendingDefaultFlush) {
+            const flushResult = await pendingDefaultFlush;
+            if (!flushResult.ok) {
+              throw new Error(`默认协作策略未保存，已中止创建以免沿用旧授权：${flushResult.error ?? '请重新确认后提交'}`);
+            }
+          }
+          const collabInput: SessionCollaborationPolicyInput | undefined = this.supportsCollaborationV3()
+            ? (hasLocalNewCollabEdit || !this.collabDefaults.usesRemoteDefaults() ? this.v3Policy('new') : undefined)
+            : this.newCollabEnabled
             ? {
                 enabled: true,
                 strategy: this.newCollabStrategy,
@@ -14937,7 +15016,7 @@ export class CockpitApp {
               throw err;
             }
           }
-          this.newCollabPolicies.delete(projectId);
+          this.collabDefaults.clearNewDraft(projectId);
           savePreference('newSessionProject', projectId);
           this.newGoal = ''; this.newGoalMode = false; this.composerAddPopover = null; this.newCollabEnabled = false; this.newCollabStrategy = 'auto'; this.newCollabStrategyScope = 'turn'; this.newCollabReturnAfterTurn = undefined; this.newCollabReviewers = undefined; this.newCollabAllowedAgentIds = undefined; this.newCollabMaxPerChain = 6; this.collabPopoverScope = null; this.collabFocusedReviewerSlot = null; this.newModel = 'default'; this.newEffort = 'default'; this.newServiceTier = 'default'; this.newWorkspaceBaseRef = ''; this.newCustomModelOpen = false; this.newCustomModelDraft = ''; this.modelEffortPopover = null; this.serviceTierPopover = null; this.effortFallbackNotice = '';
           if (newEditor) { setComposerValue(newEditor, '', []); resetComposerUndo(newEditor, ''); }

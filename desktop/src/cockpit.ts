@@ -1208,6 +1208,8 @@ export interface CockpitSnapshot {
   agents: CockpitAgent[]; items: CockpitItem[];
   todayInterventions: InterventionCounts;
   engines?: CockpitEngineStatus[];
+  collaborationDefault?: import('./types.js').SessionCollaborationPolicy;
+  collaborationProjectDefaults?: Record<string, import('./types.js').SessionCollaborationPolicy>;
   archivedPagination?: { total: number; loaded: number; hasMore: boolean; nextOffset?: number };
 }
 export interface SessionStreamSnapshot {

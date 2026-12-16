@@ -104,16 +104,62 @@ export function collabCaliperHtml(opts: CollabCaliperOptions): string {
   </div>`;
 }
 
-/** 只拷贝用户可配置项，不将旧会话的绑定、恢复目标、版本号或历史带到新会话。 */
+/** 只拷贝用户可配置项，不将旧会话的绑定、版本号或历史带到新会话；切入仅本轮临时复核时保留既有长期复核基线到 returnAfterTurn。 */
 export function newPolicy(p: Policy, patch: StageCollaborationPatch = {}): Policy {
   const merged = { ...p, ...patch };
   const { strategy = 'auto', reviewers, strategyScope, allowedAgentIds, excludedAgentIds, allowedRoutes, preferredRoutes,
     confirmation, confirmModels, relayLimit, maxRecoveries, maxDelegationsPerChain, maxParallelReadonly, longRunRemindMinutes } = merged;
   const processEnabled = patch.processEnabled ?? processOn(p);
+  const nextScope = strategy === 'auto' ? undefined : (strategyScope ?? 'turn');
+  const nextIsTurn = strategy !== 'auto' && nextScope === 'turn';
+  let returnAfterTurn: Policy['returnAfterTurn'];
+  if (nextIsTurn) {
+    if (p.strategy && p.strategy !== 'auto' && p.strategyScope === 'session') {
+      returnAfterTurn = {
+        enabled: true,
+        strategy: p.strategy,
+        strategyScope: 'session',
+        reviewers: p.reviewers ?? [],
+      };
+    } else if (p.returnAfterTurn) {
+      returnAfterTurn = {
+        ...p.returnAfterTurn,
+        enabled: p.returnAfterTurn.strategy !== 'auto' ? true : processEnabled,
+      };
+    }
+  }
   return { enabled: processEnabled || strategy !== 'auto', version: 3, processEnabled, strategy,
-    ...(strategy === 'auto' ? {} : { strategyScope: strategyScope ?? 'turn', reviewers: reviewers ?? [] }),
+    ...(strategy === 'auto' ? {} : { strategyScope: nextScope, reviewers: reviewers ?? [] }),
+    ...(returnAfterTurn ? { returnAfterTurn } : {}),
     allowedAgentIds: allowedAgentIds ?? undefined, excludedAgentIds, allowedRoutes, preferredRoutes,
     confirmation, confirmModels, relayLimit, maxRecoveries, maxDelegationsPerChain, maxParallelReadonly, longRunRemindMinutes };
+}
+
+/** 转为可持久化为新会话默认的策略快照：保留长期偏好与既有长期复核基线，绝不把「仅本轮」或另一作用域的复核污染进全局默认。 */
+export function defaultPolicySnapshot(
+  p: Policy,
+  existingDefault?: Policy,
+  options: { preserveExistingReview?: boolean } = {},
+): Policy {
+  const base = newPolicy(p);
+  const isTurnReview = Boolean(base.strategy && base.strategy !== 'auto' && base.strategyScope !== 'session');
+  if (options.preserveExistingReview) {
+    if (existingDefault && existingDefault.strategy && existingDefault.strategy !== 'auto' && existingDefault.strategyScope === 'session') {
+      return newPolicy({ ...base, strategy: existingDefault.strategy, strategyScope: 'session', reviewers: existingDefault.reviewers ?? [] });
+    }
+    return newPolicy({ ...base, strategy: 'auto', strategyScope: undefined, reviewers: undefined });
+  }
+  if (isTurnReview) {
+    if (existingDefault && existingDefault.strategy && existingDefault.strategy !== 'auto' && existingDefault.strategyScope === 'session') {
+      return newPolicy({ ...base, strategy: existingDefault.strategy, strategyScope: 'session', reviewers: existingDefault.reviewers ?? [] });
+    }
+    const ret = !existingDefault ? p.returnAfterTurn : undefined;
+    if (ret && ret.strategy !== 'auto' && ret.strategyScope === 'session') {
+      return newPolicy({ ...base, strategy: ret.strategy, strategyScope: 'session', reviewers: ret.reviewers ?? [] });
+    }
+    return newPolicy({ ...base, strategy: 'auto', strategyScope: undefined, reviewers: undefined });
+  }
+  return base;
 }
 
 function pickReviewers(p: Policy, routes: Route[], strategy: CollaborationStrategy, preset?: CollaborationPresetRecord) {
@@ -149,7 +195,7 @@ export class CollaborationPanel {
   loading = false;
   saving = false;
   error = '';
-  alsoDefault = false;
+  alsoDefault = true;
   simulate = false;
   fault: RelayFault = 'client_not_allowed';
   origin: keyof typeof origins = 'auto';
@@ -416,7 +462,7 @@ export class CollaborationPanel {
       ${section('confirm',()=>`<label class="cv-line">只读委派<select data-cv-edit="confirmation">${entries(confirms).map(([k,v])=>option(k,v,confirmation === k)).join('')}</select></label>${confirmation === 'model' ? models.map(m=>check('model',m,esc(m),p.confirmModels?.includes(m) ?? false)).join('') : ''}<small>可写委派始终先确认。</small>`)}
       ${section('limits',()=>`${numberInput('maxDelegationsPerChain','每链委派次数',p.maxDelegationsPerChain ?? 6,1,50)}${numberInput('maxParallelReadonly','同时只读任务',p.maxParallelReadonly ?? 3,1,3)}${numberInput('longRunRemindMinutes','长时提醒（分钟，0 关闭）',p.longRunRemindMinutes ?? 30,0,1440)}<small>委派仅一层，子任务不能继续委派。</small>`)}
       ${section('review',()=>this.review(p,presets))}</fieldset>
-      <div class="cv-line cv-end">${check('defaults','', '同时设为新会话默认',this.alsoDefault)}${this.saving ? '<small role="status">保存中…</small>' : !all ? '<button type="button" class="cv-link" data-cv-page="all">全部设置 ›</button>' : ''}</div></div>`;
+      <div class="cv-line cv-end">${check('defaults','', '同步为新会话默认',this.alsoDefault)}${this.saving ? '<small role="status">保存中…</small>' : !all ? '<button type="button" class="cv-link" data-cv-page="all">全部设置 ›</button>' : ''}</div></div>`;
   }
 }
 

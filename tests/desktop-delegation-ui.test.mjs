@@ -387,8 +387,16 @@ async function mountDelegationApp(t, v3 = false, customRoutes = undefined) {
     calls.push({ method, path, search: u.search, body: init.body ? JSON.parse(init.body) : undefined });
 
     if (v3) {
-      if (path === '/api/v1/health') return Response.json({ ok: true, capabilities: { collaborationV3: true, collaborationV2: true } });
+      if (path === '/api/v1/health') return Response.json({ ok: true, capabilities: { collaborationV3: true, collaborationV2: true, collaborationDefaults: true } });
       if (path === '/api/v1/collaboration/routes') return Response.json({ routes });
+      if (path === '/api/v1/collaboration/defaults' && method === 'PUT') {
+        const body = JSON.parse(init.body);
+        snapshot.collaborationDefault = { ...body, maxDepth: 1, strategy: body.strategy ?? 'auto', maxDelegationsPerChain: body.maxDelegationsPerChain ?? 6, maxParallelReadonly: body.maxParallelReadonly ?? 3, longRunRemindMinutes: body.longRunRemindMinutes ?? 30 };
+        return Response.json({ policy: snapshot.collaborationDefault, scope: body.scope ?? 'global' });
+      }
+      if (path === '/api/v1/collaboration/defaults' && method === 'GET') {
+        return Response.json({ policy: snapshot.collaborationDefault ?? null, scope: snapshot.collaborationDefault ? 'global' : 'none' });
+      }
       if (path === '/api/v1/stages/st-p1/collaboration' && method === 'PATCH') {
         const patch = JSON.parse(init.body);
         if (patch.revision !== collab.policy.revision || patch.version !== 3) return Response.json({ error: '策略过期' }, { status: 409 });
@@ -501,7 +509,7 @@ async function mountDelegationApp(t, v3 = false, customRoutes = undefined) {
   root.querySelector('[data-session="wi-p1"]').click();
   await flush();
 
-  return { dom, app, root, calls, flush, d1, collab };
+  return { dom, app, root, calls, flush, d1, collab, snapshot };
 }
 
 test('CD-05 JSDOM interactive flow: feed cards, sidebar child open -> right workbench, bubbling approval, dock pause, popover PATCH, and 409 ACTIVE_DELEGATIONS retry', async t => {
@@ -2823,4 +2831,456 @@ test('Scheme A inline accordion caliper: groups models, orders efforts canonical
   const reassignCall = calls.filter(c => c.path.endsWith('d_dom_1/control')).at(-1);
   assert.equal(reassignCall?.body?.action, 'reassign');
   assert.equal(reassignCall?.body?.routeId, 'codex|gpt-5|xhigh');
+});
+
+test('Collaboration defaults: session edits auto-sync to global defaults for new sessions, while single-turn review and unchecked box stay local', async t => {
+  const routes = [
+    { id: 'claude|opus|max', agentId: 'claude', name: 'Claude', engine: 'claude-code', tier: 1, model: 'opus', effort: 'max', accountId: 'acc-1', accountLabel: '本机默认', channel: 'relay:vm2api', routeLabel: '中转 · vm2api' },
+    { id: 'claude|sonnet|high', agentId: 'claude', name: 'Claude', engine: 'claude-code', tier: 1, model: 'sonnet', effort: 'high', defaultEffort: true, accountId: 'acc-1', accountLabel: '本机默认', channel: 'relay:vm2api', routeLabel: '中转 · vm2api' },
+    { id: 'codex|gpt-6|max', agentId: 'codex', name: 'Codex', engine: 'codex', tier: 1, model: 'gpt-6', effort: 'max', defaultEffort: true, accountId: 'acc-2', accountLabel: '本机默认', channel: 'native', routeLabel: 'ChatGPT Plus' },
+  ];
+  const { dom, root, calls, flush } = await mountDelegationApp(t, true, routes);
+  const el = selector => root.querySelector(selector);
+  const click = async selector => { assert.ok(el(selector), selector); el(selector).click(); await flush(); };
+
+  // 1) Open 自主协作 popover in existing session -> 同步为新会话默认 is checked by default
+  await click('[data-cv-open="root"]');
+  const defaultCb = el('input[data-cv-edit="defaults"]');
+  assert.ok(defaultCb, 'defaults checkbox should render');
+  assert.equal(defaultCb.checked, true, '同步为新会话默认 should be checked by default');
+
+  // 2) Set Claude opus·max as 默认请求 -> automatically calls PUT /api/v1/collaboration/defaults
+  await click('[data-cv-agent="claude"]');
+  await click('[data-cv-group-row] [data-cv-edit="prefer"][value="claude|opus|max"]');
+  const putCalls = () => calls.filter(c => c.path === '/api/v1/collaboration/defaults' && c.method === 'PUT');
+  assert.equal(putCalls().length, 1, 'setting preferred route should sync global default automatically');
+  assert.equal(putCalls()[0].body.preferredRoutes?.claude, 'claude|opus|max');
+  assert.equal(putCalls()[0].body.processEnabled, true);
+
+  // 3) Selecting single-turn 交付复核（仅本轮） must NOT overwrite global default
+  await click('[data-cv-open="review"]');
+  await click('.cv-popover [data-cv-edit="strategy"][value="verify"]');
+  assert.equal(putCalls().length, 1, 'single-turn review must not overwrite global default');
+
+  // 4) Unchecking 同步为新会话默认 makes subsequent edits session-only
+  await click('[data-cv-open="root"]');
+  const cbNow = el('input[data-cv-edit="defaults"]');
+  cbNow.checked = false;
+  cbNow.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await flush();
+  await click('[data-cv-edit="process"]'); // toggle process off for this session only
+  assert.equal(putCalls().length, 1, 'unchecked box must keep edits scoped to current session');
+
+  // 5) Navigating to New Session inherits the saved global default (processEnabled: true + claude|opus|max)
+  await click('[data-new-session]');
+  const newAutoBtn = el('[data-new-collab-wrap] [data-cv-open="root"]');
+  assert.equal(newAutoBtn?.getAttribute('aria-pressed'), 'true', 'new session should inherit processEnabled=true default');
+  const savedLocal = JSON.parse(dom.window.localStorage.getItem('yanshi.cockpit.collaborationDefaults.v3') ?? '{}');
+  assert.equal(savedLocal['http://127.0.0.1:7420:__global__']?.preferredRoutes?.claude, 'claude|opus|max');
+  assert.equal(savedLocal.global, undefined, 'localStorage fallback must be scoped per core baseUrl');
+
+  // 6) Unedited new session omits collaboration on POST /api/v1/work-items so core applies project->global cascade (P1-2)
+  const editor = el('#cockpit-new-goal-editor');
+  const mirror = el('#cockpit-new-goal');
+  editor.textContent = '直接继承核心默认';
+  mirror.value = '直接继承核心默认';
+  el('form[data-session-new]').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+  await flush();
+  const postWi = calls.filter(c => c.path === '/api/v1/work-items' && c.method === 'POST').at(-1);
+  assert.ok(postWi, 'should publish work item');
+  assert.equal(postWi.body.collaboration, undefined, 'unedited new session should defer collaboration inheritance to core');
+});
+
+test('Collaboration defaults edge regressions: serialized PUTs, double-500 confirmed rollback, cross-project draft preservation, returnAfterTurn baseline, and V3->V2 DOM invalidation', async t => {
+  const { defaultPolicySnapshot, newPolicy } = await import('../desktop/src/ui/collaboration-settings.ts');
+  const persistentDefault = {
+    version: 3, enabled: true, processEnabled: true,
+    strategy: 'verify', strategyScope: 'session',
+    reviewers: [{ agentId: 'codex', model: 'gpt-6', effort: 'max' }],
+  };
+  // R2-P1-3: newPolicy captures persistent review into returnAfterTurn when entering turn-scoped override
+  const turnDraft = newPolicy(persistentDefault, {
+    strategy: 'dual_review', strategyScope: 'turn',
+    reviewers: [{ agentId: 'claude' }, { agentId: 'codex' }],
+  });
+  assert.equal(turnDraft.strategy, 'dual_review');
+  assert.equal(turnDraft.strategyScope, 'turn');
+  assert.equal(turnDraft.returnAfterTurn?.strategy, 'verify');
+  assert.equal(turnDraft.returnAfterTurn?.strategyScope, 'session');
+  assert.equal(turnDraft.returnAfterTurn?.reviewers?.[0]?.agentId, 'codex');
+
+  // R2-P1-3: non-review edit after cancelling temporary review still preserves persistent default review
+  const snap = defaultPolicySnapshot(
+    { version: 3, enabled: false, processEnabled: false, strategy: 'auto' },
+    persistentDefault,
+    { preserveExistingReview: true },
+  );
+  assert.equal(snap.processEnabled, false);
+  assert.equal(snap.strategy, 'verify');
+  assert.equal(snap.strategyScope, 'session');
+  assert.equal(snap.reviewers?.[0]?.agentId, 'codex');
+
+  // R3-P1-3: project-level persistent review & returnAfterTurn must NOT pollute global review baseline on non-review edit
+  const globalPeerDefault = {
+    version: 3, enabled: true, processEnabled: true,
+    strategy: 'verify', strategyScope: 'session',
+    reviewers: [{ agentId: 'codex', model: 'gpt-6', effort: 'max' }],
+  };
+  const projectPrimaryTurnDraft = newPolicy(
+    {
+      version: 3, enabled: true, processEnabled: true,
+      strategy: 'verify', strategyScope: 'session',
+      reviewers: [{ agentId: 'claude', model: 'opus', effort: 'max' }],
+    },
+    { strategy: 'dual_review', strategyScope: 'turn', reviewers: [{ agentId: 'claude' }, { agentId: 'codex' }] },
+  );
+  const preservedGlobal = defaultPolicySnapshot(
+    { ...projectPrimaryTurnDraft, processEnabled: false },
+    globalPeerDefault,
+    { preserveExistingReview: true },
+  );
+  assert.equal(preservedGlobal.processEnabled, false);
+  assert.equal(preservedGlobal.strategy, 'verify');
+  assert.equal(preservedGlobal.reviewers?.[0]?.agentId, 'codex', 'non-review edit in project A must keep global reviewer codex, not project A claude');
+
+  const preservedGlobalAuto = defaultPolicySnapshot(
+    { ...projectPrimaryTurnDraft, processEnabled: false },
+    { version: 3, enabled: true, processEnabled: true, strategy: 'auto' },
+    { preserveExistingReview: true },
+  );
+  assert.equal(preservedGlobalAuto.strategy, 'auto', 'non-review edit in project A must keep global auto when global has no persistent review');
+
+  // R2/R3 real CockpitApp test: serialized PUTs, pending-PUT submit wait & abort on 500, stale /cockpit GET vs confirmed rollback,
+  // double-500 confirmed rollback, cross-project draft preservation, cross-scope review baseline isolation, and V3->V2 downgrade
+  const routes = [
+    { id: 'claude|opus|max', agentId: 'claude', name: 'Claude', engine: 'claude-code', tier: 1, model: 'opus', effort: 'max', accountId: 'acc-1', accountLabel: '本机默认', channel: 'relay:vm2api', routeLabel: '中转 · vm2api' },
+    { id: 'codex|gpt-6|max', agentId: 'codex', name: 'Codex', engine: 'codex', tier: 1, model: 'gpt-6', effort: 'max', defaultEffort: true, accountId: 'acc-2', accountLabel: '本机默认', channel: 'native', routeLabel: 'ChatGPT Plus' },
+  ];
+  const { dom, root, calls, flush, snapshot, app } = await mountDelegationApp(t, true, routes);
+  snapshot.projects = [
+    { id: 'p1', name: 'Demo A', workspaceDir: '/repo-a', pathExists: true, isGitRepo: true },
+    { id: 'p2', name: 'Demo B', workspaceDir: '/repo-b', pathExists: true, isGitRepo: true },
+  ];
+  snapshot.agents = snapshot.agents.map(a => ({ ...a, projectIds: ['p1', 'p2'] }));
+  snapshot.collaborationDefault = {
+    version: 3, enabled: true, processEnabled: true, strategy: 'auto',
+    maxDelegationsPerChain: 6, maxParallelReadonly: 3, maxDepth: 1, longRunRemindMinutes: 30,
+  };
+  await app.refresh();
+  await flush();
+
+  const el = selector => root.querySelector(selector);
+  const click = async selector => { assert.ok(el(selector), selector); el(selector).click(); await flush(); };
+
+  // 1) Serialized PUTs: second PUT waits until first finishes (strictly 1 in-flight at a time)
+  let inFlightPuts = 0;
+  let maxConcurrentPuts = 0;
+  let putMode = 'serial';
+  const serverSavedOrder = [];
+  const putPayloads = [];
+  const postEvents = [];
+  const origFetch = globalThis.fetch;
+  let releasePut;
+  let holdNextPut = true;
+  let holdCockpitGet = false;
+  let releaseCockpitGet;
+  let staleCockpitPayload = null;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = new URL(String(url));
+    const method = init.method ?? 'GET';
+    if (u.pathname === '/api/v1/cockpit' && method === 'GET' && holdCockpitGet) {
+      holdCockpitGet = false;
+      const frozen = structuredClone(staleCockpitPayload ?? snapshot);
+      await new Promise(resolve => { releaseCockpitGet = resolve; });
+      return Response.json(frozen);
+    }
+    if (u.pathname === '/api/v1/collaboration/defaults' && method === 'PUT') {
+      const body = JSON.parse(init.body);
+      putPayloads.push(body);
+      inFlightPuts++;
+      maxConcurrentPuts = Math.max(maxConcurrentPuts, inFlightPuts);
+      if (holdNextPut) {
+        holdNextPut = false;
+        await new Promise(resolve => { releasePut = resolve; });
+      }
+      if (putMode === 'fail500') {
+        inFlightPuts--;
+        return Response.json({ error: '数据库写入失败' }, { status: 500 });
+      }
+      serverSavedOrder.push(body.processEnabled);
+      snapshot.collaborationDefault = { ...body, maxDepth: 1, strategy: body.strategy ?? 'auto', maxDelegationsPerChain: body.maxDelegationsPerChain ?? 6, maxParallelReadonly: body.maxParallelReadonly ?? 3, longRunRemindMinutes: body.longRunRemindMinutes ?? 30 };
+      inFlightPuts--;
+      return Response.json({ policy: snapshot.collaborationDefault, scope: 'global' });
+    }
+    if (u.pathname === '/api/v1/work-items' && method === 'POST') {
+      postEvents.push({ at: serverSavedOrder.length, body: JSON.parse(init.body) });
+    }
+    return origFetch(url, init);
+  };
+
+  await click('[data-cv-open="root"]');
+  // Toggle OFF (starts PUT #1 and holds), then immediately toggle ON (queued until PUT #1 finishes)
+  el('[data-cv-edit="process"]').click();
+  await flush();
+  el('[data-cv-edit="process"]').click();
+  await flush();
+  assert.equal(maxConcurrentPuts, 1, 'default policy PUTs must be strictly serialized');
+  releasePut?.();
+  await flush();
+  assert.deepEqual(serverSavedOrder, [false, true], 'serialized PUTs must reach core in exact user intent order');
+
+  // 2) R3-P1-1: Pending PUT returns 500 while unedited Project B submits -> MUST wait, abort without POST, keep goal text, show error, and roll back to ON
+  await click('[data-new-session]');
+  app.selectNewProject('p1');
+  await flush();
+  putMode = 'fail500';
+  holdNextPut = true;
+  await click('[data-new-collab-wrap] [data-cv-open="root"]');
+  el('[data-new-collab-wrap] [data-cv-edit="process"]').click(); // starts PUT(OFF) and holds
+  await flush();
+  await click('[data-new-collab-wrap] [data-cv-page="close"]');
+  app.selectNewProject('p2');
+  await flush();
+  assert.equal(el('[data-new-collab-wrap] [data-cv-open="root"]')?.getAttribute('aria-pressed'), 'false', 'p2 optimistically displays OFF while PUT is in flight');
+  const goalInput = el('#cockpit-new-goal-editor');
+  const goalMirror = el('#cockpit-new-goal');
+  assert.ok(goalInput && goalMirror, 'new goal editor should exist');
+  goalInput.textContent = '不要在默认关闭失败时按旧授权开启协作';
+  goalMirror.value = '不要在默认关闭失败时按旧授权开启协作';
+  goalInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  await flush();
+  const submitCountBefore = postEvents.length;
+  el('form[data-session-new]').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+  await flush();
+  assert.equal(postEvents.length, submitCountBefore, 'submit must wait while default PUT is still in flight');
+  releasePut?.(); // PUT fails with 500
+  await flush();
+  await flush();
+  assert.equal(postEvents.length, submitCountBefore, 'failed default PUT must abort publish instead of creating session with stale ON policy');
+  assert.match(root.textContent ?? '', /默认协作策略未保存.*已中止创建/);
+  assert.equal(el('#cockpit-new-goal-editor')?.textContent?.trim(), '不要在默认关闭失败时按旧授权开启协作', 'aborted submit must preserve user goal input');
+  assert.equal(el('[data-new-collab-wrap] [data-cv-open="root"]')?.getAttribute('aria-pressed'), 'true', 'p2 must roll back to confirmed ON after 500');
+
+  // 3) R3-P1-1 positive: Pending PUT succeeds (OFF) while Project B submits -> waits until PUT finishes, then sends POST with omitted collaboration
+  app.newCollabPolicies.clear();
+  app.selectNewProject('p1');
+  await flush();
+  assert.equal(snapshot.collaborationDefault.processEnabled, true, 'precondition: server default is ON');
+  putMode = 'serial';
+  holdNextPut = true;
+  await click('[data-new-collab-wrap] [data-cv-open="root"]');
+  el('[data-new-collab-wrap] [data-cv-edit="process"]').click(); // toggles ON -> OFF, starts PUT(OFF) and holds
+  await flush();
+  await click('[data-new-collab-wrap] [data-cv-page="close"]');
+  app.selectNewProject('p2');
+  await flush();
+  const savedBeforeSubmit = serverSavedOrder.length;
+  el('form[data-session-new]').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+  await flush();
+  assert.equal(postEvents.length, submitCountBefore, 'submit must still wait for in-flight PUT before sending POST');
+  releasePut?.();
+  await flush();
+  await flush();
+  assert.equal(snapshot.collaborationDefault.processEnabled, false, 'PUT(OFF) should persist OFF');
+  assert.equal(postEvents.length, submitCountBefore + 1, 'submit proceeds after default PUT succeeds');
+  assert.equal(postEvents[postEvents.length - 1].at, savedBeforeSubmit + 1, 'POST must run strictly after default PUT persisted');
+  assert.equal(postEvents[postEvents.length - 1].body.collaboration, undefined, 'unedited new session omits collaboration so core inherits persisted default');
+
+  // 4) R3-P1-2: Stale in-flight GET /cockpit returning ON arrives AFTER PUT #1 confirmed OFF and WHILE PUT #2 is in-flight, then PUT #2 fails 500 -> confirmed rollback MUST stay OFF
+  await click('[data-new-session]');
+  app.newCollabPolicies.clear();
+  app.selectNewProject('p1');
+  await flush();
+  // First confirm server default is ON so stale GET captures ON
+  putMode = 'serial';
+  holdNextPut = false;
+  await click('[data-new-collab-wrap] [data-cv-open="root"]');
+  await click('[data-new-collab-wrap] [data-cv-edit="process"]'); // OFF -> ON
+  await click('[data-new-collab-wrap] [data-cv-page="close"]');
+  assert.equal(snapshot.collaborationDefault.processEnabled, true, 'precondition: stale GET captures ON');
+  staleCockpitPayload = structuredClone(snapshot); // captures ON
+  holdCockpitGet = true;
+  const staleRefresh = app.refresh(); // starts stale GET (will return ON later)
+  await flush();
+  // PUT #1 succeeds (sets SQLite to OFF)
+  await click('[data-new-collab-wrap] [data-cv-open="root"]');
+  await click('[data-new-collab-wrap] [data-cv-edit="process"]'); // ON -> OFF, confirmed OFF
+  assert.equal(snapshot.collaborationDefault.processEnabled, false, 'PUT #1 should persist OFF');
+  // PUT #2 starts (tries ON) and holds, will return 500
+  putMode = 'fail500';
+  holdNextPut = true;
+  el('[data-new-collab-wrap] [data-cv-edit="process"]').click(); // OFF -> ON (in-flight, will fail 500)
+  await flush();
+  // Stale GET (ON) arrives while PUT #2 is in-flight
+  releaseCockpitGet?.();
+  await staleRefresh;
+  await flush();
+  // Now PUT #2 fails 500 -> must roll back to confirmed OFF, NOT stale GET's ON!
+  releasePut?.();
+  await flush();
+  assert.equal(app.confirmedCollaborationDefault?.processEnabled, false, 'confirmedCollaborationDefault must remain OFF');
+  await click('[data-new-collab-wrap] [data-cv-page="close"]');
+  app.selectNewProject('p2');
+  await flush();
+  assert.equal(el('[data-new-collab-wrap] [data-cv-open="root"]')?.getAttribute('aria-pressed'), 'false', 'stale /cockpit GET must NOT pollute confirmedCollaborationDefault back to ON');
+
+  // 5) R2-P1-2 + R3-P2-2: Cross-project explicit draft & alsoDefault=false survive another project's double-500 failure, AND double-500 preserves confirmed snapshot
+  // Reset confirmed global default to ON first
+  app.newCollabPolicies.clear();
+  putMode = 'serial';
+  holdNextPut = false;
+  await click('[data-new-collab-wrap] [data-cv-open="root"]');
+  await click('[data-new-collab-wrap] [data-cv-edit="process"]'); // OFF -> ON, confirmed ON
+  assert.equal(snapshot.collaborationDefault.processEnabled, true, 'precondition: confirmed global default is ON');
+  await click('[data-new-collab-wrap] [data-cv-page="close"]');
+  app.newCollabPolicies.clear();
+  app.selectNewProject('p1');
+  await flush();
+  await click('[data-new-collab-wrap] [data-cv-open="root"]');
+  const cbA = el('[data-new-collab-wrap] input[data-cv-edit="defaults"]');
+  cbA.checked = false;
+  cbA.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await flush();
+  await click('[data-new-collab-wrap] [data-cv-edit="process"]'); // Project p1 local draft: OFF, alsoDefault=false
+  assert.equal(el('[data-new-collab-wrap] [data-cv-open="root"]')?.getAttribute('aria-pressed'), 'false');
+
+  // Switch to Project p2 and trigger two consecutive 500 failures on default save
+  await click('[data-new-collab-wrap] [data-cv-page="close"]');
+  app.selectNewProject('p2');
+  await flush();
+  putMode = 'fail500';
+  await click('[data-new-collab-wrap] [data-cv-open="root"]');
+  await click('[data-new-collab-wrap] [data-cv-edit="process"]'); // 500 #1 (tried OFF)
+  await click('[data-new-collab-wrap] [data-cv-edit="process"]'); // 500 #2 (tried ON)
+  assert.match(el('.cv-popover [role="alert"]')?.textContent ?? '', /默认策略未保存.*数据库写入失败/);
+  assert.equal(app.confirmedCollaborationDefault?.processEnabled, true, 'double-500 must keep confirmedCollaborationDefault at last confirmed ON');
+  assert.equal(app.collaborationDefault?.processEnabled, true, 'double-500 must roll back active global default to last confirmed ON');
+
+  // Switch back to Project p1: explicit draft (OFF) AND alsoDefault=false MUST still be intact!
+  await click('[data-new-collab-wrap] [data-cv-page="close"]');
+  app.selectNewProject('p1');
+  await flush();
+  assert.equal(el('[data-new-collab-wrap] [data-cv-open="root"]')?.getAttribute('aria-pressed'), 'false', 'p1 explicit draft must survive p2 save failure');
+  await click('[data-new-collab-wrap] [data-cv-open="root"]');
+  assert.equal(el('[data-new-collab-wrap] input[data-cv-edit="defaults"]')?.checked, false, 'p1 alsoDefault=false must survive project switch');
+
+  // 6) R3-P1-3 UI E2E: Global persistent review = codex, Project p1 persistent review = claude -> temporary dual_review + process toggle on p1 keeps global codex!
+  await click('[data-new-collab-wrap] [data-cv-page="close"]');
+  putMode = 'serial';
+  holdNextPut = false;
+  snapshot.collaborationDefault = {
+    version: 3, enabled: true, processEnabled: true,
+    strategy: 'verify', strategyScope: 'session',
+    reviewers: [{ agentId: 'codex', model: 'gpt-6', effort: 'max' }],
+    maxDelegationsPerChain: 6, maxParallelReadonly: 3, maxDepth: 1, longRunRemindMinutes: 30,
+  };
+  snapshot.collaborationProjectDefaults = {
+    p1: {
+      version: 3, enabled: true, processEnabled: true,
+      strategy: 'verify', strategyScope: 'session',
+      reviewers: [{ agentId: 'claude', model: 'opus', effort: 'max' }],
+      maxDelegationsPerChain: 6, maxParallelReadonly: 3, maxDepth: 1, longRunRemindMinutes: 30,
+    },
+  };
+  app.newCollabPolicies.clear();
+  app.newCollabAlsoDefault.clear();
+  app.collabPanel = undefined;
+  await app.refresh();
+  await flush();
+  app.selectNewProject('p1');
+  await flush();
+  const putsBeforeCrossScope = putPayloads.length;
+  // Choose temporary turn-scoped dual_review in Project p1
+  await click('[data-new-collab-wrap] [data-cv-open="review"]');
+  await click('[data-new-collab-wrap] [data-cv-edit="strategy"][value="dual_review"]');
+  assert.equal(putPayloads.length, putsBeforeCrossScope, 'temporary turn dual_review must NOT trigger default PUT');
+  await click('[data-new-collab-wrap] [data-cv-page="close"]');
+  // Now toggle process (non-review edit) in Project p1 -> triggers global PUT which MUST preserve global reviewer codex!
+  await click('[data-new-collab-wrap] [data-cv-open="root"]');
+  await click('[data-new-collab-wrap] [data-cv-edit="process"]');
+  assert.equal(putPayloads.length, putsBeforeCrossScope + 1);
+  assert.equal(putPayloads[putPayloads.length - 1].strategy, 'verify');
+  assert.equal(putPayloads[putPayloads.length - 1].strategyScope, 'session');
+  assert.equal(putPayloads[putPayloads.length - 1].reviewers?.[0]?.agentId, 'codex', 'global PUT must preserve global codex reviewer, not project p1 claude');
+
+  // 7) V3 -> V2 downgrade invalidates V3 DOM cache, replaces .cv-buttons, and discards in-flight PUT responses (R2-P2-1 + R3-P1-2)
+  await click('[data-new-collab-wrap] [data-cv-page="close"]');
+  holdNextPut = true;
+  await click('[data-new-collab-wrap] [data-cv-open="root"]');
+  el('[data-new-collab-wrap] [data-cv-edit="process"]').click(); // starts PUT and holds
+  await flush();
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = new URL(String(url));
+    if (u.pathname === '/api/v1/health') return Response.json({ ok: true, capabilities: { collaborationV2: true, collaborationV3: false, collaborationDefaults: false } });
+    return prevFetch(url, init);
+  };
+  await app.refreshCoreHealth(true);
+  await flush();
+  releasePut?.(); // stale in-flight PUT resolves AFTER downgrade
+  await flush();
+  assert.equal(el('[data-new-collab-wrap] .cv-buttons'), null, 'V3->V2 downgrade must clear V3 .cv-buttons DOM');
+  assert.equal(app.confirmedCollaborationDefault, undefined, 'stale in-flight PUT resolving after downgrade must NOT repopulate confirmedCollaborationDefault');
+  assert.equal(app.collaborationDefault, undefined, 'stale in-flight PUT resolving after downgrade must NOT repopulate collaborationDefault');
+});
+
+test('CollaborationDefaultsSync module: session alsoDefault persistence, project defaults refresh on stale global gen, and defaults-only downgrade aborts pending submit', async t => {
+  const { CollaborationDefaultsSync } = await import('../desktop/src/ui/collaboration-defaults-sync.ts');
+  let supportsDefaults = true;
+  let releasePut;
+  const savedCalls = [];
+  const sync = new CollaborationDefaultsSync({
+    baseUrl: 'http://127.0.0.1:7420',
+    supportsDefaults: () => supportsDefaults,
+    canSyncCore: () => supportsDefaults,
+    saveRemote: async input => {
+      savedCalls.push(input);
+      await new Promise(resolve => { releasePut = resolve; });
+      return {
+        scope: 'global',
+        policy: { ...input, strategy: input.strategy ?? 'auto', maxDelegationsPerChain: 6, maxParallelReadonly: 3, maxDepth: 1, longRunRemindMinutes: 30 },
+      };
+    },
+    getActivePanel: () => undefined,
+    onSaved: () => {},
+    onError: () => {},
+  });
+
+  // 1) P2-1: per-session alsoDefault=false persists across session switches and prunes on removal
+  sync.setAlsoDefault('session', 'st-a', false);
+  sync.setAlsoDefault('session', 'st-b', true);
+  assert.equal(sync.alsoDefaultFor('session', 'st-a'), false);
+  sync.pruneSessions(new Set(['st-a']));
+  assert.equal(sync.alsoDefaultFor('session', 'st-a'), false);
+  assert.equal(sync.alsoDefaultFor('session', 'st-b'), undefined);
+
+  // 2) P2-3: projectDefaults STILL updates from snapshot even when global gen advanced
+  sync.seed({
+    collaborationDefault: { version: 3, enabled: true, processEnabled: true, strategy: 'auto', maxDelegationsPerChain: 6, maxParallelReadonly: 3, maxDepth: 1, longRunRemindMinutes: 30 },
+    collaborationProjectDefaults: {},
+  });
+  const genAtStart = sync.captureGeneration();
+  sync.saveGlobal('p1', { version: 3, enabled: false, processEnabled: false, strategy: 'auto' });
+  releasePut?.();
+  await sync.awaitFlushIfPending();
+  assert.equal(sync.confirmedDefault?.processEnabled, false);
+  sync.applySnapshot({
+    collaborationDefault: { version: 3, enabled: true, processEnabled: true, strategy: 'auto', maxDelegationsPerChain: 6, maxParallelReadonly: 3, maxDepth: 1, longRunRemindMinutes: 30 },
+    collaborationProjectDefaults: {
+      p2: { version: 3, enabled: true, processEnabled: true, strategy: 'auto', maxDelegationsPerChain: 6, maxParallelReadonly: 3, maxDepth: 1, longRunRemindMinutes: 30 },
+    },
+  }, genAtStart, true);
+  assert.equal(sync.confirmedDefault?.processEnabled, false, 'stale global default must still be ignored');
+  assert.equal(sync.projectDefaults.p2?.processEnabled, true, 'project-level default must still update from snapshot');
+
+  // 3) P2-6: defaults-only downgrade (V3 stays true, collaborationDefaults flips false) aborts pending submit flush
+  sync.saveGlobal('p1', { version: 3, enabled: true, processEnabled: true, strategy: 'auto' });
+  const pending = sync.awaitFlushIfPending();
+  assert.ok(pending, 'flush promise should be pending');
+  supportsDefaults = false;
+  sync.handleCapabilityReset({ clearDrafts: false });
+  releasePut?.();
+  const flushRes = await pending;
+  assert.equal(flushRes.ok, false, 'defaults-only downgrade during in-flight PUT must return ok=false so submit aborts');
+  assert.equal(sync.confirmedDefault, undefined);
 });

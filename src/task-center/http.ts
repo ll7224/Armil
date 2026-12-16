@@ -30,7 +30,8 @@ import type { CoordinationService } from './coordination.js';
 import { POLICY_CATALOG, PolicyError, type PolicyEngine } from './policies.js';
 import { parseActivity, TAKEOVER_UNAVAILABLE } from './activity.js';
 import { AcpRegistrySyncService, DEFAULT_AGENT_CATALOG } from './engines/index.js';
-import { TaskCommandSchema } from './api-contract.js';
+import { TaskCommandSchema, CollaborationDefaultUpdateSchema } from './api-contract.js';
+import { toCollaborationDefaultInput } from './collaboration-defaults.js';
 import { CollaborationPresetStore } from './collaboration-presets.js';
 import { computeHandoffPreflight } from './handoff-preflight.js';
 import type { LocalEscapeMode, LocalStageExecutor } from './local-executor.js';
@@ -142,6 +143,7 @@ function isDeviceAllowedRoute(method: string, path: string): boolean {
   if (path === '/api/v1/cockpit/engines' && method === 'GET') return true;
   if (path === '/api/v1/cockpit/collaboration-presets' && method === 'GET') return true;
   if (path === '/api/v1/collaboration/routes' && method === 'GET') return true;
+  if (path === '/api/v1/collaboration/defaults' && (method === 'GET' || method === 'PUT')) return true;
   if (path === '/api/v1/cockpit/skills' && method === 'GET') return true;
   if (path === '/api/v1/cockpit/slash-catalog' && method === 'GET') return true;
   if (/^\/api\/v1\/cockpit\/sessions\/[^/]+$/.test(path) && method === 'GET') return true;
@@ -923,7 +925,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           keepAwake: true,
           pushRelay: true,
           collaborationV2: true,
-          ...(delegationCoordinator ? { collaborationV3: true } : {}),
+          ...(delegationCoordinator ? { collaborationV3: true, collaborationDefaults: true } : {}),
           coreRestart: true,
           dynamicEngines: true,
           mcpCollaboration: true,
@@ -1618,6 +1620,14 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         }),
         todayInterventions: store.cockpitTodayInterventionCounts(currentCockpitIds),
         engines,
+        ...(delegationCoordinator ? (() => {
+          const def = store.getCollaborationDefault();
+          const projectDefs = store.listProjectCollaborationDefaults(currentCockpitIds);
+          return {
+            ...(def ? { collaborationDefault: def.policy } : {}),
+            ...(Object.keys(projectDefs).length ? { collaborationProjectDefaults: projectDefs } : {}),
+          };
+        })() : {}),
         items: sessionItems,
         ...(archivedPagination ? { archivedPagination } : {}),
       });
@@ -3207,7 +3217,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           prepared.source,
           prepared.permissionMode,
           ADMIN_ACTOR,
-          { allowSameAgent: canUseSameAgent },
+          { allowSameAgent: canUseSameAgent, inheritCollaboration: Boolean(delegationCoordinator) },
         );
         const preflight = computeHandoffPreflight({
           sourceEngine: sourceAgent?.engine ?? 'claude-code',
@@ -4129,6 +4139,31 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!project || !getCockpitProjectSet().has(project) || (stageId && !item)) throw new HttpError(404, '驾驶舱项目不存在');
       return send(res, 200, { routes: item ? delegationCoordinator.routesForParent(item.id) : delegationCoordinator.routesForProject(project) });
     }
+    if (path === '/api/v1/collaboration/defaults') {
+      if (!delegationCoordinator) throw new HttpError(409, '当前核心未启用本机驾驶舱协作');
+      if (method === 'GET') {
+        const projectId = url.searchParams.get('projectId')?.trim() || undefined;
+        if (projectId && !getCockpitProjectSet().has(projectId)) {
+          throw new HttpError(404, '驾驶舱项目不存在');
+        }
+        const stored = store.getCollaborationDefault(projectId);
+        return send(res, 200, stored ? { policy: stored.policy, scope: stored.scope } : { policy: null, scope: 'none' });
+      }
+      if (method === 'PUT') {
+        const parsed = CollaborationDefaultUpdateSchema.safeParse(await readJson(req));
+        if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '默认协作策略无效');
+        const { scope = 'global', projectId, allowedAgentIds, ...policyFields } = parsed.data;
+        if (scope === 'project' && (!projectId || !getCockpitProjectSet().has(projectId))) {
+          throw new HttpError(400, '项目级默认策略需要有效的驾驶舱项目');
+        }
+        const saved = store.saveCollaborationDefault(
+          { ...policyFields, version: 3, ...(allowedAgentIds !== undefined ? { allowedAgentIds: allowedAgentIds ?? undefined } : {}) },
+          { scope, projectId, actor },
+        );
+        return send(res, 200, { policy: saved, scope });
+      }
+      throw new HttpError(405, '不支持的请求方法');
+    }
 
     const stageCollabMatch = /^\/api\/v1\/stages\/([^/]+)\/collaboration(?:\/(pause|extend-limit))?$/.exec(path);
     if (stageCollabMatch) {
@@ -4622,8 +4657,17 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           const reason = deps.controls.requestedAgentsReason(input.projectId, requestedAgents);
           if (reason) throw new HttpError(400, reason);
         }
+        const inheritedCollaboration = input.template === 'session'
+          && !input.collaboration
+          && delegationCoordinator
+          ? (() => {
+              const def = store.getCollaborationDefault(input.projectId);
+              return def ? toCollaborationDefaultInput(def.policy) : undefined;
+            })()
+          : undefined;
         return send(res, 201, workItemView(store.createWorkItem({
           ...input,
+          ...(inheritedCollaboration ? { collaboration: inheritedCollaboration } : {}),
           ...(requestedAgents ? { requestedAgents } : {}),
           ...(attachments.length ? { attachments } : {}),
           ...(validatedSkills.length ? { skills: validatedSkills } : {}),

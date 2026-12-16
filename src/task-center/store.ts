@@ -14,6 +14,15 @@ import type { PolicyAction } from './policies.js';
 import type { SessionSwitch } from './executor.js';
 import { adoptedRelations, conclusionStage, sourceConclusion, type NewRelation, type RelationKind, type RelationOrigin, type RelationStatus, type WorkItemRelation } from './work-item-relations.js';
 import { confirmRoute, type CollaborationTask, type CollaborationSettings, type TaskCommand, type AttemptRecord } from './collaboration-v3.js';
+import {
+  listProjectCollaborationDefaultsFromDb,
+  readCollaborationDefaultFromDb,
+  sanitizeCollaborationDefaultPolicy,
+  toCollaborationDefaultInput,
+  writeCollaborationDefaultToDb,
+  type CollaborationDefaultScope,
+  type StoredCollaborationDefault,
+} from './collaboration-defaults.js';
 import type { Classification } from './classifier.js';
 import type { AgentEngine, ModelRoute } from './config.js';
 import type { CockpitPermissionMode, UnifiedCockpitPermissionMode } from './permission.js';
@@ -734,7 +743,9 @@ export type TaskEvent =
   /** 驾驶舱本机引擎配置或扫描状态变更（AP-01） */
   | { seq: number; type: 'cockpit.engines.updated'; createdAt: string; payload: { action: CockpitEnginesEventAction; engines: string[] } }
   /** 驾驶舱多账号池状态变更（AP-01） */
-  | { seq: number; type: 'cockpit.accounts.updated'; createdAt: string; payload: { action: CockpitAccountsEventAction; engines: string[]; accountIds: string[] } };
+  | { seq: number; type: 'cockpit.accounts.updated'; createdAt: string; payload: { action: CockpitAccountsEventAction; engines: string[]; accountIds: string[] } }
+  /** 自主协作全局或项目默认策略变更通知（仅记作用域与操作人，不经 SSE 历史回放外泄已移除项目的策略明细） */
+  | { seq: number; type: 'collaboration_defaults.updated'; createdAt: string; payload: { scope: CollaborationDefaultScope; projectId?: string; actor?: string } };
 
 /** 驾驶舱本地项目变更事件类型 */
 export type CockpitProjectsEventAction = 'added' | 'restored' | 'updated' | 'reordered' | 'removed';
@@ -1279,7 +1290,7 @@ export class TaskStore {
     source: SessionHandoffSource,
     permissionMode: CockpitPermissionMode,
     actor: string,
-    options?: { allowSameAgent?: boolean },
+    options?: { allowSameAgent?: boolean; inheritCollaboration?: boolean },
   ): { workItem: WorkItem; created: boolean } {
     let result!: WorkItem; let created = false;
     this.transaction(() => {
@@ -1311,7 +1322,18 @@ export class TaskStore {
       if (!input.requestedAgents?.develop || (!options?.allowSameAgent && input.requestedAgents.develop === source.agentId))
         throw new WorkItemControlError(409, '请选择另一个已接入的 Agent');
       const at = new Date(this.now()).toISOString();
-      result = this.getWorkItem(this.insertWorkItem(input, at, source))!;
+      const inheritedCollaboration = input.collaboration === undefined && options?.inheritCollaboration
+        ? (item.collaboration
+          ? toCollaborationDefaultInput(sanitizeCollaborationDefaultPolicy(item.collaboration))
+          : (() => {
+              const def = readCollaborationDefaultFromDb(this.db, item.projectId);
+              return def ? toCollaborationDefaultInput(def.policy) : undefined;
+            })())
+        : undefined;
+      const effectiveInput: NewWorkItem = inheritedCollaboration
+        ? { ...input, collaboration: inheritedCollaboration }
+        : input;
+      result = this.getWorkItem(this.insertWorkItem(effectiveInput, at, source))!;
       const intervention = this.insertIntervention({ sourceKey: `handoff:${source.requestId}`, projectId: item.projectId, workItemId: item.id,
         stageId: stage.id, attempt: stage.attempts, agentId: source.agentId, category: 'handoff', subtype: 'agent_handoff', permissionMode,
         actor, ...(source.instruction ? { reason: source.instruction } : {}), createdAt: at });
@@ -5053,6 +5075,39 @@ export class TaskStore {
   controlLog(id: string) {
     return this.stmt('SELECT actor,created_at,command_json FROM collaboration_controls WHERE delegation_id=? ORDER BY rowid').all(id)
       .map(r => ({ actor: String(r.actor), at: String(r.created_at), command: JSON.parse(String(r.command_json)) as TaskCommand }));
+  }
+
+  /** 读取自主协作全局/项目默认策略（按 project:<id> → global 级联回退） */
+  getCollaborationDefault(projectId?: string): StoredCollaborationDefault | undefined {
+    return readCollaborationDefaultFromDb(this.db, projectId);
+  }
+
+  /** 读取一组驾驶舱项目的项目级默认策略覆盖 */
+  listProjectCollaborationDefaults(projectIds: readonly string[]): Record<string, SessionCollaborationPolicy> {
+    return listProjectCollaborationDefaultsFromDb(this.db, projectIds);
+  }
+
+  /** 持久化自主协作全局或项目默认策略（清洗单轮复核与运行时字段，同事务落审计事件） */
+  saveCollaborationDefault(
+    policy: Partial<SessionCollaborationPolicy>,
+    options: { scope?: CollaborationDefaultScope; projectId?: string; actor?: string } = {},
+  ): SessionCollaborationPolicy {
+    let saved!: SessionCollaborationPolicy;
+    this.transaction(() => {
+      const at = new Date(this.now()).toISOString();
+      const scope = options.scope ?? 'global';
+      saved = writeCollaborationDefaultToDb(this.db, policy, {
+        scope,
+        projectId: options.projectId,
+        updatedAt: at,
+      });
+      this.appendEvent('collaboration_defaults.updated', {
+        scope,
+        ...(scope === 'project' && options.projectId ? { projectId: options.projectId } : {}),
+        ...(options.actor ? { actor: options.actor } : {}),
+      }, at);
+    });
+    return saved;
   }
 
   controlResult(id: string, cmd: TaskCommand): DelegationRecord | undefined {

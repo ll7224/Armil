@@ -1865,6 +1865,17 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       );
     `,
   },
+  {
+    // v70：自主协作全局/项目默认策略表（跨项目、跨端、快照转交统一继承）
+    version: 70,
+    sql: `
+      CREATE TABLE collaboration_defaults (
+        scope TEXT PRIMARY KEY,
+        policy_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */
