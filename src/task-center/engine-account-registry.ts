@@ -235,8 +235,38 @@ export interface EngineAccountRegistryOptions {
   staticAgents?: readonly AgentConfig[];
   defaultConcurrency?: number;
   localCommands?: Partial<Record<SessionModelEngine, readonly string[]>>;
-  store?: Pick<TaskStore, 'recordCockpitEnginesUpdated' | 'recordCockpitAccountsUpdated'>;
+  store?: Pick<TaskStore, 'recordCockpitEnginesUpdated' | 'recordCockpitAccountsUpdated'> & {
+    runInTransaction?: <T>(fn: () => T) => T;
+  };
   now?: () => number;
+}
+
+export interface ScanSyncEntry {
+  engine: SessionModelEngine;
+  installed: boolean;
+  selectedPath?: string;
+  version?: string;
+  hostAuthDetected: 'oauth' | 'relay' | 'api-key' | 'none';
+}
+
+/**
+ * 严格只读的引擎与账号注册表视图接口（编译期 CQRS 护栏）：
+ * 读路径与 ViewProjector 仅能接收此接口，无法在编译期触及任何写库或广播方法。
+ */
+export interface EngineRegistryReader {
+  readonly catalog: AgentCatalog;
+  listEngines(): LocalEngineRecord[];
+  hasEngine(engine: SessionModelEngine): boolean;
+  getEngine(engine: SessionModelEngine): LocalEngineRecord;
+  enabledEngines(): SessionModelEngine[];
+  effectiveCommand(engine: SessionModelEngine): string[] | undefined;
+  runtimeEngineEnv(engine: SessionModelEngine): Record<string, string> | undefined;
+  listAccounts(engine?: SessionModelEngine): LocalAccountRecord[];
+  getAccount(accountId: string): LocalAccountRecord | undefined;
+  getActiveAccount(engine: SessionModelEngine): LocalAccountRecord | undefined;
+  poolSummary(engine: SessionModelEngine): EnginePoolSummary;
+  getProjectPolicy(projectId: string, engine: SessionModelEngine): ProjectAccountPolicy;
+  listProjectPolicies(projectId: string): Record<string, ProjectAccountPolicy>;
 }
 
 interface RawEngineRow {
@@ -420,15 +450,24 @@ export function hostDefaultAccountId(engine: SessionModelEngine): string {
   return `host-${safeAccountIdPrefix(engine)}`;
 }
 
-export class EngineAccountRegistry {
+export class EngineAccountRegistry implements EngineRegistryReader {
   private readonly db: DatabaseSync;
   private readonly dataDir: string;
   private readonly staticAgents: readonly AgentConfig[];
   private readonly defaultConcurrency: number;
   private readonly localCommands: Partial<Record<SessionModelEngine, readonly string[]>>;
-  private readonly store?: Pick<TaskStore, 'recordCockpitEnginesUpdated' | 'recordCockpitAccountsUpdated'>;
+  private readonly store?: EngineAccountRegistryOptions['store'];
   private readonly now: () => number;
   private readonly listeners = new Set<(event: EngineChangeEvent) => void>();
+  private txDepth = 0;
+  private pendingListenerEvents: EngineChangeEvent[] = [];
+  private batchEmitCollector?: {
+    engineAction: CockpitEnginesEventAction;
+    engines: Set<string>;
+    accountAction: CockpitAccountsEventAction;
+    accountEngines: Set<string>;
+    accountIds: Set<string>;
+  };
 
   readonly catalog: AgentCatalog;
 
@@ -521,9 +560,54 @@ export class EngineAccountRegistry {
     return () => { this.listeners.delete(listener); };
   }
 
+  private inTransaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      return fn();
+    }
+    this.txDepth = 1;
+    let result!: T;
+    let succeeded = false;
+    try {
+      const exec = () => {
+        result = fn();
+      };
+      if (this.store?.runInTransaction) {
+        this.store.runInTransaction(exec);
+      } else {
+        exec();
+      }
+      succeeded = true;
+      return result;
+    } finally {
+      this.txDepth = 0;
+      const queued = this.pendingListenerEvents;
+      this.pendingListenerEvents = [];
+      if (succeeded) {
+        for (const ev of queued) {
+          for (const listener of [...this.listeners]) {
+            try { listener(ev); } catch { /* listener error must not break mutations */ }
+          }
+        }
+      }
+    }
+  }
+
   private emit(event: EngineChangeEvent): void {
-    for (const listener of [...this.listeners]) {
-      try { listener(event); } catch { /* listener error must not break mutations */ }
+    if (this.txDepth > 0) {
+      this.pendingListenerEvents.push(event);
+    } else {
+      for (const listener of [...this.listeners]) {
+        try { listener(event); } catch { /* listener error must not break mutations */ }
+      }
+    }
+    if (this.batchEmitCollector) {
+      if (event.kind === 'engine' && event.engine) {
+        this.batchEmitCollector.engines.add(event.engine);
+      } else if (event.kind === 'account') {
+        if (event.engine) this.batchEmitCollector.accountEngines.add(event.engine);
+        if (event.accountId) this.batchEmitCollector.accountIds.add(event.accountId);
+      }
+      return;
     }
     if (event.kind === 'engine') {
       this.store?.recordCockpitEnginesUpdated(event.action as CockpitEnginesEventAction, event.engine ? [event.engine] : []);
@@ -694,25 +778,27 @@ export class EngineAccountRegistry {
         : 'acp-preset';
     const maxSort = this.listEngines().reduce((max, item) => Math.max(max, item.sortOrder), 0);
     const sortOrder = spec.source === 'native' ? spec.defaultSortOrder : Math.max(maxSort + ORDER_STEP, spec.defaultSortOrder);
-    this.db.prepare(`
-      INSERT OR IGNORE INTO local_engines
-        (engine, kind, protocol, display_name, enabled, sort_order, last_detected_path, last_detected_version, rotation_enabled, rotation_strategy, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'priority', ?, ?)
-    `).run(
-      spec.id,
-      kind,
-      spec.protocol,
-      spec.meta.displayName,
-      options?.enabled ? 1 : 0,
-      sortOrder,
-      options?.detectedPath ?? null,
-      options?.detectedVersion ?? null,
-      at,
-      at,
-    );
-    const created = this.getEngine(spec.id);
-    this.emit({ kind: 'engine', action: 'updated', engine: spec.id });
-    return created;
+    return this.inTransaction(() => {
+      this.db.prepare(`
+        INSERT OR IGNORE INTO local_engines
+          (engine, kind, protocol, display_name, enabled, sort_order, last_detected_path, last_detected_version, rotation_enabled, rotation_strategy, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'priority', ?, ?)
+      `).run(
+        spec.id,
+        kind,
+        spec.protocol,
+        spec.meta.displayName,
+        options?.enabled ? 1 : 0,
+        sortOrder,
+        options?.detectedPath ?? null,
+        options?.detectedVersion ?? null,
+        at,
+        at,
+      );
+      const created = this.getEngine(spec.id);
+      this.emit({ kind: 'engine', action: 'updated', engine: spec.id });
+      return created;
+    });
   }
 
   /** 注册自定义 ACP / Pi-RPC（或 ACP Registry）引擎 */
@@ -753,28 +839,30 @@ export class EngineAccountRegistry {
     const kind: EngineKind = input.kind ?? (input.protocol === 'pi-rpc' ? 'pi-rpc' : 'custom-acp');
     const maxSort = this.listEngines().reduce((max, item) => Math.max(max, item.sortOrder), 100);
     const at = this.nowIso();
-    this.db.prepare(`
-      INSERT INTO local_engines
-        (engine, kind, protocol, display_name, enabled, sort_order, custom_command_json, custom_env_json, spec_json, model_prefs_json, rotation_enabled, rotation_strategy, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'priority', ?, ?)
-    `).run(
-      engineId,
-      kind,
-      input.protocol,
-      displayName,
-      input.enabled === false ? 0 : 1,
-      maxSort + ORDER_STEP,
-      JSON.stringify(cleanCommand),
-      cleanEnv && Object.keys(cleanEnv).length ? JSON.stringify(cleanEnv) : null,
-      input.spec ? JSON.stringify(input.spec) : null,
-      cleanModelPrefs && Object.keys(cleanModelPrefs).length ? JSON.stringify(cleanModelPrefs) : null,
-      at,
-      at,
-    );
-    this.ensureHostDefaultAccount(engineId, { routeKind: 'unknown', status: 'ready' });
-    const created = this.getEngine(engineId);
-    this.emit({ kind: 'engine', action: 'updated', engine: engineId });
-    return created;
+    return this.inTransaction(() => {
+      this.db.prepare(`
+        INSERT INTO local_engines
+          (engine, kind, protocol, display_name, enabled, sort_order, custom_command_json, custom_env_json, spec_json, model_prefs_json, rotation_enabled, rotation_strategy, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'priority', ?, ?)
+      `).run(
+        engineId,
+        kind,
+        input.protocol,
+        displayName,
+        input.enabled === false ? 0 : 1,
+        maxSort + ORDER_STEP,
+        JSON.stringify(cleanCommand),
+        cleanEnv && Object.keys(cleanEnv).length ? JSON.stringify(cleanEnv) : null,
+        input.spec ? JSON.stringify(input.spec) : null,
+        cleanModelPrefs && Object.keys(cleanModelPrefs).length ? JSON.stringify(cleanModelPrefs) : null,
+        at,
+        at,
+      );
+      this.ensureHostDefaultAccount(engineId, { routeKind: 'unknown', status: 'ready' });
+      const created = this.getEngine(engineId);
+      this.emit({ kind: 'engine', action: 'updated', engine: engineId });
+      return created;
+    });
   }
 
   /** 删除用户自定义或 Registry 引擎（内置引擎拒绝删除，仅可停用） */
@@ -783,14 +871,16 @@ export class EngineAccountRegistry {
     if (getBuiltinAgentSpec(engine) || current.kind === 'native' || current.kind === 'builtin') {
       throw new EngineAccountError(400, '内置引擎不能删除，如需隐藏请将其停用');
     }
-    const accounts = this.listAccounts(engine);
-    for (const acct of accounts) {
-      deleteAccountSecret(this.dataDir, acct.secretRef);
-    }
-    deleteAccountSecret(this.dataDir, `engine:${engine}`);
-    this.db.prepare('DELETE FROM local_engines WHERE engine = ?').run(engine);
-    this.emit({ kind: 'engine', action: 'updated', engine });
-    return { deleted: true, engine };
+    return this.inTransaction(() => {
+      const accounts = this.listAccounts(engine);
+      for (const acct of accounts) {
+        deleteAccountSecret(this.dataDir, acct.secretRef);
+      }
+      deleteAccountSecret(this.dataDir, `engine:${engine}`);
+      this.db.prepare('DELETE FROM local_engines WHERE engine = ?').run(engine);
+      this.emit({ kind: 'engine', action: 'updated', engine });
+      return { deleted: true as const, engine };
+    });
   }
 
   /** 调整已登记引擎的全局展示顺序（同步影响新建、交接与协作列表） */
@@ -810,12 +900,14 @@ export class EngineAccountRegistry {
       if (!seen.has(item.engine)) ordered.push(item);
     }
     const at = this.nowIso();
-    const stmt = this.db.prepare('UPDATE local_engines SET sort_order = ?, updated_at = ? WHERE engine = ?');
-    for (let i = 0; i < ordered.length; i++) {
-      stmt.run((i + 1) * ORDER_STEP, at, ordered[i].engine);
-    }
-    this.emit({ kind: 'engine', action: 'updated' });
-    return this.listEngines();
+    return this.inTransaction(() => {
+      const stmt = this.db.prepare('UPDATE local_engines SET sort_order = ?, updated_at = ? WHERE engine = ?');
+      for (let i = 0; i < ordered.length; i++) {
+        stmt.run((i + 1) * ORDER_STEP, at, ordered[i].engine);
+      }
+      this.emit({ kind: 'engine', action: 'updated' });
+      return this.listEngines();
+    });
   }
 
   /** 更新单引擎模型偏好（默认模型 / 隐藏模型 / 排序 / 自定义模型 ID） */
@@ -824,11 +916,13 @@ export class EngineAccountRegistry {
     const validated = prefs === null ? undefined : validateModelPreferences(prefs);
     const serialized = validated && Object.keys(validated).length ? JSON.stringify(validated) : null;
     const at = this.nowIso();
-    this.db.prepare('UPDATE local_engines SET model_prefs_json = ?, updated_at = ? WHERE engine = ?')
-      .run(serialized, at, engine);
-    const updated = this.getEngine(engine);
-    this.emit({ kind: 'engine', action: 'updated', engine });
-    return updated;
+    return this.inTransaction(() => {
+      this.db.prepare('UPDATE local_engines SET model_prefs_json = ?, updated_at = ? WHERE engine = ?')
+        .run(serialized, at, engine);
+      const updated = this.getEngine(engine);
+      this.emit({ kind: 'engine', action: 'updated', engine });
+      return updated;
+    });
   }
 
   enabledEngines(): SessionModelEngine[] {
@@ -940,30 +1034,37 @@ export class EngineAccountRegistry {
     }
 
     const at = this.nowIso();
-    this.db.prepare(`
-      UPDATE local_engines
-      SET display_name = ?, enabled = ?, custom_command_json = ?, custom_env_json = ?,
-          rotation_enabled = ?, rotation_strategy = ?, rotation_preempt_percent = ?,
-          tos_acknowledged_at = ?, updated_at = ?
-      WHERE engine = ?
-    `).run(
-      nextDisplayName,
-      nextEnabled ? 1 : 0,
-      nextCommand ? JSON.stringify(nextCommand) : null,
-      nextEnv && Object.keys(nextEnv).length ? JSON.stringify(nextEnv) : null,
-      nextRotationEnabled ? 1 : 0,
-      nextStrategy,
-      nextPreempt ?? null,
-      nextTosAck ?? null,
-      at,
-      engine,
-    );
-    const updated = this.getEngine(engine);
-    this.emit({ kind: 'engine', action: 'updated', engine });
-    return updated;
+    return this.inTransaction(() => {
+      this.db.prepare(`
+        UPDATE local_engines
+        SET display_name = ?, enabled = ?, custom_command_json = ?, custom_env_json = ?,
+            rotation_enabled = ?, rotation_strategy = ?, rotation_preempt_percent = ?,
+            tos_acknowledged_at = ?, updated_at = ?
+        WHERE engine = ?
+      `).run(
+        nextDisplayName,
+        nextEnabled ? 1 : 0,
+        nextCommand ? JSON.stringify(nextCommand) : null,
+        nextEnv && Object.keys(nextEnv).length ? JSON.stringify(nextEnv) : null,
+        nextRotationEnabled ? 1 : 0,
+        nextStrategy,
+        nextPreempt ?? null,
+        nextTosAck ?? null,
+        at,
+        engine,
+      );
+      const updated = this.getEngine(engine);
+      this.emit({ kind: 'engine', action: 'updated', engine });
+      return updated;
+    });
   }
 
-  /** 记录一次 Preflight CLI 扫描结果；冷启动无历史记录时可按是否安装自动更新 enabled */
+  /**
+   * 记录一次 Preflight CLI 扫描结果（语义级幂等脏检查）：
+   * - 冷启动无历史记录时可按是否安装自动更新 enabled；
+   * - 若已记录过首次扫描且 enabled / lastDetectedPath / lastDetectedVersion 均无实质变化，
+   *   严格零写入、不刷新 updated_at、不广播 SSE 事件。
+   */
   recordScanResult(
     engine: SessionModelEngine,
     info: {
@@ -974,7 +1075,6 @@ export class EngineAccountRegistry {
     },
   ): LocalEngineRecord {
     const current = this.getEngine(engine);
-    const at = this.nowIso();
     const shouldAutoToggle = Boolean(
       info.autoToggleIfUnconfigured
       && !current.lastScannedAt
@@ -982,21 +1082,108 @@ export class EngineAccountRegistry {
       && this.listAccounts(engine).length === 0,
     );
     const nextEnabled = shouldAutoToggle ? info.installed : current.enabled;
-    this.db.prepare(`
-      UPDATE local_engines
-      SET enabled = ?, last_detected_path = ?, last_detected_version = ?, last_scanned_at = ?, updated_at = ?
-      WHERE engine = ?
-    `).run(
-      nextEnabled ? 1 : 0,
-      info.selectedPath ?? null,
-      info.version ?? null,
-      at,
-      at,
-      engine,
-    );
-    const updated = this.getEngine(engine);
-    this.emit({ kind: 'engine', action: 'scanned', engine });
-    return updated;
+    const nextPath = info.selectedPath ?? undefined;
+    const nextVersion = info.version ?? undefined;
+    const unchanged = Boolean(current.lastScannedAt)
+      && nextEnabled === current.enabled
+      && nextPath === current.lastDetectedPath
+      && nextVersion === current.lastDetectedVersion;
+    if (unchanged) {
+      return current;
+    }
+    const at = this.nowIso();
+    return this.inTransaction(() => {
+      this.db.prepare(`
+        UPDATE local_engines
+        SET enabled = ?, last_detected_path = ?, last_detected_version = ?, last_scanned_at = ?, updated_at = ?
+        WHERE engine = ?
+      `).run(
+        nextEnabled ? 1 : 0,
+        nextPath ?? null,
+        nextVersion ?? null,
+        at,
+        at,
+        engine,
+      );
+      const updated = this.getEngine(engine);
+      this.emit({ kind: 'engine', action: 'scanned', engine });
+      return updated;
+    });
+  }
+
+  /**
+   * 原子批量同步一批 Preflight CLI 扫描结果：
+   * - 在单个 SQLite 事务内完成全部引擎与宿主默认账号的脏检查写入；
+   * - 合并广播至多 1 条 `cockpit.engines.updated` 与至多 1 条 `cockpit.accounts.updated`；
+   * - 若本轮无任何语义变化，严格零写入、零事件。
+   */
+  syncScanResults(
+    entries: readonly ScanSyncEntry[],
+    options: { autoToggleIfUnconfigured?: boolean } = {},
+  ): { changedEngines: SessionModelEngine[]; changedAccountIds: string[] } {
+    if (!entries.length) return { changedEngines: [], changedAccountIds: [] };
+    return this.inTransaction(() => {
+      const collector = {
+        engineAction: 'scanned' as CockpitEnginesEventAction,
+        engines: new Set<string>(),
+        accountAction: 'updated' as CockpitAccountsEventAction,
+        accountEngines: new Set<string>(),
+        accountIds: new Set<string>(),
+      };
+      const prevCollector = this.batchEmitCollector;
+      this.batchEmitCollector = collector;
+      try {
+        for (const entry of entries) {
+          if (!this.hasEngine(entry.engine)) {
+            if (getBuiltinAgentSpec(entry.engine)) {
+              this.ensurePresetEngine(entry.engine, {
+                enabled: false,
+                detectedPath: entry.selectedPath,
+                detectedVersion: entry.version,
+              });
+            } else {
+              continue;
+            }
+          }
+          this.recordScanResult(entry.engine, {
+            installed: entry.installed,
+            selectedPath: entry.selectedPath,
+            version: entry.version,
+            autoToggleIfUnconfigured: options.autoToggleIfUnconfigured,
+          });
+          if (entry.installed || entry.hostAuthDetected !== 'none') {
+            const routeKind = entry.hostAuthDetected === 'relay'
+              ? 'relay'
+              : entry.hostAuthDetected === 'api-key'
+                ? 'api-key'
+                : entry.hostAuthDetected === 'oauth'
+                  ? 'official'
+                  : 'unknown';
+            const status = entry.hostAuthDetected === 'none' ? 'unauthenticated' : 'ready';
+            this.ensureHostDefaultAccount(entry.engine, { routeKind, status });
+          }
+        }
+      } finally {
+        this.batchEmitCollector = prevCollector;
+      }
+
+      const changedEngines = [...collector.engines];
+      const changedAccountIds = [...collector.accountIds];
+      const changedAccountEngines = [...collector.accountEngines];
+      if (prevCollector) {
+        for (const eng of changedEngines) prevCollector.engines.add(eng);
+        for (const eng of changedAccountEngines) prevCollector.accountEngines.add(eng);
+        for (const id of changedAccountIds) prevCollector.accountIds.add(id);
+      } else {
+        if (changedEngines.length > 0) {
+          this.store?.recordCockpitEnginesUpdated('scanned', changedEngines);
+        }
+        if (changedAccountIds.length > 0) {
+          this.store?.recordCockpitAccountsUpdated('updated', changedAccountEngines, changedAccountIds);
+        }
+      }
+      return { changedEngines, changedAccountIds };
+    });
   }
 
   // ── 账号池管理 ──────────────────────────────────────────────────────────────
@@ -1051,7 +1238,7 @@ export class EngineAccountRegistry {
     };
   }
 
-  /** 为宿主本机默认 CLI 建立或同步默认账号条目（零重新登录开箱即用） */
+  /** 为宿主本机默认 CLI 建立或同步默认账号条目（零重新登录开箱即用；语义无变更时不写库不发事件，且绝不覆盖运行态 cooling/auth_expired） */
   ensureHostDefaultAccount(
     engine: SessionModelEngine,
     info?: {
@@ -1066,12 +1253,28 @@ export class EngineAccountRegistry {
     const existing = this.getAccount(id);
     if (existing) {
       if (!info) return existing;
+      const runtimeOwnedStatus = existing.status === 'cooling' || existing.status === 'auth_expired';
+      const allowStatusUpdate = info.status !== undefined && !runtimeOwnedStatus;
+      const nextAccountKey = info.accountKey !== undefined ? info.accountKey : existing.accountKey;
+      const nextAccountLabel = info.accountLabel !== undefined ? info.accountLabel : existing.accountLabel;
+      const nextRouteKind = info.routeKind !== undefined ? info.routeKind : existing.routeKind;
+      const nextRouteLabel = info.routeLabel !== undefined ? info.routeLabel : existing.routeLabel;
+      const nextStatus = allowStatusUpdate ? info.status! : existing.status;
+      if (
+        nextAccountKey === existing.accountKey
+        && nextAccountLabel === existing.accountLabel
+        && nextRouteKind === existing.routeKind
+        && nextRouteLabel === existing.routeLabel
+        && nextStatus === existing.status
+      ) {
+        return existing;
+      }
       return this.updateAccount(id, {
         ...(info.accountKey !== undefined ? { accountKey: info.accountKey } : {}),
         ...(info.accountLabel !== undefined ? { accountLabel: info.accountLabel } : {}),
         ...(info.routeKind !== undefined ? { routeKind: info.routeKind } : {}),
         ...(info.routeLabel !== undefined ? { routeLabel: info.routeLabel } : {}),
-        ...(info.status !== undefined && !(info.status === 'ready' && (existing.status === 'cooling' || existing.status === 'auth_expired')) ? { status: info.status } : {}),
+        ...(allowStatusUpdate ? { status: info.status } : {}),
       });
     }
     return this.createAccount({
@@ -1162,43 +1365,44 @@ export class EngineAccountRegistry {
     const at = this.nowIso();
 
     try {
-      this.db.prepare(`
-        INSERT INTO local_accounts
-          (id, engine, kind, label, account_key, account_label, sort_order, enabled, route_kind, route_label,
-           base_url, auth_mode, config_json, secret_ref, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        id,
-        input.engine,
-        input.kind,
-        label,
-        input.accountKey ?? null,
-        input.accountLabel ?? null,
-        sortOrder,
-        input.enabled === false ? 0 : 1,
-        routeKind,
-        routeLabel ?? null,
-        baseUrl ?? null,
-        input.authMode ?? null,
-        cleanConfig && Object.keys(cleanConfig).length ? JSON.stringify(cleanConfig) : null,
-        secretRef ?? null,
-        status,
-        at,
-        at,
-      );
-      this.normalizeAccountOrder(input.engine);
-      const eng = this.getEngine(input.engine);
-      if ((input.activateIfFirst ?? true) && !eng.activeAccountId && status === 'ready' && input.enabled !== false) {
-        this.db.prepare('UPDATE local_engines SET active_account_id = ?, updated_at = ? WHERE engine = ?').run(id, at, input.engine);
-      }
+      return this.inTransaction(() => {
+        this.db.prepare(`
+          INSERT INTO local_accounts
+            (id, engine, kind, label, account_key, account_label, sort_order, enabled, route_kind, route_label,
+             base_url, auth_mode, config_json, secret_ref, status, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          id,
+          input.engine,
+          input.kind,
+          label,
+          input.accountKey ?? null,
+          input.accountLabel ?? null,
+          sortOrder,
+          input.enabled === false ? 0 : 1,
+          routeKind,
+          routeLabel ?? null,
+          baseUrl ?? null,
+          input.authMode ?? null,
+          cleanConfig && Object.keys(cleanConfig).length ? JSON.stringify(cleanConfig) : null,
+          secretRef ?? null,
+          status,
+          at,
+          at,
+        );
+        this.normalizeAccountOrder(input.engine);
+        const eng = this.getEngine(input.engine);
+        if ((input.activateIfFirst ?? true) && !eng.activeAccountId && status === 'ready' && input.enabled !== false) {
+          this.db.prepare('UPDATE local_engines SET active_account_id = ?, updated_at = ? WHERE engine = ?').run(id, at, input.engine);
+        }
+        const created = this.requireAccount(id);
+        this.emit({ kind: 'account', action: 'added', engine: input.engine, accountId: id });
+        return created;
+      });
     } catch (error) {
       if (secretRef) deleteAccountSecret(this.dataDir, secretRef);
       throw error;
     }
-
-    const created = this.requireAccount(id);
-    this.emit({ kind: 'account', action: 'added', engine: input.engine, accountId: id });
-    return created;
   }
 
   updateAccount(accountId: string, patch: UpdateAccountPatch): LocalAccountRecord {
@@ -1301,46 +1505,48 @@ export class EngineAccountRegistry {
     }
 
     const at = this.nowIso();
-    this.db.prepare(`
-      UPDATE local_accounts
-      SET credential_slot = ?, label = ?, account_key = ?, account_label = ?, enabled = ?, route_kind = ?, route_label = ?,
-          base_url = ?, auth_mode = ?, config_json = ?, secret_ref = ?, status = ?,
-          cooldown_until = ?, cooldown_reason = ?, last_error = ?, updated_at = ?
-      WHERE id = ?
-    `).run(
-      patch.credentialSlot ?? current.credentialSlot ?? null,
-      nextLabel,
-      nextAccountKey ?? null,
-      nextAccountLabel ?? null,
-      nextEnabled ? 1 : 0,
-      nextRouteKind,
-      nextRouteLabel ?? null,
-      nextBaseUrl ?? null,
-      nextAuthMode ?? null,
-      nextConfig && Object.keys(nextConfig).length ? JSON.stringify(nextConfig) : null,
-      nextSecretRef ?? null,
-      nextStatus,
-      nextCooldownUntil ?? null,
-      nextCooldownReason ?? null,
-      nextLastError ?? null,
-      at,
-      accountId,
-    );
+    return this.inTransaction(() => {
+      this.db.prepare(`
+        UPDATE local_accounts
+        SET credential_slot = ?, label = ?, account_key = ?, account_label = ?, enabled = ?, route_kind = ?, route_label = ?,
+            base_url = ?, auth_mode = ?, config_json = ?, secret_ref = ?, status = ?,
+            cooldown_until = ?, cooldown_reason = ?, last_error = ?, updated_at = ?
+        WHERE id = ?
+      `).run(
+        patch.credentialSlot ?? current.credentialSlot ?? null,
+        nextLabel,
+        nextAccountKey ?? null,
+        nextAccountLabel ?? null,
+        nextEnabled ? 1 : 0,
+        nextRouteKind,
+        nextRouteLabel ?? null,
+        nextBaseUrl ?? null,
+        nextAuthMode ?? null,
+        nextConfig && Object.keys(nextConfig).length ? JSON.stringify(nextConfig) : null,
+        nextSecretRef ?? null,
+        nextStatus,
+        nextCooldownUntil ?? null,
+        nextCooldownReason ?? null,
+        nextLastError ?? null,
+        at,
+        accountId,
+      );
 
-    // 若停用了当前激活主号，自动将引擎 active_account_id 顺延至下一个启用账号
-    if (!nextEnabled) {
-      const eng = this.getEngine(current.engine);
-      if (eng.activeAccountId === accountId) {
-        const fallback = this.listAccounts(current.engine).find(a => a.enabled && a.id !== accountId && a.status === 'ready')
-          ?? this.listAccounts(current.engine).find(a => a.enabled && a.id !== accountId);
-        this.db.prepare('UPDATE local_engines SET active_account_id = ?, updated_at = ? WHERE engine = ?')
-          .run(fallback?.id ?? null, at, current.engine);
+      // 若停用了当前激活主号，自动将引擎 active_account_id 顺延至下一个启用账号
+      if (!nextEnabled) {
+        const eng = this.getEngine(current.engine);
+        if (eng.activeAccountId === accountId) {
+          const fallback = this.listAccounts(current.engine).find(a => a.enabled && a.id !== accountId && a.status === 'ready')
+            ?? this.listAccounts(current.engine).find(a => a.enabled && a.id !== accountId);
+          this.db.prepare('UPDATE local_engines SET active_account_id = ?, updated_at = ? WHERE engine = ?')
+            .run(fallback?.id ?? null, at, current.engine);
+        }
       }
-    }
 
-    const updated = this.requireAccount(accountId);
-    this.emit({ kind: 'account', action: 'updated', engine: current.engine, accountId });
-    return updated;
+      const updated = this.requireAccount(accountId);
+      this.emit({ kind: 'account', action: 'updated', engine: current.engine, accountId });
+      return updated;
+    });
   }
 
   deleteAccount(accountId: string): { deleted: true; engine: SessionModelEngine; nextActiveAccountId?: string } {
@@ -1352,23 +1558,25 @@ export class EngineAccountRegistry {
     const dependent = policies.find(row => parseJson<string[]>(row.allowed_account_ids_json)?.includes(accountId));
     if (dependent) throw new EngineAccountError(409, `项目 ${dependent.project_id} 仍在使用此账号策略，请先更改项目允许的账号`);
     const at = this.nowIso();
-    this.db.prepare('DELETE FROM local_accounts WHERE id = ?').run(accountId);
-    // 清理未锁定会话上残留的已删除账号引用，避免唤醒时误触发「锁定的账号不可用」
-    this.db.prepare('UPDATE work_items SET account_id = NULL WHERE account_id = ? AND account_pinned = 0').run(accountId);
-    deleteAccountSecret(this.dataDir, current.secretRef);
+    return this.inTransaction(() => {
+      this.db.prepare('DELETE FROM local_accounts WHERE id = ?').run(accountId);
+      // 清理未锁定会话上残留的已删除账号引用，避免唤醒时误触发「锁定的账号不可用」
+      this.db.prepare('UPDATE work_items SET account_id = NULL WHERE account_id = ? AND account_pinned = 0').run(accountId);
+      deleteAccountSecret(this.dataDir, current.secretRef);
 
-    const eng = this.getEngine(current.engine);
-    let nextActiveAccountId = eng.activeAccountId;
-    if (eng.activeAccountId === accountId) {
-      const fallback = this.listAccounts(current.engine).find(a => a.enabled && a.status === 'ready')
-        ?? this.listAccounts(current.engine).find(a => a.enabled);
-      nextActiveAccountId = fallback?.id;
-      this.db.prepare('UPDATE local_engines SET active_account_id = ?, updated_at = ? WHERE engine = ?')
-        .run(nextActiveAccountId ?? null, at, current.engine);
-    }
-    this.normalizeAccountOrder(current.engine);
-    this.emit({ kind: 'account', action: 'removed', engine: current.engine, accountId });
-    return { deleted: true, engine: current.engine, ...(nextActiveAccountId ? { nextActiveAccountId } : {}) };
+      const eng = this.getEngine(current.engine);
+      let nextActiveAccountId = eng.activeAccountId;
+      if (eng.activeAccountId === accountId) {
+        const fallback = this.listAccounts(current.engine).find(a => a.enabled && a.status === 'ready')
+          ?? this.listAccounts(current.engine).find(a => a.enabled);
+        nextActiveAccountId = fallback?.id;
+        this.db.prepare('UPDATE local_engines SET active_account_id = ?, updated_at = ? WHERE engine = ?')
+          .run(nextActiveAccountId ?? null, at, current.engine);
+      }
+      this.normalizeAccountOrder(current.engine);
+      this.emit({ kind: 'account', action: 'removed', engine: current.engine, accountId });
+      return { deleted: true as const, engine: current.engine, ...(nextActiveAccountId ? { nextActiveAccountId } : {}) };
+    });
   }
 
   reorderAccounts(engine: SessionModelEngine, accountIds: readonly string[]): LocalAccountRecord[] {
@@ -1388,12 +1596,14 @@ export class EngineAccountRegistry {
       if (!seen.has(acct.id)) ordered.push(acct);
     }
     const at = this.nowIso();
-    const stmt = this.db.prepare('UPDATE local_accounts SET sort_order = ?, updated_at = ? WHERE id = ?');
-    for (let i = 0; i < ordered.length; i++) {
-      stmt.run(i * ORDER_STEP, at, ordered[i].id);
-    }
-    this.emit({ kind: 'account', action: 'reordered', engine });
-    return this.listAccounts(engine);
+    return this.inTransaction(() => {
+      const stmt = this.db.prepare('UPDATE local_accounts SET sort_order = ?, updated_at = ? WHERE id = ?');
+      for (let i = 0; i < ordered.length; i++) {
+        stmt.run(i * ORDER_STEP, at, ordered[i].id);
+      }
+      this.emit({ kind: 'account', action: 'reordered', engine });
+      return this.listAccounts(engine);
+    });
   }
 
   private normalizeAccountOrder(engine: SessionModelEngine): void {
@@ -1413,38 +1623,44 @@ export class EngineAccountRegistry {
     }
     if (!acct.enabled || acct.status !== 'ready') throw new EngineAccountError(409, `账号「${acct.label}」尚未就绪，不能设为当前账号`);
     const at = this.nowIso();
-    this.db.prepare('UPDATE local_engines SET active_account_id = ?, updated_at = ? WHERE engine = ?')
-      .run(accountId, at, engine);
-    // 手动设置全局主号取代临时会话选择，显式锁定的会话保留原账号。
-    this.db.prepare('UPDATE work_items SET account_id=NULL WHERE account_pinned=0 AND account_id IN (SELECT id FROM local_accounts WHERE engine=?)').run(engine);
-    this.emit({ kind: 'account', action: 'activated', engine, accountId });
-    return { engine: this.getEngine(engine), account: this.requireAccount(accountId) };
+    return this.inTransaction(() => {
+      this.db.prepare('UPDATE local_engines SET active_account_id = ?, updated_at = ? WHERE engine = ?')
+        .run(accountId, at, engine);
+      // 手动设置全局主号取代临时会话选择，显式锁定的会话保留原账号。
+      this.db.prepare('UPDATE work_items SET account_id=NULL WHERE account_pinned=0 AND account_id IN (SELECT id FROM local_accounts WHERE engine=?)').run(engine);
+      this.emit({ kind: 'account', action: 'activated', engine, accountId });
+      return { engine: this.getEngine(engine), account: this.requireAccount(accountId) };
+    });
   }
 
   markAccountCooling(accountId: string, untilIso: string, reason: string): LocalAccountRecord {
     const acct = this.requireAccount(accountId);
     const at = this.nowIso();
     const safeReason = redactSessionSecrets(reason);
-    this.db.prepare(`
-      UPDATE local_accounts
-      SET status = 'cooling', cooldown_until = ?, cooldown_reason = ?, last_error = ?, updated_at = ?
-      WHERE id = ?
-    `).run(untilIso, safeReason, safeReason, at, accountId);
-    this.emit({ kind: 'account', action: 'cooling', engine: acct.engine, accountId });
-    return this.requireAccount(accountId);
+    return this.inTransaction(() => {
+      this.db.prepare(`
+        UPDATE local_accounts
+        SET status = 'cooling', cooldown_until = ?, cooldown_reason = ?, last_error = ?, updated_at = ?
+        WHERE id = ?
+      `).run(untilIso, safeReason, safeReason, at, accountId);
+      this.emit({ kind: 'account', action: 'cooling', engine: acct.engine, accountId });
+      return this.requireAccount(accountId);
+    });
   }
 
   markAccountAuthExpired(accountId: string, reason: string): LocalAccountRecord {
     const acct = this.requireAccount(accountId);
     const at = this.nowIso();
     const safeReason = redactSessionSecrets(reason);
-    this.db.prepare(`
-      UPDATE local_accounts
-      SET status = 'auth_expired', cooldown_until = NULL, cooldown_reason = NULL, last_error = ?, updated_at = ?
-      WHERE id = ?
-    `).run(safeReason, at, accountId);
-    this.emit({ kind: 'account', action: 'auth_expired', engine: acct.engine, accountId });
-    return this.requireAccount(accountId);
+    return this.inTransaction(() => {
+      this.db.prepare(`
+        UPDATE local_accounts
+        SET status = 'auth_expired', cooldown_until = NULL, cooldown_reason = NULL, last_error = ?, updated_at = ?
+        WHERE id = ?
+      `).run(safeReason, at, accountId);
+      this.emit({ kind: 'account', action: 'auth_expired', engine: acct.engine, accountId });
+      return this.requireAccount(accountId);
+    });
   }
 
   /** 将账号恢复为就绪态并清除冷却与上次错误（已就绪且无残余错误时为幂等空操作） */
@@ -1455,13 +1671,15 @@ export class EngineAccountRegistry {
       return acct;
     }
     const at = this.nowIso();
-    this.db.prepare(`
-      UPDATE local_accounts
-      SET status = 'ready', cooldown_until = NULL, cooldown_reason = NULL, last_error = NULL, updated_at = ?
-      WHERE id = ?
-    `).run(at, accountId);
-    this.emit({ kind: 'account', action: 'updated', engine: acct.engine, accountId });
-    return this.requireAccount(accountId);
+    return this.inTransaction(() => {
+      this.db.prepare(`
+        UPDATE local_accounts
+        SET status = 'ready', cooldown_until = NULL, cooldown_reason = NULL, last_error = NULL, updated_at = ?
+        WHERE id = ?
+      `).run(at, accountId);
+      this.emit({ kind: 'account', action: 'updated', engine: acct.engine, accountId });
+      return this.requireAccount(accountId);
+    });
   }
 
   markAccountUsed(accountId: string): void {
@@ -1534,22 +1752,24 @@ export class EngineAccountRegistry {
   setProjectPolicy(projectId: string, engine: SessionModelEngine, input: UpsertProjectPolicyInput): ProjectAccountPolicy {
     const { mode, allowedIds, blockRelays } = this.validateProjectPolicy(engine, input);
     const at = this.nowIso();
-    if (mode === 'inherit' && !blockRelays) {
-      this.db.prepare('DELETE FROM local_project_account_policies WHERE project_id = ? AND engine = ?')
-        .run(projectId, engine);
-    } else {
-      this.db.prepare(`
-        INSERT INTO local_project_account_policies (project_id, engine, mode, allowed_account_ids_json, block_relays, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(project_id, engine) DO UPDATE SET
-          mode = excluded.mode,
-          allowed_account_ids_json = excluded.allowed_account_ids_json,
-          block_relays = excluded.block_relays,
-          updated_at = excluded.updated_at
-      `).run(projectId, engine, mode, allowedIds.length ? JSON.stringify(allowedIds) : null, blockRelays ? 1 : 0, at);
-    }
-    this.emit({ kind: 'policy', action: 'updated', engine, projectId });
-    return this.getProjectPolicy(projectId, engine);
+    return this.inTransaction(() => {
+      if (mode === 'inherit' && !blockRelays) {
+        this.db.prepare('DELETE FROM local_project_account_policies WHERE project_id = ? AND engine = ?')
+          .run(projectId, engine);
+      } else {
+        this.db.prepare(`
+          INSERT INTO local_project_account_policies (project_id, engine, mode, allowed_account_ids_json, block_relays, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT(project_id, engine) DO UPDATE SET
+            mode = excluded.mode,
+            allowed_account_ids_json = excluded.allowed_account_ids_json,
+            block_relays = excluded.block_relays,
+            updated_at = excluded.updated_at
+        `).run(projectId, engine, mode, allowedIds.length ? JSON.stringify(allowedIds) : null, blockRelays ? 1 : 0, at);
+      }
+      this.emit({ kind: 'policy', action: 'updated', engine, projectId });
+      return this.getProjectPolicy(projectId, engine);
+    });
   }
 }
 

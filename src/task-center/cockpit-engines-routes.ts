@@ -1,11 +1,10 @@
 /**
- * 驾驶舱引擎扫描、多账号池与原地切号 HTTP 路由模块（AP-03 / AP-04）。
+ * 驾驶舱引擎扫描、多账号池与原地切号 HTTP 薄路由适配层（AP-03 / AP-04）。
  *
- * 集中处理：
- * - GET/POST/PATCH /api/v1/cockpit/engines*
- * - POST/PATCH/DELETE/PUT /api/v1/cockpit/accounts* & /engines/:engine/accounts*
- * - GET/POST /api/v1/cockpit/login/:loginId*
- * - POST /api/v1/cockpit/sessions/:stageId/switch-account
+ * 严格遵循 CQRS 与职责分层：
+ * - 全部纯读视图投影交由 `engine-view-projector.ts`（编译期仅持有只读 `EngineRegistryReader`）；
+ * - 全部扫描、只读版本检查、安装与升级收敛交由 `EngineLifecycleCoordinator`；
+ * - 本文件仅做路由匹配、参数校验、错误映射与 `asOfSeq` 响应封装。
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
@@ -15,7 +14,6 @@ import {
   validateEnvRecord,
   type EngineAccountRegistry,
   type LocalAccountRecord,
-  type LocalEngineRecord,
 } from './engine-account-registry.js';
 import type { CliScanEntry, CliScanner } from './cli-scanner.js';
 import type { AccountAuthManager } from './account-auth.js';
@@ -26,32 +24,34 @@ import type { LocalStageExecutor } from './local-executor.js';
 import type { TaskStore } from './store.js';
 import type { ModelPrice, ProjectConfig, UpstreamAuthMode } from './config.js';
 import { cleanupAccountIsolationDir } from './account-isolation.js';
-import { installHintForEngine } from './cli-scanner.js';
+import type { CliInstallManager } from './cli-installer.js';
+import type { CliUpdateManager } from './cli-updater.js';
+import { EngineLifecycleCoordinator } from './engine-lifecycle-coordinator.js';
 import {
-  detectInstallPrereq,
-  type CliInstallManager,
-  type CliInstallSessionView,
-  type InstallPrereqStatus,
-} from './cli-installer.js';
-import {
-  compareCliVersion,
-  type CliUpdateCheckResult,
-  type CliUpdateCheckTarget,
-  type CliUpdateManager,
-} from './cli-updater.js';
-import { collectAccountUsageSummaries, type CockpitAccountUsageSummary } from './account-usage.js';
+  buildAllEnginesFullView,
+  buildCockpitCatalogView,
+  buildEngineFullView,
+  enrichCockpitEngineStatus,
+  type CockpitAccountView,
+  type CockpitCatalogItemView,
+  type CockpitEngineFullView,
+} from './engine-view-projector.js';
 import {
   getBuiltinAgentSpec,
   isValidEngineId,
-  type AcpRegistryCacheState,
   type AcpRegistrySyncService,
-  type EngineCapabilities,
-  type EngineCategory,
-  type EngineModelPreferences,
-  type EngineProtocol,
-  type SafetyTier,
 } from './engines/index.js';
 import { CollaborationPresetError, type CollaborationPresetStore } from './collaboration-presets.js';
+
+export {
+  buildAllEnginesFullView,
+  buildCockpitCatalogView,
+  buildEngineFullView,
+  enrichCockpitEngineStatus,
+  type CockpitAccountView,
+  type CockpitCatalogItemView,
+  type CockpitEngineFullView,
+};
 
 export interface CockpitEnginesRouteContext {
   dataDir: string;
@@ -66,6 +66,7 @@ export interface CockpitEnginesRouteContext {
   registrySync?: AcpRegistrySyncService;
   cliInstaller?: CliInstallManager;
   cliUpdater?: CliUpdateManager;
+  engineCoordinator?: EngineLifecycleCoordinator;
   collaborationPresets?: CollaborationPresetStore;
   pricing?: readonly ModelPrice[];
   defaultProject?: () => ProjectConfig | undefined;
@@ -78,292 +79,7 @@ export interface CockpitEnginesRouteContext {
   actor?: string;
 }
 
-export interface CockpitAccountView extends LocalAccountRecord {
-  active: boolean;
-  quotaState?: string;
-  quota?: import('./session-model.js').CockpitEngineQuota;
-  quotaError?: string;
-  modelCount?: number;
-  probedAt?: string;
-  refreshing?: boolean;
-  usageSummary?: CockpitAccountUsageSummary;
-}
-
-export interface CockpitEngineFullView {
-  engine: SessionModelEngine;
-  kind: LocalEngineRecord['kind'];
-  protocol: EngineProtocol;
-  displayName: string;
-  shortName: string;
-  iconKey: string;
-  category: EngineCategory;
-  sortOrder: number;
-  safetyTier: SafetyTier;
-  capabilities: EngineCapabilities;
-  modelPrefs?: EngineModelPreferences;
-  enabled: boolean;
-  installed: boolean;
-  selectedPath?: string;
-  version?: string;
-  customCommand?: string[];
-  customEnv?: Record<string, string>;
-  activeAccountId?: string;
-  rotationEnabled: boolean;
-  rotationStrategy: LocalEngineRecord['rotationStrategy'];
-  rotationPreemptPercent?: number;
-  tosAcknowledgedAt?: string;
-  lastScannedAt?: string;
-  candidates: CliScanEntry['candidates'];
-  installHint: CliScanEntry['installHint'];
-  authHint?: { command?: string; note: string };
-  poolSummary: ReturnType<EngineAccountRegistry['poolSummary']>;
-  failoverOrder?: string[];
-  accounts: CockpitAccountView[];
-  status: ReturnType<LocalModelCatalog['engineStatus']> | undefined;
-  updateInfo?: CliUpdateCheckResult;
-  activeInstall?: CliInstallSessionView;
-}
-
-export interface CockpitCatalogItemView {
-  engine: SessionModelEngine;
-  source: string;
-  protocol: EngineProtocol;
-  displayName: string;
-  shortName: string;
-  vendor: string;
-  category: EngineCategory;
-  iconKey: string;
-  docsUrl: string;
-  installHint: CliScanEntry['installHint'];
-  installPrereq: InstallPrereqStatus;
-  authHint?: { command?: string; note: string };
-  registered: boolean;
-  enabled: boolean;
-  installed: boolean;
-  selectedPath?: string;
-  version?: string;
-  suggestedCommand?: string[];
-  hostAuthDetected: string;
-  safetyTier: SafetyTier;
-  capabilities: EngineCapabilities;
-  activeInstall?: CliInstallSessionView;
-}
-
-function buildAccountView(
-  acct: LocalAccountRecord,
-  activeAccountId: string | undefined,
-  modelCatalog?: LocalModelCatalog,
-  usageSummary?: CockpitAccountUsageSummary,
-): CockpitAccountView {
-  const catalog = modelCatalog?.accountCatalog(acct.engine, acct.id);
-  const refreshing = modelCatalog?.isAccountRefreshing(acct.engine, acct.id);
-  return {
-    ...acct,
-    active: acct.id === activeAccountId,
-    ...(catalog?.quotaState ? { quotaState: catalog.quotaState } : {}),
-    ...(catalog?.quota ? { quota: catalog.quota } : {}),
-    ...(!catalog?.quota && catalog?.quotaError ? { quotaError: catalog.quotaError } : {}),
-    ...(catalog ? { modelCount: catalog.options.length } : {}),
-    ...(catalog?.probedAt ? { probedAt: catalog.probedAt } : {}),
-    ...(refreshing ? { refreshing: true } : {}),
-    ...(usageSummary ? { usageSummary } : {}),
-  };
-}
-
-export function buildEngineFullView(
-  ctx: CockpitEnginesRouteContext,
-  engine: SessionModelEngine,
-  precomputedUsage?: ReadonlyMap<string, CockpitAccountUsageSummary>,
-): CockpitEngineFullView {
-  const rec = ctx.engineAccounts.getEngine(engine);
-  const scan = ctx.cliScanner.getCached(engine);
-  const active = ctx.engineAccounts.getActiveAccount(engine);
-  const activeAccountId = active?.id ?? rec.activeAccountId;
-  const rawAccounts = ctx.engineAccounts.listAccounts(engine);
-  const usageMap = precomputedUsage ?? collectAccountUsageSummaries({
-    dataDir: ctx.dataDir,
-    accounts: rawAccounts,
-    activeSessionsByAccount: ctx.executor.countActiveSessionsByAccount?.(),
-    pricing: ctx.pricing,
-  });
-  const accounts = rawAccounts.map(acct => buildAccountView(acct, activeAccountId, ctx.modelCatalog, usageMap.get(acct.id)));
-  const installed = Boolean(scan?.installed || rec.lastDetectedPath || rec.customCommand?.length);
-  const baseStatus = ctx.modelCatalog?.engineStatus(engine);
-  const skillCounts = ctx.skillCatalog ? ctx.skillCatalog.engineSkillCounts(engine, ctx.defaultProject?.()) : undefined;
-  const spec = ctx.engineAccounts.catalog.get(engine);
-  const capabilities = ctx.engineAccounts.catalog.capabilitiesFor(engine);
-  const isMobile = Boolean(ctx.actor?.startsWith('mobile:'));
-  const resolvedVersion = scan?.version ?? rec.lastDetectedVersion ?? baseStatus?.version;
-  const activeInstall = isMobile ? undefined : ctx.cliInstaller?.getActiveForEngine(engine);
-  const rawUpdateInfo = ctx.cliUpdater?.getCached(engine, {
-    installedVersion: resolvedVersion,
-    hasCustomCommand: Boolean(rec.customCommand?.length),
-  });
-  const updateInfo = rawUpdateInfo && isMobile
-    ? {
-      engine: rawUpdateInfo.engine,
-      status: rawUpdateInfo.status,
-      ...(rawUpdateInfo.installedVersion ? { installedVersion: rawUpdateInfo.installedVersion } : {}),
-      ...(rawUpdateInfo.latestVersion ? { latestVersion: rawUpdateInfo.latestVersion } : {}),
-      installOrigin: rawUpdateInfo.installOrigin,
-      canUpgradeInApp: false,
-      checkedAt: rawUpdateInfo.checkedAt,
-    }
-    : rawUpdateInfo;
-  return {
-    engine: rec.engine,
-    kind: rec.kind,
-    protocol: rec.protocol,
-    displayName: rec.displayName,
-    shortName: spec?.meta.shortName ?? rec.displayName,
-    iconKey: spec?.meta.iconKey ?? 'custom',
-    category: spec?.meta.category ?? 'custom',
-    sortOrder: rec.sortOrder,
-    safetyTier: capabilities.collaboration.safetyTier,
-    capabilities,
-    ...(rec.modelPrefs ? { modelPrefs: rec.modelPrefs } : {}),
-    enabled: rec.enabled,
-    installed,
-    ...(scan?.selectedPath ?? rec.lastDetectedPath ? { selectedPath: scan?.selectedPath ?? rec.lastDetectedPath } : {}),
-    ...(resolvedVersion ? { version: resolvedVersion } : {}),
-    ...(rec.customCommand ? { customCommand: rec.customCommand } : {}),
-    ...(rec.customEnv ? { customEnv: rec.customEnv } : {}),
-    ...(activeAccountId ? { activeAccountId } : {}),
-    rotationEnabled: rec.rotationEnabled,
-    rotationStrategy: rec.rotationStrategy,
-    ...(rec.rotationPreemptPercent !== undefined ? { rotationPreemptPercent: rec.rotationPreemptPercent } : {}),
-    ...(rec.tosAcknowledgedAt ? { tosAcknowledgedAt: rec.tosAcknowledgedAt } : {}),
-    ...(scan?.scannedAt ?? rec.lastScannedAt ? { lastScannedAt: scan?.scannedAt ?? rec.lastScannedAt } : {}),
-    candidates: scan?.candidates ?? [],
-    installHint: scan?.installHint ?? installHintForEngine(engine, ctx.engineAccounts.catalog),
-    ...(spec?.meta.authHint ? { authHint: spec.meta.authHint } : {}),
-    poolSummary: ctx.engineAccounts.poolSummary(engine),
-    failoverOrder: ctx.accountPool.failoverOrder(engine).map(a => a.id),
-    accounts,
-    status: baseStatus ? { ...baseStatus, ...(skillCounts ?? {}) } : undefined,
-    ...(updateInfo ? { updateInfo } : {}),
-    ...(activeInstall ? { activeInstall } : {}),
-  };
-}
-
-export function buildAllEnginesFullView(ctx: CockpitEnginesRouteContext): CockpitEngineFullView[] {
-  const registered = ctx.engineAccounts.listEngines();
-  const allAccounts = registered.flatMap(eng => ctx.engineAccounts.listAccounts(eng.engine));
-  const usageMap = collectAccountUsageSummaries({
-    dataDir: ctx.dataDir,
-    accounts: allAccounts,
-    activeSessionsByAccount: ctx.executor.countActiveSessionsByAccount?.(),
-    pricing: ctx.pricing,
-  });
-  return registered.map(eng => buildEngineFullView(ctx, eng.engine, usageMap));
-}
-
-export function buildCockpitCatalogView(ctx: Pick<CockpitEnginesRouteContext, 'engineAccounts' | 'cliScanner' | 'registrySync' | 'cliInstaller'>): {
-  items: CockpitCatalogItemView[];
-  scannedAt: string;
-  registry?: AcpRegistryCacheState;
-} {
-  const specs = ctx.engineAccounts.catalog.listAll();
-  const registeredMap = new Map(ctx.engineAccounts.listEngines().map(e => [e.engine, e]));
-  const fastResults = ctx.cliScanner.scanFast(specs);
-  const fastByEngine = new Map(fastResults.map(r => [r.engine, r]));
-  const scannedAt = fastResults[0]?.scannedAt ?? new Date().toISOString();
-  const prereqCache = new Map<string, string | null>();
-  const activeInstalls = new Map((ctx.cliInstaller?.listActive() ?? []).map(inst => [inst.engine, inst]));
-  const items: CockpitCatalogItemView[] = specs.map(spec => {
-    const reg = registeredMap.get(spec.id);
-    const fast = fastByEngine.get(spec.id);
-    const cached = ctx.cliScanner.getCached(spec.id);
-    const installed = Boolean(fast?.installed || cached?.installed || reg?.lastDetectedPath || reg?.customCommand?.length);
-    const selectedPath = fast?.selectedPath ?? cached?.selectedPath ?? reg?.lastDetectedPath;
-    const version = cached?.version ?? reg?.lastDetectedVersion;
-    const activeInstall = activeInstalls.get(spec.id);
-    return {
-      engine: spec.id,
-      source: spec.source,
-      protocol: spec.protocol,
-      displayName: reg?.displayName ?? spec.meta.displayName,
-      shortName: spec.meta.shortName,
-      vendor: spec.meta.vendor,
-      category: spec.meta.category,
-      iconKey: spec.meta.iconKey,
-      docsUrl: spec.meta.docsUrl,
-      installHint: spec.meta.installHint,
-      installPrereq: spec.meta.installHint.manualOnly
-        ? { manager: 'cli', binary: 'manual', available: false, detail: '需按文档手动安装' }
-        : detectInstallPrereq(spec.meta.installHint.command, process.env, prereqCache),
-      ...(spec.meta.authHint ? { authHint: spec.meta.authHint } : {}),
-      registered: Boolean(reg),
-      enabled: Boolean(reg?.enabled),
-      installed,
-      ...(selectedPath ? { selectedPath } : {}),
-      ...(version ? { version } : {}),
-      ...(fast?.suggestedCommand ?? cached?.suggestedCommand ? { suggestedCommand: fast?.suggestedCommand ?? cached?.suggestedCommand } : {}),
-      hostAuthDetected: fast?.hostAuthDetected ?? cached?.hostAuthDetected ?? 'none',
-      safetyTier: spec.capabilities.collaboration.safetyTier,
-      capabilities: spec.capabilities,
-      ...(activeInstall ? { activeInstall } : {}),
-    };
-  });
-  const registry = ctx.registrySync?.getCached();
-  return { items, scannedAt, ...(registry ? { registry } : {}) };
-}
-
-/** 为 GET /api/v1/cockpit 里的每个引擎卡片补充池摘要、能力元数据、当前账号用量折算与快捷切号下拉预览 */
-export function enrichCockpitEngineStatus<T extends { engine: SessionModelEngine }>(
-  status: T,
-  ctx?: Pick<CockpitEnginesRouteContext, 'engineAccounts' | 'cliScanner' | 'modelCatalog'> & {
-    usageByAccount?: ReadonlyMap<string, CockpitAccountUsageSummary>;
-  },
-) {
-  if (!ctx) return status;
-  const rec = ctx.engineAccounts.hasEngine(status.engine) ? ctx.engineAccounts.getEngine(status.engine) : undefined;
-  const spec = ctx.engineAccounts.catalog.get(status.engine);
-  const capabilities = ctx.engineAccounts.catalog.capabilitiesFor(status.engine);
-  const active = rec ? ctx.engineAccounts.getActiveAccount(status.engine) : undefined;
-  const accounts = rec ? ctx.engineAccounts.listAccounts(status.engine) : [];
-  const scan = ctx.cliScanner.getCached(status.engine);
-  const activeCatalog = active ? ctx.modelCatalog?.accountCatalog(status.engine, active.id) : undefined;
-  const activeUsage = active ? ctx.usageByAccount?.get(active.id) : undefined;
-  return {
-    ...status,
-    displayName: rec?.displayName ?? spec?.meta.displayName ?? status.engine,
-    shortName: spec?.meta.shortName ?? rec?.displayName ?? status.engine,
-    iconKey: spec?.meta.iconKey ?? 'custom',
-    protocol: rec?.protocol ?? spec?.protocol ?? 'acp',
-    category: spec?.meta.category ?? 'custom',
-    sortOrder: rec?.sortOrder ?? spec?.defaultSortOrder ?? 100,
-    safetyTier: capabilities.collaboration.safetyTier,
-    capabilities,
-    ...(rec?.modelPrefs ? { modelPrefs: rec.modelPrefs } : {}),
-    ...(active?.accountLabel ? { accountLabel: active.accountLabel } : {}),
-    ...(active?.routeLabel ? { routeLabel: active.routeLabel } : {}),
-    ...(activeCatalog?.quota ? { quota: activeCatalog.quota, quotaState: 'available' as const, quotaError: undefined } : activeCatalog?.quotaError ? { quotaError: activeCatalog.quotaError } : {}),
-    ...(activeUsage ? { usageSummary: activeUsage } : {}),
-    enabled: rec?.enabled ?? true,
-    installed: Boolean(scan?.installed || rec?.lastDetectedPath || rec?.customCommand?.length),
-    ...(active ? { activeAccountId: active.id, activeAccountName: active.label } : {}),
-    ...(rec ? { poolSummary: ctx.engineAccounts.poolSummary(status.engine) } : {}),
-    accountsPreview: accounts.map(acct => {
-      const cat = ctx.modelCatalog?.accountCatalog(status.engine, acct.id);
-      return {
-        id: acct.id,
-        label: acct.label,
-        kind: acct.kind,
-        enabled: acct.enabled,
-        active: acct.id === active?.id,
-        ...(acct.accountLabel ? { accountLabel: acct.accountLabel } : {}),
-        routeKind: acct.routeKind,
-        ...(acct.routeLabel ? { routeLabel: acct.routeLabel } : {}),
-        status: acct.status,
-        ...(acct.cooldownUntil ? { cooldownUntil: acct.cooldownUntil } : {}),
-        ...(cat?.quota ? { quota: cat.quota } : {}),
-      };
-    }),
-  };
-}
-
-/** 运行一次全量或子集扫描并同步写入 EngineAccountRegistry（冷启动与手动点击共用） */
+/** 运行一次全量或子集扫描并经原子批量事务同步写入 EngineAccountRegistry（无语义变化时不写库、不广播 SSE） */
 export async function runScanAndSyncRegistry(
   ctx: Pick<CockpitEnginesRouteContext, 'engineAccounts' | 'cliScanner' | 'modelCatalog'>,
   options: { engines?: readonly SessionModelEngine[]; force?: boolean; autoToggleIfUnconfigured?: boolean } = {},
@@ -371,38 +87,34 @@ export async function runScanAndSyncRegistry(
   const defaultEngines = ctx.engineAccounts.listEngines().map(e => e.engine);
   const targetEngines = options.engines?.length ? options.engines : (defaultEngines.length ? defaultEngines : BUILTIN_COCKPIT_ENGINES);
   const entries = await ctx.cliScanner.scan(targetEngines, { force: options.force });
-  for (const entry of entries) {
-    if (!ctx.engineAccounts.hasEngine(entry.engine)) {
-      if (getBuiltinAgentSpec(entry.engine)) {
-        ctx.engineAccounts.ensurePresetEngine(entry.engine, {
-          enabled: false,
-          detectedPath: entry.selectedPath,
-          detectedVersion: entry.version,
-        });
-      } else {
-        continue;
-      }
-    }
-    ctx.engineAccounts.recordScanResult(entry.engine, {
+  ctx.engineAccounts.syncScanResults(
+    entries.map(entry => ({
+      engine: entry.engine,
       installed: entry.installed,
       selectedPath: entry.selectedPath,
       version: entry.version,
-      autoToggleIfUnconfigured: options.autoToggleIfUnconfigured,
-    });
-    if (entry.installed || entry.hostAuthDetected !== 'none') {
-      const routeKind = entry.hostAuthDetected === 'relay'
-        ? 'relay'
-        : entry.hostAuthDetected === 'api-key'
-          ? 'api-key'
-          : entry.hostAuthDetected === 'oauth'
-            ? 'official'
-            : 'unknown';
-      const status = entry.hostAuthDetected === 'none' ? 'unauthenticated' : 'ready';
-      ctx.engineAccounts.ensureHostDefaultAccount(entry.engine, { routeKind, status });
-    }
-  }
+      hostAuthDetected: entry.hostAuthDetected,
+    })),
+    { autoToggleIfUnconfigured: options.autoToggleIfUnconfigured },
+  );
   ctx.modelCatalog?.updateMonitoredEngines(ctx.engineAccounts.enabledEngines());
   return entries;
+}
+
+function getCoordinator(ctx: CockpitEnginesRouteContext): EngineLifecycleCoordinator | undefined {
+  if (ctx.engineCoordinator) return ctx.engineCoordinator;
+  if (!ctx.cliUpdater) return undefined;
+  return new EngineLifecycleCoordinator({
+    engineAccounts: ctx.engineAccounts,
+    cliScanner: ctx.cliScanner,
+    cliUpdater: ctx.cliUpdater,
+    cliInstaller: ctx.cliInstaller,
+    modelCatalog: ctx.modelCatalog,
+    executor: ctx.executor,
+    store: ctx.store,
+    backgroundUpdateIntervalMs: 0,
+    warmUpdatesOnStart: false,
+  });
 }
 
 /** 处理引擎/账号/登录/原地切号路由；命中返回 true，未命中返回 false */
@@ -413,6 +125,9 @@ export async function handleCockpitEnginesRoute(
   method: string,
   ctx: CockpitEnginesRouteContext,
 ): Promise<boolean> {
+  const asOfSeq = () => ctx.store.latestEventSeq();
+  const updatesCheckedAt = () => ctx.cliUpdater?.getLastCheckedAt?.();
+
   const sendErr = (error: unknown) => {
     if (error instanceof EngineAccountError || error instanceof CollaborationPresetError) {
       ctx.send(res, error.status, { error: error.message });
@@ -426,23 +141,12 @@ export async function handleCockpitEnginesRoute(
     if (ctx.engineAccounts.hasEngine(engine)) return true;
     if (autoMaterializePreset && getBuiltinAgentSpec(engine)) {
       const fast = ctx.cliScanner.scanOneFast(getBuiltinAgentSpec(engine)!);
-      ctx.engineAccounts.ensurePresetEngine(engine, {
-        enabled: false,
-        detectedPath: fast.selectedPath,
-      });
-      if (fast.installed || fast.hostAuthDetected !== 'none') {
-        const routeKind = fast.hostAuthDetected === 'relay'
-          ? 'relay'
-          : fast.hostAuthDetected === 'api-key'
-            ? 'api-key'
-            : fast.hostAuthDetected === 'oauth'
-              ? 'official'
-              : 'unknown';
-        ctx.engineAccounts.ensureHostDefaultAccount(engine, {
-          routeKind,
-          status: fast.hostAuthDetected === 'none' ? 'unauthenticated' : 'ready',
-        });
-      }
+      ctx.engineAccounts.syncScanResults([{
+        engine,
+        installed: fast.installed,
+        selectedPath: fast.selectedPath,
+        hostAuthDetected: fast.hostAuthDetected,
+      }]);
       return true;
     }
     return false;
@@ -450,7 +154,7 @@ export async function handleCockpitEnginesRoute(
 
   // GET /api/v1/cockpit/catalog (Tier 1 零子进程极速发现目录 + ACP Registry 缓存)
   if (path === '/api/v1/cockpit/catalog' && method === 'GET') {
-    ctx.send(res, 200, buildCockpitCatalogView(ctx));
+    ctx.send(res, 200, { ...buildCockpitCatalogView(ctx), asOfSeq: asOfSeq() });
     return true;
   }
 
@@ -537,13 +241,18 @@ export async function handleCockpitEnginesRoute(
     return true;
   }
 
-  // GET /api/v1/cockpit/engines
+  // GET /api/v1/cockpit/engines (纯读快照 + asOfSeq + updatesCheckedAt)
   if (path === '/api/v1/cockpit/engines' && method === 'GET') {
-    ctx.send(res, 200, { engines: buildAllEnginesFullView(ctx) });
+    const checkedAt = updatesCheckedAt();
+    ctx.send(res, 200, {
+      engines: buildAllEnginesFullView(ctx),
+      asOfSeq: asOfSeq(),
+      ...(checkedAt ? { updatesCheckedAt: checkedAt } : {}),
+    });
     return true;
   }
 
-  // POST /api/v1/cockpit/engines/scan
+  // POST /api/v1/cockpit/engines/scan (显式本机扫描命令，经原子批量同步，无变更时不发事件)
   if (path === '/api/v1/cockpit/engines/scan' && method === 'POST') {
     try {
       const body = await ctx.readJsonBody(req);
@@ -559,11 +268,11 @@ export async function handleCockpitEnginesRoute(
           .map(entry => entry.engine);
         targetEngines = [...new Set([...registeredIds, ...fastInstalledIds])];
       }
-      const scan = await runScanAndSyncRegistry(ctx, {
-        ...(targetEngines?.length ? { engines: targetEngines } : {}),
-        force: true,
-      });
-      ctx.send(res, 200, { scan, engines: buildAllEnginesFullView(ctx) });
+      const coordinator = getCoordinator(ctx);
+      const scan = coordinator
+        ? await coordinator.scanEngines({ ...(targetEngines?.length ? { engines: targetEngines } : {}), force: true })
+        : await runScanAndSyncRegistry(ctx, { ...(targetEngines?.length ? { engines: targetEngines } : {}), force: true });
+      ctx.send(res, 200, { scan, engines: buildAllEnginesFullView(ctx), asOfSeq: asOfSeq() });
     } catch (error) {
       sendErr(error);
     }
@@ -576,7 +285,7 @@ export async function handleCockpitEnginesRoute(
       const body = await ctx.readJsonBody(req);
       const engineIds = Array.isArray(body.engineIds) ? body.engineIds.map(String) : [];
       ctx.engineAccounts.reorderEngines(engineIds);
-      ctx.send(res, 200, { engines: buildAllEnginesFullView(ctx) });
+      ctx.send(res, 200, { engines: buildAllEnginesFullView(ctx), asOfSeq: asOfSeq() });
     } catch (error) {
       sendErr(error);
     }
@@ -605,7 +314,7 @@ export async function handleCockpitEnginesRoute(
         },
       });
       ctx.modelCatalog?.updateMonitoredEngines(ctx.engineAccounts.enabledEngines());
-      ctx.send(res, 201, { engine: buildEngineFullView(ctx, created.engine), engines: buildAllEnginesFullView(ctx) });
+      ctx.send(res, 201, { engine: buildEngineFullView(ctx, created.engine), engines: buildAllEnginesFullView(ctx), asOfSeq: asOfSeq() });
     } catch (error) {
       sendErr(error);
     }
@@ -653,7 +362,7 @@ export async function handleCockpitEnginesRoute(
           ...(Array.isArray(body.modelOrder) ? { modelOrder: body.modelOrder.map(String) } : {}),
         };
       ctx.engineAccounts.updateModelPrefs(engine, prefs);
-      ctx.send(res, 200, { engine: buildEngineFullView(ctx, engine), engines: buildAllEnginesFullView(ctx) });
+      ctx.send(res, 200, { engine: buildEngineFullView(ctx, engine), engines: buildAllEnginesFullView(ctx), asOfSeq: asOfSeq() });
     } catch (error) {
       sendErr(error);
     }
@@ -685,7 +394,7 @@ export async function handleCockpitEnginesRoute(
         } catch { /* best-effort */ }
       }
       ctx.modelCatalog?.updateMonitoredEngines(ctx.engineAccounts.enabledEngines());
-      ctx.send(res, 200, { ...deleted, engines: buildAllEnginesFullView(ctx) });
+      ctx.send(res, 200, { ...deleted, engines: buildAllEnginesFullView(ctx), asOfSeq: asOfSeq() });
     } catch (error) {
       sendErr(error);
     }
@@ -721,7 +430,7 @@ export async function handleCockpitEnginesRoute(
           : {}),
       });
       ctx.modelCatalog?.updateMonitoredEngines(ctx.engineAccounts.enabledEngines());
-      ctx.send(res, 200, { engine: buildEngineFullView(ctx, engine), engines: buildAllEnginesFullView(ctx) });
+      ctx.send(res, 200, { engine: buildEngineFullView(ctx, engine), engines: buildAllEnginesFullView(ctx), asOfSeq: asOfSeq() });
     } catch (error) {
       sendErr(error);
     }
@@ -802,7 +511,7 @@ export async function handleCockpitEnginesRoute(
         ...(body.config && typeof body.config === 'object' ? { config: body.config as LocalAccountRecord['config'] } : {}),
         ...(typeof body.routeLabel === 'string' ? { routeLabel: body.routeLabel } : {}),
       });
-      ctx.send(res, 200, { account: created, engine: buildEngineFullView(ctx, engine) });
+      ctx.send(res, 200, { account: created, engine: buildEngineFullView(ctx, engine), asOfSeq: asOfSeq() });
     } catch (error) {
       sendErr(error);
     }
@@ -834,9 +543,10 @@ export async function handleCockpitEnginesRoute(
     return true;
   }
 
-  // POST /api/v1/cockpit/engines/check-updates (只读检查已安装 Agent CLI 远端最新版本)
+  // POST /api/v1/cockpit/engines/check-updates (纯只读远端版本检查：严禁写库、严禁广播 SSE)
   if (path === '/api/v1/cockpit/engines/check-updates' && method === 'POST') {
-    if (!ctx.cliUpdater) {
+    const coordinator = getCoordinator(ctx);
+    if (!coordinator) {
       ctx.send(res, 409, { error: '当前核心未启用 CLI 更新检查服务' });
       return true;
     }
@@ -846,56 +556,27 @@ export async function handleCockpitEnginesRoute(
       const requestedEngines = Array.isArray(body.engines)
         ? body.engines.filter((e): e is SessionModelEngine => typeof e === 'string' && isValidEngineId(e) && ctx.engineAccounts.hasEngine(e))
         : undefined;
-      const allRegistered = requestedEngines?.length
-        ? requestedEngines.map(id => ctx.engineAccounts.getEngine(id))
-        : ctx.engineAccounts.listEngines();
-
-      const needVersionScan = allRegistered
-        .filter(rec => {
-          const scan = ctx.cliScanner.getCached(rec.engine);
-          const installed = Boolean(scan?.installed || rec.lastDetectedPath || rec.customCommand?.length);
-          const hasVersion = Boolean(scan?.version ?? rec.lastDetectedVersion);
-          return installed && (!scan || !hasVersion);
-        })
-        .map(rec => rec.engine);
-      if (needVersionScan.length) {
-        await runScanAndSyncRegistry(ctx, { engines: needVersionScan, force: false });
-      }
-
-      const targets: CliUpdateCheckTarget[] = [];
-      for (const rec of allRegistered) {
-        const freshRec = ctx.engineAccounts.getEngine(rec.engine);
-        const scan = ctx.cliScanner.getCached(rec.engine);
-        const installed = Boolean(scan?.installed || freshRec.lastDetectedPath || freshRec.customCommand?.length);
-        if (!installed) continue;
-        const selectedPath = scan?.selectedPath ?? freshRec.lastDetectedPath;
-        const matchedCand = selectedPath
-          ? scan?.candidates.find(c => c.path === selectedPath)
-          : scan?.candidates[0];
-        const installedVersion = scan?.version ?? freshRec.lastDetectedVersion ?? ctx.modelCatalog?.engineStatus(rec.engine)?.version;
-        targets.push({
-          engine: rec.engine,
-          installed: true,
-          ...(installedVersion ? { installedVersion } : {}),
-          ...(selectedPath ? { selectedPath } : {}),
-          ...(matchedCand?.realPath ? { realPath: matchedCand.realPath } : {}),
-          ...(scan?.candidates.length ? { candidates: scan.candidates } : {}),
-          hasCustomCommand: Boolean(freshRec.customCommand?.length),
-        });
-      }
-
-      const updates = await ctx.cliUpdater.checkMany(targets, { force });
-      ctx.send(res, 200, { updates, engines: buildAllEnginesFullView(ctx) });
+      const { updates, checkedAt } = await coordinator.checkUpdates({
+        ...(requestedEngines?.length ? { engines: requestedEngines } : {}),
+        force,
+      });
+      ctx.send(res, 200, {
+        updates,
+        engines: buildAllEnginesFullView(ctx),
+        asOfSeq: asOfSeq(),
+        ...(checkedAt ? { checkedAt, updatesCheckedAt: checkedAt } : {}),
+      });
     } catch (error) {
       sendErr(error);
     }
     return true;
   }
 
-  // POST /api/v1/cockpit/engines/:engine/upgrade (受控白名单 CLI 升级 + 版本校验 + 常驻进程热回收)
+  // POST /api/v1/cockpit/engines/:engine/upgrade (受控白名单 CLI 升级 + 单路径收敛)
   const engineUpgradeMatch = /^\/api\/v1\/cockpit\/engines\/([^/]+)\/upgrade$/.exec(path);
   if (engineUpgradeMatch && method === 'POST') {
-    if (!ctx.cliInstaller || !ctx.cliUpdater) {
+    const coordinator = getCoordinator(ctx);
+    if (!ctx.cliInstaller || !coordinator) {
       ctx.send(res, 409, { error: '当前核心未启用应用内 CLI 升级服务' });
       return true;
     }
@@ -905,84 +586,7 @@ export async function handleCockpitEnginesRoute(
       return true;
     }
     try {
-      let scan = ctx.cliScanner.getCached(engine);
-      const recBefore = ctx.engineAccounts.getEngine(engine);
-      if (!scan) {
-        const scanned = await runScanAndSyncRegistry(ctx, { engines: [engine], force: false });
-        scan = scanned.find(item => item.engine === engine);
-      }
-      const rec = ctx.engineAccounts.getEngine(engine);
-      const installed = Boolean(scan?.installed || rec.lastDetectedPath || rec.customCommand?.length);
-      if (!installed) {
-        throw new EngineAccountError(409, `${rec.displayName} 尚未安装，请先使用「下载并启用」`);
-      }
-      const selectedPath = scan?.selectedPath ?? rec.lastDetectedPath;
-      const matchedCand = selectedPath
-        ? scan?.candidates.find(c => c.path === selectedPath)
-        : scan?.candidates[0];
-      const previousVersion = scan?.version ?? rec.lastDetectedVersion ?? recBefore.lastDetectedVersion ?? ctx.modelCatalog?.engineStatus(engine)?.version;
-      const cachedUpdate = ctx.cliUpdater.getCached(engine);
-      const plan = ctx.cliUpdater.resolvePlanForTarget({
-        engine,
-        installed: true,
-        ...(previousVersion ? { installedVersion: previousVersion } : {}),
-        ...(selectedPath ? { selectedPath } : {}),
-        ...(matchedCand?.realPath ? { realPath: matchedCand.realPath } : {}),
-        ...(scan?.candidates.length ? { candidates: scan.candidates } : {}),
-        hasCustomCommand: Boolean(rec.customCommand?.length),
-      });
-      if (!plan.canUpgradeInApp || !plan.upgradeCommand) {
-        throw new EngineAccountError(409, plan.reason || `${rec.displayName} 暂不支持应用内直接升级`);
-      }
-
-      const targetVersion = cachedUpdate?.latestVersion;
-      const install = ctx.cliInstaller.startUpgrade(engine, {
-        command: plan.upgradeCommand,
-        ...(previousVersion ? { previousVersion } : {}),
-        ...(targetVersion ? { targetVersion } : {}),
-        ...(plan.verifiedBrewPackage ? { verifiedBrewPackage: plan.verifiedBrewPackage } : {}),
-        ...(plan.verifiedStandaloneBinary ? { verifiedStandaloneBinary: plan.verifiedStandaloneBinary } : {}),
-        onSucceeded: async (targetEngine, { isCancelled }) => {
-          ctx.cliUpdater?.invalidate(targetEngine);
-          const scanned = await runScanAndSyncRegistry(ctx, { engines: [targetEngine], force: true });
-          const entry = scanned.find(item => item.engine === targetEngine);
-          if (isCancelled()) return { installed: Boolean(entry?.installed) };
-          const versionChanged = Boolean(entry?.version && (!previousVersion || entry.version !== previousVersion));
-          const retiredSessions = versionChanged
-            ? (ctx.executor.reconcileEngineVersionChange?.(targetEngine, entry?.version) ?? 0)
-            : 0;
-          ctx.modelCatalog?.updateMonitoredEngines(ctx.engineAccounts.enabledEngines());
-          const updatedRec = ctx.engineAccounts.hasEngine(targetEngine) ? ctx.engineAccounts.getEngine(targetEngine) : undefined;
-          const postPath = entry?.selectedPath ?? updatedRec?.lastDetectedPath;
-          const postCand = postPath ? entry?.candidates.find(c => c.path === postPath) : entry?.candidates[0];
-          if (ctx.cliUpdater && entry?.installed) {
-            await ctx.cliUpdater.checkOne({
-              engine: targetEngine,
-              installed: true,
-              ...(entry.version ? { installedVersion: entry.version } : {}),
-              ...(postPath ? { selectedPath: postPath } : {}),
-              ...(postCand?.realPath ? { realPath: postCand.realPath } : {}),
-              ...(entry.candidates.length ? { candidates: entry.candidates } : {}),
-              hasCustomCommand: Boolean(updatedRec?.customCommand?.length),
-            }, { force: true }).catch(() => {});
-          }
-          const unchangedWarning = previousVersion
-            && entry?.version
-            && entry.version === previousVersion
-            && targetVersion
-            && compareCliVersion(entry.version, targetVersion) !== null
-            && (compareCliVersion(entry.version, targetVersion) ?? 0) < 0
-            ? `升级命令已退出 0，但当前路径 ${entry.selectedPath ?? ''} 版本仍为 v${entry.version}（可能存在多路径阴影，请展开下方路径覆盖核对）`
-            : undefined;
-          return {
-            installed: Boolean(entry?.installed),
-            ...(entry?.selectedPath ? { selectedPath: entry.selectedPath } : {}),
-            ...(entry?.version ? { version: entry.version } : {}),
-            retiredSessions,
-            ...(unchangedWarning ? { note: unchangedWarning } : {}),
-          };
-        },
-      });
+      const install = await coordinator.startUpgrade(engine);
       ctx.send(res, 202, { install });
     } catch (error) {
       sendErr(error);
@@ -990,74 +594,17 @@ export async function handleCockpitEnginesRoute(
     return true;
   }
 
-  // POST /api/v1/cockpit/engines/:engine/install (受控白名单 CLI 安装 + 自动探测启用)
+  // POST /api/v1/cockpit/engines/:engine/install (受控白名单 CLI 安装 + 单路径收敛)
   const engineInstallMatch = /^\/api\/v1\/cockpit\/engines\/([^/]+)\/install$/.exec(path);
   if (engineInstallMatch && method === 'POST') {
-    if (!ctx.cliInstaller) {
+    const coordinator = getCoordinator(ctx);
+    if (!ctx.cliInstaller || !coordinator) {
       ctx.send(res, 409, { error: '当前核心未启用应用内 CLI 安装服务' });
       return true;
     }
     const engine = decodeURIComponent(engineInstallMatch[1]);
     try {
-      const scanBefore = ctx.cliScanner.getCached(engine);
-      const recBefore = ctx.engineAccounts.hasEngine(engine) ? ctx.engineAccounts.getEngine(engine) : undefined;
-      const wasInstalled = Boolean(scanBefore?.installed || recBefore?.lastDetectedPath);
-      const previousVersion = scanBefore?.version ?? recBefore?.lastDetectedVersion ?? ctx.modelCatalog?.engineStatus(engine)?.version;
-      const install = ctx.cliInstaller.startInstall(engine, {
-        onSucceeded: async (targetEngine, { isCancelled }) => {
-          ctx.cliUpdater?.invalidate(targetEngine);
-          const scanned = await runScanAndSyncRegistry(ctx, { engines: [targetEngine], force: true });
-          const entry = scanned.find(item => item.engine === targetEngine);
-          if (isCancelled()) return { installed: Boolean(entry?.installed) };
-          if (!ctx.engineAccounts.hasEngine(targetEngine) && getBuiltinAgentSpec(targetEngine)) {
-            ctx.engineAccounts.ensurePresetEngine(targetEngine, {
-              enabled: true,
-              detectedPath: entry?.selectedPath,
-              detectedVersion: entry?.version,
-            });
-          } else if (ctx.engineAccounts.hasEngine(targetEngine)) {
-            ctx.engineAccounts.updateEngine(targetEngine, { enabled: true });
-          }
-          const versionChanged = Boolean(wasInstalled && entry?.version && (!previousVersion || entry.version !== previousVersion));
-          const retiredSessions = versionChanged
-            ? (ctx.executor.reconcileEngineVersionChange?.(targetEngine, entry?.version) ?? 0)
-            : 0;
-          ctx.modelCatalog?.updateMonitoredEngines(ctx.engineAccounts.enabledEngines());
-          const updatedRec = ctx.engineAccounts.hasEngine(targetEngine) ? ctx.engineAccounts.getEngine(targetEngine) : undefined;
-          const postPath = entry?.selectedPath ?? updatedRec?.lastDetectedPath;
-          const postCand = postPath ? entry?.candidates.find(c => c.path === postPath) : entry?.candidates[0];
-          if (ctx.cliUpdater && entry?.installed) {
-            await ctx.cliUpdater.checkOne({
-              engine: targetEngine,
-              installed: true,
-              ...(entry.version ? { installedVersion: entry.version } : {}),
-              ...(postPath ? { selectedPath: postPath } : {}),
-              ...(postCand?.realPath ? { realPath: postCand.realPath } : {}),
-              ...(entry.candidates.length ? { candidates: entry.candidates } : {}),
-              hasCustomCommand: Boolean(updatedRec?.customCommand?.length),
-            }, { force: true }).catch(() => {});
-          }
-          const retiredHint = retiredSessions > 0 ? `，已回收 ${retiredSessions} 个旧版常驻进程` : '';
-          const switchNote = wasInstalled && entry?.installed
-            ? (previousVersion && entry.version && entry.version !== previousVersion
-              ? `已安装独立版并从 v${previousVersion} 切换至 v${entry.version}${retiredHint}`
-              : entry.version
-                ? `已安装独立版（当前 v${entry.version}）${retiredHint}`
-                : undefined)
-            : undefined;
-          return {
-            installed: Boolean(entry?.installed),
-            ...(entry?.selectedPath ? { selectedPath: entry.selectedPath } : {}),
-            ...(entry?.version ? { version: entry.version } : {}),
-            ...(retiredSessions > 0 ? { retiredSessions } : {}),
-            ...(switchNote
-              ? { note: switchNote }
-              : !entry?.installed
-                ? { note: '安装命令已退出 0，已启用条目；若尚未识别到可执行文件，请点「扫描本机」或在命令覆盖中指定路径' }
-                : {}),
-          };
-        },
-      });
+      const install = coordinator.startInstall(engine);
       ctx.send(res, 202, { install });
     } catch (error) {
       sendErr(error);
@@ -1080,7 +627,7 @@ export async function handleCockpitEnginesRoute(
     }
     ctx.send(res, 200, {
       install,
-      ...(install.status === 'succeeded' ? { engines: buildAllEnginesFullView(ctx) } : {}),
+      ...(install.status === 'succeeded' ? { engines: buildAllEnginesFullView(ctx), asOfSeq: asOfSeq() } : {}),
     });
     return true;
   }
@@ -1155,7 +702,7 @@ export async function handleCockpitEnginesRoute(
       const body = await ctx.readJsonBody(req);
       const accountIds = Array.isArray(body.accountIds) ? body.accountIds.map(String) : [];
       ctx.engineAccounts.reorderAccounts(engine, accountIds);
-      ctx.send(res, 200, { engine: buildEngineFullView(ctx, engine) });
+      ctx.send(res, 200, { engine: buildEngineFullView(ctx, engine), asOfSeq: asOfSeq() });
     } catch (error) {
       sendErr(error);
     }
@@ -1205,7 +752,7 @@ export async function handleCockpitEnginesRoute(
           }
         }
       }
-      ctx.send(res, 200, { engine: buildEngineFullView(ctx, engine) });
+      ctx.send(res, 200, { engine: buildEngineFullView(ctx, engine), asOfSeq: asOfSeq() });
     } catch (error) {
       sendErr(error);
     }
@@ -1231,6 +778,7 @@ export async function handleCockpitEnginesRoute(
         account,
         retiredSessions,
         engine: buildEngineFullView(ctx, engine),
+        asOfSeq: asOfSeq(),
       });
     } catch (error) {
       sendErr(error);
@@ -1265,7 +813,7 @@ export async function handleCockpitEnginesRoute(
       ) {
         ctx.modelCatalog?.recordRuntimeHealthy(updated.engine);
       }
-      ctx.send(res, 200, { account: updated, engine: buildEngineFullView(ctx, updated.engine) });
+      ctx.send(res, 200, { account: updated, engine: buildEngineFullView(ctx, updated.engine), asOfSeq: asOfSeq() });
     } catch (error) {
       sendErr(error);
     }
@@ -1286,7 +834,7 @@ export async function handleCockpitEnginesRoute(
       }
       const resDel = ctx.engineAccounts.deleteAccount(accountId);
       cleanupAccountIsolationDir(ctx.dataDir, current.engine, current.credentialSlot ?? accountId);
-      ctx.send(res, 200, { ...resDel, engine: buildEngineFullView(ctx, current.engine) });
+      ctx.send(res, 200, { ...resDel, engine: buildEngineFullView(ctx, current.engine), asOfSeq: asOfSeq() });
     } catch (error) {
       sendErr(error);
     }

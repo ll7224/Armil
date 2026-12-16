@@ -13,10 +13,11 @@ import { randomUUID } from 'node:crypto';
 import { accessSync, constants as fsConstants, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import type { IPty } from 'node-pty';
 import { AgentCatalog, DEFAULT_AGENT_CATALOG, type AgentLaunchSpec, type EngineId } from './engines/index.js';
 import { EngineAccountError } from './engine-account-registry.js';
+import { buildHostSearchDirs } from './probe-env.js';
 import { withSystemProxyEnv } from './system-proxy.js';
 
 export type InstallManagerKind = 'npm' | 'brew' | 'uv' | 'sh' | 'cli';
@@ -184,23 +185,7 @@ function isExecutableFile(path: string): boolean {
 }
 
 export function buildInstallSearchDirs(env: NodeJS.ProcessEnv = process.env): string[] {
-  const home = env.HOME || homedir();
-  const rawPath = (env.PATH ?? '').split(delimiter).filter(Boolean);
-  const execDir = process.execPath ? dirname(process.execPath) : '';
-  const extra = [
-    execDir,
-    '/opt/homebrew/bin',
-    '/opt/homebrew/sbin',
-    '/usr/local/bin',
-    join(home, '.local', 'bin'),
-    join(home, '.cargo', 'bin'),
-    join(home, '.npm-global', 'bin'),
-    join(home, '.volta', 'bin'),
-    join(home, '.bun', 'bin'),
-    '/usr/bin',
-    '/bin',
-  ].filter(Boolean);
-  return [...new Set([...rawPath, ...extra])];
+  return buildHostSearchDirs(env, { includeExecDir: true, includeSystemFallback: true });
 }
 
 export function resolveExecutableOnHost(binary: string, env: NodeJS.ProcessEnv = process.env): string | undefined {

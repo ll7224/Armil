@@ -750,7 +750,7 @@ export type TaskEvent =
 /** 驾驶舱本地项目变更事件类型 */
 export type CockpitProjectsEventAction = 'added' | 'restored' | 'updated' | 'reordered' | 'removed';
 /** 驾驶舱引擎变更事件类型 */
-export type CockpitEnginesEventAction = 'scanned' | 'updated';
+export type CockpitEnginesEventAction = 'scanned' | 'updated' | 'updates_checked';
 /** 驾驶舱账号池变更事件类型 */
 export type CockpitAccountsEventAction = 'added' | 'updated' | 'removed' | 'reordered' | 'activated' | 'cooling' | 'auth_expired' | 'policy_updated';
 
@@ -1231,6 +1231,9 @@ export class TaskStore {
   private readonly listeners = new Set<() => void>();
   /** 当前事务是否追加过事件，决定提交后是否通知订阅者 */
   private appendedInTransaction = false;
+  /** 事务重入深度（0 表示未在事务中） */
+  private transactionDepth = 0;
+  private savepointCounter = 0;
   /** 预处理语句缓存：避免高频查询每次重新解析 SQL 与生成 VDBE 字节码 */
   private readonly stmtCache = new Map<string, StatementSync>();
 
@@ -4552,21 +4555,21 @@ export class TaskStore {
     });
   }
 
-  /** 记录驾驶舱本机引擎变更事件（AP-01） */
+  /** 记录驾驶舱本机引擎变更事件（AP-01）；若已在外部事务中则同事务写入并在最外层提交后广播 */
   recordCockpitEnginesUpdated(action: CockpitEnginesEventAction, engines: readonly string[]): void {
     const at = new Date(this.now()).toISOString();
     const uniqueEngines = [...new Set(engines)];
-    this.transaction(() => {
+    this.runInTransaction(() => {
       this.appendEvent('cockpit.engines.updated', { action, engines: uniqueEngines }, at);
     });
   }
 
-  /** 记录驾驶舱多账号池变更事件（AP-01） */
+  /** 记录驾驶舱多账号池变更事件（AP-01）；若已在外部事务中则同事务写入并在最外层提交后广播 */
   recordCockpitAccountsUpdated(action: CockpitAccountsEventAction, engines: readonly string[], accountIds: readonly string[] = []): void {
     const at = new Date(this.now()).toISOString();
     const uniqueEngines = [...new Set(engines)];
     const uniqueAccounts = [...new Set(accountIds)];
-    this.transaction(() => {
+    this.runInTransaction(() => {
       this.appendEvent('cockpit.accounts.updated', { action, engines: uniqueEngines, accountIds: uniqueAccounts }, at);
     });
   }
@@ -6176,7 +6179,34 @@ export class TaskStore {
     this.transaction(() => this.appendEvent('attempt.machine', event, at));
   }
 
+  /** 可重入事务包装：允许外部域存储与事件追加严格同事务提交；嵌套调用使用 SQLite SAVEPOINT 保证局部回滚原子性，最外层 COMMIT 成功后统一触发 SSE 监听 */
+  runInTransaction<T>(fn: () => T): T {
+    let result!: T;
+    this.transaction(() => {
+      result = fn();
+    });
+    return result;
+  }
+
   private transaction(fn: () => void): void {
+    if (this.transactionDepth > 0) {
+      const sp = `armil_sp_${++this.savepointCounter}`;
+      const prevAppended = this.appendedInTransaction;
+      this.transactionDepth++;
+      this.db.exec(`SAVEPOINT ${sp}`);
+      try {
+        fn();
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+      } catch (error) {
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`);
+        this.appendedInTransaction = prevAppended;
+        throw error;
+      } finally {
+        this.transactionDepth--;
+      }
+      return;
+    }
+    this.transactionDepth = 1;
     this.appendedInTransaction = false;
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -6186,6 +6216,8 @@ export class TaskStore {
       this.db.exec('ROLLBACK');
       this.appendedInTransaction = false;
       throw error;
+    } finally {
+      this.transactionDepth = 0;
     }
     if (this.appendedInTransaction) {
       this.appendedInTransaction = false;

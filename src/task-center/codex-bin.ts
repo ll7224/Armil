@@ -5,10 +5,14 @@
  * 优先按 SemVer 选出版本最新的可执行文件，避免 `PATH` 顺序差异导致旧版 CLI
  * 无法解析新版写入 `~/.codex/config.toml` 的配置结构（如 `[features.async_compaction]`）。
  */
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
+import { promisify } from 'node:util';
+import { buildProbeEnv } from './probe-env.js';
+
+const execFileAsync = promisify(execFile);
 
 export interface ResolveCodexBinaryOptions {
   platform?: NodeJS.Platform;
@@ -147,6 +151,45 @@ export function readCodexBinaryVersion(
 
   spawnVersionCache.set(cacheKey, version ?? null);
   return version;
+}
+
+/** 异步读取 Codex 二进制版本：优先静态包清单（零子进程），必要时异步执行 `--version` 并仅缓存成功版本指纹（不永久缓存瞬时超时/失败）。 */
+export async function readCodexBinaryVersionAsync(
+  candidatePath: string,
+  opts: { allowSpawn?: boolean; force?: boolean; env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; includeExecDir?: boolean; timeoutMs?: number } = {},
+): Promise<{ version?: string; status: 'ok' | 'timeout' | 'failed' | 'unparseable' | 'skipped' }> {
+  const realPath = safeRealpath(candidatePath) ?? candidatePath;
+  let st;
+  try { st = statSync(realPath); } catch { return { status: 'failed' }; }
+
+  const staticVersion = readStaticCodexVersion(candidatePath, realPath);
+  if (staticVersion) return { version: staticVersion, status: 'ok' };
+  if (opts.allowSpawn === false) return { status: 'skipped' };
+
+  const cacheKey = `${realPath}:${st.mtimeMs}:${st.size}`;
+  if (!opts.force) {
+    const cached = spawnVersionCache.get(cacheKey);
+    if (cached) return { version: cached, status: 'ok' };
+  }
+
+  try {
+    const { stdout, stderr } = await execFileAsync(candidatePath, ['--version'], {
+      env: buildProbeEnv(opts.env ?? process.env, { platform: opts.platform, includeExecDir: opts.includeExecDir }),
+      timeout: opts.timeoutMs ?? 1_500,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024,
+    });
+    const match = /\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/.exec(`${stdout}\n${stderr}`);
+    if (match?.[1]) {
+      spawnVersionCache.set(cacheKey, match[1]);
+      return { version: match[1], status: 'ok' };
+    }
+    return { status: 'unparseable' };
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException & { killed?: boolean; signal?: string };
+    const isTimeout = Boolean(e?.killed || e?.signal === 'SIGTERM' || e?.code === 'ETIMEDOUT');
+    return { status: isTimeout ? 'timeout' : 'failed' };
+  }
 }
 
 function shouldIncludeMacAppBundles(

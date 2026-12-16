@@ -374,11 +374,11 @@ export class CoreClient {
     if (options?.maxAgeMs) body.maxAgeMs = options.maxAgeMs;
     return this.request('/api/v1/cockpit/engines/refresh', { method: 'POST', body: JSON.stringify(body) });
   }
-  cockpitEngines(): Promise<{ engines: import('./cockpit.js').CockpitEngineFullView[] }> {
-    return this.request('/api/v1/cockpit/engines');
+  cockpitEngines(signal?: AbortSignal): Promise<{ engines: import('./cockpit.js').CockpitEngineFullView[]; asOfSeq?: number; updatesCheckedAt?: string }> {
+    return this.request('/api/v1/cockpit/engines', signal ? { signal } : {});
   }
-  cockpitCatalog(): Promise<import('./cockpit.js').CockpitCatalogResponse> {
-    return this.request('/api/v1/cockpit/catalog');
+  cockpitCatalog(signal?: AbortSignal): Promise<import('./cockpit.js').CockpitCatalogResponse> {
+    return this.request('/api/v1/cockpit/catalog', signal ? { signal } : {});
   }
   installCockpitEngine(
     engine: string,
@@ -392,7 +392,7 @@ export class CoreClient {
   }
   checkCockpitEngineUpdates(
     options: { engines?: string[]; force?: boolean } = {},
-  ): Promise<{ updates: import('./cockpit.js').CockpitCliUpdateInfo[]; engines: import('./cockpit.js').CockpitEngineFullView[] }> {
+  ): Promise<{ updates: import('./cockpit.js').CockpitCliUpdateInfo[]; engines: import('./cockpit.js').CockpitEngineFullView[]; asOfSeq?: number; checkedAt?: string; updatesCheckedAt?: string }> {
     return this.request('/api/v1/cockpit/engines/check-updates', {
       method: 'POST',
       body: JSON.stringify({
@@ -403,7 +403,7 @@ export class CoreClient {
   }
   getCockpitInstall(
     installId: string,
-  ): Promise<{ install: import('./cockpit.js').CockpitInstallSessionView; engines?: import('./cockpit.js').CockpitEngineFullView[] }> {
+  ): Promise<{ install: import('./cockpit.js').CockpitInstallSessionView; engines?: import('./cockpit.js').CockpitEngineFullView[]; asOfSeq?: number }> {
     return this.request(`/api/v1/cockpit/installs/${encodeURIComponent(installId)}`);
   }
   cancelCockpitInstall(
@@ -416,12 +416,12 @@ export class CoreClient {
   }
   createCustomEngine(
     input: import('./cockpit.js').CustomEngineCreateInput,
-  ): Promise<{ engine: import('./cockpit.js').CockpitEngineFullView; engines: import('./cockpit.js').CockpitEngineFullView[] }> {
+  ): Promise<{ engine: import('./cockpit.js').CockpitEngineFullView; engines: import('./cockpit.js').CockpitEngineFullView[]; asOfSeq?: number }> {
     return this.request('/api/v1/cockpit/engines/custom', { method: 'POST', body: JSON.stringify(input) });
   }
   deleteCustomEngine(
     engine: string,
-  ): Promise<{ deleted: true; engine: string; engines: import('./cockpit.js').CockpitEngineFullView[] }> {
+  ): Promise<{ deleted: true; engine: string; engines: import('./cockpit.js').CockpitEngineFullView[]; asOfSeq?: number }> {
     return this.request(`/api/v1/cockpit/engines/${encodeURIComponent(engine)}`, { method: 'DELETE' });
   }
   probeCustomEngine(input: {
@@ -437,16 +437,16 @@ export class CoreClient {
   }
   reorderCockpitEngines(
     engineIds: string[],
-  ): Promise<{ engines: import('./cockpit.js').CockpitEngineFullView[] }> {
+  ): Promise<{ engines: import('./cockpit.js').CockpitEngineFullView[]; asOfSeq?: number }> {
     return this.request('/api/v1/cockpit/engines/order', { method: 'PUT', body: JSON.stringify({ engineIds }) });
   }
   updateEngineModelPrefs(
     engine: string,
     prefs: import('./cockpit.js').EngineModelPrefs,
-  ): Promise<{ engine: import('./cockpit.js').CockpitEngineFullView; engines: import('./cockpit.js').CockpitEngineFullView[] }> {
+  ): Promise<{ engine: import('./cockpit.js').CockpitEngineFullView; engines: import('./cockpit.js').CockpitEngineFullView[]; asOfSeq?: number }> {
     return this.request(`/api/v1/cockpit/engines/${encodeURIComponent(engine)}/model-prefs`, { method: 'PATCH', body: JSON.stringify(prefs) });
   }
-  scanCockpitEngines(engines?: string[]): Promise<{ engines: import('./cockpit.js').CockpitEngineFullView[] }> {
+  scanCockpitEngines(engines?: string[]): Promise<{ engines: import('./cockpit.js').CockpitEngineFullView[]; asOfSeq?: number }> {
     return this.request('/api/v1/cockpit/engines/scan', { method: 'POST', body: JSON.stringify(engines?.length ? { engines } : {}) });
   }
   updateCockpitEngine(
@@ -461,7 +461,7 @@ export class CoreClient {
       rotationStrategy?: 'priority' | 'quota';
       rotationPreemptPercent?: number | null;
     },
-  ): Promise<{ engine: import('./cockpit.js').CockpitEngineFullView; engines: import('./cockpit.js').CockpitEngineFullView[] }> {
+  ): Promise<{ engine: import('./cockpit.js').CockpitEngineFullView; engines: import('./cockpit.js').CockpitEngineFullView[]; asOfSeq?: number }> {
     return this.request(`/api/v1/cockpit/engines/${encodeURIComponent(engine)}`, { method: 'PATCH', body: JSON.stringify(patch) });
   }
   testCockpitEngine(
@@ -483,7 +483,7 @@ export class CoreClient {
       config?: { defaultModel?: string; models?: string[]; headers?: Record<string, string>; extraEnv?: Record<string, string> };
       dryRun?: boolean;
     },
-  ): Promise<{ ok?: boolean; message?: string; account?: import('./cockpit.js').CockpitAccountView; engine?: import('./cockpit.js').CockpitEngineFullView }> {
+  ): Promise<{ ok?: boolean; message?: string; account?: import('./cockpit.js').CockpitAccountView; engine?: import('./cockpit.js').CockpitEngineFullView; asOfSeq?: number }> {
     return this.request(`/api/v1/cockpit/engines/${encodeURIComponent(engine)}/accounts`, { method: 'POST', body: JSON.stringify(input) });
   }
   startCockpitAccountLogin(
@@ -504,28 +504,28 @@ export class CoreClient {
   updateCockpitAccount(
     accountId: string,
     patch: { label?: string; enabled?: boolean; baseUrl?: string | null; apiKey?: string | null; clearCooldown?: boolean; recover?: boolean },
-  ): Promise<{ account: import('./cockpit.js').CockpitAccountView; engine: import('./cockpit.js').CockpitEngineFullView }> {
+  ): Promise<{ account: import('./cockpit.js').CockpitAccountView; engine: import('./cockpit.js').CockpitEngineFullView; asOfSeq?: number }> {
     return this.request(`/api/v1/cockpit/accounts/${encodeURIComponent(accountId)}`, { method: 'PATCH', body: JSON.stringify(patch) });
   }
-  deleteCockpitAccount(accountId: string): Promise<{ deleted: true; engine: import('./cockpit.js').CockpitEngineFullView }> {
+  deleteCockpitAccount(accountId: string): Promise<{ deleted: true; engine: import('./cockpit.js').CockpitEngineFullView; asOfSeq?: number }> {
     return this.request(`/api/v1/cockpit/accounts/${encodeURIComponent(accountId)}`, { method: 'DELETE' });
   }
   reorderCockpitAccounts(
     engine: string,
     accountIds: string[],
-  ): Promise<{ engine: import('./cockpit.js').CockpitEngineFullView }> {
+  ): Promise<{ engine: import('./cockpit.js').CockpitEngineFullView; asOfSeq?: number }> {
     return this.request(`/api/v1/cockpit/engines/${encodeURIComponent(engine)}/accounts/order`, { method: 'PUT', body: JSON.stringify({ accountIds }) });
   }
   activateCockpitAccount(
     engine: string,
     accountId: string,
-  ): Promise<{ account: import('./cockpit.js').CockpitAccountView; retiredSessions: number; engine: import('./cockpit.js').CockpitEngineFullView }> {
+  ): Promise<{ account: import('./cockpit.js').CockpitAccountView; retiredSessions: number; engine: import('./cockpit.js').CockpitEngineFullView; asOfSeq?: number }> {
     return this.request(`/api/v1/cockpit/engines/${encodeURIComponent(engine)}/accounts/${encodeURIComponent(accountId)}/activate`, { method: 'POST', body: JSON.stringify({}) });
   }
   refreshCockpitEngineAccounts(
     engine: string,
     options: { accountId?: string; force?: boolean } = {},
-  ): Promise<{ engine: import('./cockpit.js').CockpitEngineFullView }> {
+  ): Promise<{ engine: import('./cockpit.js').CockpitEngineFullView; asOfSeq?: number }> {
     return this.request(`/api/v1/cockpit/engines/${encodeURIComponent(engine)}/accounts/refresh`, { method: 'POST', body: JSON.stringify(options) });
   }
   handoffPreflight(

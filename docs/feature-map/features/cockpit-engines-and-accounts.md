@@ -14,14 +14,19 @@ owns:
   - src/task-center/account-usage.ts
   - src/task-center/agy-auth.ts
   - src/task-center/codex-bin.ts
+  - src/task-center/probe-env.ts
   - src/task-center/cli-scanner.ts
   - src/task-center/cli-installer.ts
   - src/task-center/cli-updater.ts
   - src/task-center/cockpit-account-contract.ts
   - src/task-center/cockpit-engines-routes.ts
   - src/task-center/engine-account-registry.ts
+  - src/task-center/engine-view-projector.ts
+  - src/task-center/engine-lifecycle-coordinator.ts
   - src/task-center/local-processes.ts
   - desktop/src/ui/engines-accounts.ts
+  - desktop/src/ui/engines-store.ts
+  - desktop/src/ui/engines-sync.ts
   - desktop/src/ui/engines-accounts-controller.ts
   - desktop/src/ui/brand-icons.ts
   - desktop/src/ui/processes-settings.ts
@@ -57,6 +62,7 @@ tests:
   - tests/cockpit-cli-scanner.test.mjs
   - tests/cockpit-cli-installer.test.mjs
   - tests/cockpit-cli-updater.test.mjs
+  - tests/cockpit-engine-architecture-invariants.test.mjs
   - tests/cockpit-idle-park.test.mjs
 probes:
   - scripts/probes/cockpit/session-models.mjs
@@ -87,18 +93,18 @@ specs:
 5. **移动端权限墙**：引擎增删改、自定义命令、账号登录/密钥写入在 HTTP 层强制拦截移动端令牌（`403 DESKTOP_ONLY`）；`/api/v1/*` 只做增量元数据投影，不破坏旧版 iOS 客户端。
 6. **配置与版本漂移即时退场**：追踪外部配置文件变更时，空闲热驻留进程立即休眠、运行中标记 `retireAfterTurn`，回收时连带清理独立 PGID 后代进程。
 7. **防误删资产**：`desktop/src/ui/usage-format.ts` 归属本域服务多账号额度展示，移除工厂用量页时不可连带删除。
+8. **严守 CQRS 与无环收敛**：`GET /engines`、`POST /check-updates` 及前端 `open()/load()` 严禁写库或广播扫描事件；后端 `EngineLifecycleCoordinator` 统一编排冷启动（跳过禁用引擎）与 6h 远端缓存刷新（仅跃迁时广播 `updates_checked`），前端借 `EnginesStore`（单调 `asOfSeq` + 脏草稿保护）与 `EnginesSync`（防抖单飞 + 自回流抑制）收敛。
 
 ## 3. 端到端代码导航（Code Map）
 
 - **桌面 UI**：
-  - `desktop/src/ui/engines-accounts.ts` + `desktop/src/ui/engines-accounts-controller.ts`（双栏 Master-Detail 接入中心、3 Tab 发现/Registry/自定义弹窗与现场握手）。
-  - `desktop/src/ui/brand-icons.ts`（33+ 单色几何品牌 SVG）、`desktop/src/ui/usage-format.ts`、`desktop/src/ui/processes-settings.ts`（进程治理与休眠阈值设置）。
-- **API 契约与 HTTP 路由**：
-  - `src/task-center/cockpit-engines-routes.ts` + `src/task-center/cockpit-account-contract.ts`：`/api/v1/cockpit/engines*`（扫描、检查更新、排序、自定义、probe-custom、model-prefs、install、upgrade、login、accounts、switch-account）。
-  - `src/task-center/http.ts`：`/api/v1/cockpit/processes`、`/processes/park-idle`、`/processes/settings`。
-- **引擎内核与注册表**：
+  - `desktop/src/ui/engines-{accounts,store,sync,accounts-controller}.ts`（双栏接入中心、分层 Store/SSE 防抖同步、槽位局部渲染与 IME/草稿保护）。
+  - `desktop/src/ui/brand-icons.ts`（33+ 品牌 SVG）、`usage-format.ts`、`processes-settings.ts`。
+- **API 契约与编排投影**：
+  - `src/task-center/cockpit-engines-routes.ts`、`cockpit-account-contract.ts`、`engine-view-projector.ts`（编译期只读投影）、`engine-lifecycle-coordinator.ts`（挂入 `main.ts` 生命周期）；`http.ts` 承接 `/cockpit/processes*`。
+- **引擎内核与探测注册表**：
   - `src/task-center/engines/{types,catalog,registry-sync,index}.ts`、`presets/{native,cn,global,oss}.ts`、`drivers/{acp-driver,pi-rpc-driver}.ts`、`extensions/agy-extension.ts`。
-  - `src/task-center/engine-account-registry.ts`、`cli-scanner.ts`、`cli-installer.ts`、`cli-updater.ts`、`codex-bin.ts`、`agy-auth.ts`。
+  - `src/task-center/{engine-account-registry,probe-env,cli-scanner,cli-installer,cli-updater,codex-bin,agy-auth}.ts`。
 - **多账号隔离、遥测与进程治理**：
   - `src/task-center/account-{auth,isolation,pool,secrets,usage}.ts`、`src/task-center/local-processes.ts`；在 `local-executor.ts` 经 `reconcileAccountChange` / `reconcileCodexConfigDrift` / `inventoryProcesses` / `parkSession` 联动。
 
@@ -127,4 +133,5 @@ specs:
 - **Magpie 改 Codex 模型列表不生效 / 双算进程 / 残留子进程** → `codexConfigWatchFiles` 同时跟踪 `config.toml`、`model_catalog_json` 与 `magpie-desktop-models.json` 触发 `reconcileCodexConfigDrift`；本机 `relay` 改经 `relay-command.json` 传参；休眠/EOF/探测统一按独立 PGID 清理后代进程（`tests/cockpit-process-governance.test.mjs`）。
 - **Magpie 自定义模型与 ACP 选模不一致** → 界面模型只认 ACP `configOptions` 上报，不拿 Magpie 顶层配置充数（`scripts/probes/cockpit/agy-magpie-session.mjs`）。
 - **Pi / OMP 权限诚实降级** → 内置工具默认不发宿主确认，`safetyTier` 标 `L3-snapshot`，仅扩展发 `extension_ui_request` 时走宿主拦截。
-- **内置预设安装防批量 404 与跨渠道升级冲突** → 改预设必跑 `verify-preset-installs.mjs` 实网核验，无独立官方 CLI 包标 `manualOnly: true`；升级经 `cli-updater.ts` 按 `realPath` 识别来源同源升级，禁止覆盖 App Bundle / 自定义命令 / 跨渠道二进制。
+- **内置预设安装防 404 与跨渠道升级冲突** → 改预设必跑 `verify-preset-installs.mjs`；升级按 `realPath` 识别同源，禁止覆盖 App Bundle / 自定义命令；远端版本仅存 `RemoteVersionCache`，本机方案读取时现算。
+- **防检查更新 SSE 死循环** → 探测统一经 `probe-env.ts` 补齐 PATH（含 `~/.bun/bin`）并按二进制指纹缓存+失败退避；`syncScanResults` 语义脏检查+同事务合并事件；切勿在读路径触发写库（`tests/cockpit-engine-architecture-invariants.test.mjs`）。

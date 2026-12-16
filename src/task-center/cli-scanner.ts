@@ -1,18 +1,21 @@
 /**
- * 本机 CLI 两级 Preflight 扫描器（AP-02 + MA-01 升级版）。
+ * 本机 CLI 两级 Preflight 探测服务（EngineProbeService / CliScanner）。
  *
- * 借鉴 Orca installed-agent-detection 与 T3 Code Preflight 原则：
- * - Tier 1（`scanFast`）：纯文件系统 / PATH 存在性探测，零子进程（< 50ms 扫完 30+ 主流 Agent），用于发现本机已装 CLI；
- * - Tier 2（`scanOne` / `scan`）：按需对已启用或用户点选的引擎跑版本号与宿主鉴权懒探测（3s 超时 + 30s 缓存）；
- * - 老三家（Claude Code / Codex / agy）完整保留既有深度探测、Codex semver 排序与 Magpie 包装识别；
- * - 其余 30+ Preset 与自定义 ACP / Pi-RPC 引擎统一按 AgentCatalog 声明档案驱动，零硬编码分支。
+ * 架构不变量：
+ * - 纯内存只读探测，绝不写 SQLite、绝不广播 SSE；
+ * - Tier 1（`scanFast`）：纯文件系统 / PATH 存在性探测，零子进程（< 50ms 扫完 30+ 主流 Agent）；
+ * - Tier 2（`scanOne` / `scan`）：
+ *   1. 使用与发现/安装统一的 `ProbeEnv`（`buildProbeEnv`）执行 `--version`，避免 launchd 精简 PATH 下 `#!/usr/bin/env bun` 等包装脚本报 exit 127；
+ *   2. 按引擎粒度 single-flight 合并并发探测，并按单调代际防止旧探测覆盖新探测；
+ *   3. 按二进制指纹 `(realPath, mtimeMs, size, args)` 缓存版本结果：成功结果在二进制未变更前零子进程复用，失败/超时结果显式记录 `versionProbe` 状态并指数退避负缓存，二进制文件变更时立即失效重测；
+ *   4. Codex 探测走异步 `readCodexBinaryVersionAsync`，不阻塞 Node 事件循环。
  */
 import { execFile } from 'node:child_process';
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
-import { compareCodexSemver, readCodexBinaryVersion, resolveCodexBinary } from './codex-bin.js';
+import { compareCodexSemver, readCodexBinaryVersionAsync } from './codex-bin.js';
 import {
   agyOAuthTokenPath,
   createDefaultAgyAuthAdapter,
@@ -20,6 +23,7 @@ import {
 } from './agy-auth.js';
 import { readClaudeBaseUrlHost, type SessionModelEngine } from './session-model.js';
 import { BUILTIN_COCKPIT_ENGINES } from './engine-account-registry.js';
+import { buildProbeEnv } from './probe-env.js';
 import {
   ALL_BUILTIN_AGENT_SPECS,
   DEFAULT_AGENT_CATALOG,
@@ -36,12 +40,14 @@ import {
 const execFileAsync = promisify(execFile);
 
 export type HostAuthKind = 'oauth' | 'relay' | 'api-key' | 'none';
+export type CliVersionProbeStatus = 'ok' | 'timeout' | 'failed' | 'unparseable' | 'skipped';
 
 export interface CliBinaryCandidate {
   path: string;
   realPath: string;
   source: 'path' | 'local-bin' | 'homebrew' | 'app-bundle' | 'custom';
   version?: string;
+  versionProbe?: CliVersionProbeStatus;
   wrapper?: 'magpie';
 }
 
@@ -54,6 +60,8 @@ export interface CliScanEntry {
   selectedPath?: string;
   suggestedCommand?: string[];
   version?: string;
+  /** 最近一次对选中二进制执行版本探测的结果分类，用于严格区分「未探测」与「探测超时/失败」 */
+  versionProbe?: CliVersionProbeStatus;
   hostAuthDetected: HostAuthKind;
   installHint: CliInstallHint;
   scannedAt: string;
@@ -74,6 +82,9 @@ export interface CliScannerOptions {
   platform?: NodeJS.Platform;
   timeoutMs?: number;
   cacheTtlMs?: number;
+  /** 版本探测失败/超时后的负缓存基础退避时长（默认 60s，指数退避上限 30m） */
+  negativeBackoffBaseMs?: number;
+  now?: () => number;
   agyAuth?: AgyAuthAdapter;
   catalog?: AgentCatalog;
   includeMacAppBundles?: boolean;
@@ -81,6 +92,13 @@ export interface CliScannerOptions {
   includeExecDir?: boolean;
   /** 仅用于测试：替换 macOS App bundle 候选路径 */
   macAgyMagpiePath?: string;
+}
+
+interface BinaryFingerprintCacheEntry {
+  version?: string;
+  status: CliVersionProbeStatus;
+  at: number;
+  failCount: number;
 }
 
 const DEFAULT_FALLBACK_INSTALL_HINT: CliInstallHint = {
@@ -99,10 +117,22 @@ export function installHintForEngine(engine: string, catalog: AgentCatalog = DEF
 
 const DEFAULT_SCAN_TIMEOUT_MS = 3_000;
 const DEFAULT_CACHE_TTL_MS = 30_000;
+const DEFAULT_NEGATIVE_BACKOFF_BASE_MS = 60_000;
+const MAX_NEGATIVE_BACKOFF_MS = 30 * 60_000;
 const MAGPIE_DEFAULT_PATH = '/Applications/magpie.app/Contents/MacOS/magpie';
 
 function safeRealpath(target: string): string | undefined {
   try { return realpathSync(target); } catch { return undefined; }
+}
+
+function binaryFingerprintKey(realPath: string, args: readonly string[]): string | undefined {
+  try {
+    const st = statSync(realPath);
+    if (!st.isFile()) return undefined;
+    return `${realPath}:${st.mtimeMs}:${st.size}:${args.join('\0')}`;
+  } catch {
+    return undefined;
+  }
 }
 
 function isExecutableFile(target: string, platform: NodeJS.Platform): boolean {
@@ -121,12 +151,12 @@ function extractSemver(raw: string): string | undefined {
   return match?.[1];
 }
 
-async function probeBinaryVersion(
+async function execVersionProbe(
   binPath: string,
   args: readonly string[],
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
-): Promise<string | undefined> {
+): Promise<{ version?: string; status: CliVersionProbeStatus }> {
   try {
     const { stdout, stderr } = await execFileAsync(binPath, [...args], {
       env,
@@ -134,9 +164,12 @@ async function probeBinaryVersion(
       encoding: 'utf8',
       maxBuffer: 64 * 1024,
     });
-    return extractSemver(`${stdout}\n${stderr}`);
-  } catch {
-    return undefined;
+    const version = extractSemver(`${stdout}\n${stderr}`);
+    return version ? { version, status: 'ok' } : { status: 'unparseable' };
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException & { killed?: boolean; signal?: string };
+    const isTimeout = Boolean(e?.killed || e?.signal === 'SIGTERM' || e?.code === 'ETIMEDOUT');
+    return { status: isTimeout ? 'timeout' : 'failed' };
   }
 }
 
@@ -263,18 +296,25 @@ export class CliScanner {
   private readonly platform: NodeJS.Platform;
   private readonly timeoutMs: number;
   private readonly cacheTtlMs: number;
+  private readonly negativeBackoffBaseMs: number;
+  private readonly now: () => number;
   private readonly agyAuth: AgyAuthAdapter;
   private readonly catalog: AgentCatalog;
   private readonly includeMacAppBundles?: boolean;
   private readonly includeExecDir: boolean;
   private readonly macAgyMagpiePath: string;
   private readonly cache = new Map<SessionModelEngine, { entry: CliScanEntry; at: number }>();
+  private readonly versionCache = new Map<string, BinaryFingerprintCacheEntry>();
+  private readonly inFlight = new Map<SessionModelEngine, { promise: Promise<CliScanEntry>; force: boolean; gen: number }>();
+  private readonly scanGen = new Map<SessionModelEngine, number>();
 
   constructor(options: CliScannerOptions = {}) {
     this.env = options.env ?? process.env;
     this.platform = options.platform ?? process.platform;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_SCAN_TIMEOUT_MS;
     this.cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
+    this.negativeBackoffBaseMs = Math.max(500, options.negativeBackoffBaseMs ?? DEFAULT_NEGATIVE_BACKOFF_BASE_MS);
+    this.now = options.now ?? Date.now;
     this.agyAuth = options.agyAuth ?? createDefaultAgyAuthAdapter();
     this.catalog = options.catalog ?? DEFAULT_AGENT_CATALOG;
     this.includeMacAppBundles = options.includeMacAppBundles;
@@ -286,12 +326,76 @@ export class CliScanner {
     return this.cache.get(engine)?.entry;
   }
 
+  invalidate(engine?: SessionModelEngine): void {
+    if (engine) {
+      this.cache.delete(engine);
+    } else {
+      this.cache.clear();
+      this.versionCache.clear();
+    }
+  }
+
+  private probeEnv(baseEnv: NodeJS.ProcessEnv = this.env): NodeJS.ProcessEnv {
+    return buildProbeEnv(baseEnv, {
+      platform: this.platform,
+      includeExecDir: this.includeExecDir,
+    });
+  }
+
+  private negativeBackoffMs(failCount: number): number {
+    const exp = Math.min(8, Math.max(0, failCount - 1));
+    return Math.min(MAX_NEGATIVE_BACKOFF_MS, this.negativeBackoffBaseMs * (2 ** exp));
+  }
+
+  private async probeBinaryVersionCached(
+    binPath: string,
+    realPath: string,
+    args: readonly string[],
+    options: { force?: boolean; env?: NodeJS.ProcessEnv } = {},
+  ): Promise<{ version?: string; status: CliVersionProbeStatus }> {
+    const nowMs = this.now();
+    const fpKey = binaryFingerprintKey(realPath, args);
+    const cached = fpKey ? this.versionCache.get(fpKey) : undefined;
+    if (!options.force && cached) {
+      if (cached.status === 'ok') {
+        return { version: cached.version, status: 'ok' };
+      }
+      if (nowMs - cached.at < this.negativeBackoffMs(cached.failCount)) {
+        return { status: cached.status };
+      }
+    }
+
+    const result = await execVersionProbe(binPath, args, this.probeEnv(options.env ?? this.env), this.timeoutMs);
+    if (fpKey) {
+      const failCount = result.status === 'ok' ? 0 : (cached?.failCount ?? 0) + 1;
+      const argsSuffix = `:${args.join('\0')}`;
+      const pathPrefix = `${realPath}:`;
+      for (const existingKey of this.versionCache.keys()) {
+        if (existingKey !== fpKey && existingKey.startsWith(pathPrefix) && existingKey.endsWith(argsSuffix)) {
+          this.versionCache.delete(existingKey);
+        }
+      }
+      this.versionCache.set(fpKey, {
+        ...(result.version ? { version: result.version } : {}),
+        status: result.status,
+        at: this.now(),
+        failCount,
+      });
+      while (this.versionCache.size > 256) {
+        const oldest = this.versionCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.versionCache.delete(oldest);
+      }
+    }
+    return result;
+  }
+
   /**
    * Tier 1 极速静态发现：仅查 PATH 与预设路径的文件存在性与宿主只读线索，零子进程。
    * 用于 30+ Agent 目录页毫秒级展示“本机已发现 · 未启用”。
    */
   scanOneFast(spec: AgentLaunchSpec): CliFastDetectEntry {
-    const nowIso = new Date().toISOString();
+    const nowIso = new Date(this.now()).toISOString();
     const extras: Array<{ path: string; source: CliBinaryCandidate['source']; wrapper?: 'magpie' }> = [];
     if (this.platform === 'darwin' && this.includeMacAppBundles !== false) {
       if (spec.id === 'agy' && this.macAgyMagpiePath) {
@@ -336,14 +440,40 @@ export class CliScanner {
     return specs.map(spec => this.scanOneFast(spec));
   }
 
-  /** Tier 2 深度懒探测：只对指定（或已启用）引擎跑版本探测与详细宿主鉴权检查 */
+  /** Tier 2 深度懒探测：单飞合并、二进制指纹缓存、失败指数退避负缓存，绝不写库或广播事件 */
   async scanOne(engine: SessionModelEngine, options: { force?: boolean } = {}): Promise<CliScanEntry> {
-    const now = Date.now();
+    const force = Boolean(options.force);
+    const nowMs = this.now();
     const cached = this.cache.get(engine);
-    if (!options.force && cached && now - cached.at < this.cacheTtlMs) {
+    if (!force && cached && nowMs - cached.at < this.cacheTtlMs) {
       return cached.entry;
     }
 
+    const active = this.inFlight.get(engine);
+    // 非 force 并发请求复用在途单飞；force 扫描（如升级后验证或显式重扫）始终开启新代际，避免拿到升级前启动的旧结果
+    if (active && !force) {
+      return active.promise;
+    }
+
+    const gen = (this.scanGen.get(engine) ?? 0) + 1;
+    this.scanGen.set(engine, gen);
+
+    const run = this.executeScanOne(engine, { force }).then(entry => {
+      if (this.scanGen.get(engine) === gen) {
+        this.cache.set(engine, { entry, at: this.now() });
+      }
+      return entry;
+    }).finally(() => {
+      if (this.inFlight.get(engine)?.gen === gen) {
+        this.inFlight.delete(engine);
+      }
+    });
+
+    this.inFlight.set(engine, { promise: run, force, gen });
+    return run;
+  }
+
+  private async executeScanOne(engine: SessionModelEngine, options: { force: boolean }): Promise<CliScanEntry> {
     let candidates: CliBinaryCandidate[] = [];
     let selected: CliBinaryCandidate | undefined;
     let hostAuthDetected: HostAuthKind = 'none';
@@ -351,18 +481,22 @@ export class CliScanner {
 
     if (engine === 'claude-code') {
       const found = collectCandidates('claude', this.env, this.platform, [], { includeExecDir: this.includeExecDir });
-      candidates = await Promise.all(found.map(async item => ({
-        ...item,
-        ...(await probeBinaryVersion(item.path, ['--version'], this.env, this.timeoutMs).then(v => (v ? { version: v } : {}))),
-      })));
+      candidates = await Promise.all(found.map(async item => {
+        const probe = await this.probeBinaryVersionCached(item.path, item.realPath, ['--version'], { force: options.force });
+        return {
+          ...item,
+          ...(probe.version ? { version: probe.version } : {}),
+          versionProbe: probe.status,
+        };
+      }));
       selected = candidates[0];
       hostAuthDetected = detectHostClaudeAuth(this.env);
     } else if (engine === 'codex') {
-      const preferred = resolveCodexBinary(this.env, {
-        platform: this.platform,
-        includeMacAppBundles: this.includeMacAppBundles,
-        allowSpawn: true,
-      });
+      const home = this.env.HOME || homedir();
+      const codexHome = this.env.CODEX_HOME || join(home, '.codex');
+      const standaloneExtra = this.platform === 'win32'
+        ? [{ path: join(codexHome, 'packages', 'standalone', 'current', 'bin', 'codex.exe'), source: 'local-bin' as const }]
+        : [{ path: join(codexHome, 'packages', 'standalone', 'current', 'bin', 'codex'), source: 'local-bin' as const }];
       const macApps = this.platform === 'darwin' && this.includeMacAppBundles !== false
         ? [
           { path: '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex', source: 'app-bundle' as const },
@@ -370,11 +504,18 @@ export class CliScanner {
           { path: '/Applications/Codex.app/Contents/Resources/codex', source: 'app-bundle' as const },
         ]
         : [];
-      const found = collectCandidates('codex', this.env, this.platform, macApps, { includeExecDir: this.includeExecDir });
-      candidates = found.map(item => {
-        const version = readCodexBinaryVersion(item.path, { allowSpawn: true });
-        return { ...item, ...(version ? { version } : {}) };
-      });
+      const found = collectCandidates('codex', this.env, this.platform, [...standaloneExtra, ...macApps], { includeExecDir: this.includeExecDir });
+      candidates = await Promise.all(found.map(async item => {
+        const staticProbe = await readCodexBinaryVersionAsync(item.path, { allowSpawn: false });
+        const probe = staticProbe.status === 'ok'
+          ? staticProbe
+          : await this.probeBinaryVersionCached(item.path, item.realPath, ['--version'], { force: options.force });
+        return {
+          ...item,
+          ...(probe.version ? { version: probe.version } : {}),
+          versionProbe: probe.status,
+        };
+      }));
       candidates.sort((a, b) => {
         if (a.version && b.version) {
           const cmp = compareCodexSemver(b.version, a.version);
@@ -383,7 +524,7 @@ export class CliScanner {
         else if (b.version) return 1;
         return 0;
       });
-      selected = candidates.find(c => c.path === preferred || c.realPath === safeRealpath(preferred)) ?? candidates[0];
+      selected = candidates[0];
       hostAuthDetected = detectHostCodexAuth(this.env);
     } else if (engine === 'agy') {
       const magpieExtras = this.platform === 'darwin' && this.includeMacAppBundles !== false && this.macAgyMagpiePath
@@ -392,8 +533,12 @@ export class CliScanner {
       const found = collectCandidates('agy', this.env, this.platform, magpieExtras, { includeExecDir: this.includeExecDir });
       candidates = await Promise.all(found.map(async item => {
         const versionArgs = item.wrapper === 'magpie' ? ['agy', 'run', '--version'] : ['--version'];
-        const version = await probeBinaryVersion(item.path, versionArgs, this.env, this.timeoutMs);
-        return { ...item, ...(version ? { version } : {}) };
+        const probe = await this.probeBinaryVersionCached(item.path, item.realPath, versionArgs, { force: options.force });
+        return {
+          ...item,
+          ...(probe.version ? { version: probe.version } : {}),
+          versionProbe: probe.status,
+        };
       }));
       // 优先选择原生 agy 二进制，找不到原生时再回落 Magpie 包装
       selected = candidates.find(c => !c.wrapper) ?? candidates[0];
@@ -406,14 +551,18 @@ export class CliScanner {
       const found = collectCandidates(binaries, this.env, this.platform, extras, { includeExecDir: this.includeExecDir });
       const versionArgs = spec?.detect.versionArgs ?? ['--version'];
       candidates = await Promise.all(found.map(async item => {
-        const version = await probeBinaryVersion(item.path, versionArgs, this.env, this.timeoutMs);
-        return { ...item, ...(version ? { version } : {}) };
+        const probe = await this.probeBinaryVersionCached(item.path, item.realPath, versionArgs, { force: options.force });
+        return {
+          ...item,
+          ...(probe.version ? { version: probe.version } : {}),
+          versionProbe: probe.status,
+        };
       }));
       selected = candidates[0];
       hostAuthDetected = detectGenericHostAuth(spec, this.env);
     }
 
-    const entry: CliScanEntry = {
+    return {
       engine,
       installed: Boolean(selected),
       candidates,
@@ -421,13 +570,12 @@ export class CliScanner {
         selectedPath: selected.path,
         suggestedCommand: suggestedCommandForCandidate(engine, selected, this.catalog),
         ...(selected.version ? { version: selected.version } : {}),
+        ...(selected.versionProbe ? { versionProbe: selected.versionProbe } : {}),
       } : {}),
       hostAuthDetected,
       installHint: installHintForEngine(engine, this.catalog),
-      scannedAt: new Date(now).toISOString(),
+      scannedAt: new Date(this.now()).toISOString(),
     };
-    this.cache.set(engine, { entry, at: now });
-    return entry;
   }
 
   /** 扫描指定引擎子集（不传则默认扫描老三家）；后台任务只传 enabledEngines 跳过禁用引擎 */
@@ -445,7 +593,7 @@ export class CliScanner {
   ): Promise<{ ok: boolean; binaryPath?: string; version?: string; message: string; handshake?: DriverHandshakeResult }> {
     const bin = command[0]?.trim();
     if (!bin) return { ok: false, message: '命令不能为空' };
-    const mergedEnv = { ...this.env, ...(customEnv ?? {}) };
+    const mergedEnv = this.probeEnv({ ...this.env, ...(customEnv ?? {}) });
     let resolvedBin = bin;
     if (isAbsolute(bin)) {
       if (!isExecutableFile(bin, this.platform)) {
@@ -490,8 +638,8 @@ export class CliScanner {
     const versionArgs = engine === 'agy' && /magpie/i.test(resolvedBin)
       ? ['agy', 'run', '--version']
       : (spec?.detect.versionArgs ?? ['--version']);
-    const version = await probeBinaryVersion(resolvedBin, versionArgs, mergedEnv, this.timeoutMs);
-    if (!version) {
+    const probe = await execVersionProbe(resolvedBin, versionArgs, mergedEnv, this.timeoutMs);
+    if (!probe.version) {
       return {
         ok: true,
         binaryPath: resolvedBin,
@@ -501,8 +649,10 @@ export class CliScanner {
     return {
       ok: true,
       binaryPath: resolvedBin,
-      version,
-      message: `检测通过：${resolvedBin} (v${version})`,
+      version: probe.version,
+      message: `检测通过：${resolvedBin} (v${probe.version})`,
     };
   }
 }
+
+export type EngineProbeService = CliScanner;

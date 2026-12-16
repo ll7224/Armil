@@ -405,6 +405,7 @@ export interface CockpitCatalogResponse {
   items: CockpitCatalogEntry[];
   scannedAt?: string;
   registry?: AcpRegistryStateView;
+  asOfSeq?: number;
 }
 
 export interface CustomEngineCreateInput {
@@ -605,6 +606,7 @@ export interface CockpitEngineFullView {
   installed: boolean;
   selectedPath?: string;
   version?: string;
+  versionProbe?: 'ok' | 'timeout' | 'failed' | 'unparseable' | 'skipped';
   customCommand?: string[];
   customEnv?: Record<string, string>;
   activeAccountId?: string;
@@ -613,7 +615,7 @@ export interface CockpitEngineFullView {
   rotationPreemptPercent?: number;
   tosAcknowledgedAt?: string;
   lastScannedAt?: string;
-  candidates: Array<{ path: string; realPath: string; source: string; version?: string; wrapper?: string }>;
+  candidates: Array<{ path: string; realPath: string; source: string; version?: string; versionProbe?: 'ok' | 'timeout' | 'failed' | 'unparseable' | 'skipped'; wrapper?: string }>;
   installHint: { command: string; docsUrl: string; note: string; manualOnly?: boolean; upgradeCommand?: string };
   poolSummary: CockpitEnginePoolSummary;
   failoverOrder?: string[];
