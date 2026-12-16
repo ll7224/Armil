@@ -168,7 +168,8 @@ export class CoreClient {
     skills: Array<{ name: string; path?: string }> = [],
     clientMessageId?: string,
     delegation?: Pick<TaskCommand, 'revision' | 'runNo' | 'attemptNo'>,
-  ): Promise<{ seq: number; deduplicated?: boolean }> {
+    deliveryMode?: import('./cockpit.js').FollowUpDeliveryMode,
+  ): Promise<{ seq?: number; queued?: import('./cockpit.js').SessionQueuedInput; deliveryMode?: string; deduplicated?: boolean }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/input`, {
       method: 'POST',
       ...(clientMessageId ? { headers: { 'x-idempotency-key': clientMessageId } } : {}),
@@ -177,7 +178,39 @@ export class CoreClient {
         ...(delegation ? { delegation } : {}),
         ...(attachments.length ? { attachments } : {}),
         ...(skills.length ? { skills } : {}),
+        ...(deliveryMode ? { deliveryMode } : {}),
       }),
+    });
+  }
+  updateStageQueueItem(
+    stageId: string,
+    queueId: string,
+    patch: { body?: string; attachments?: string[]; skills?: Array<{ name: string; path?: string }>; moveToTop?: boolean },
+  ): Promise<{ queued: import('./cockpit.js').SessionQueuedInput }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/queue/${encodeURIComponent(queueId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+  }
+  deleteStageQueueItem(stageId: string, queueId: string): Promise<{ ok: boolean }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/queue/${encodeURIComponent(queueId)}`, {
+      method: 'DELETE',
+    });
+  }
+  steerStageQueueItem(
+    stageId: string,
+    queueId: string,
+    expectedMode?: 'native-steer' | 'interrupt-redirect',
+  ): Promise<{ status: 'dispatched' | 'steering'; seq?: number; queued?: import('./cockpit.js').SessionQueuedInput }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/queue/${encodeURIComponent(queueId)}/steer`, {
+      method: 'POST',
+      body: JSON.stringify(expectedMode ? { expectedMode } : {}),
+    });
+  }
+  resumeStageQueue(stageId: string): Promise<{ resumed: boolean; dispatchedSeq?: number }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/queue/resume`, {
+      method: 'POST',
+      body: JSON.stringify({}),
     });
   }
   /** 重试失败消息或切号重发（支持原地重试与有副作用时继续执行） */

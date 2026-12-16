@@ -17,10 +17,12 @@ export type EngineCategory = 'native' | 'cn' | 'global' | 'oss' | 'custom';
 export type SafetyTier = 'L1-sandbox' | 'L2-host-gate' | 'L3-snapshot';
 export type AccountPoolCapability = 'full-isolated' | 'env-profiles' | 'host-only';
 export type CollaborationParentChannel = 'mcp' | 'cli' | 'host-tool' | 'both' | 'none';
+export type MidTurnInputCapability = 'native-steer' | 'interrupt-redirect' | 'queue-only';
 
 export interface EngineCapabilities {
   streaming: boolean;
   interrupt: boolean;
+  midTurnInput: MidTurnInputCapability;
   nativeResume: 'native' | 'none';
   images: 'native' | 'path-fallback';
   modelSwitch: 'live' | 'next-turn' | 'startup-only' | 'none';
@@ -165,9 +167,11 @@ export function defaultAcpCapabilities(
   } = {},
 ): EngineCapabilities {
   const { collaboration, ...rest } = overrides;
+  const interrupt = rest.interrupt ?? true;
   return {
     streaming: true,
-    interrupt: true,
+    interrupt,
+    midTurnInput: rest.midTurnInput ?? (interrupt ? 'interrupt-redirect' : 'queue-only'),
     nativeResume: 'native',
     images: 'path-fallback',
     modelSwitch: 'live',
@@ -199,6 +203,7 @@ export function defaultPiRpcCapabilities(
   return {
     streaming: true,
     interrupt: true,
+    midTurnInput: 'native-steer',
     nativeResume: 'native',
     images: 'native',
     modelSwitch: 'live',

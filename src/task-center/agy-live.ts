@@ -1418,7 +1418,7 @@ class AgyReplayParser implements IncrementalReplayParser {
       const totalCreated = this._stableRounds.length + this.openRounds.size;
       const round: SessionRound = {
         number: totalCreated + 1,
-        inputs: [{ seq: entry.seq, text: entry.text ?? text, at: entry.at, delivered: true, ...inputAttachments(entry), ...inputSkills(entry), ...inputActor(entry), ...inputClientId(entry) }],
+        inputs: [{ seq: entry.seq, text: entry.text ?? text, at: entry.at, delivered: true, ...inputAttachments(entry), ...inputSkills(entry), ...inputActor(entry), ...inputClientId(entry), ...(entry.injectionKind ? { injectionKind: entry.injectionKind } : {}) }],
         steps: [],
         state: 'running',
       };
@@ -1522,7 +1522,7 @@ class AgyReplayParser implements IncrementalReplayParser {
         const { entry } = promptBySeq.get(seq)!;
         const delivered = entryDelivered(entry, acked);
         const totalCreated = this._stableRounds.length + this.openRounds.size;
-        round = { number: totalCreated + 1, inputs: [{ seq, text: entry.text ?? promptBySeq.get(seq)!.text, at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry), ...inputActor(entry), ...inputClientId(entry) }], steps: [], state: 'running' };
+        round = { number: totalCreated + 1, inputs: [{ seq, text: entry.text ?? promptBySeq.get(seq)!.text, at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry), ...inputActor(entry), ...inputClientId(entry), ...(entry.injectionKind ? { injectionKind: entry.injectionKind } : {}) }], steps: [], state: 'running' };
         this.openRounds.set(seq, round); this.used.add(seq);
         this.trackPromptGoal(entry, promptBySeq.get(seq)!.text);
       }

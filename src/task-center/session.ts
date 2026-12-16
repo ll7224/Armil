@@ -240,6 +240,27 @@ export interface SessionInput {
   /** 仅移动端输入携带（`mobile:<deviceId>`），桌面端默认省略以保持既有快照兼容 */
   actor?: string;
   clientMessageId?: string;
+  /** MF-01/02：本条输入是否作为轮内引导插入到正在进行的轮次中 */
+  injectedMidTurn?: boolean;
+  /** MF-02：轮内注入时，紧邻其前的步骤 ID；渲染时原地插在该步骤下方而非轮次最顶端 */
+  insertedAfterStepId?: string;
+  /** MF-01/02：触发该输入的引导方式（供时间线微标展示） */
+  injectionKind?: 'native-steer' | 'interrupt-redirect';
+}
+export type SessionQueueItemStatus = 'queued' | 'steering';
+export type SessionQueuePausedReason = 'approval' | 'error' | 'interrupted' | 'switch_pending' | 'manual';
+export interface SessionQueuedInput {
+  id: string;
+  sortOrder: number;
+  text: string;
+  at: string;
+  actor?: string;
+  attachments?: AttachmentMeta[];
+  skills?: SessionInputSkill[];
+  clientMessageId?: string;
+  status: SessionQueueItemStatus;
+  dispatchMode: 'queue' | 'steer' | 'interrupt_redirect';
+  lastError?: string;
 }
 export interface SessionSystemEvent {
   id: string;
@@ -1363,7 +1384,21 @@ class ClaudeReplayParser implements IncrementalReplayParser {
                 this._goalCleared = true;
               }
               const delivered = entryDelivered(entry, acked);
-              ensure().inputs.push({ seq: entry.seq, text: entry.text ?? formatClaudeCommandEnvelope(text), at: entry.at, delivered, ...inputAttachments(entry), ...inputSkills(entry), ...inputActor(entry), ...inputClientId(entry) });
+              const targetRound = ensure();
+              const isMidTurn = targetRound.inputs.length > 0;
+              const afterStepId = isMidTurn ? targetRound.steps.at(-1)?.id : undefined;
+              targetRound.inputs.push({
+                seq: entry.seq,
+                text: entry.text ?? formatClaudeCommandEnvelope(text),
+                at: entry.at,
+                delivered,
+                ...inputAttachments(entry),
+                ...inputSkills(entry),
+                ...inputActor(entry),
+                ...inputClientId(entry),
+                ...(isMidTurn ? { injectedMidTurn: true, injectionKind: entry.injectionKind ?? 'native-steer' as const } : entry.injectionKind ? { injectionKind: entry.injectionKind } : {}),
+                ...(afterStepId ? { insertedAfterStepId: afterStepId } : {}),
+              });
             } else {
               this.turnHasPrompt = true;
               this.unmatchedUserTexts.add(text);

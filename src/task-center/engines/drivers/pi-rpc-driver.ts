@@ -763,14 +763,15 @@ export class PiRpcDriver {
   }
 }
 
-function piPromptEntries(entries: InboxEntry[]): Array<{ entry: InboxEntry; text: string }> {
+function piPromptEntries(entries: InboxEntry[]): Array<{ entry: InboxEntry; text: string; isSteer: boolean }> {
   return entries.flatMap(entry => {
     if (entry.kind === 'command') return [];
     if (entry.method !== 'prompt' || typeof entry.line !== 'string') return [];
     const parsed = parsePiLine(entry.line);
     if (parsed?.type !== 'prompt') return [];
     const text = typeof parsed.message === 'string' ? parsed.message : '';
-    return [{ entry, text }];
+    const isSteer = Boolean(entry.midTurnSteer || (parsed as Record<string, unknown>).streamingBehavior === 'steer');
+    return [{ entry, text, isSteer }];
   }).sort((a, b) => a.entry.seq - b.entry.seq);
 }
 
@@ -838,9 +839,37 @@ class PiRpcReplayParser implements IncrementalReplayParser {
     return syncRoundInputDelivery([cloned], entries, acked);
   }
 
+  private appendSteerToActive(entry: InboxEntry, rawText: string, delivered: boolean): void {
+    if (!this.activeRound || this.used.has(entry.seq)) return;
+    const afterStepId = this.activeRound.steps.at(-1)?.id;
+    this.activeRound.inputs.push({
+      seq: entry.seq,
+      text: entry.text ?? rawText,
+      at: entry.at,
+      delivered,
+      ...inputAttachments(entry),
+      ...inputSkills(entry),
+      ...inputActor(entry),
+      ...inputClientId(entry),
+      injectedMidTurn: true,
+      injectionKind: entry.injectionKind ?? 'native-steer',
+      ...(afterStepId ? { insertedAfterStepId: afterStepId } : {}),
+    });
+    this.used.add(entry.seq);
+    this.completed.add(entry.seq);
+  }
+
   applyEntries(entries: InboxEntry[], acked: number): void {
-    if (this.activeRound) return;
     const prompts = piPromptEntries(entries);
+    if (this.activeRound) {
+      for (const { entry, text, isSteer } of prompts) {
+        if (!isSteer || this.completed.has(entry.seq) || this.used.has(entry.seq)) continue;
+        if (!entryDelivered(entry, acked)) continue;
+        if (typeof entry.logOffset === 'number' && this._consumedBytes < entry.logOffset) continue;
+        this.appendSteerToActive(entry, text, true);
+      }
+      return;
+    }
     for (const { entry, text } of prompts) {
       if (this.completed.has(entry.seq)) continue;
       if (!entryDelivered(entry, acked)) return;
@@ -956,12 +985,21 @@ class PiRpcReplayParser implements IncrementalReplayParser {
       if (!evt?.type) continue;
 
       if (evt.type === 'response') {
-        if (evt.command === 'prompt' && evt.success === false) {
+        if (evt.command === 'prompt') {
           const reqSeq = parsePiCommandSeq(evt.id);
-          if (reqSeq !== undefined && promptBySeq.has(reqSeq) && !this.completed.has(reqSeq)) {
+          const matched = reqSeq !== undefined ? promptBySeq.get(reqSeq) : undefined;
+          if (evt.success === true && matched?.isSteer && this.activeRound && !this.used.has(matched.entry.seq)) {
+            this.appendSteerToActive(matched.entry, matched.text, entryDelivered(matched.entry, acked));
+            continue;
+          }
+          if (evt.success === false && reqSeq !== undefined && matched && !this.completed.has(reqSeq)) {
+            if (matched.isSteer && this.activeRound && this.activeSeq !== reqSeq) {
+              // 轮内 steer 单独被拒时不误把主轮标成失败，记为已消耗或留待重试
+              this.completed.add(reqSeq);
+              continue;
+            }
             if (!this.activeRound) {
-              const p = promptBySeq.get(reqSeq)!;
-              this.openRound(p.entry, p.text, entryDelivered(p.entry, acked));
+              this.openRound(matched.entry, matched.text, entryDelivered(matched.entry, acked));
             }
             this.settleActive('error', rpcErrorText(evt.error, 'Pi RPC 执行失败'));
           }

@@ -9,6 +9,7 @@ owns:
   - src/task-center/local-executor.ts
   - src/task-center/session.ts
   - src/task-center/session-stream.ts
+  - src/task-center/session-followup-queue.ts
   - src/task-center/session-model.ts
   - src/task-center/codex-session.ts
   - src/task-center/codex-live.ts
@@ -18,6 +19,7 @@ owns:
   - docker/worker/agent-os-relay
   - desktop/src/cockpit.ts
   - desktop/src/ui/cockpit.ts
+  - desktop/src/ui/followup-dock.ts
   - desktop/src/session-terminal.ts
   - desktop/src/ui/question-card.ts
 touches:
@@ -40,6 +42,7 @@ tests:
   - tests/cockpit.test.mjs
   - tests/cockpit-recovery.test.mjs
   - tests/cockpit-session-stream.test.mjs
+  - tests/cockpit-followup-queue.test.mjs
   - tests/cockpit-round-settlement.test.mjs
   - tests/cockpit-effort.test.mjs
   - tests/cockpit-context-usage.test.mjs
@@ -48,6 +51,7 @@ tests:
   - tests/agy-lifecycle.test.mjs
   - tests/desktop-cockpit-dom.test.mjs
   - tests/desktop-cockpit-session-stream-dom.test.mjs
+  - tests/desktop-cockpit-followup-dock-dom.test.mjs
 probes:
   - scripts/probes/cockpit/claude-session.ts
   - scripts/probes/cockpit/claude-local-commands.mjs
@@ -59,6 +63,7 @@ probes:
 specs:
   - docs/superpowers/specs/2026-11-20-cockpit-design.md
   - docs/superpowers/specs/2026-11-20-cockpit-verification.md
+  - docs/superpowers/specs/2026-12-16-cockpit-mid-turn-steer-and-queue-design.md
 ---
 
 # 驾驶舱会话生命周期、流式回放与控制
@@ -66,7 +71,7 @@ specs:
 ## 1. 功能边界（What Exists & Non-goals）
 
 - **当前提供**：
-  - 本机驾驶舱（`executor: local`，`template: 'session'`）会话全生命周期：新建、运行中追加、打断、工具审批、结构化提问卡片、验收、归档与删除。
+  - 本机驾驶舱（`executor: local`，`template: 'session'`）会话全生命周期：新建、运行中引导队列与轮内插队（`MF-01`～`MF-02`：输入框上方 Follow-Up Dock、三层多 Agent 能力分层 `native-steer`/`interrupt-redirect`/`queue-only`、时间线原地插入）、打断、工具审批、结构化提问卡片、验收、归档与删除。
   - 增量回放与激活会话专属 SSE 流（`session.patch` / `session.snapshot` / `session.closed`），首屏 10 轮 + 游标向前翻页。
   - 三档统一权限（`default` / `auto` / `bypassPermissions`）、会话级模型/推理强度/服务档位切换、提示缓存统计与 `/fork-summary` 带摘要新开。
   - 本机原生终端交出（`elsewhere`）与终端轮次补读接回，含外部进程占用互斥保护。
@@ -84,10 +89,10 @@ specs:
 
 ## 3. 端到端代码导航（Code Map）
 
-- **桌面 UI / Tauri**：`desktop/src/ui/cockpit.ts`（`CockpitApp`、`sessionRoundsHtml`）、`desktop/src/cockpit.ts`（补丁合入、`SessionViewCache` LRU、`promptCacheLines`）、`desktop/src/ui/question-card.ts`、`desktop/src/session-terminal.ts` + `desktop/src-tauri/src/session_terminal.rs`（`pub fn open`）。
-- **API / SSE 路由**：`src/task-center/http.ts`（`/api/v1/cockpit`、`cockpitSessionStreamMatch`、`cockpitSessionSingleMatch`、`/api/v1/cockpit/archived`、`/stages/:id/{input,interrupt,accept,permission-mode,model,effort,service-tier,fork-summary,escape}`）。
-- **核心编排与协议**：`src/task-center/local-executor.ts`、`session.ts`、`session-stream.ts`、`session-model.ts`、`permission.ts`、`live-input.ts`、`codex-live.ts`、`codex-session.ts`、`agy-live.ts`。
-- **持久化**：SQLite `work_items` / `stage_tasks` / `interventions`（`store.ts`）；`control/<尝试>/{inbox,receipts,local.json}` 与 `.log`/`.log.gz`。
+- **桌面 UI / Tauri**：`desktop/src/ui/cockpit.ts`（`CockpitApp`、`sessionRoundsHtml`）、`desktop/src/ui/followup-dock.ts`（输入框上方引导队列条）、`desktop/src/cockpit.ts`（补丁合入、`SessionViewCache` LRU、`promptCacheLines`）、`desktop/src/ui/question-card.ts`、`desktop/src/session-terminal.ts` + `desktop/src-tauri/src/session_terminal.rs`（`pub fn open`）。
+- **API / SSE 路由**：`src/task-center/http.ts`（`/api/v1/cockpit`、`cockpitSessionStreamMatch`、`cockpitSessionSingleMatch`、`/api/v1/cockpit/archived`、`/stages/:id/{input,queue/*,interrupt,accept,permission-mode,model,effort,service-tier,fork-summary,escape}`）。
+- **核心编排与协议**：`src/task-center/local-executor.ts`、`session.ts`、`session-stream.ts`、`session-followup-queue.ts`、`session-model.ts`、`permission.ts`、`live-input.ts`、`codex-live.ts`、`codex-session.ts`、`agy-live.ts`。
+- **持久化**：SQLite `work_items` / `stage_tasks` / `interventions` / `session_queued_inputs` / `session_queue_state`（`v71`，`store.ts` / `session-followup-queue.ts`）；`control/<尝试>/{inbox,receipts,local.json}` 与 `.log`/`.log.gz`。
 
 ## 4. 运行时如何到达（How to Reach It）
 

@@ -41,6 +41,7 @@ export const NATIVE_AGENT_SPECS: readonly AgentLaunchSpec[] = [
     capabilities: {
       streaming: true,
       interrupt: true,
+      midTurnInput: 'native-steer',
       nativeResume: 'native',
       images: 'native',
       modelSwitch: 'live',
@@ -101,6 +102,7 @@ export const NATIVE_AGENT_SPECS: readonly AgentLaunchSpec[] = [
     capabilities: {
       streaming: true,
       interrupt: true,
+      midTurnInput: 'native-steer',
       nativeResume: 'native',
       images: 'native',
       modelSwitch: 'live',
@@ -156,6 +158,7 @@ export const NATIVE_AGENT_SPECS: readonly AgentLaunchSpec[] = [
     capabilities: {
       streaming: true,
       interrupt: true,
+      midTurnInput: 'interrupt-redirect',
       nativeResume: 'native',
       images: 'native',
       modelSwitch: 'live',

@@ -315,7 +315,11 @@ function buildRequestMaps(entries: InboxEntry[]): {
   return { requests, origins, retriesByOrigin, originOf };
 }
 
-function toSessionInput(entry: InboxEntry, acked: number): SessionInput {
+function toSessionInput(
+  entry: InboxEntry,
+  acked: number,
+  options?: { injectedMidTurn?: boolean; insertedAfterStepId?: string },
+): SessionInput {
   return {
     seq: entry.seq,
     text: entry.text ?? '',
@@ -325,6 +329,8 @@ function toSessionInput(entry: InboxEntry, acked: number): SessionInput {
     ...inputSkills(entry),
     ...inputActor(entry),
     ...inputClientId(entry),
+    ...(options?.injectedMidTurn ? { injectedMidTurn: true, injectionKind: entry.injectionKind ?? 'native-steer' as const } : entry.injectionKind ? { injectionKind: entry.injectionKind } : {}),
+    ...(options?.insertedAfterStepId ? { insertedAfterStepId: options.insertedAfterStepId } : {}),
   };
 }
 
@@ -658,14 +664,20 @@ class CodexAppServerReplayParser implements CodexReplayParser {
     this.assigned.add(origin.seq);
     const existing = this.rounds.get(turnId);
     if (existing && !this.used.has(origin.seq)) {
+      const isMidTurn = existing.inputs.length > 0;
+      const afterStepId = isMidTurn ? existing.steps.at(-1)?.id : undefined;
+      const nextInput = toSessionInput(origin, acked, {
+        ...(isMidTurn ? { injectedMidTurn: true } : {}),
+        ...(afterStepId ? { insertedAfterStepId: afterStepId } : {}),
+      });
       if (existing.state !== 'running') {
         const mutable = cloneSessionRound(existing);
         this.rounds.set(turnId, mutable);
         this.settledSnapshotCache.delete(turnId);
-        mutable.inputs.push(toSessionInput(origin, acked));
+        mutable.inputs.push(nextInput);
         mutable.inputs.sort((a, b) => a.seq - b.seq);
       } else {
-        existing.inputs.push(toSessionInput(origin, acked));
+        existing.inputs.push(nextInput);
         existing.inputs.sort((a, b) => a.seq - b.seq);
       }
       this.used.add(origin.seq);
@@ -778,7 +790,28 @@ class CodexAppServerReplayParser implements CodexReplayParser {
       }
       return;
     }
-    if (mode === 'goal_state') return;
+    if (mode === 'goal_state') {
+      // 全量两阶段回放（feedFullLines）的第二阶段按真实时间顺序走过 turn/steer 回包行：
+      // 在此处回填轮内引导的锚点步骤 ID，确保重启重放与增量流式解析 100% 一致。
+      const entry = requests.get(id);
+      if (entry && !message.error && entry.method === 'turn/steer') {
+        const origin = originOf(entry);
+        const req = parseRecord(entry.line ?? '');
+        const turnId = message.result?.turn?.id ?? message.result?.turnId ?? req?.params?.expectedTurnId;
+        const round = typeof turnId === 'string' && turnId ? this.rounds.get(turnId) : undefined;
+        if (round) {
+          const targetInput = round.inputs.find(inp => inp.seq === origin.seq);
+          if (targetInput && round.inputs[0]?.seq !== origin.seq) {
+            targetInput.injectedMidTurn = true;
+            targetInput.injectionKind = origin.injectionKind ?? 'native-steer';
+            const afterStepId = round.steps.at(-1)?.id;
+            if (afterStepId) targetInput.insertedAfterStepId = afterStepId;
+            this.settledSnapshotCache.delete(turnId as string);
+          }
+        }
+      }
+      return;
+    }
     const entry = requests.get(id);
     if (!entry) {
       this.unmatchedResponseIds.add(id);
