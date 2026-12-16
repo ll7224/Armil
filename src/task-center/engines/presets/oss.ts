@@ -18,7 +18,7 @@ export const OSS_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       iconKey: 'omp',
       docsUrl: 'https://github.com/can1357/oh-my-pi',
       installHint: {
-        command: 'npm install -g @oh-my-pi/omp',
+        command: 'npm install -g @oh-my-pi/pi-coding-agent',
         docsUrl: 'https://github.com/can1357/oh-my-pi',
         note: 'Pi 全装增强版分支，原生 --mode rpc 直连，免装额外 ACP 桥接',
       },
@@ -49,9 +49,9 @@ export const OSS_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       iconKey: 'pi',
       docsUrl: 'https://github.com/badlogic/pi-mono',
       installHint: {
-        command: 'npm install -g @mariozechner/pi-coding-agent',
+        command: 'npm install -g @earendil-works/pi-coding-agent',
         docsUrl: 'https://github.com/badlogic/pi-mono',
-        note: '极简可扩展终端编程 Agent，原生 --mode rpc 直连，开箱即用',
+        note: '极简可扩展终端编程 Agent（官方包已迁至 @earendil-works/pi-coding-agent），原生 --mode rpc 直连',
       },
       authHint: { note: '自动读取 ~/.pi 配置与对应厂商 API Key 环境变量' },
     },
@@ -167,7 +167,7 @@ export const OSS_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       iconKey: 'goose',
       docsUrl: 'https://block.github.io/goose',
       installHint: {
-        command: 'brew install block/tap/goose',
+        command: 'brew install block-goose-cli',
         docsUrl: 'https://block.github.io/goose',
         note: 'Block 开源工程自动化 Agent，强 MCP 生态，支持 goose acp',
       },

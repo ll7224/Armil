@@ -10,7 +10,7 @@
 import { execFile } from 'node:child_process';
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { compareCodexSemver, readCodexBinaryVersion, resolveCodexBinary } from './codex-bin.js';
 import {
@@ -26,6 +26,7 @@ import {
   probeAcpHandshake,
   probePiRpcHandshake,
   type AgentCatalog,
+  type AgentInstallHint,
   type AgentLaunchSpec,
   type DriverHandshakeResult,
   type EngineId,
@@ -44,11 +45,7 @@ export interface CliBinaryCandidate {
   wrapper?: 'magpie';
 }
 
-export interface CliInstallHint {
-  command: string;
-  docsUrl: string;
-  note: string;
-}
+export type CliInstallHint = AgentInstallHint;
 
 export interface CliScanEntry {
   engine: SessionModelEngine;
@@ -80,6 +77,8 @@ export interface CliScannerOptions {
   agyAuth?: AgyAuthAdapter;
   catalog?: AgentCatalog;
   includeMacAppBundles?: boolean;
+  /** 是否追加当前 Node 可执行文件所在目录（默认仅在未传入自定义 env 时启用，避免测试泄漏宿主 PATH） */
+  includeExecDir?: boolean;
   /** 仅用于测试：替换 macOS App bundle 候选路径 */
   macAgyMagpiePath?: string;
 }
@@ -146,10 +145,12 @@ function collectCandidates(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
   extras: Array<{ path: string; source: CliBinaryCandidate['source']; wrapper?: 'magpie' }> = [],
+  options: { includeExecDir?: boolean } = {},
 ): Array<{ path: string; realPath: string; source: CliBinaryCandidate['source']; wrapper?: 'magpie' }> {
   const home = env.HOME || homedir();
   const list = typeof binNames === 'string' ? [binNames] : binNames;
   const raw: Array<{ path: string; source: CliBinaryCandidate['source']; wrapper?: 'magpie' }> = [];
+  const execDir = options.includeExecDir && process.execPath ? dirname(process.execPath) : '';
 
   for (const binName of list) {
     if (!binName) continue;
@@ -168,6 +169,16 @@ function collectCandidates(
       for (const name of names) raw.push({ path: join(clean, name), source: 'path' });
     }
     if (platform !== 'win32') {
+      const extraUserDirs = [
+        ...(execDir ? [execDir] : []),
+        join(home, '.npm-global', 'bin'),
+        join(home, '.volta', 'bin'),
+        join(home, '.bun', 'bin'),
+        join(home, '.cargo', 'bin'),
+      ];
+      for (const dir of extraUserDirs) {
+        for (const name of names) raw.push({ path: join(dir, name), source: 'local-bin' });
+      }
       for (const dir of ['/opt/homebrew/bin', '/usr/local/bin']) {
         for (const name of names) raw.push({ path: join(dir, name), source: 'homebrew' });
       }
@@ -255,6 +266,7 @@ export class CliScanner {
   private readonly agyAuth: AgyAuthAdapter;
   private readonly catalog: AgentCatalog;
   private readonly includeMacAppBundles?: boolean;
+  private readonly includeExecDir: boolean;
   private readonly macAgyMagpiePath: string;
   private readonly cache = new Map<SessionModelEngine, { entry: CliScanEntry; at: number }>();
 
@@ -266,6 +278,7 @@ export class CliScanner {
     this.agyAuth = options.agyAuth ?? createDefaultAgyAuthAdapter();
     this.catalog = options.catalog ?? DEFAULT_AGENT_CATALOG;
     this.includeMacAppBundles = options.includeMacAppBundles;
+    this.includeExecDir = options.includeExecDir ?? (options.env === undefined);
     this.macAgyMagpiePath = options.macAgyMagpiePath ?? MAGPIE_DEFAULT_PATH;
   }
 
@@ -289,7 +302,7 @@ export class CliScanner {
         }
       }
     }
-    const candidates = collectCandidates(spec.detect.binaries, this.env, this.platform, extras);
+    const candidates = collectCandidates(spec.detect.binaries, this.env, this.platform, extras, { includeExecDir: this.includeExecDir });
     const selected = spec.id === 'agy'
       ? (candidates.find(c => !c.wrapper) ?? candidates[0])
       : candidates[0];
@@ -337,7 +350,7 @@ export class CliScanner {
     const spec = this.catalog.get(engine);
 
     if (engine === 'claude-code') {
-      const found = collectCandidates('claude', this.env, this.platform);
+      const found = collectCandidates('claude', this.env, this.platform, [], { includeExecDir: this.includeExecDir });
       candidates = await Promise.all(found.map(async item => ({
         ...item,
         ...(await probeBinaryVersion(item.path, ['--version'], this.env, this.timeoutMs).then(v => (v ? { version: v } : {}))),
@@ -357,7 +370,7 @@ export class CliScanner {
           { path: '/Applications/Codex.app/Contents/Resources/codex', source: 'app-bundle' as const },
         ]
         : [];
-      const found = collectCandidates('codex', this.env, this.platform, macApps);
+      const found = collectCandidates('codex', this.env, this.platform, macApps, { includeExecDir: this.includeExecDir });
       candidates = found.map(item => {
         const version = readCodexBinaryVersion(item.path, { allowSpawn: true });
         return { ...item, ...(version ? { version } : {}) };
@@ -376,7 +389,7 @@ export class CliScanner {
       const magpieExtras = this.platform === 'darwin' && this.includeMacAppBundles !== false && this.macAgyMagpiePath
         ? [{ path: this.macAgyMagpiePath, source: 'app-bundle' as const, wrapper: 'magpie' as const }]
         : [];
-      const found = collectCandidates('agy', this.env, this.platform, magpieExtras);
+      const found = collectCandidates('agy', this.env, this.platform, magpieExtras, { includeExecDir: this.includeExecDir });
       candidates = await Promise.all(found.map(async item => {
         const versionArgs = item.wrapper === 'magpie' ? ['agy', 'run', '--version'] : ['--version'];
         const version = await probeBinaryVersion(item.path, versionArgs, this.env, this.timeoutMs);
@@ -390,7 +403,7 @@ export class CliScanner {
       const extras = this.platform === 'darwin' && this.includeMacAppBundles !== false
         ? (spec?.detect.extraPaths ?? []).map(path => ({ path, source: 'app-bundle' as const }))
         : [];
-      const found = collectCandidates(binaries, this.env, this.platform, extras);
+      const found = collectCandidates(binaries, this.env, this.platform, extras, { includeExecDir: this.includeExecDir });
       const versionArgs = spec?.detect.versionArgs ?? ['--version'];
       candidates = await Promise.all(found.map(async item => {
         const version = await probeBinaryVersion(item.path, versionArgs, this.env, this.timeoutMs);
@@ -439,7 +452,7 @@ export class CliScanner {
         return { ok: false, message: `找不到可执行文件：${bin}` };
       }
     } else {
-      const found = collectCandidates(bin, mergedEnv, this.platform)[0];
+      const found = collectCandidates(bin, mergedEnv, this.platform, [], { includeExecDir: this.includeExecDir })[0];
       if (!found) return { ok: false, message: `在 PATH 中找不到可执行文件：${bin}` };
       resolvedBin = found.path;
     }

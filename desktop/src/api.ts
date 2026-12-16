@@ -385,6 +385,22 @@ export class CoreClient {
   ): Promise<{ install: import('./cockpit.js').CockpitInstallSessionView }> {
     return this.request(`/api/v1/cockpit/engines/${encodeURIComponent(engine)}/install`, { method: 'POST', body: '{}' });
   }
+  upgradeCockpitEngine(
+    engine: string,
+  ): Promise<{ install: import('./cockpit.js').CockpitInstallSessionView }> {
+    return this.request(`/api/v1/cockpit/engines/${encodeURIComponent(engine)}/upgrade`, { method: 'POST', body: '{}' });
+  }
+  checkCockpitEngineUpdates(
+    options: { engines?: string[]; force?: boolean } = {},
+  ): Promise<{ updates: import('./cockpit.js').CockpitCliUpdateInfo[]; engines: import('./cockpit.js').CockpitEngineFullView[] }> {
+    return this.request('/api/v1/cockpit/engines/check-updates', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...(options.engines?.length ? { engines: options.engines } : {}),
+        ...(options.force ? { force: true } : {}),
+      }),
+    });
+  }
   getCockpitInstall(
     installId: string,
   ): Promise<{ install: import('./cockpit.js').CockpitInstallSessionView; engines?: import('./cockpit.js').CockpitEngineFullView[] }> {

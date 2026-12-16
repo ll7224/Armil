@@ -47,12 +47,51 @@ export const engineModelPrefs = z.object({
 });
 const account = accountPreview.omit({ active: true }).extend({ active: flag.optional(), engine, config: config.optional(), sortOrder: z.number(), secretConfigured: flag, baseUrl: str.optional(), authMode: authMode.optional(), accountKey: str.optional(), cooldownReason: str.optional(), lastError: str.optional(), lastUsedAt: str.optional(), createdAt: str, updatedAt: str, probedAt: str.optional(), modelCount: z.number().optional(), refreshing: flag.optional(), quotaState: str.optional(), quotaError: str.optional(), usageSummary: usageSummary.optional() });
 const candidate = z.object({ path: str, realPath: str, source: str, version: str.optional(), wrapper: str.optional() });
-const hint = z.object({ command: str, docsUrl: str, note: str });
+const hint = z.object({
+  command: str,
+  docsUrl: str,
+  note: str,
+  manualOnly: flag.optional(),
+  upgradeCommand: str.optional(),
+});
+const updateInfo = z.object({
+  engine,
+  status: z.enum(['up-to-date', 'update-available', 'unsupported', 'error']),
+  installedVersion: str.optional(),
+  latestVersion: str.optional(),
+  installOrigin: z.enum(['npm', 'pnpm', 'bun', 'homebrew-formula', 'homebrew-cask', 'uv', 'app-bundle', 'script', 'custom', 'unknown']),
+  originPackage: str.optional(),
+  canUpgradeInApp: flag,
+  upgradeCommand: str.optional(),
+  reason: str.optional(),
+  checkedAt: str,
+});
+const installSession = z.object({
+  installId: str,
+  engine,
+  displayName: str,
+  action: z.enum(['install', 'upgrade']).optional(),
+  command: str,
+  manager: z.enum(['npm', 'brew', 'uv', 'sh', 'cli']),
+  status: z.enum(['running', 'verifying', 'succeeded', 'failed', 'cancelled']),
+  stage: str,
+  outputTail: str,
+  exitCode: z.number().optional(),
+  error: str.optional(),
+  previousVersion: str.optional(),
+  targetVersion: str.optional(),
+  installedVersion: str.optional(),
+  selectedPath: str.optional(),
+  retiredSessions: z.number().optional(),
+  authHint: z.object({ command: str.optional(), note: str }).optional(),
+  startedAt: str,
+  finishedAt: str.optional(),
+});
 const scan = z.object({ engine, installed: flag, candidates: z.array(candidate), selectedPath: str.optional(), suggestedCommand: strings.optional(), version: str.optional(), hostAuthDetected: str, installHint: hint, scannedAt: str });
 const full = z.object({
   engine, kind: str, protocol, displayName: str, shortName: str, iconKey: str, category: str, sortOrder: z.number(), safetyTier, capabilities: engineCapabilities,
   modelPrefs: engineModelPrefs.optional(),
-  enabled: flag, installed: flag, version: str.optional(), selectedPath: str.optional(), customCommand: strings.optional(), customEnv: dict.optional(), activeAccountId: str.optional(), rotationEnabled: flag, rotationStrategy: strategy, rotationPreemptPercent: z.number().optional(), tosAcknowledgedAt: str.optional(), lastScannedAt: str.optional(), candidates: z.array(candidate), installHint: hint, poolSummary, failoverOrder: strings.optional(), accounts: z.array(account), status: z.object({ routeKind: str, routeLabel: str, quotaState: str, quota: quota.optional(), quotaError: str.optional(), modelCount: z.number() }).optional(),
+  enabled: flag, installed: flag, version: str.optional(), selectedPath: str.optional(), customCommand: strings.optional(), customEnv: dict.optional(), activeAccountId: str.optional(), rotationEnabled: flag, rotationStrategy: strategy, rotationPreemptPercent: z.number().optional(), tosAcknowledgedAt: str.optional(), lastScannedAt: str.optional(), candidates: z.array(candidate), installHint: hint, poolSummary, failoverOrder: strings.optional(), accounts: z.array(account), status: z.object({ routeKind: str, routeLabel: str, quotaState: str, quota: quota.optional(), quotaError: str.optional(), modelCount: z.number() }).optional(), updateInfo: updateInfo.optional(), activeInstall: installSession.optional(),
 });
 const catalogItem = z.object({
   engine,
@@ -144,6 +183,11 @@ const operations: [string, string, string, z.ZodType | null, z.ZodType, number?]
   ['delete', '/collaboration-presets/{id}', '删除用户自定义协作分工预设', null, z.object({ deleted: flag, id: str, presets: z.array(collabPreset) })],
   ['get', '/engines', '列出本机已登记引擎、能力元数据与账号池', null, engines],
   ['post', '/engines/scan', '扫描本机 CLI（Tier 2 版本与宿主鉴权懒探测）', z.object({ engines: z.array(engine).optional() }), engines.extend({ scan: z.array(scan) })],
+  ['post', '/engines/check-updates', '只读检查已安装 CLI 的远端最新版本与升级通道', z.object({ engines: z.array(engine).optional(), force: flag.optional() }), engines.extend({ updates: z.array(updateInfo) })],
+  ['post', '/engines/{engine}/install', '发起受控白名单内置 Agent CLI 应用内安装', z.object({}), z.object({ install: installSession }), 202],
+  ['post', '/engines/{engine}/upgrade', '发起受控白名单已安装 Agent CLI 应用内升级并自动回收旧版常驻进程', z.object({}), z.object({ install: installSession }), 202],
+  ['get', '/installs/{installId}', '轮询应用内 CLI 安装或升级会话进度', null, z.object({ install: installSession, engines: z.array(full).optional() })],
+  ['post', '/installs/{installId}/cancel', '取消进行中的 CLI 安装或升级会话', z.object({}), z.object({ install: installSession })],
   ['put', '/engines/order', '调整已登记引擎的全局展示顺序', z.object({ engineIds: z.array(engine) }), engines],
   ['post', '/engines/custom', '注册自定义 ACP 或 Pi-RPC 引擎', z.object({ engine: engine.optional(), displayName: str, protocol: z.enum(['acp', 'pi-rpc']), command: strings, env: dict.optional(), enabled: flag.optional(), iconKey: str.optional(), shortName: str.optional() }), engines.extend({ engine: full }), 201],
   ['post', '/engines/probe-custom', '自定义引擎保存前现场校验可执行文件或执行 ACP 握手测试', z.object({ protocol: z.enum(['acp', 'pi-rpc']).optional(), command: strings, env: dict.optional(), handshakeProbe: flag.optional() }), probe],

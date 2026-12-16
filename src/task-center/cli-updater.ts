@@ -1,0 +1,784 @@
+/**
+ * 已安装 Agent CLI 来源识别、远端版本检查与升级方案解析器。
+ *
+ * 设计与安全边界：
+ * - 零子进程纯 HTTP 只读探测（npm registry / Homebrew Formulae & Casks API / PyPI），绝不执行外部代码；
+ * - 15 分钟内存 TTL 缓存 + 并发上限控制，绝不阻塞核心冷启动或常规 /api/v1/cockpit 请求；
+ * - 通过 selectedPath / realPath 识别本机真实安装来源（npm / pnpm / bun / brew formula / brew cask / uv / app-bundle / script / unknown），
+ *   严禁跨渠道或来源不明时盲目覆盖安装（如 Homebrew / App Bundle / pnpm / bun / 旧迁移包绝不用 npm 装出双份阴影）。
+ */
+import { readFileSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  DEFAULT_AGENT_CATALOG,
+  type AgentCatalog,
+  type AgentInstallHint,
+  type AgentLaunchSpec,
+  type AgentVersionSource,
+  type EngineId,
+} from './engines/index.js';
+import { detectInstallPrereq } from './cli-installer.js';
+
+export type CliInstallOrigin =
+  | 'npm'
+  | 'pnpm'
+  | 'bun'
+  | 'homebrew-formula'
+  | 'homebrew-cask'
+  | 'uv'
+  | 'app-bundle'
+  | 'script'
+  | 'custom'
+  | 'unknown';
+
+export type CliUpdateStatus =
+  | 'up-to-date'
+  | 'update-available'
+  | 'unsupported'
+  | 'error';
+
+export interface CliUpgradePlan {
+  installOrigin: CliInstallOrigin;
+  originPackage?: string;
+  /** 仅当本机来自已校验的 Homebrew Formula/Cask 时填充，供 CliInstallManager 纵深校验 */
+  verifiedBrewPackage?: string;
+  versionSource: AgentVersionSource;
+  canUpgradeInApp: boolean;
+  upgradeCommand?: string;
+  reason?: string;
+}
+
+export interface CliUpdateCheckResult {
+  engine: EngineId;
+  status: CliUpdateStatus;
+  installedVersion?: string;
+  latestVersion?: string;
+  installOrigin: CliInstallOrigin;
+  originPackage?: string;
+  canUpgradeInApp: boolean;
+  upgradeCommand?: string;
+  reason?: string;
+  checkedAt: string;
+}
+
+export interface CliUpdateCheckTarget {
+  engine: EngineId;
+  installed: boolean;
+  installedVersion?: string;
+  selectedPath?: string;
+  realPath?: string;
+  hasCustomCommand?: boolean;
+}
+
+export interface CliUpdateManagerOptions {
+  catalog?: AgentCatalog;
+  env?: NodeJS.ProcessEnv;
+  cacheTtlMs?: number;
+  timeoutMs?: number;
+  maxConcurrency?: number;
+  fetchFn?: typeof fetch;
+  now?: () => number;
+  /** 可选注入 Homebrew Cellar tap 读取器（便于单测，缺省读 INSTALL_RECEIPT.json） */
+  readBrewTap?: (cellarVersionDir: string) => string | undefined;
+}
+
+const DEFAULT_CACHE_TTL_MS = 15 * 60_000;
+const DEFAULT_TIMEOUT_MS = 5_000;
+const DEFAULT_MAX_CONCURRENCY = 6;
+const SAFE_PKG_NAME_RE = /^(?:@[a-z0-9._-]+\/)?[a-z0-9][a-z0-9@._+-]{0,127}$/i;
+const SAFE_BREW_NAME_RE = /^[a-z0-9][a-z0-9@._+-]{0,63}$/i;
+
+function safeRealpath(target: string | undefined): string | undefined {
+  if (!target?.trim()) return undefined;
+  try {
+    return realpathSync(target);
+  } catch {
+    return target;
+  }
+}
+
+/** 读取 Homebrew Cellar/<formula>/<ver>/INSTALL_RECEIPT.json 里的 source.tap（缺省或无法读取时返回 undefined） */
+export function readHomebrewCellarTap(cellarVersionDir: string): string | undefined {
+  try {
+    const raw = readFileSync(join(cellarVersionDir, 'INSTALL_RECEIPT.json'), 'utf8');
+    const parsed = JSON.parse(raw) as { source?: { tap?: unknown } };
+    return typeof parsed?.source?.tap === 'string' && parsed.source.tap.trim()
+      ? parsed.source.tap.trim()
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 根据 selectedPath / realPath 与配置识别本机已安装 CLI 的真实安装渠道（零子进程） */
+export function detectInstallOrigin(input: {
+  selectedPath?: string;
+  realPath?: string;
+  hasCustomCommand?: boolean;
+  spec?: AgentLaunchSpec;
+  readBrewTap?: (cellarVersionDir: string) => string | undefined;
+}): { origin: CliInstallOrigin; packageName?: string; brewTap?: string } {
+  if (input.hasCustomCommand) {
+    return { origin: 'custom' };
+  }
+  const rawSelected = input.selectedPath?.trim() ?? '';
+  const resolvedReal = input.realPath?.trim() || safeRealpath(rawSelected) || rawSelected;
+  const normalizedSelected = rawSelected.replace(/\\/g, '/');
+  const normalizedReal = resolvedReal.replace(/\\/g, '/');
+  const combined = `${normalizedReal}\n${normalizedSelected}`;
+
+  // 1. macOS App Bundle 内置二进制（如 ChatGPT.app / Codex.app / magpie.app）
+  if (/(?:^|\/)Applications\/[^/]+\.app\//i.test(combined) || /\.app\/Contents\//i.test(combined)) {
+    return { origin: 'app-bundle' };
+  }
+
+  // 2. Homebrew Formula（Cellar/<formula>/<ver>/...）
+  const cellarMatch = /^((?:.*\/)?(?:opt\/homebrew|usr\/local)\/Cellar\/([^/]+)\/([^/]+))\//.exec(normalizedReal);
+  if (cellarMatch?.[1] && cellarMatch[2] && SAFE_BREW_NAME_RE.test(cellarMatch[2])) {
+    const reader = input.readBrewTap ?? readHomebrewCellarTap;
+    const brewTap = reader(cellarMatch[1]);
+    return {
+      origin: 'homebrew-formula',
+      packageName: cellarMatch[2],
+      ...(brewTap ? { brewTap } : {}),
+    };
+  }
+
+  // 3. Homebrew Cask（Caskroom/<cask>/...）
+  const caskMatch = /(?:^|\/)(?:opt\/homebrew|usr\/local)\/Caskroom\/([^/]+)\//.exec(normalizedReal);
+  if (caskMatch?.[1] && SAFE_BREW_NAME_RE.test(caskMatch[1])) {
+    return { origin: 'homebrew-cask', packageName: caskMatch[1] };
+  }
+
+  // 4. Bun / pnpm 全局包必须先于 npm 识别，避免误用 npm 装出双份冲突
+  if (/\/\.bun\/(?:bin|install\/global)\//.test(combined)) {
+    const bunNm = /\/node_modules\/(@[^/]+\/[^/]+|[^/]+)\//.exec(normalizedReal);
+    return {
+      origin: 'bun',
+      ...(bunNm?.[1] && SAFE_PKG_NAME_RE.test(bunNm[1]) ? { packageName: bunNm[1] } : {}),
+    };
+  }
+  if (/\/(?:\.pnpm|pnpm\/global|Library\/pnpm)\//.test(combined)) {
+    const pnpmNm = /\/node_modules\/(@[^/]+\/[^/]+|[^/]+)\//.exec(normalizedReal);
+    return {
+      origin: 'pnpm',
+      ...(pnpmNm?.[1] && SAFE_PKG_NAME_RE.test(pnpmNm[1]) ? { packageName: pnpmNm[1] } : {}),
+    };
+  }
+
+  // 5. npm / Node 全局包（node_modules/@scope/pkg 或 node_modules/pkg，或 .nvm/.volta/.npm-global）
+  const nmMatch = /\/node_modules\/(@[^/]+\/[^/]+|[^/]+)\//.exec(normalizedReal);
+  if (nmMatch?.[1] && SAFE_PKG_NAME_RE.test(nmMatch[1])) {
+    return { origin: 'npm', packageName: nmMatch[1] };
+  }
+  if (/\/(?:\.nvm|\.volta|\.npm-global|lib\/node_modules)\//.test(combined)) {
+    return { origin: 'npm' };
+  }
+
+  // 6. uv tool 安装目录
+  const uvMatch = /\/\.local\/share\/uv\/tools\/([^/]+)\//.exec(normalizedReal);
+  if (uvMatch?.[1] && SAFE_PKG_NAME_RE.test(uvMatch[1])) {
+    return { origin: 'uv', packageName: uvMatch[1] };
+  }
+
+  // 7. 官方 curl 脚本安装到 ~/.local/bin 等常规路径
+  const hintCmd = input.spec?.meta.installHint.command?.trim() ?? '';
+  if (hintCmd.startsWith('curl ') && rawSelected) {
+    return { origin: 'script' };
+  }
+
+  return { origin: 'unknown' };
+}
+
+/** 剥离 npm 包名末尾的 @version / @tag（保留 @scope/ 前缀） */
+function stripNpmTag(pkg: string): string {
+  const clean = pkg.trim();
+  const atIdx = clean.lastIndexOf('@');
+  if (atIdx > 0) return clean.slice(0, atIdx);
+  return clean;
+}
+
+/** 提取 `npm install -g <pkgs...>` 中声明的净包名列表 */
+function extractNpmPresetPackages(command: string): string[] {
+  const trimmed = command.trim();
+  if (!trimmed.startsWith('npm install -g ')) return [];
+  return trimmed
+    .slice('npm install -g '.length)
+    .trim()
+    .split(/\s+/)
+    .filter(tok => Boolean(tok) && !tok.startsWith('-'))
+    .map(stripNpmTag)
+    .filter(pkg => SAFE_PKG_NAME_RE.test(pkg));
+}
+
+/** 为 npm 包名追加 @latest（保留已有明确标签或 scoped 前缀） */
+export function appendNpmLatestTag(pkg: string): string {
+  const clean = pkg.trim();
+  if (!clean) return clean;
+  const atIdx = clean.lastIndexOf('@');
+  if (atIdx > 0) return clean;
+  return `${clean}@latest`;
+}
+
+/** 将 `npm install -g a b` 转换为 `npm install -g a@latest b@latest` */
+export function buildNpmUpgradeCommand(installCommand: string): string | undefined {
+  const trimmed = installCommand.trim();
+  if (!trimmed.startsWith('npm install -g ')) return undefined;
+  const pkgs = trimmed
+    .slice('npm install -g '.length)
+    .trim()
+    .split(/\s+/)
+    .filter(tok => Boolean(tok) && !tok.startsWith('-'));
+  if (!pkgs.length || !pkgs.every(pkg => SAFE_PKG_NAME_RE.test(stripNpmTag(pkg)))) return undefined;
+  return `npm install -g ${pkgs.map(appendNpmLatestTag).join(' ')}`;
+}
+
+/** 解析 brew install 命令，提取 formula / cask 名称与类型 */
+function parseBrewInstallCommand(command: string): { isCask: boolean; target: string } | undefined {
+  const trimmed = command.trim();
+  if (!trimmed.startsWith('brew install ')) return undefined;
+  const tokens = trimmed.slice('brew install '.length).trim().split(/\s+/).filter(Boolean);
+  let isCask = false;
+  let target = '';
+  for (const tok of tokens) {
+    if (tok === '--cask') {
+      isCask = true;
+      continue;
+    }
+    if (tok.startsWith('-')) continue;
+    target = tok;
+    break;
+  }
+  if (!target || target.includes('/') || !SAFE_BREW_NAME_RE.test(target)) return undefined;
+  return { isCask, target };
+}
+
+/** 从预设的 AgentInstallHint 自动推导远端版本检查源 */
+export function inferVersionSourceFromCommand(hint: AgentInstallHint): AgentVersionSource {
+  if (hint.versionSource) return hint.versionSource;
+  if (hint.manualOnly) return { kind: 'unsupported' };
+  const trimmed = hint.command.trim();
+  if (trimmed.startsWith('npm install -g ')) {
+    const first = extractNpmPresetPackages(trimmed)[0];
+    if (first) return { kind: 'npm', package: first };
+  }
+  const brew = parseBrewInstallCommand(trimmed);
+  if (brew) {
+    return brew.isCask
+      ? { kind: 'brew-cask', name: brew.target }
+      : { kind: 'brew-formula', name: brew.target };
+  }
+  if (trimmed.startsWith('uv tool install ')) {
+    const first = trimmed.slice('uv tool install '.length).trim().split(/\s+/).find(t => t && !t.startsWith('-'));
+    if (first && SAFE_PKG_NAME_RE.test(first)) return { kind: 'pypi', package: first };
+  }
+  return { kind: 'unsupported' };
+}
+
+/** 基于预设定义与本机真实安装路径，推导安全、不冲突的升级方案 */
+export function resolveUpgradePlan(input: {
+  spec?: AgentLaunchSpec;
+  selectedPath?: string;
+  realPath?: string;
+  hasCustomCommand?: boolean;
+  env?: NodeJS.ProcessEnv;
+  readBrewTap?: (cellarVersionDir: string) => string | undefined;
+}): CliUpgradePlan {
+  const env = input.env ?? process.env;
+  const spec = input.spec;
+  const { origin, packageName, brewTap } = detectInstallOrigin({
+    selectedPath: input.selectedPath,
+    realPath: input.realPath,
+    hasCustomCommand: input.hasCustomCommand,
+    spec,
+    readBrewTap: input.readBrewTap,
+  });
+
+  if (!spec || spec.source === 'custom') {
+    return {
+      installOrigin: origin === 'unknown' ? 'custom' : origin,
+      versionSource: { kind: 'unsupported' },
+      canUpgradeInApp: false,
+      reason: '自定义引擎请通过本机终端手动更新',
+    };
+  }
+
+  if (input.hasCustomCommand) {
+    return {
+      installOrigin: 'custom',
+      versionSource: inferVersionSourceFromCommand(spec.meta.installHint),
+      canUpgradeInApp: false,
+      reason: '当前启用了自定义启动命令覆盖，请在终端自行更新对应二进制',
+    };
+  }
+
+  const hint = spec.meta.installHint;
+  const presetVersionSource = inferVersionSourceFromCommand(hint);
+
+  if (hint.manualOnly) {
+    return {
+      installOrigin: origin,
+      ...(packageName ? { originPackage: packageName } : {}),
+      versionSource: { kind: 'unsupported' },
+      canUpgradeInApp: false,
+      reason: '该 Agent 为官网桌面应用或源码安装，请参考官方文档手动更新',
+    };
+  }
+
+  if (origin === 'app-bundle') {
+    return {
+      installOrigin: 'app-bundle',
+      versionSource: presetVersionSource,
+      canUpgradeInApp: false,
+      reason: '当前 CLI 来自本机桌面应用内置二进制，请在对应桌面应用内更新',
+    };
+  }
+
+  // pnpm / bun 全局安装：禁止用 npm 覆盖，防止装出双份冲突
+  if (origin === 'pnpm' || origin === 'bun') {
+    return {
+      installOrigin: origin,
+      ...(packageName ? { originPackage: packageName } : {}),
+      versionSource: presetVersionSource,
+      canUpgradeInApp: false,
+      reason: `当前 CLI 通过 ${origin} 全局安装，请使用 ${origin} 手动更新以避免双份冲突`,
+    };
+  }
+
+  // 同源优先：Homebrew Formula（检查 INSTALL_RECEIPT.json 的 tap，非 homebrew/core 不误查 core API）
+  if (origin === 'homebrew-formula' && packageName) {
+    const isThirdPartyTap = Boolean(brewTap && brewTap !== 'homebrew/core');
+    if (isThirdPartyTap) {
+      return {
+        installOrigin: origin,
+        originPackage: packageName,
+        versionSource: { kind: 'unsupported' },
+        canUpgradeInApp: false,
+        reason: `当前 CLI 来自第三方 Homebrew Tap（${brewTap}），请在终端手动运行 brew upgrade`,
+      };
+    }
+    const upgradeCommand = `brew upgrade ${packageName}`;
+    const prereq = detectInstallPrereq(upgradeCommand, env);
+    return {
+      installOrigin: origin,
+      originPackage: packageName,
+      verifiedBrewPackage: packageName,
+      versionSource: { kind: 'brew-formula', name: packageName },
+      canUpgradeInApp: prereq.available,
+      upgradeCommand,
+      ...(!prereq.available ? { reason: prereq.detail } : {}),
+    };
+  }
+
+  // 同源优先：Homebrew Cask
+  if (origin === 'homebrew-cask' && packageName) {
+    const upgradeCommand = `brew upgrade --cask ${packageName}`;
+    const prereq = detectInstallPrereq(upgradeCommand, env);
+    return {
+      installOrigin: origin,
+      originPackage: packageName,
+      verifiedBrewPackage: packageName,
+      versionSource: { kind: 'brew-cask', name: packageName },
+      canUpgradeInApp: prereq.available,
+      upgradeCommand,
+      ...(!prereq.available ? { reason: prereq.detail } : {}),
+    };
+  }
+
+  const cmd = hint.command.trim();
+  const presetNpmPkgs = extractNpmPresetPackages(cmd);
+  const presetIsNpm = presetNpmPkgs.length > 0;
+  const presetBrew = parseBrewInstallCommand(cmd);
+  const presetIsUv = cmd.startsWith('uv tool install ');
+  const presetIsCurl = cmd.startsWith('curl ');
+
+  // 跨渠道冲突或 npm 迁包冲突检查（避免 EEXIST / 装出双份 / 拿旧包版本比新包最新）
+  if (origin === 'npm') {
+    if (!presetIsNpm) {
+      return {
+        installOrigin: 'npm',
+        ...(packageName ? { originPackage: packageName } : {}),
+        versionSource: presetVersionSource,
+        canUpgradeInApp: false,
+        reason: '当前 CLI 通过 npm 安装，与最新官方安装渠道不一致，请手动更新以避免双份冲突',
+      };
+    }
+    if (packageName && !presetNpmPkgs.includes(packageName)) {
+      return {
+        installOrigin: 'npm',
+        originPackage: packageName,
+        versionSource: { kind: 'unsupported' },
+        canUpgradeInApp: false,
+        reason: `当前本机安装的是旧包或非对应包（${packageName}），上游已迁移至 ${presetNpmPkgs[0]}，请先卸载旧包后重装`,
+      };
+    }
+  }
+
+  if (origin === 'uv' && !presetIsUv) {
+    return {
+      installOrigin: 'uv',
+      ...(packageName ? { originPackage: packageName } : {}),
+      versionSource: { kind: 'unsupported' },
+      canUpgradeInApp: false,
+      reason: '当前 CLI 通过旧版 uv 渠道安装，与最新官方安装渠道不一致，建议卸载旧版后按新命令重装',
+    };
+  }
+
+  // 无法确认本机安装来源时（如原生独立二进制 ~/.local/share/claude/versions/...），仅 curl 脚本预设允许复跑，
+  // npm/brew/uv 预设一律拦截应用内覆盖升级，防止装出第二份阴影二进制
+  if (origin === 'unknown' && !presetIsCurl) {
+    const claudeNativeHint = spec.id === 'claude-code' && /\/\.local\/(?:bin\/claude|share\/claude\/versions\/)/.test(`${input.realPath ?? ''}\n${input.selectedPath ?? ''}`);
+    return {
+      installOrigin: 'unknown',
+      versionSource: presetVersionSource,
+      canUpgradeInApp: false,
+      reason: claudeNativeHint
+        ? '当前 Claude Code 为原生独立安装版，请在终端运行 claude update 升级'
+        : '无法确认本机 CLI 的安装来源，为避免装出双份冲突，请按原安装渠道手动更新',
+    };
+  }
+
+  // 同源校验通过后推导白名单升级命令
+  let upgradeCommand: string | undefined = hint.upgradeCommand?.trim() || undefined;
+  if (!upgradeCommand) {
+    if (presetIsNpm) {
+      upgradeCommand = buildNpmUpgradeCommand(cmd);
+    } else if (presetBrew) {
+      upgradeCommand = presetBrew.isCask
+        ? `brew upgrade --cask ${presetBrew.target}`
+        : `brew upgrade ${presetBrew.target}`;
+    } else if (presetIsUv) {
+      const pkg = cmd.slice('uv tool install '.length).trim().split(/\s+/).find(t => t && !t.startsWith('-'));
+      if (pkg && SAFE_PKG_NAME_RE.test(pkg)) upgradeCommand = `uv tool upgrade ${pkg}`;
+    } else if (presetIsCurl) {
+      upgradeCommand = cmd;
+    }
+  }
+
+  if (!upgradeCommand) {
+    return {
+      installOrigin: origin,
+      ...(packageName ? { originPackage: packageName } : {}),
+      versionSource: presetVersionSource,
+      canUpgradeInApp: false,
+      reason: '暂无法为该 Agent 自动推导安全升级命令，请手动更新',
+    };
+  }
+
+  const prereq = detectInstallPrereq(upgradeCommand, env);
+  return {
+    installOrigin: origin,
+    ...(packageName ? { originPackage: packageName } : {}),
+    versionSource: presetVersionSource,
+    canUpgradeInApp: prereq.available,
+    upgradeCommand,
+    ...(!prereq.available ? { reason: prereq.detail } : {}),
+  };
+}
+
+interface ParsedVersion {
+  nums: number[];
+  pre?: string[];
+}
+
+function parseComparableVersion(raw: string): ParsedVersion | null {
+  const cleaned = raw.trim().replace(/^v/i, '').split(',')[0]?.split('+')[0]?.trim() ?? '';
+  if (!cleaned) return null;
+  const dashIdx = cleaned.indexOf('-');
+  const corePart = dashIdx >= 0 ? cleaned.slice(0, dashIdx) : cleaned;
+  const prePart = dashIdx >= 0 ? cleaned.slice(dashIdx + 1) : undefined;
+  if (!/^\d+(?:\.\d+){1,3}$/.test(corePart)) return null;
+  const nums = corePart.split('.').map(n => Number.parseInt(n, 10));
+  if (nums.some(n => !Number.isFinite(n))) return null;
+  const pre = prePart ? prePart.split('.').filter(Boolean) : undefined;
+  return { nums, ...(pre?.length ? { pre } : {}) };
+}
+
+/**
+ * 通用 CLI 版本比较：返回 <0 表示 current 较旧、0 表示一致、>0 表示 current 较新、null 表示格式无法自动比对。
+ * 支持 2～4 段版本号、日期版本号（如 2026.12.12）、Homebrew 逗号构建号与 SemVer prerelease。
+ */
+export function compareCliVersion(current: string, latest: string): number | null {
+  const aTrim = current.trim().replace(/^v/i, '');
+  const bTrim = latest.trim().replace(/^v/i, '');
+  if (!aTrim || !bTrim) return null;
+  if (aTrim === bTrim) return 0;
+
+  const pa = parseComparableVersion(aTrim);
+  const pb = parseComparableVersion(bTrim);
+  if (!pa || !pb) return null;
+
+  const maxLen = Math.max(pa.nums.length, pb.nums.length);
+  for (let i = 0; i < maxLen; i++) {
+    const na = pa.nums[i] ?? 0;
+    const nb = pb.nums[i] ?? 0;
+    if (na !== nb) return na - nb;
+  }
+
+  if (!pa.pre && !pb.pre) return 0;
+  if (pa.pre && !pb.pre) return -1;
+  if (!pa.pre && pb.pre) return 1;
+
+  const preA = pa.pre!;
+  const preB = pb.pre!;
+  const maxPre = Math.max(preA.length, preB.length);
+  for (let i = 0; i < maxPre; i++) {
+    const sa = preA[i];
+    const sb = preB[i];
+    if (sa === undefined) return -1;
+    if (sb === undefined) return 1;
+    if (sa === sb) continue;
+    const da = /^\d+$/.test(sa);
+    const db = /^\d+$/.test(sb);
+    if (da && db) return Number.parseInt(sa, 10) - Number.parseInt(sb, 10);
+    if (da) return -1;
+    if (db) return 1;
+    return sa < sb ? -1 : 1;
+  }
+  return 0;
+}
+
+async function fetchLatestFromSource(
+  source: AgentVersionSource,
+  fetchFn: typeof fetch,
+  timeoutMs: number,
+): Promise<{ ok: true; latestVersion: string } | { ok: false; unsupported?: boolean; error: string }> {
+  if (source.kind === 'unsupported') {
+    return { ok: false, unsupported: true, error: '该安装方式暂不提供公开远端版本接口' };
+  }
+
+  let url: string;
+  if (source.kind === 'npm') {
+    const encoded = source.package.startsWith('@')
+      ? `@${encodeURIComponent(source.package.slice(1))}`
+      : encodeURIComponent(source.package);
+    url = `https://registry.npmjs.org/${encoded}/latest`;
+  } else if (source.kind === 'brew-formula') {
+    url = `https://formulae.brew.sh/api/formula/${encodeURIComponent(source.name)}.json`;
+  } else if (source.kind === 'brew-cask') {
+    url = `https://formulae.brew.sh/api/cask/${encodeURIComponent(source.name)}.json`;
+  } else {
+    url = `https://pypi.org/pypi/${encodeURIComponent(source.package)}/json`;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchFn(url, {
+      method: 'GET',
+      headers: { accept: 'application/json', 'user-agent': 'armil-cli-updater/1.0' },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      return { ok: false, error: `上游源返回 HTTP ${res.status}` };
+    }
+    const body = await res.json() as Record<string, unknown>;
+    let rawVersion: unknown;
+    if (source.kind === 'npm') {
+      rawVersion = body.version;
+    } else if (source.kind === 'brew-formula') {
+      rawVersion = (body.versions as Record<string, unknown> | undefined)?.stable;
+    } else if (source.kind === 'brew-cask') {
+      rawVersion = body.version;
+    } else {
+      rawVersion = (body.info as Record<string, unknown> | undefined)?.version;
+    }
+    const latestVersion = typeof rawVersion === 'string' ? rawVersion.trim().replace(/^v/i, '') : '';
+    if (!latestVersion) {
+      return { ok: false, error: '上游源响应缺少版本字段' };
+    }
+    return { ok: true, latestVersion };
+  } catch (err) {
+    const msg = err instanceof Error && err.name === 'AbortError'
+      ? '检查更新超时'
+      : (err instanceof Error ? err.message : String(err));
+    return { ok: false, error: msg };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export class CliUpdateManager {
+  private readonly catalog: AgentCatalog;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly cacheTtlMs: number;
+  private readonly timeoutMs: number;
+  private readonly maxConcurrency: number;
+  private readonly fetchFn: typeof fetch;
+  private readonly now: () => number;
+  private readonly readBrewTap?: (cellarVersionDir: string) => string | undefined;
+  private readonly cache = new Map<EngineId, { result: CliUpdateCheckResult; at: number; hasCustomCommand: boolean }>();
+
+  constructor(options: CliUpdateManagerOptions = {}) {
+    this.catalog = options.catalog ?? DEFAULT_AGENT_CATALOG;
+    this.env = options.env ?? process.env;
+    this.cacheTtlMs = Math.max(1_000, options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS);
+    this.timeoutMs = Math.max(500, Math.min(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, 20_000));
+    this.maxConcurrency = Math.max(1, Math.min(options.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY, 12));
+    this.fetchFn = options.fetchFn ?? fetch;
+    this.now = options.now ?? Date.now;
+    this.readBrewTap = options.readBrewTap;
+  }
+
+  /** 读取未过期且与当前本机版本/自定义命令状态一致的缓存结果 */
+  getCached(
+    engine: EngineId,
+    match?: { installedVersion?: string; hasCustomCommand?: boolean },
+  ): CliUpdateCheckResult | undefined {
+    const entry = this.cache.get(engine);
+    if (!entry) return undefined;
+    if (this.now() - entry.at >= this.cacheTtlMs) return undefined;
+    if (match?.hasCustomCommand !== undefined && entry.hasCustomCommand !== match.hasCustomCommand) {
+      return undefined;
+    }
+    const normalizedVer = match?.installedVersion?.trim().replace(/^v/i, '') || undefined;
+    if (normalizedVer && entry.result.installedVersion && entry.result.installedVersion !== normalizedVer) {
+      return undefined;
+    }
+    return { ...entry.result };
+  }
+
+  listCached(): CliUpdateCheckResult[] {
+    const out: CliUpdateCheckResult[] = [];
+    const nowMs = this.now();
+    for (const entry of this.cache.values()) {
+      if (nowMs - entry.at < this.cacheTtlMs) out.push({ ...entry.result });
+    }
+    return out;
+  }
+
+  invalidate(engine?: EngineId): void {
+    if (engine) this.cache.delete(engine);
+    else this.cache.clear();
+  }
+
+  resolvePlanForTarget(target: CliUpdateCheckTarget): CliUpgradePlan {
+    const spec = this.catalog.get(target.engine);
+    return resolveUpgradePlan({
+      spec,
+      selectedPath: target.selectedPath,
+      realPath: target.realPath,
+      hasCustomCommand: target.hasCustomCommand,
+      env: this.env,
+      readBrewTap: this.readBrewTap,
+    });
+  }
+
+  async checkOne(
+    target: CliUpdateCheckTarget,
+    options: { force?: boolean } = {},
+  ): Promise<CliUpdateCheckResult> {
+    const nowMs = this.now();
+    const normalizedInputVer = target.installedVersion?.trim().replace(/^v/i, '') || undefined;
+    const hasCustomCommand = Boolean(target.hasCustomCommand);
+    if (!options.force) {
+      const cached = this.getCached(target.engine, {
+        installedVersion: normalizedInputVer,
+        hasCustomCommand,
+      });
+      if (cached) return cached;
+    }
+
+    const checkedAt = new Date(nowMs).toISOString();
+    const plan = this.resolvePlanForTarget(target);
+
+    if (!target.installed) {
+      return {
+        engine: target.engine,
+        status: 'unsupported',
+        installOrigin: plan.installOrigin,
+        canUpgradeInApp: false,
+        reason: '本机尚未安装该 CLI',
+        checkedAt,
+      };
+    }
+
+    if (plan.versionSource.kind === 'unsupported') {
+      const result: CliUpdateCheckResult = {
+        engine: target.engine,
+        status: 'unsupported',
+        ...(normalizedInputVer ? { installedVersion: normalizedInputVer } : {}),
+        installOrigin: plan.installOrigin,
+        ...(plan.originPackage ? { originPackage: plan.originPackage } : {}),
+        canUpgradeInApp: plan.canUpgradeInApp,
+        ...(plan.upgradeCommand ? { upgradeCommand: plan.upgradeCommand } : {}),
+        reason: plan.reason ?? (plan.canUpgradeInApp ? '官方脚本安装方式不提供版本比对，可直接重新运行官方脚本更新' : '暂不支持自动检查版本'),
+        checkedAt,
+      };
+      this.cache.set(target.engine, { result, at: nowMs, hasCustomCommand });
+      return { ...result };
+    }
+
+    const fetched = await fetchLatestFromSource(plan.versionSource, this.fetchFn, this.timeoutMs);
+    if (!fetched.ok) {
+      const result: CliUpdateCheckResult = {
+        engine: target.engine,
+        status: fetched.unsupported ? 'unsupported' : 'error',
+        ...(normalizedInputVer ? { installedVersion: normalizedInputVer } : {}),
+        installOrigin: plan.installOrigin,
+        ...(plan.originPackage ? { originPackage: plan.originPackage } : {}),
+        canUpgradeInApp: plan.canUpgradeInApp,
+        ...(plan.upgradeCommand ? { upgradeCommand: plan.upgradeCommand } : {}),
+        reason: plan.reason ?? fetched.error,
+        checkedAt,
+      };
+      // 网络失败短缓存（60 秒），避免反复打满超时；不支持项正常缓存
+      this.cache.set(target.engine, {
+        result,
+        at: fetched.unsupported ? nowMs : nowMs - Math.max(0, this.cacheTtlMs - 60_000),
+        hasCustomCommand,
+      });
+      return { ...result };
+    }
+
+    const latestVersion = fetched.latestVersion;
+    let status: CliUpdateStatus;
+    let reason = plan.reason;
+    if (!normalizedInputVer) {
+      status = 'unsupported';
+      reason = reason ?? `远端最新 v${latestVersion}（未能读出本机版本号）`;
+    } else {
+      const cmp = compareCliVersion(normalizedInputVer, latestVersion);
+      if (cmp === null) {
+        status = 'unsupported';
+        reason = reason ?? `本机 ${normalizedInputVer} / 远端 ${latestVersion}（版本格式无法自动比对）`;
+      } else if (cmp < 0) {
+        status = 'update-available';
+      } else {
+        status = 'up-to-date';
+      }
+    }
+
+    const result: CliUpdateCheckResult = {
+      engine: target.engine,
+      status,
+      ...(normalizedInputVer ? { installedVersion: normalizedInputVer } : {}),
+      latestVersion,
+      installOrigin: plan.installOrigin,
+      ...(plan.originPackage ? { originPackage: plan.originPackage } : {}),
+      canUpgradeInApp: plan.canUpgradeInApp,
+      ...(plan.upgradeCommand ? { upgradeCommand: plan.upgradeCommand } : {}),
+      ...(reason ? { reason } : {}),
+      checkedAt,
+    };
+    this.cache.set(target.engine, { result, at: nowMs, hasCustomCommand });
+    return { ...result };
+  }
+
+  async checkMany(
+    targets: readonly CliUpdateCheckTarget[],
+    options: { force?: boolean } = {},
+  ): Promise<CliUpdateCheckResult[]> {
+    const results = new Array<CliUpdateCheckResult>(targets.length);
+    let cursor = 0;
+    const workerCount = Math.min(this.maxConcurrency, targets.length);
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = cursor++;
+        if (idx >= targets.length) break;
+        results[idx] = await this.checkOne(targets[idx]!, options);
+      }
+    }));
+    return results;
+  }
+}

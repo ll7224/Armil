@@ -54,6 +54,7 @@ import {
 } from './engine-account-registry.js';
 import type { CliScanner } from './cli-scanner.js';
 import { CliInstallManager } from './cli-installer.js';
+import { CliUpdateManager } from './cli-updater.js';
 import type { AccountAuthManager } from './account-auth.js';
 import type { AccountPoolSelector } from './account-pool.js';
 import { collectAccountUsageSummaries } from './account-usage.js';
@@ -232,6 +233,7 @@ export interface TaskCenterApiDeps {
     delegationCoordinator?: DelegationCoordinator;
     registrySync?: AcpRegistrySyncService;
     cliInstaller?: CliInstallManager;
+    cliUpdater?: CliUpdateManager;
     collaborationPresets?: CollaborationPresetStore;
   };
   /** 驾驶舱会话的附件存储；没有时上传接口返回 409，发布与发消息不接受附件 */
@@ -613,6 +615,9 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     : undefined;
   const cliInstaller = deps.cockpit
     ? (deps.cockpit.cliInstaller ?? new CliInstallManager({ catalog: deps.cockpit.engineAccounts?.catalog }))
+    : undefined;
+  const cliUpdater = deps.cockpit
+    ? (deps.cockpit.cliUpdater ?? new CliUpdateManager({ catalog: deps.cockpit.engineAccounts?.catalog }))
     : undefined;
   const collaborationPresets = deps.cockpit
     ? (deps.cockpit.collaborationPresets ?? new CollaborationPresetStore(store.getDatabase()))
@@ -2360,6 +2365,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         skillCatalog: deps.cockpit.skillCatalog,
         registrySync,
         cliInstaller,
+        cliUpdater,
         collaborationPresets,
         pricing: deps.cockpit.pricing,
         defaultProject: () => cockpitProjectConfig(getCockpitDefaultProjectId()),

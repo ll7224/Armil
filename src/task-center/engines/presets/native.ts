@@ -133,7 +133,7 @@ export const NATIVE_AGENT_SPECS: readonly AgentLaunchSpec[] = [
       iconKey: 'agy',
       docsUrl: 'https://antigravity.google/docs/getting-started',
       installHint: {
-        command: 'curl -fsSL https://antigravity.google/install.sh | sh',
+        command: 'curl -fsSL https://antigravity.google/install.sh | bash',
         docsUrl: 'https://antigravity.google/docs/getting-started',
         note: '支持未修改的 agy acp 协议与个人 Google 账号登录，也支持 GEMINI_API_KEY',
       },

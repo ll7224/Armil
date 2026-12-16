@@ -16,6 +16,7 @@ owns:
   - src/task-center/codex-bin.ts
   - src/task-center/cli-scanner.ts
   - src/task-center/cli-installer.ts
+  - src/task-center/cli-updater.ts
   - src/task-center/cockpit-account-contract.ts
   - src/task-center/cockpit-engines-routes.ts
   - src/task-center/engine-account-registry.ts
@@ -36,6 +37,7 @@ touches:
     anchors:
       - reconcileAccountChange
       - reconcileCodexConfigDrift
+      - reconcileEngineVersionChange
       - inventoryProcesses
       - parkSession
   - file: desktop/src/ui/cockpit.ts
@@ -54,11 +56,13 @@ tests:
   - tests/cockpit-process-governance.test.mjs
   - tests/cockpit-cli-scanner.test.mjs
   - tests/cockpit-cli-installer.test.mjs
+  - tests/cockpit-cli-updater.test.mjs
   - tests/cockpit-idle-park.test.mjs
 probes:
   - scripts/probes/cockpit/session-models.mjs
   - scripts/probes/cockpit/agy-magpie-session.mjs
   - scripts/probes/cockpit/codex-background.mjs
+  - scripts/probes/cockpit/verify-preset-installs.mjs
 specs:
   - docs/superpowers/specs/2026-12-11-multi-agent-platform-design.md
   - docs/superpowers/specs/2026-12-02-cockpit-agent-discovery-and-account-pool-design.md
@@ -69,15 +73,10 @@ specs:
 ## 1. 功能边界（What Exists & Non-goals）
 
 - **当前提供**：
-  - 开放式 `EngineId` 注册表与 4 协议内核：`claude-stream`、`codex-rpc`、`UniversalAcpDriver`（含 `agy-extension`）与 `PiRpcDriver`（原生覆盖 `pi` / `omp`）。
-  - 33+ 内置声明式 Preset（`native / cn / global / oss`）、官方 ACP Registry 只读发现与自定义 ACP/Pi-RPC 现场握手接入。
-  - 两级 CLI Preflight 扫描（Tier 1 毫秒级零子进程 + Tier 2 按需懒探测）、引导安装与登录态接管。
-  - 多账号隔离池（独立 HOME/凭证封装、5H/7D 额度遥测、429 轮换）与桌面双栏「Agent 接入中心」。
-  - 本机热驻留进程盘点、空闲休眠（`park-idle`）、LRU 回收与外部配置漂移退场治理。
-- **明确不管（Non-goals）**：
-  - 会话逐轮回放与交互控制归 [cockpit-sessions.md](./cockpit-sessions.md)。
-  - 异构交接预检与协作安全红线执行归 [cockpit-handoff-and-collaboration.md](./cockpit-handoff-and-collaboration.md)。
-  - 工厂容器 Worker 镜像与远端机器池归 [deprecated-factory-and-coordination.md](./deprecated-factory-and-coordination.md)。
+  - 开放式 `EngineId` 注册表与 4 协议内核（`claude-stream`、`codex-rpc`、`UniversalAcpDriver`、`PiRpcDriver`）及 33+ 内置 Preset、官方 ACP Registry 只读发现、自定义握手接入。
+  - 两级 CLI 扫描、受控白名单安装、按来源识别的远端版本检查与一键升级（升级后自动热回收旧进程）及登录态接管。
+  - 多账号隔离池（独立 HOME、5H/7D 额度、429 轮换）、桌面「Agent 接入中心」与进程休眠/LRU/配置漂移治理。
+- **明确不管**：会话回放见 [cockpit-sessions.md](./cockpit-sessions.md)；交接与协作见 [cockpit-handoff-and-collaboration.md](./cockpit-handoff-and-collaboration.md)；工厂容器见 [deprecated-factory-and-coordination.md](./deprecated-factory-and-coordination.md)。
 
 ## 2. 架构不变量与防漂移红线（Architecture Invariants）
 
@@ -95,21 +94,17 @@ specs:
   - `desktop/src/ui/engines-accounts.ts` + `desktop/src/ui/engines-accounts-controller.ts`（双栏 Master-Detail 接入中心、3 Tab 发现/Registry/自定义弹窗与现场握手）。
   - `desktop/src/ui/brand-icons.ts`（33+ 单色几何品牌 SVG）、`desktop/src/ui/usage-format.ts`、`desktop/src/ui/processes-settings.ts`（进程治理与休眠阈值设置）。
 - **API 契约与 HTTP 路由**：
-  - `src/task-center/cockpit-engines-routes.ts` + `src/task-center/cockpit-account-contract.ts`：`/api/v1/cockpit/engines*`（扫描、排序、自定义、probe-custom、model-prefs、install、login、accounts、switch-account）。
+  - `src/task-center/cockpit-engines-routes.ts` + `src/task-center/cockpit-account-contract.ts`：`/api/v1/cockpit/engines*`（扫描、检查更新、排序、自定义、probe-custom、model-prefs、install、upgrade、login、accounts、switch-account）。
   - `src/task-center/http.ts`：`/api/v1/cockpit/processes`、`/processes/park-idle`、`/processes/settings`。
 - **引擎内核与注册表**：
   - `src/task-center/engines/{types,catalog,registry-sync,index}.ts`、`presets/{native,cn,global,oss}.ts`、`drivers/{acp-driver,pi-rpc-driver}.ts`、`extensions/agy-extension.ts`。
-  - `src/task-center/engine-account-registry.ts`、`cli-scanner.ts`、`cli-installer.ts`、`codex-bin.ts`、`agy-auth.ts`。
+  - `src/task-center/engine-account-registry.ts`、`cli-scanner.ts`、`cli-installer.ts`、`cli-updater.ts`、`codex-bin.ts`、`agy-auth.ts`。
 - **多账号隔离、遥测与进程治理**：
   - `src/task-center/account-{auth,isolation,pool,secrets,usage}.ts`、`src/task-center/local-processes.ts`；在 `local-executor.ts` 经 `reconcileAccountChange` / `reconcileCodexConfigDrift` / `inventoryProcesses` / `parkSession` 联动。
 
 ## 4. 运行时如何到达（How to Reach It）
 
-- **前置条件**：启动本机核心与桌面端（桌面管理员令牌；移动端仅可读已启用引擎列表）。
-- **用户视角入口**：
-  - 驾驶舱顶栏或侧栏打开「Agent 接入中心」查看全部已启用/已发现引擎、添加自定义 ACP/Pi-RPC 或管理多账号池。
-  - 在设置 → 「进程治理」查看当前热驻留与活跃 CLI 进程、一键休眠空闲进程或热改休眠/长时提醒阈值。
-- **关键观察点**：`GET /api/v1/cockpit/engines` 返回各引擎 `protocol`、`capabilities`、`safetyTier` 与安装态；`GET /api/v1/cockpit/processes` 返回托管与外部进程盘点。
+- **入口与观察点**：桌面端「Agent 接入中心」管理引擎发现/安装/升级与多账号池，设置→「进程治理」管休眠与阈值（移动端仅可读已启用列表）；`GET /api/v1/cockpit/engines` 与 `/processes` 返回实时元数据与进程盘点。
 
 ## 5. 如何驱动与验证（How to Drive & Verify）
 
@@ -121,14 +116,15 @@ specs:
   ```bash
   npx tsx --test tests/cockpit-account-auth.test.mjs tests/cockpit-account-isolation.test.mjs tests/cockpit-account-pool.test.mjs tests/cockpit-account-usage-and-redesign.test.mjs tests/cockpit-process-governance.test.mjs tests/cockpit-idle-park.test.mjs
   ```
-- **CLI 扫描与安装单测**：
+- **CLI 扫描、安装与升级单测**：
   ```bash
-  npx tsx --test tests/cockpit-cli-scanner.test.mjs tests/cockpit-cli-installer.test.mjs tests/cockpit-engine-accounts-http.test.mjs
+  npx tsx --test tests/cockpit-cli-scanner.test.mjs tests/cockpit-cli-installer.test.mjs tests/cockpit-cli-updater.test.mjs tests/cockpit-engine-accounts-http.test.mjs
   ```
-- **隔离探针**：`node scripts/probes/cockpit/session-models.mjs`（三家选模协议）、`node scripts/probes/cockpit/codex-background.mjs`（后台命令与进程句柄边界）。
+- **隔离探针**：`node scripts/probes/cockpit/session-models.mjs`（三家选模协议）、`node scripts/probes/cockpit/codex-background.mjs`（后台命令与进程句柄边界）、`npx tsx scripts/probes/cockpit/verify-preset-installs.mjs`（33 项内置预设上游安装源实网可达性巡检）。
 
 ## 6. 活坑记录（Gotchas）
 
-- **Magpie 改 Codex 模型列表不生效、双算终端进程或残留子进程** → ① Magpie 只写 `model_catalog_json` 指向的 `magpie-desktop-models.json` 不改 `config.toml`；② `relay` 把 CLI 路径挂 `argv` 会被外部扫描器双算；③ 正常休眠与临时探测可能漏掉独立 PGID 的 `codex-code-mode-host` → `codexConfigWatchFiles` 同时跟踪 `config.toml`、`model_catalog_json` 与 `magpie-desktop-models.json`（排除 `auth.json` OAuth 刷新）并触发 `reconcileCodexConfigDrift`；本机 `relay` 改经 `relay-command.json` 传参；休眠/EOF/探测统一走后代 PGID 清理（`tests/cockpit-process-governance.test.mjs`、`tests/session-model.test.mjs`）。
-- **Magpie 自定义模型与 ACP 实际选模不一致** → Magpie 顶层 CLI 与 ACP 共用历史，但自定义模型未进入 ACP 实际请求 → 界面模型只认 ACP `configOptions` 上报，不可拿 Magpie 顶层配置充数（`scripts/probes/cockpit/agy-magpie-session.mjs`）。
-- **Pi / OMP 内置工具权限不要伪装成 L1/L2** → Pi / OMP 内置工具默认不发宿主确认事件 → `capabilities.collaboration.safetyTier` 诚实标 `L3-snapshot`，仅在扩展发 `extension_ui_request` 时走宿主拦截，并隐藏未落地的权限切换档位。
+- **Magpie 改 Codex 模型列表不生效 / 双算进程 / 残留子进程** → `codexConfigWatchFiles` 同时跟踪 `config.toml`、`model_catalog_json` 与 `magpie-desktop-models.json` 触发 `reconcileCodexConfigDrift`；本机 `relay` 改经 `relay-command.json` 传参；休眠/EOF/探测统一按独立 PGID 清理后代进程（`tests/cockpit-process-governance.test.mjs`）。
+- **Magpie 自定义模型与 ACP 选模不一致** → 界面模型只认 ACP `configOptions` 上报，不拿 Magpie 顶层配置充数（`scripts/probes/cockpit/agy-magpie-session.mjs`）。
+- **Pi / OMP 权限诚实降级** → 内置工具默认不发宿主确认，`safetyTier` 标 `L3-snapshot`，仅扩展发 `extension_ui_request` 时走宿主拦截。
+- **内置预设安装防批量 404 与跨渠道升级冲突** → 改预设必跑 `verify-preset-installs.mjs` 实网核验，无独立官方 CLI 包标 `manualOnly: true`；升级经 `cli-updater.ts` 按 `realPath` 识别来源同源升级，禁止覆盖 App Bundle / 自定义命令 / 跨渠道二进制。
