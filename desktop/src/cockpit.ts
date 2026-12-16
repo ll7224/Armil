@@ -300,10 +300,42 @@ export interface InstallPrereqStatus {
   detail: string;
 }
 
+export type CockpitCliInstallOrigin =
+  | 'npm'
+  | 'pnpm'
+  | 'bun'
+  | 'homebrew-formula'
+  | 'homebrew-cask'
+  | 'uv'
+  | 'app-bundle'
+  | 'script'
+  | 'custom'
+  | 'unknown';
+
+export type CockpitCliUpdateStatus =
+  | 'up-to-date'
+  | 'update-available'
+  | 'unsupported'
+  | 'error';
+
+export interface CockpitCliUpdateInfo {
+  engine: CockpitEngineId;
+  status: CockpitCliUpdateStatus;
+  installedVersion?: string;
+  latestVersion?: string;
+  installOrigin: CockpitCliInstallOrigin;
+  originPackage?: string;
+  canUpgradeInApp: boolean;
+  upgradeCommand?: string;
+  reason?: string;
+  checkedAt: string;
+}
+
 export interface CockpitInstallSessionView {
   installId: string;
   engine: CockpitEngineId;
   displayName: string;
+  action?: 'install' | 'upgrade';
   command: string;
   manager: InstallManagerKind;
   status: 'running' | 'verifying' | 'succeeded' | 'failed' | 'cancelled';
@@ -311,8 +343,11 @@ export interface CockpitInstallSessionView {
   outputTail: string;
   exitCode?: number;
   error?: string;
+  previousVersion?: string;
+  targetVersion?: string;
   installedVersion?: string;
   selectedPath?: string;
+  retiredSessions?: number;
   authHint?: { command?: string; note: string };
   startedAt: string;
   finishedAt?: string;
@@ -330,7 +365,7 @@ export interface CockpitCatalogEntry {
   safetyTier: EngineSafetyTier;
   capabilities: EngineCapabilities;
   docsUrl?: string;
-  installHint: { command: string; docsUrl: string; note: string };
+  installHint: { command: string; docsUrl: string; note: string; manualOnly?: boolean; upgradeCommand?: string };
   installPrereq?: InstallPrereqStatus;
   authHint?: { command?: string; note: string };
   registered?: boolean;
@@ -578,11 +613,13 @@ export interface CockpitEngineFullView {
   tosAcknowledgedAt?: string;
   lastScannedAt?: string;
   candidates: Array<{ path: string; realPath: string; source: string; version?: string; wrapper?: string }>;
-  installHint: { command: string; docsUrl: string; note: string };
+  installHint: { command: string; docsUrl: string; note: string; manualOnly?: boolean; upgradeCommand?: string };
   poolSummary: CockpitEnginePoolSummary;
   failoverOrder?: string[];
   accounts: CockpitAccountView[];
   status?: CockpitEngineStatus;
+  updateInfo?: CockpitCliUpdateInfo;
+  activeInstall?: CockpitInstallSessionView;
 }
 
 export interface CockpitLoginSessionView {

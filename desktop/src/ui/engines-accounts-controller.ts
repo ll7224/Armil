@@ -161,6 +161,7 @@ export class EnginesAccountsController {
   private selectedEngine: CockpitEngineId = 'agy';
   private loading = false;
   private scanning = false;
+  private checkingUpdates = false;
   private refreshingAccounts = false;
   private notice?: { text: string; tone?: 'info' | 'error' };
   private readonly accountFeedback = new Map<string, AccountActionFeedback>();
@@ -225,6 +226,14 @@ export class EnginesAccountsController {
       ]);
       if (seq !== this.loadSeq) return;
       this.engines = Array.isArray(res?.engines) ? res.engines : [];
+      for (const eng of this.engines) {
+        if (eng.activeInstall) {
+          this.installsByEngine.set(eng.engine, eng.activeInstall);
+          if (eng.activeInstall.status === 'running' || eng.activeInstall.status === 'verifying') {
+            this.scheduleInstallPoll(eng.engine, eng.activeInstall.installId, 700);
+          }
+        }
+      }
       if (cat) {
         this.catalogEntries = Array.isArray(cat.items) ? cat.items : [];
         this.registryState = cat.registry;
@@ -238,6 +247,9 @@ export class EnginesAccountsController {
         }
       }
       this.syncDraftsFromCurrent();
+      if (typeof this.options.client.checkCockpitEngineUpdates === 'function' && this.engines.some(e => e.installed)) {
+        void this.checkEngineUpdates({ force: false, silent: true });
+      }
     } catch (error) {
       if (seq !== this.loadSeq) return;
       this.notice = { text: `读取引擎与账号失败：${(error as Error).message}`, tone: 'error' };
@@ -333,6 +345,7 @@ export class EnginesAccountsController {
       selectedEngine: this.selectedEngine,
       loading: this.loading,
       scanning: this.scanning,
+      checkingUpdates: this.checkingUpdates,
       refreshingAccounts: this.refreshingAccounts,
       notice: this.notice,
       accountFeedback: this.accountFeedback,
@@ -486,8 +499,8 @@ export class EnginesAccountsController {
       }
 
       const selector = [
-        '[data-ea-close]', '[data-ea-scan]', '[data-ea-toggle-engine]', '[data-ea-open-install]',
-        '[data-ea-start-install]', '[data-ea-cancel-install]', '[data-ea-toggle-uninstalled]',
+        '[data-ea-close]', '[data-ea-scan]', '[data-ea-check-updates]', '[data-ea-toggle-engine]', '[data-ea-open-install]',
+        '[data-ea-start-install]', '[data-ea-start-upgrade]', '[data-ea-cancel-install]', '[data-ea-open-docs]', '[data-ea-toggle-uninstalled]',
         '[data-ea-expand-uninstalled-all]', '[data-ea-toggle-expand-all]', '[data-ea-open-skills]',
         '[data-ea-open-processes]', '[data-ea-select-engine]', '[data-ea-pick-candidate]',
         '[data-ea-test-cmd]', '[data-ea-save-cmd]', '[data-ea-refresh-pool]', '[data-ea-open-add]',
@@ -517,6 +530,7 @@ export class EnginesAccountsController {
         return;
       }
       if (target.hasAttribute('data-ea-scan')) { void this.scanEngines(); return; }
+      if (target.hasAttribute('data-ea-check-updates')) { void this.checkEngineUpdates({ force: true, silent: false }); return; }
       if (target.dataset.eaToggleEngine) {
         event.stopPropagation();
         void this.toggleEngineById(target.dataset.eaToggleEngine, target.dataset.eaNextEnabled === '1');
@@ -531,8 +545,19 @@ export class EnginesAccountsController {
         void this.startInstallEngine(target.dataset.eaStartInstall);
         return;
       }
+      if (target.dataset.eaStartUpgrade) {
+        void this.startUpgradeEngine(target.dataset.eaStartUpgrade);
+        return;
+      }
       if (target.dataset.eaCancelInstall) {
         void this.cancelInstallEngine(target.dataset.eaCancelInstall);
+        return;
+      }
+      if (target.dataset.eaOpenDocs) {
+        const docsUrl = target.dataset.eaOpenDocs.trim();
+        if (/^https?:\/\//i.test(docsUrl)) {
+          void this.openBrowserUrl(docsUrl, { manual: true });
+        }
         return;
       }
       if (target.hasAttribute('data-ea-toggle-uninstalled')) {
@@ -1244,6 +1269,75 @@ export class EnginesAccountsController {
     this.installPollTimers.set(engine, timer);
   }
 
+  private async checkEngineUpdates(options: { force?: boolean; silent?: boolean } = {}): Promise<void> {
+    if (this.destroyed || !this.options.isOnline() || this.checkingUpdates) return;
+    if (typeof this.options.client.checkCockpitEngineUpdates !== 'function') {
+      if (!options.silent) {
+        this.notice = { text: '当前核心版本暂不支持检查 Agent 更新', tone: 'error' };
+        this.render();
+      }
+      return;
+    }
+    this.checkingUpdates = true;
+    if (!options.silent) {
+      this.notice = undefined;
+      this.render();
+    }
+    try {
+      const res = await this.options.client.checkCockpitEngineUpdates({ force: options.force });
+      if (this.destroyed) return;
+      if (Array.isArray(res.engines)) {
+        this.engines = res.engines;
+      }
+      if (!options.silent) {
+        const updates = Array.isArray(res.updates) ? res.updates : [];
+        const available = updates.filter(u => u.status === 'update-available');
+        const errors = updates.filter(u => u.status === 'error');
+        if (available.length > 0) {
+          this.notice = { text: `发现 ${available.length} 个已安装 Agent 有新版本，可在对应详情页一键升级` };
+        } else if (errors.length > 0 && updates.every(u => u.status === 'error' || u.status === 'unsupported')) {
+          this.notice = { text: `检查更新失败：${errors[0]?.reason || '上游源暂不可达'}`, tone: 'error' };
+        } else {
+          this.notice = { text: '检查完成：已安装的受支持 Agent 均为最新版本' };
+        }
+      }
+    } catch (error) {
+      if (this.destroyed) return;
+      if (!options.silent) {
+        this.notice = { text: `检查更新失败：${formatErrorText(error)}`, tone: 'error' };
+      }
+    } finally {
+      this.checkingUpdates = false;
+      if (!this.destroyed) this.render();
+    }
+  }
+
+  private async startUpgradeEngine(engine: string): Promise<void> {
+    if (this.destroyed || !this.options.isOnline()) return;
+    if (typeof this.options.client.upgradeCockpitEngine !== 'function') {
+      this.notice = { text: '当前核心版本暂不支持应用内升级，请在终端手动更新后点击「扫描本机」', tone: 'error' };
+      this.render();
+      return;
+    }
+    this.selectedTab = engine;
+    this.selectedEngine = engine;
+    this.notice = undefined;
+    this.render();
+    try {
+      const res = await this.options.client.upgradeCockpitEngine(engine);
+      if (this.destroyed) return;
+      this.installsByEngine.set(engine, res.install);
+      this.render();
+      if (res.install.status === 'running' || res.install.status === 'verifying') {
+        this.scheduleInstallPoll(engine, res.install.installId, 600);
+      }
+    } catch (error) {
+      if (this.destroyed) return;
+      this.notice = { text: `启动升级失败：${formatErrorText(error)}`, tone: 'error' };
+      this.render();
+    }
+  }
+
   private async startInstallEngine(engine: string): Promise<void> {
     if (this.destroyed || !this.options.isOnline()) return;
     if (typeof this.options.client.installCockpitEngine !== 'function') {
@@ -1295,12 +1389,22 @@ export class EnginesAccountsController {
           delete catItem.activeInstall;
         }
         this.syncDraftsFromCurrent();
-        const authSuffix = res.install.authHint?.command ? `；如需登录可运行 ${res.install.authHint.command}` : '';
-        this.notice = { text: `已下载并启用 ${res.install.displayName}${res.install.installedVersion ? ` (v${res.install.installedVersion})` : ''}${authSuffix}` };
+        if (res.install.action === 'upgrade') {
+          const retiredText = res.install.retiredSessions && res.install.retiredSessions > 0
+            ? `，已回收 ${res.install.retiredSessions} 个旧版常驻进程`
+            : '';
+          this.notice = {
+            text: res.install.stage || `已升级 ${res.install.displayName}${res.install.installedVersion ? ` (v${res.install.installedVersion})` : ''}${retiredText}`,
+          };
+        } else {
+          const authSuffix = res.install.authHint?.command ? `；如需登录可运行 ${res.install.authHint.command}` : '';
+          this.notice = { text: `已下载并启用 ${res.install.displayName}${res.install.installedVersion ? ` (v${res.install.installedVersion})` : ''}${authSuffix}` };
+        }
         this.options.onMutated();
         void this.refreshCatalog();
       } else if (res.install.status === 'failed') {
-        this.notice = { text: res.install.error || `${res.install.displayName} 安装失败`, tone: 'error' };
+        const verb = res.install.action === 'upgrade' ? '升级' : '安装';
+        this.notice = { text: res.install.error || `${res.install.displayName} ${verb}失败`, tone: 'error' };
       }
       this.render();
     } catch (error) {
@@ -1316,7 +1420,7 @@ export class EnginesAccountsController {
       const res = await this.options.client.cancelCockpitInstall(installId);
       this.clearInstallPoll(res.install.engine);
       this.installsByEngine.set(res.install.engine, res.install);
-      this.notice = { text: `已取消 ${res.install.displayName} 安装` };
+      this.notice = { text: `已取消 ${res.install.displayName} ${res.install.action === 'upgrade' ? '升级' : '安装'}` };
     } catch (error) {
       this.notice = { text: `取消安装失败：${formatErrorText(error)}`, tone: 'error' };
     }

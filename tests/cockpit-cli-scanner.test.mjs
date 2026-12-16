@@ -72,3 +72,31 @@ test('AP-02: CliScanner detects installed CLIs, versions, host auth, and respect
   const failRes = await scanner.testCommand('codex', ['/nonexistent/codex']);
   assert.equal(failRes.ok, false);
 });
+
+test('CliScanner discovers user-managed npm-global and bun bin dirs aligned with CliInstallManager', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-os-scan-userdirs-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const homeDir = join(root, 'home');
+  const npmGlobalBin = join(homeDir, '.npm-global', 'bin');
+  const bunBin = join(homeDir, '.bun', 'bin');
+  mkdirSync(npmGlobalBin, { recursive: true });
+  mkdirSync(bunBin, { recursive: true });
+
+  const ompBin = makeFakeBin(npmGlobalBin, 'omp', '19.7.0');
+  const piBin = makeFakeBin(bunBin, 'pi', '1.10.0');
+
+  const scanner = new CliScanner({
+    env: { PATH: '', HOME: homeDir },
+    platform: 'linux',
+    includeMacAppBundles: false,
+  });
+  const res = await scanner.scan(['omp', 'pi'], { force: true });
+  const omp = res.find(e => e.engine === 'omp');
+  const pi = res.find(e => e.engine === 'pi');
+  assert.equal(omp.installed, true);
+  assert.equal(omp.selectedPath, ompBin);
+  assert.equal(omp.version, '19.7.0');
+  assert.equal(pi.installed, true);
+  assert.equal(pi.selectedPath, piBin);
+  assert.equal(pi.version, '1.10.0');
+});

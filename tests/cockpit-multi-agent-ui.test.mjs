@@ -391,3 +391,105 @@ test('MA-04 standalone renderEnginesAccountsView preserves full-isolated renderi
   assert.match(html, /aria-expanded="false"/);
   assert.match(html, /限额自动轮换/);
 });
+
+test('Agent Center UI renders update badges, inline upgrade flow, and manualOnly docs guidance without one-click install', () => {
+  const upgradeHtml = renderEnginesAccountsView({
+    engines: [{
+      engine: 'claude-code', kind: 'native', displayName: 'Claude Code', enabled: true, installed: true,
+      selectedPath: '/opt/homebrew/bin/claude', version: '2.1.332',
+      rotationEnabled: false, rotationStrategy: 'priority', candidates: [],
+      installHint: { command: 'npm install -g @anthropic-ai/claude-code', docsUrl: 'https://docs.anthropic.com', note: '' },
+      poolSummary: { total: 1, enabled: 1, ready: 1, cooling: 0, authExpired: 0, unauthenticated: 0, rotationEnabled: false, rotationStrategy: 'priority' },
+      accounts: [],
+      updateInfo: {
+        engine: 'claude-code',
+        status: 'update-available',
+        installedVersion: '2.1.332',
+        latestVersion: '2.1.348',
+        installOrigin: 'homebrew-cask',
+        originPackage: 'claude-code',
+        canUpgradeInApp: true,
+        upgradeCommand: 'brew upgrade --cask claude-code',
+        checkedAt: '2026-12-16T09:00:00Z',
+      },
+    }],
+    selectedTab: 'claude-code',
+    selectedEngine: 'claude-code',
+    loading: false,
+    scanning: false,
+    checkingUpdates: false,
+    refreshingAccounts: false,
+    online: true,
+  });
+  assert.match(upgradeHtml, /data-ea-check-updates/);
+  assert.match(upgradeHtml, /v2\.1\.332 → v2\.1\.348/);
+  assert.match(upgradeHtml, /data-ea-start-upgrade="claude-code"/);
+  assert.match(upgradeHtml, /升级到 v2\.1\.348/);
+  assert.match(upgradeHtml, /Homebrew Cask \(claude-code\)/);
+  assert.match(upgradeHtml, /ea-rail-dot is-accent/);
+
+  const runningUpgradeHtml = renderEnginesAccountsView({
+    engines: [{
+      engine: 'claude-code', kind: 'native', displayName: 'Claude Code', enabled: true, installed: true,
+      selectedPath: '/opt/homebrew/bin/claude', version: '2.1.332',
+      rotationEnabled: false, rotationStrategy: 'priority', candidates: [],
+      installHint: { command: 'npm install -g @anthropic-ai/claude-code', docsUrl: 'https://docs.anthropic.com', note: '' },
+      poolSummary: { total: 1, enabled: 1, ready: 1, cooling: 0, authExpired: 0, unauthenticated: 0, rotationEnabled: false, rotationStrategy: 'priority' },
+      accounts: [],
+    }],
+    installsByEngine: new Map([['claude-code', {
+      installId: 'upg_123456',
+      engine: 'claude-code',
+      displayName: 'Claude Code',
+      action: 'upgrade',
+      command: 'brew upgrade --cask claude-code',
+      manager: 'brew',
+      status: 'running',
+      stage: '正在通过 brew 升级 Claude Code…',
+      outputTail: '$ brew upgrade --cask claude-code',
+      startedAt: '2026-12-16T09:00:00Z',
+    }]]),
+    selectedTab: 'claude-code',
+    selectedEngine: 'claude-code',
+    loading: false,
+    scanning: false,
+    refreshingAccounts: false,
+    online: true,
+  });
+  assert.match(runningUpgradeHtml, /data-ea-upgrade-panel="claude-code"/);
+  assert.match(runningUpgradeHtml, /data-ea-cancel-install="upg_123456"/);
+  assert.match(runningUpgradeHtml, /取消升级/);
+
+  const manualHtml = renderEnginesAccountsView({
+    engines: [],
+    catalogEntries: [{
+      engine: 'trae',
+      displayName: 'Trae CLI',
+      shortName: 'Trae',
+      iconKey: 'trae',
+      category: 'cn',
+      protocol: 'acp',
+      safetyTier: 'L2-host-gate',
+      capabilities: DEFAULT_AGENT_CATALOG.capabilitiesFor('trae'),
+      docsUrl: 'https://github.com/bytedance/trae-agent',
+      installHint: {
+        command: 'git clone https://github.com/bytedance/trae-agent.git',
+        docsUrl: 'https://github.com/bytedance/trae-agent',
+        note: '源码安装',
+        manualOnly: true,
+      },
+      installPrereq: { manager: 'cli', binary: 'manual', available: false, detail: '需按文档手动安装' },
+      installed: false,
+      enabled: false,
+    }],
+    selectedTab: 'trae',
+    selectedEngine: 'trae',
+    loading: false,
+    scanning: false,
+    refreshingAccounts: false,
+    online: true,
+  });
+  assert.match(manualHtml, /data-ea-open-docs="https:\/\/github\.com\/bytedance\/trae-agent"/);
+  assert.match(manualHtml, /打开官方文档/);
+  assert.doesNotMatch(manualHtml, /data-ea-start-install="trae"/);
+});

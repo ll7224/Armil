@@ -46,10 +46,23 @@ export interface EngineModelPreferences {
   modelOrder?: string[];
 }
 
+export type AgentVersionSource =
+  | { kind: 'npm'; package: string }
+  | { kind: 'brew-formula'; name: string }
+  | { kind: 'brew-cask'; name: string }
+  | { kind: 'pypi'; package: string }
+  | { kind: 'unsupported' };
+
 export interface AgentInstallHint {
   command: string;
   docsUrl: string;
   note: string;
+  /** 官方暂未提供独立一键 CLI 包（仅官网应用或源码构建）时标 true，避免 UI 展示必失败的下载按钮 */
+  manualOnly?: boolean;
+  /** 可选显式升级命令覆盖；缺省时由包管理器与本机安装来源自动推导 */
+  upgradeCommand?: string;
+  /** 可选显式远端版本查询源覆盖；缺省时从 command 自动推导 */
+  versionSource?: AgentVersionSource;
 }
 
 export interface AgentAuthHint {

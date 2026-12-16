@@ -1603,6 +1603,40 @@ export class LocalStageExecutor implements StageExecutor {
   }
 
   /**
+   * 任意内置引擎在应用内升级完成后，回收该引擎的旧版常驻进程：
+   * 空闲进程立即优雅休眠，运行中会话标记 retireAfterTurn 并在本轮结束后回收，下一轮透明以新版续接。
+   */
+  reconcileEngineVersionChange(engine: SessionModelEngine, nextVersion?: string): number {
+    const latestVersion = nextVersion?.trim() || undefined;
+    if (!latestVersion) return 0;
+    let signaled = 0;
+    const nowIso = new Date().toISOString();
+    for (const [runKey, entry] of this.activeRuns.entries()) {
+      if (entry.engine !== engine) continue;
+      const record = readJson<LocalRecord>(join(entry.dir, 'local.json'));
+      if (!record || record.engine !== engine || record.acceptedAt || record.handedOffAt || record.parkedAt) continue;
+      const runningVersion = record.cliVersion ?? entry.cliVersion;
+      if (latestVersion && runningVersion && runningVersion === latestVersion) continue;
+      if (entry.retireRequested?.reason === 'version_changed') continue;
+      const verHint = runningVersion && latestVersion
+        ? `（v${runningVersion} → v${latestVersion}）`
+        : latestVersion
+          ? `（v${latestVersion}）`
+          : '';
+      const req: RetireRequestPayload = {
+        reason: 'version_changed',
+        message: `检测到 ${engine} CLI 已升级${verHint}，已自动休眠旧版进程；发消息将以新版自动恢复`,
+        requestedAt: nowIso,
+      };
+      if (this.requestRetireRun(entry, req)) {
+        this.pendingRetireKeys.add(runKey);
+        signaled++;
+      }
+    }
+    return signaled;
+  }
+
+  /**
    * 检测到本机 Codex 配置文件或外部模型目录（如 Magpie model_catalog_json / magpie-desktop-models.json）更新后，
    * 自动回收启动时间早于配置更新时刻的常驻 codex app-server 进程：
    * 空闲会话立即优雅休眠，运行中会话标记 retireAfterTurn 并在本轮结束后回收，避免继续持有旧模型列表。

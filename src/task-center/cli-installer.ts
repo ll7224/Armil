@@ -21,6 +21,7 @@ import { withSystemProxyEnv } from './system-proxy.js';
 
 export type InstallManagerKind = 'npm' | 'brew' | 'uv' | 'sh' | 'cli';
 export type CliInstallStatus = 'running' | 'verifying' | 'succeeded' | 'failed' | 'cancelled';
+export type CliInstallAction = 'install' | 'upgrade';
 
 export interface InstallPrereqStatus {
   manager: InstallManagerKind;
@@ -34,6 +35,7 @@ export interface CliInstallSessionView {
   installId: string;
   engine: EngineId;
   displayName: string;
+  action?: CliInstallAction;
   command: string;
   manager: InstallManagerKind;
   status: CliInstallStatus;
@@ -41,8 +43,11 @@ export interface CliInstallSessionView {
   outputTail: string;
   exitCode?: number;
   error?: string;
+  previousVersion?: string;
+  targetVersion?: string;
   installedVersion?: string;
   selectedPath?: string;
+  retiredSessions?: number;
   authHint?: { command?: string; note: string };
   startedAt: string;
   finishedAt?: string;
@@ -58,6 +63,7 @@ export interface CliInstallVerifyResult {
   installed: boolean;
   selectedPath?: string;
   version?: string;
+  retiredSessions?: number;
   note?: string;
 }
 
@@ -91,6 +97,48 @@ const MAX_RETAINED_SESSIONS = 30;
 const OSC_ESCAPE_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 const SHELL_META_RE = /[|&;<>`$()]/;
+const SAFE_UPGRADE_NPM_RE = /^npm install -g (?:(?:@[a-z0-9._-]+\/)?[a-z0-9][a-z0-9@._+-]*(?:\s+|$))+$/i;
+const SAFE_UPGRADE_BREW_RE = /^brew upgrade (?:--cask )?[a-z0-9][a-z0-9@._+-]{0,63}$/i;
+const SAFE_UPGRADE_UV_RE = /^uv tool upgrade [a-z0-9][a-z0-9._+-]{0,127}$/i;
+
+function isAllowedUpgradeCommand(
+  command: string,
+  spec: AgentLaunchSpec,
+  verifiedBrewPackage?: string,
+): boolean {
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  if (trimmed === spec.meta.installHint.command?.trim()) return true;
+  if (spec.meta.installHint.upgradeCommand && trimmed === spec.meta.installHint.upgradeCommand.trim()) return true;
+  if (SHELL_META_RE.test(trimmed)) return false;
+  if (SAFE_UPGRADE_NPM_RE.test(trimmed)) {
+    const hintCmd = spec.meta.installHint.command?.trim() ?? '';
+    if (!hintCmd.startsWith('npm install -g ')) return false;
+    const stripTag = (p: string) => {
+      const i = p.lastIndexOf('@');
+      return i > 0 ? p.slice(0, i) : p;
+    };
+    const expected = hintCmd.slice('npm install -g '.length).trim().split(/\s+/).filter(t => t && !t.startsWith('-')).map(stripTag);
+    const actual = trimmed.slice('npm install -g '.length).trim().split(/\s+/).filter(t => t && !t.startsWith('-')).map(stripTag);
+    return expected.length > 0 && expected.length === actual.length && expected.every((pkg, idx) => pkg === actual[idx]);
+  }
+  if (SAFE_UPGRADE_UV_RE.test(trimmed)) {
+    const hintCmd = spec.meta.installHint.command?.trim() ?? '';
+    if (!hintCmd.startsWith('uv tool install ')) return false;
+    const expectedPkg = hintCmd.slice('uv tool install '.length).trim().split(/\s+/).find(t => t && !t.startsWith('-'));
+    const actualPkg = trimmed.slice('uv tool upgrade '.length).trim();
+    return Boolean(expectedPkg) && expectedPkg === actualPkg;
+  }
+  if (SAFE_UPGRADE_BREW_RE.test(trimmed)) {
+    const actualTarget = trimmed.replace(/^brew upgrade (?:--cask )?/i, '').trim();
+    const hintCmd = spec.meta.installHint.command?.trim() ?? '';
+    const presetTarget = hintCmd.startsWith('brew install ')
+      ? hintCmd.slice('brew install '.length).trim().split(/\s+/).find(t => t && !t.startsWith('-'))
+      : undefined;
+    return Boolean(actualTarget) && (actualTarget === presetTarget || actualTarget === verifiedBrewPackage);
+  }
+  return false;
+}
 
 function stripAnsi(raw: string): string {
   return raw
@@ -240,10 +288,16 @@ function defaultSpawnInstall(input: {
       onData: cb => { term.onData(cb); },
       onExit: cb => { term.onExit(({ exitCode }) => cb(typeof exitCode === 'number' ? exitCode : 1)); },
       kill: () => {
+        const pid = term.pid;
         try {
-          if (typeof term.pid === 'number' && term.pid > 0) process.kill(-term.pid, 'SIGTERM');
+          if (typeof pid === 'number' && pid > 0) process.kill(-pid, 'SIGTERM');
         } catch { /* ignore */ }
         try { term.kill(); } catch { /* ignore */ }
+        if (typeof pid === 'number' && pid > 0) {
+          setTimeout(() => {
+            try { process.kill(-pid, 'SIGKILL'); } catch { /* already exited */ }
+          }, 1_500).unref();
+        }
       },
     };
   } catch {
@@ -276,11 +330,17 @@ function defaultSpawnInstall(input: {
       onData: cb => { dataListeners.push(cb); },
       onExit: cb => { exitListeners.push(cb); },
       kill: () => {
+        const pid = child.pid;
         try {
-          if (child.pid) process.kill(-child.pid, 'SIGTERM');
+          if (pid) process.kill(-pid, 'SIGTERM');
           else child.kill('SIGTERM');
         } catch {
           try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        }
+        if (pid) {
+          setTimeout(() => {
+            try { process.kill(-pid, 'SIGKILL'); } catch { /* already exited */ }
+          }, 1_500).unref();
         }
       },
     };
@@ -340,7 +400,7 @@ export class CliInstallManager {
     }
   }
 
-  /** 启动受控白名单安装会话；若该引擎正在安装中则幂等返回现有会话 */
+  /** 启动受控白名单安装会话；若该引擎正在安装或升级中则幂等返回现有会话 */
   startInstall(
     engine: EngineId,
     options: { onSucceeded?: (engine: EngineId, ctx: { isCancelled: () => boolean }) => Promise<CliInstallVerifyResult> } = {},
@@ -352,10 +412,69 @@ export class CliInstallManager {
     if (!spec || spec.source === 'custom') {
       throw new EngineAccountError(404, `仅支持对内置目录中的官方 Agent 发起应用内安装：${engine}`);
     }
+    if (spec.meta.installHint?.manualOnly) {
+      throw new EngineAccountError(400, `${spec.meta.displayName} 暂不支持应用内一键安装，请按官方文档手动安装`);
+    }
     const command = spec.meta.installHint?.command?.trim();
     if (!command) {
       throw new EngineAccountError(400, `${spec.meta.displayName} 未声明官方安装命令`);
     }
+
+    return this.launchSession({
+      spec,
+      action: 'install',
+      command,
+      onSucceeded: options.onSucceeded,
+    });
+  }
+
+  /** 启动受控白名单升级会话；与同引擎安装/升级互斥，仅接受校验通过的官方升级命令 */
+  startUpgrade(
+    engine: EngineId,
+    options: {
+      command: string;
+      previousVersion?: string;
+      targetVersion?: string;
+      verifiedBrewPackage?: string;
+      onSucceeded?: (engine: EngineId, ctx: { isCancelled: () => boolean }) => Promise<CliInstallVerifyResult>;
+    },
+  ): CliInstallSessionView {
+    const existing = this.getActiveForEngine(engine);
+    if (existing) return existing;
+
+    const spec: AgentLaunchSpec | undefined = this.catalog.get(engine);
+    if (!spec || spec.source === 'custom') {
+      throw new EngineAccountError(404, `仅支持对内置目录中的官方 Agent 发起应用内升级：${engine}`);
+    }
+    if (spec.meta.installHint?.manualOnly) {
+      throw new EngineAccountError(400, `${spec.meta.displayName} 暂不支持应用内一键升级，请按官方文档手动更新`);
+    }
+    const command = options.command?.trim();
+    if (!command || !isAllowedUpgradeCommand(command, spec, options.verifiedBrewPackage)) {
+      throw new EngineAccountError(400, `${spec.meta.displayName} 的升级命令未通过安全白名单校验`);
+    }
+
+    return this.launchSession({
+      spec,
+      action: 'upgrade',
+      command,
+      previousVersion: options.previousVersion,
+      targetVersion: options.targetVersion,
+      onSucceeded: options.onSucceeded,
+    });
+  }
+
+  private launchSession(input: {
+    spec: AgentLaunchSpec;
+    action: CliInstallAction;
+    command: string;
+    previousVersion?: string;
+    targetVersion?: string;
+    onSucceeded?: (engine: EngineId, ctx: { isCancelled: () => boolean }) => Promise<CliInstallVerifyResult>;
+  }): CliInstallSessionView {
+    const { spec, action, command } = input;
+    const isUpgrade = action === 'upgrade';
+    const verb = isUpgrade ? '升级' : '安装';
 
     const prereq = detectInstallPrereq(command, this.baseEnv);
     if (!this.spawnRunner && !prereq.available) {
@@ -368,15 +487,19 @@ export class CliInstallManager {
     const args = useShell ? ['-c', command] : parts.slice(1);
 
     const searchPath = buildInstallSearchDirs(this.baseEnv).join(delimiter);
+    // 升级 Homebrew 包时不默认注入 HOMEBREW_NO_AUTO_UPDATE=1，避免 brew 命中本地旧索引空跑退出 0
+    const homebrewAutoUpdateEnv = isUpgrade && prereq.manager === 'brew'
+      ? (this.baseEnv.HOMEBREW_NO_AUTO_UPDATE !== undefined ? { HOMEBREW_NO_AUTO_UPDATE: this.baseEnv.HOMEBREW_NO_AUTO_UPDATE } : {})
+      : { HOMEBREW_NO_AUTO_UPDATE: this.baseEnv.HOMEBREW_NO_AUTO_UPDATE ?? '1' };
     const mergedEnv = withSystemProxyEnv({
       ...this.baseEnv,
       PATH: searchPath,
       CI: '1',
       NO_COLOR: '1',
-      HOMEBREW_NO_AUTO_UPDATE: this.baseEnv.HOMEBREW_NO_AUTO_UPDATE ?? '1',
+      ...homebrewAutoUpdateEnv,
     });
 
-    const installId = `inst_${randomUUID().slice(0, 12)}`;
+    const installId = `${isUpgrade ? 'upg' : 'inst'}_${randomUUID().slice(0, 12)}`;
     const nowIso = new Date().toISOString();
     const internal: InternalInstallSession = {
       rawOutput: `$ ${command}\n`,
@@ -384,11 +507,14 @@ export class CliInstallManager {
         installId,
         engine: spec.id,
         displayName: spec.meta.displayName,
+        action,
         command,
         manager: prereq.manager,
         status: 'running',
-        stage: `正在通过 ${prereq.binary} 安装 ${spec.meta.displayName}…`,
+        stage: `正在通过 ${prereq.binary} ${verb} ${spec.meta.displayName}…`,
         outputTail: `$ ${command}`,
+        ...(input.previousVersion ? { previousVersion: input.previousVersion } : {}),
+        ...(input.targetVersion ? { targetVersion: input.targetVersion } : {}),
         ...(spec.meta.authHint ? { authHint: spec.meta.authHint } : {}),
         startedAt: nowIso,
       },
@@ -400,7 +526,7 @@ export class CliInstallManager {
       if (internal.timer) { clearTimeout(internal.timer); internal.timer = undefined; }
       if (internal.view.status === 'cancelled' || internal.view.status === 'succeeded') return;
       internal.view.status = 'failed';
-      internal.view.stage = '安装失败';
+      internal.view.stage = `${verb}失败`;
       internal.view.error = message;
       if (exitCode !== undefined) internal.view.exitCode = exitCode;
       internal.view.finishedAt = new Date().toISOString();
@@ -429,7 +555,7 @@ export class CliInstallManager {
       internal.timer = setTimeout(() => {
         if (internal.view.status !== 'running') return;
         try { internal.handle?.kill(); } catch { /* ignore */ }
-        finishWithError(`安装超时（>${Math.round(this.timeoutMs / 60_000)} 分钟），已中止进程`);
+        finishWithError(`${verb}超时（>${Math.round(this.timeoutMs / 60_000)} 分钟），已中止进程`);
       }, this.timeoutMs);
 
       handle.onData(chunk => {
@@ -447,15 +573,17 @@ export class CliInstallManager {
         if (internal.view.status === 'cancelled') return;
         internal.view.exitCode = code;
         if (code !== 0) {
-          finishWithError(`安装命令退出异常（exit ${code}），请查看下方日志`, code);
+          finishWithError(`${verb}命令退出异常（exit ${code}），请查看下方日志`, code);
           return;
         }
         internal.view.status = 'verifying';
-        internal.view.stage = '安装完成，正在探测 CLI 并启用…';
-        const verifier = options.onSucceeded ?? this.onSucceeded;
+        internal.view.stage = isUpgrade
+          ? '升级完成，正在校验新版本并回收旧进程…'
+          : '安装完成，正在探测 CLI 并启用…';
+        const verifier = input.onSucceeded ?? this.onSucceeded;
         if (!verifier) {
           internal.view.status = 'succeeded';
-          internal.view.stage = '已完成安装并启用';
+          internal.view.stage = isUpgrade ? '已完成升级' : '已完成安装并启用';
           internal.view.finishedAt = new Date().toISOString();
           return;
         }
@@ -463,17 +591,33 @@ export class CliInstallManager {
           if (internal.view.status === 'cancelled') return;
           if (result.selectedPath) internal.view.selectedPath = result.selectedPath;
           if (result.version) internal.view.installedVersion = result.version;
+          if (typeof result.retiredSessions === 'number') internal.view.retiredSessions = result.retiredSessions;
           internal.view.status = 'succeeded';
-          internal.view.stage = result.installed
-            ? `已安装${result.version ? ` v${result.version}` : ''} 并自动启用`
-            : (result.note || '安装命令已退出 0，请点击「扫描本机」或在命令覆盖中指定路径');
+          if (isUpgrade) {
+            const retiredHint = result.retiredSessions && result.retiredSessions > 0
+              ? `，已回收 ${result.retiredSessions} 个旧版常驻进程`
+              : '';
+            if (result.note) {
+              internal.view.stage = result.note;
+            } else if (input.previousVersion && result.version && input.previousVersion !== result.version) {
+              internal.view.stage = `已从 v${input.previousVersion} 升级至 v${result.version}${retiredHint}`;
+            } else if (result.version) {
+              internal.view.stage = `已完成升级（当前 v${result.version}）${retiredHint}`;
+            } else {
+              internal.view.stage = `升级命令已完成${retiredHint}`;
+            }
+          } else {
+            internal.view.stage = result.installed
+              ? `已安装${result.version ? ` v${result.version}` : ''} 并自动启用`
+              : (result.note || '安装命令已退出 0，请点击「扫描本机」或在命令覆盖中指定路径');
+          }
           internal.view.finishedAt = new Date().toISOString();
         }).catch(err => {
-          finishWithError(`安装后自动探测启用失败：${err instanceof Error ? err.message : String(err)}`, 0);
+          finishWithError(`${verb}后自动校验失败：${err instanceof Error ? err.message : String(err)}`, 0);
         });
       });
     } catch (err) {
-      finishWithError(`启动安装进程失败：${err instanceof Error ? err.message : String(err)}`);
+      finishWithError(`启动${verb}进程失败：${err instanceof Error ? err.message : String(err)}`);
     }
 
     return { ...internal.view };
@@ -487,7 +631,7 @@ export class CliInstallManager {
     if (internal.view.status === 'running' || internal.view.status === 'verifying') {
       if (internal.timer) { clearTimeout(internal.timer); internal.timer = undefined; }
       internal.view.status = 'cancelled';
-      internal.view.stage = '已取消安装';
+      internal.view.stage = internal.view.action === 'upgrade' ? '已取消升级' : '已取消安装';
       internal.view.finishedAt = new Date().toISOString();
       try { internal.handle?.kill(); } catch { /* ignore */ }
       internal.handle = undefined;

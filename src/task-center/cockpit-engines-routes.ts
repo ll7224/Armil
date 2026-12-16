@@ -33,6 +33,12 @@ import {
   type CliInstallSessionView,
   type InstallPrereqStatus,
 } from './cli-installer.js';
+import {
+  compareCliVersion,
+  type CliUpdateCheckResult,
+  type CliUpdateCheckTarget,
+  type CliUpdateManager,
+} from './cli-updater.js';
 import { collectAccountUsageSummaries, type CockpitAccountUsageSummary } from './account-usage.js';
 import {
   getBuiltinAgentSpec,
@@ -59,6 +65,7 @@ export interface CockpitEnginesRouteContext {
   skillCatalog?: LocalSkillCatalog;
   registrySync?: AcpRegistrySyncService;
   cliInstaller?: CliInstallManager;
+  cliUpdater?: CliUpdateManager;
   collaborationPresets?: CollaborationPresetStore;
   pricing?: readonly ModelPrice[];
   defaultProject?: () => ProjectConfig | undefined;
@@ -113,6 +120,8 @@ export interface CockpitEngineFullView {
   failoverOrder?: string[];
   accounts: CockpitAccountView[];
   status: ReturnType<LocalModelCatalog['engineStatus']> | undefined;
+  updateInfo?: CliUpdateCheckResult;
+  activeInstall?: CliInstallSessionView;
 }
 
 export interface CockpitCatalogItemView {
@@ -183,6 +192,24 @@ export function buildEngineFullView(
   const skillCounts = ctx.skillCatalog ? ctx.skillCatalog.engineSkillCounts(engine, ctx.defaultProject?.()) : undefined;
   const spec = ctx.engineAccounts.catalog.get(engine);
   const capabilities = ctx.engineAccounts.catalog.capabilitiesFor(engine);
+  const isMobile = Boolean(ctx.actor?.startsWith('mobile:'));
+  const resolvedVersion = scan?.version ?? rec.lastDetectedVersion ?? baseStatus?.version;
+  const activeInstall = isMobile ? undefined : ctx.cliInstaller?.getActiveForEngine(engine);
+  const rawUpdateInfo = ctx.cliUpdater?.getCached(engine, {
+    installedVersion: resolvedVersion,
+    hasCustomCommand: Boolean(rec.customCommand?.length),
+  });
+  const updateInfo = rawUpdateInfo && isMobile
+    ? {
+      engine: rawUpdateInfo.engine,
+      status: rawUpdateInfo.status,
+      ...(rawUpdateInfo.installedVersion ? { installedVersion: rawUpdateInfo.installedVersion } : {}),
+      ...(rawUpdateInfo.latestVersion ? { latestVersion: rawUpdateInfo.latestVersion } : {}),
+      installOrigin: rawUpdateInfo.installOrigin,
+      canUpgradeInApp: false,
+      checkedAt: rawUpdateInfo.checkedAt,
+    }
+    : rawUpdateInfo;
   return {
     engine: rec.engine,
     kind: rec.kind,
@@ -198,7 +225,7 @@ export function buildEngineFullView(
     enabled: rec.enabled,
     installed,
     ...(scan?.selectedPath ?? rec.lastDetectedPath ? { selectedPath: scan?.selectedPath ?? rec.lastDetectedPath } : {}),
-    ...(scan?.version ?? rec.lastDetectedVersion ?? baseStatus?.version ? { version: scan?.version ?? rec.lastDetectedVersion ?? baseStatus?.version } : {}),
+    ...(resolvedVersion ? { version: resolvedVersion } : {}),
     ...(rec.customCommand ? { customCommand: rec.customCommand } : {}),
     ...(rec.customEnv ? { customEnv: rec.customEnv } : {}),
     ...(activeAccountId ? { activeAccountId } : {}),
@@ -214,6 +241,8 @@ export function buildEngineFullView(
     failoverOrder: ctx.accountPool.failoverOrder(engine).map(a => a.id),
     accounts,
     status: baseStatus ? { ...baseStatus, ...(skillCounts ?? {}) } : undefined,
+    ...(updateInfo ? { updateInfo } : {}),
+    ...(activeInstall ? { activeInstall } : {}),
   };
 }
 
@@ -260,7 +289,9 @@ export function buildCockpitCatalogView(ctx: Pick<CockpitEnginesRouteContext, 'e
       iconKey: spec.meta.iconKey,
       docsUrl: spec.meta.docsUrl,
       installHint: spec.meta.installHint,
-      installPrereq: detectInstallPrereq(spec.meta.installHint.command, process.env, prereqCache),
+      installPrereq: spec.meta.installHint.manualOnly
+        ? { manager: 'cli', binary: 'manual', available: false, detail: '需按文档手动安装' }
+        : detectInstallPrereq(spec.meta.installHint.command, process.env, prereqCache),
       ...(spec.meta.authHint ? { authHint: spec.meta.authHint } : {}),
       registered: Boolean(reg),
       enabled: Boolean(reg?.enabled),
@@ -797,6 +828,158 @@ export async function handleCockpitEnginesRoute(
         ...(typeof body.email === 'string' ? { email: body.email } : {}),
       });
       ctx.send(res, 200, { login: session });
+    } catch (error) {
+      sendErr(error);
+    }
+    return true;
+  }
+
+  // POST /api/v1/cockpit/engines/check-updates (只读检查已安装 Agent CLI 远端最新版本)
+  if (path === '/api/v1/cockpit/engines/check-updates' && method === 'POST') {
+    if (!ctx.cliUpdater) {
+      ctx.send(res, 409, { error: '当前核心未启用 CLI 更新检查服务' });
+      return true;
+    }
+    try {
+      const body = await ctx.readJsonBody(req);
+      const force = body.force === true;
+      const requestedEngines = Array.isArray(body.engines)
+        ? body.engines.filter((e): e is SessionModelEngine => typeof e === 'string' && isValidEngineId(e) && ctx.engineAccounts.hasEngine(e))
+        : undefined;
+      const allRegistered = requestedEngines?.length
+        ? requestedEngines.map(id => ctx.engineAccounts.getEngine(id))
+        : ctx.engineAccounts.listEngines();
+
+      const needVersionScan = allRegistered
+        .filter(rec => {
+          const scan = ctx.cliScanner.getCached(rec.engine);
+          const installed = Boolean(scan?.installed || rec.lastDetectedPath || rec.customCommand?.length);
+          const hasVersion = Boolean(scan?.version ?? rec.lastDetectedVersion);
+          return installed && (!scan || !hasVersion);
+        })
+        .map(rec => rec.engine);
+      if (needVersionScan.length) {
+        await runScanAndSyncRegistry(ctx, { engines: needVersionScan, force: false });
+      }
+
+      const targets: CliUpdateCheckTarget[] = [];
+      for (const rec of allRegistered) {
+        const freshRec = ctx.engineAccounts.getEngine(rec.engine);
+        const scan = ctx.cliScanner.getCached(rec.engine);
+        const installed = Boolean(scan?.installed || freshRec.lastDetectedPath || freshRec.customCommand?.length);
+        if (!installed) continue;
+        const selectedPath = scan?.selectedPath ?? freshRec.lastDetectedPath;
+        const matchedCand = selectedPath
+          ? scan?.candidates.find(c => c.path === selectedPath)
+          : scan?.candidates[0];
+        const installedVersion = scan?.version ?? freshRec.lastDetectedVersion ?? ctx.modelCatalog?.engineStatus(rec.engine)?.version;
+        targets.push({
+          engine: rec.engine,
+          installed: true,
+          ...(installedVersion ? { installedVersion } : {}),
+          ...(selectedPath ? { selectedPath } : {}),
+          ...(matchedCand?.realPath ? { realPath: matchedCand.realPath } : {}),
+          hasCustomCommand: Boolean(freshRec.customCommand?.length),
+        });
+      }
+
+      const updates = await ctx.cliUpdater.checkMany(targets, { force });
+      ctx.send(res, 200, { updates, engines: buildAllEnginesFullView(ctx) });
+    } catch (error) {
+      sendErr(error);
+    }
+    return true;
+  }
+
+  // POST /api/v1/cockpit/engines/:engine/upgrade (受控白名单 CLI 升级 + 版本校验 + 常驻进程热回收)
+  const engineUpgradeMatch = /^\/api\/v1\/cockpit\/engines\/([^/]+)\/upgrade$/.exec(path);
+  if (engineUpgradeMatch && method === 'POST') {
+    if (!ctx.cliInstaller || !ctx.cliUpdater) {
+      ctx.send(res, 409, { error: '当前核心未启用应用内 CLI 升级服务' });
+      return true;
+    }
+    const engine = decodeURIComponent(engineUpgradeMatch[1]);
+    if (!resolveKnownEngine(engine, true)) {
+      ctx.send(res, 404, { error: `不支持的引擎：${engine}` });
+      return true;
+    }
+    try {
+      let scan = ctx.cliScanner.getCached(engine);
+      const recBefore = ctx.engineAccounts.getEngine(engine);
+      if (!scan) {
+        const scanned = await runScanAndSyncRegistry(ctx, { engines: [engine], force: false });
+        scan = scanned.find(item => item.engine === engine);
+      }
+      const rec = ctx.engineAccounts.getEngine(engine);
+      const installed = Boolean(scan?.installed || rec.lastDetectedPath || rec.customCommand?.length);
+      if (!installed) {
+        throw new EngineAccountError(409, `${rec.displayName} 尚未安装，请先使用「下载并启用」`);
+      }
+      const selectedPath = scan?.selectedPath ?? rec.lastDetectedPath;
+      const matchedCand = selectedPath
+        ? scan?.candidates.find(c => c.path === selectedPath)
+        : scan?.candidates[0];
+      const previousVersion = scan?.version ?? rec.lastDetectedVersion ?? recBefore.lastDetectedVersion ?? ctx.modelCatalog?.engineStatus(engine)?.version;
+      const cachedUpdate = ctx.cliUpdater.getCached(engine);
+      const plan = ctx.cliUpdater.resolvePlanForTarget({
+        engine,
+        installed: true,
+        ...(previousVersion ? { installedVersion: previousVersion } : {}),
+        ...(selectedPath ? { selectedPath } : {}),
+        ...(matchedCand?.realPath ? { realPath: matchedCand.realPath } : {}),
+        hasCustomCommand: Boolean(rec.customCommand?.length),
+      });
+      if (!plan.canUpgradeInApp || !plan.upgradeCommand) {
+        throw new EngineAccountError(409, plan.reason || `${rec.displayName} 暂不支持应用内直接升级`);
+      }
+
+      const targetVersion = cachedUpdate?.latestVersion;
+      const install = ctx.cliInstaller.startUpgrade(engine, {
+        command: plan.upgradeCommand,
+        ...(previousVersion ? { previousVersion } : {}),
+        ...(targetVersion ? { targetVersion } : {}),
+        ...(plan.verifiedBrewPackage ? { verifiedBrewPackage: plan.verifiedBrewPackage } : {}),
+        onSucceeded: async (targetEngine, { isCancelled }) => {
+          ctx.cliUpdater?.invalidate(targetEngine);
+          const scanned = await runScanAndSyncRegistry(ctx, { engines: [targetEngine], force: true });
+          const entry = scanned.find(item => item.engine === targetEngine);
+          if (isCancelled()) return { installed: Boolean(entry?.installed) };
+          const versionChanged = Boolean(entry?.version && (!previousVersion || entry.version !== previousVersion));
+          const retiredSessions = versionChanged
+            ? (ctx.executor.reconcileEngineVersionChange?.(targetEngine, entry?.version) ?? 0)
+            : 0;
+          ctx.modelCatalog?.updateMonitoredEngines(ctx.engineAccounts.enabledEngines());
+          const updatedRec = ctx.engineAccounts.hasEngine(targetEngine) ? ctx.engineAccounts.getEngine(targetEngine) : undefined;
+          const postPath = entry?.selectedPath ?? updatedRec?.lastDetectedPath;
+          const postCand = postPath ? entry?.candidates.find(c => c.path === postPath) : entry?.candidates[0];
+          if (ctx.cliUpdater && entry?.installed) {
+            await ctx.cliUpdater.checkOne({
+              engine: targetEngine,
+              installed: true,
+              ...(entry.version ? { installedVersion: entry.version } : {}),
+              ...(postPath ? { selectedPath: postPath } : {}),
+              ...(postCand?.realPath ? { realPath: postCand.realPath } : {}),
+              hasCustomCommand: Boolean(updatedRec?.customCommand?.length),
+            }, { force: true }).catch(() => {});
+          }
+          const unchangedWarning = previousVersion
+            && entry?.version
+            && entry.version === previousVersion
+            && targetVersion
+            && compareCliVersion(entry.version, targetVersion) !== null
+            && (compareCliVersion(entry.version, targetVersion) ?? 0) < 0
+            ? `升级命令已退出 0，但当前路径 ${entry.selectedPath ?? ''} 版本仍为 v${entry.version}（可能存在多路径阴影，请展开下方路径覆盖核对）`
+            : undefined;
+          return {
+            installed: Boolean(entry?.installed),
+            ...(entry?.selectedPath ? { selectedPath: entry.selectedPath } : {}),
+            ...(entry?.version ? { version: entry.version } : {}),
+            retiredSessions,
+            ...(unchangedWarning ? { note: unchangedWarning } : {}),
+          };
+        },
+      });
+      ctx.send(res, 202, { install });
     } catch (error) {
       sendErr(error);
     }

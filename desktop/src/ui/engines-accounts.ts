@@ -20,6 +20,7 @@ import {
   type CockpitAccountUsageSummary,
   type CockpitAccountView,
   type CockpitCatalogEntry,
+  type CockpitCliInstallOrigin,
   type CockpitEngineFullView,
   type CockpitEngineId,
   type CockpitEngineStatus,
@@ -93,6 +94,7 @@ export interface EnginesAccountsViewState {
   selectedEngine: CockpitEngineId;
   loading: boolean;
   scanning: boolean;
+  checkingUpdates?: boolean;
   refreshingAccounts: boolean;
   notice?: { text: string; tone?: 'info' | 'error' };
   accountFeedback?: ReadonlyMap<string, AccountActionFeedback>;
@@ -133,6 +135,8 @@ const EA_ICONS = {
   close: reicon('<path d="M6 6l12 12M18 6L6 18"/>'),
   chevDown: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>',
   downloadSm: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M8 11l4 4 4-4M5 19h14"/></svg>',
+  upgrade: reicon('<path d="M12 19V5M7 10l5-5 5 5"/>'),
+  upgradeSm: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M7 10l5-5 5 5"/></svg>',
   arrowRight: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10M9.5 4.5 13 8l-3.5 3.5"/></svg>',
 } as const;
 
@@ -739,6 +743,49 @@ function renderModelPrefsSection(eng: CockpitEngineFullView, state: EnginesAccou
   </section>`;
 }
 
+function formatInstallOriginLabel(origin: CockpitCliInstallOrigin, pkg?: string): string {
+  if (origin === 'homebrew-cask') return pkg ? `Homebrew Cask (${pkg})` : 'Homebrew Cask';
+  if (origin === 'homebrew-formula') return pkg ? `Homebrew (${pkg})` : 'Homebrew';
+  if (origin === 'npm') return pkg ? `npm (${pkg})` : 'npm';
+  if (origin === 'pnpm') return pkg ? `pnpm (${pkg})` : 'pnpm';
+  if (origin === 'bun') return pkg ? `bun (${pkg})` : 'bun';
+  if (origin === 'uv') return pkg ? `uv (${pkg})` : 'uv';
+  if (origin === 'app-bundle') return '桌面应用内置';
+  if (origin === 'script') return '官方安装脚本';
+  if (origin === 'custom') return '自定义命令';
+  return '本机路径';
+}
+
+function renderInlineUpgradePanel(session: CockpitInstallSessionView): string {
+  const pct = session.status === 'succeeded'
+    ? 100
+    : session.status === 'verifying'
+      ? 90
+      : session.status === 'failed'
+        ? 100
+        : 56;
+  const statusText = session.status === 'running'
+    ? '升级中…'
+    : session.status === 'verifying'
+      ? '校验版本并回收旧进程…'
+      : session.status === 'succeeded'
+        ? '已完成'
+        : session.status === 'cancelled'
+          ? '已取消'
+          : '已中止';
+  return `<div class="ea-upgrade-panel" data-ea-upgrade-panel="${esc(session.engine)}" data-ea-install-status="${esc(session.status)}">
+    <div class="ea-install-stage-row">
+      <span class="ea-install-stage${session.status === 'failed' ? ' is-error' : session.status === 'succeeded' ? ' is-ok' : ''}">${esc(session.stage)}</span>
+      <span class="ea-muted-sm">${statusText}</span>
+    </div>
+    <div class="ea-install-bar${session.status === 'running' || session.status === 'verifying' ? ' is-active' : ''}">
+      <div class="ea-install-bar-fill${session.status === 'succeeded' ? ' is-ok' : session.status === 'failed' ? ' is-stop' : ''}" style="width:${pct}%"></div>
+    </div>
+    ${session.error ? `<p class="ea-error" role="alert">${esc(session.error)}</p>` : ''}
+    <pre class="ea-install-log">${esc(session.outputTail || `$ ${session.command}`)}</pre>
+  </div>`;
+}
+
 function renderUninstalledDetailPanel(
   entry: CockpitCatalogEntry,
   state: EnginesAccountsViewState,
@@ -746,14 +793,17 @@ function renderUninstalledDetailPanel(
   const dis = state.online ? '' : ' disabled';
   const install = state.installsByEngine?.get(entry.engine) ?? entry.activeInstall;
   const isRunning = install?.status === 'running' || install?.status === 'verifying';
+  const manualOnly = Boolean(entry.installHint.manualOnly);
   const prereq = entry.installPrereq;
-  const prereqBlocked = prereq ? !prereq.available : false;
+  const prereqBlocked = !manualOnly && Boolean(prereq && !prereq.available);
   const protoLabel = protocolDisplayLabel(entry.protocol, entry.engine);
   const safetyLabel = safetyTierLabel(entry.safetyTier, entry.engine);
   const capTags = capabilityTagsForEngine(entry).filter(tag => tag !== protoLabel && tag !== safetyLabel);
 
   let ctaHtml: string;
-  if (isRunning && install) {
+  if (manualOnly) {
+    ctaHtml = `<button type="button" class="btn-ink ea-btn-sm" data-ea-open-docs="${esc(entry.installHint.docsUrl || entry.docsUrl || '')}">打开官方文档</button>`;
+  } else if (isRunning && install) {
     ctaHtml = `<button type="button" class="btn-line ea-btn-sm" data-ea-cancel-install="${esc(install.installId)}"${dis}>取消安装</button>`;
   } else if (install?.status === 'succeeded') {
     ctaHtml = `<button type="button" class="btn-ink ea-btn-sm" data-ea-select-engine="${esc(entry.engine)}">进入配置</button>`;
@@ -763,11 +813,13 @@ function renderUninstalledDetailPanel(
     ctaHtml = `<button type="button" class="btn-ink ea-btn-sm" data-ea-start-install="${esc(entry.engine)}"${dis}>${EA_ICONS.downloadSm}<span>${install?.status === 'failed' ? '重试下载并启用' : '下载并启用'}</span></button>`;
   }
 
-  const prereqChipHtml = prereq
-    ? `<span class="ea-chip${prereq.available ? ' is-ok' : ' is-warn'}" title="${esc(prereq.binaryPath ?? prereq.detail)}">${esc(prereq.detail)}</span>`
-    : '';
+  const prereqChipHtml = manualOnly
+    ? '<span class="ea-chip">需手动安装</span>'
+    : prereq
+      ? `<span class="ea-chip${prereq.available ? ' is-ok' : ' is-warn'}" title="${esc(prereq.binaryPath ?? prereq.detail)}">${esc(prereq.detail)}</span>`
+      : '';
 
-  const installProgressHtml = install
+  const installProgressHtml = install && !manualOnly
     ? `<div class="ea-install-progress" data-ea-install-status="${esc(install.status)}">
         <div class="ea-install-stage-row">
           <span class="ea-install-stage${install.status === 'failed' ? ' is-error' : install.status === 'succeeded' ? ' is-ok' : ''}">${esc(install.stage)}</span>
@@ -783,10 +835,14 @@ function renderUninstalledDetailPanel(
           <button type="button" class="btn-line ea-btn-xs" data-ea-copy-cmd="${esc(install.authHint?.command ?? entry.authHint?.command ?? '')}">复制登录命令</button>
         </div>` : ''}
       </div>`
-    : `<div class="ea-install-note-row">
-        <span class="ea-muted-sm">${prereqBlocked
-          ? `本机未检测到前置工具 ${prereq?.binary ?? ''}，请先安装前置工具后再点「扫描本机」，或复制上方命令自行安装。`
-          : `点击「下载并启用」后将在本机受控终端中执行上述官方安装命令，安装完成后自动扫描并启用。${entry.authHint?.command ? ` 启用后可在终端运行 ${entry.authHint.command} 登录。` : ''}`}</span>
+    : manualOnly && entry.installHint.note
+      ? ''
+      : `<div class="ea-install-note-row">
+        <span class="ea-muted-sm">${manualOnly
+          ? '官方暂未发布独立一键 CLI 安装包，请按官方文档在本机安装完成后点击顶部「扫描本机」即可自动识别启用。'
+          : prereqBlocked
+            ? `本机未检测到前置工具 ${prereq?.binary ?? ''}，请先安装前置工具后再点「扫描本机」，或复制上方命令自行安装。`
+            : `点击「下载并启用」后将在本机受控终端中执行上述官方安装命令，安装完成后自动扫描并启用。${entry.authHint?.command ? ` 启用后可在终端运行 ${entry.authHint.command} 登录。` : ''}`}</span>
       </div>`;
 
   return `<section class="ea-install-panel" data-ea-install-panel="${esc(entry.engine)}">
@@ -813,7 +869,7 @@ function renderUninstalledDetailPanel(
 
     <div class="ea-block">
       <div class="ea-block-head">
-        <h3 class="ea-block-title">官方安装命令</h3>
+        <h3 class="ea-block-title">${manualOnly ? '手动安装参考' : '官方安装命令'}</h3>
         <button type="button" class="btn-line ea-btn-xs" data-ea-copy-cmd="${esc(entry.installHint.command)}">复制命令</button>
       </div>
       <div class="ea-install-cmd-box">
@@ -872,11 +928,15 @@ function renderDiscoveryModal(
           const copied = modal.copiedKey === entry.engine;
           const activeInstall = installsByEngine?.get(entry.engine) ?? entry.activeInstall;
           const installing = activeInstall?.status === 'running' || activeInstall?.status === 'verifying';
+          const manualOnly = Boolean(entry.installHint.manualOnly);
           let actionHtml: string;
           if (enabled) {
             actionHtml = `<button type="button" class="btn-line ea-btn-sm" data-ea-catalog-open="${esc(entry.engine)}">已启用 · 配置</button>`;
           } else if (installed) {
             actionHtml = `<button type="button" class="btn-ink ea-btn-sm" data-ea-quick-enable="${esc(entry.engine)}"${modal.busy ? ' disabled' : ''}>立即启用</button>`;
+          } else if (manualOnly) {
+            actionHtml = `<button type="button" class="btn-ghost ea-btn-sm" data-ea-copy-install="${esc(entry.engine)}" data-ea-copy-cmd="${esc(entry.installHint.command)}">${copied ? '已复制' : '复制参考'}</button>
+              <button type="button" class="btn-line ea-btn-sm" data-ea-open-docs="${esc(entry.installHint.docsUrl || entry.docsUrl || '')}">官方文档</button>`;
           } else if (installing) {
             actionHtml = `<button type="button" class="btn-line ea-btn-sm" data-ea-open-install="${esc(entry.engine)}">安装中 · 查看</button>`;
           } else {
@@ -891,7 +951,7 @@ function renderDiscoveryModal(
                   <strong>${esc(entry.displayName)}</strong>
                   <span class="ea-chip">${esc(protocolDisplayLabel(entry.protocol, entry.engine))}</span>
                   <span class="ea-chip">${esc(safetyTierLabel(entry.safetyTier, entry.engine))}</span>
-                  ${installed ? '<span class="ea-chip is-ok">本机已安装</span>' : entry.installPrereq ? `<span class="ea-chip${entry.installPrereq.available ? ' is-ok' : ' is-warn'}">${esc(entry.installPrereq.binary)}</span>` : ''}
+                  ${installed ? '<span class="ea-chip is-ok">本机已安装</span>' : manualOnly ? '<span class="ea-chip">手动安装</span>' : entry.installPrereq ? `<span class="ea-chip${entry.installPrereq.available ? ' is-ok' : ' is-warn'}">${esc(entry.installPrereq.binary)}</span>` : ''}
                 </div>
                 <div class="ea-catalog-sub"><code>${esc(entry.installHint.command)}</code></div>
               </div>
@@ -1205,6 +1265,8 @@ interface InstalledRailItem {
   iconKey: string;
   protocol?: CockpitEngineFullView['protocol'];
   version?: string;
+  latestVersion?: string;
+  hasUpdate?: boolean;
   enabled: boolean;
   installed: boolean;
   isFullIsolated: boolean;
@@ -1273,6 +1335,8 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
       iconKey: eng.iconKey || eng.engine,
       protocol: eng.protocol,
       version: eng.version ?? liveStatus?.version,
+      latestVersion: eng.updateInfo?.status === 'update-available' ? eng.updateInfo.latestVersion : undefined,
+      hasUpdate: eng.updateInfo?.status === 'update-available',
       enabled: eng.enabled,
       installed: eng.installed,
       isFullIsolated: isFull,
@@ -1367,7 +1431,11 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
     const brand = brandKey(item.engine);
     const active = !isAll && item.engine === state.selectedEngine ? ' is-active' : '';
     const subParts: string[] = [];
-    if (item.version) subParts.push(`v${item.version}`);
+    if (item.version && item.hasUpdate && item.latestVersion) {
+      subParts.push(`v${item.version} → v${item.latestVersion}`);
+    } else if (item.version) {
+      subParts.push(`v${item.version}`);
+    }
     if (!item.installed) {
       subParts.push('未安装 CLI');
     } else if (!item.enabled) {
@@ -1381,7 +1449,9 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
       ? '<i class="ea-rail-dot is-stop" title="运行告警" aria-hidden="true"></i>'
       : item.hasWarn
         ? '<i class="ea-rail-dot is-warn" title="存在冷却或异常账号" aria-hidden="true"></i>'
-        : '';
+        : item.hasUpdate
+          ? `<i class="ea-rail-dot is-accent" title="可升级至 v${esc(item.latestVersion ?? '')}" aria-hidden="true"></i>`
+          : '';
     return `<div class="ea-rail-row is-brand-${brand}${active}${item.enabled ? '' : ' is-off'}" data-ea-rail-engine="${esc(item.engine)}" data-ea-select-engine="${esc(item.engine)}"${item.draggable ? ` data-ea-drag-engine="${esc(item.engine)}" draggable="true"` : ''}>
       <span class="ea-rail-icon ${agentEngineClass(item.engine)}" aria-hidden="true">${agentEngineIcon(item.iconKey)}</span>
       <span class="ea-rail-text">
@@ -1411,7 +1481,8 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
           const active = !isAll && entry.engine === state.selectedEngine ? ' is-active' : '';
           const inst = state.installsByEngine?.get(entry.engine) ?? entry.activeInstall;
           const installing = inst?.status === 'running' || inst?.status === 'verifying';
-          const mgr = entry.installPrereq?.manager ?? 'cli';
+          const manualOnly = Boolean(entry.installHint.manualOnly);
+          const mgr = manualOnly ? '手动' : (entry.installPrereq?.manager ?? 'cli');
           return `<div class="ea-rail-row is-off${active}" data-ea-uninstalled-row="${esc(entry.engine)}" data-ea-open-install="${esc(entry.engine)}">
             <span class="ea-rail-icon ${agentEngineClass(entry.engine)}" aria-hidden="true">${agentEngineIcon(entry.iconKey || entry.engine)}</span>
             <span class="ea-rail-text">
@@ -1420,7 +1491,9 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
             </span>
             ${installing
               ? `<span class="ea-dl-pill is-installing" data-ea-open-install="${esc(entry.engine)}">${inst?.status === 'verifying' ? '探测中' : '安装中'}</span>`
-              : `<button type="button" class="ea-dl-pill" data-ea-open-install="${esc(entry.engine)}" title="查看安装命令并下载启用"${dis}>${EA_ICONS.downloadSm}<span>下载</span></button>`}
+              : manualOnly
+                ? `<button type="button" class="ea-dl-pill" data-ea-open-install="${esc(entry.engine)}" title="查看官方手动安装指引"${dis}><span>指引</span></button>`
+                : `<button type="button" class="ea-dl-pill" data-ea-open-install="${esc(entry.engine)}" title="查看安装命令并下载启用"${dis}>${EA_ICONS.downloadSm}<span>下载</span></button>`}
           </div>`;
         }).join('')}
         ${!showAllUninstalled && visibleUninstalled.length > DEFAULT_UNINSTALLED_PREVIEW_COUNT
@@ -1546,6 +1619,25 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
       : '';
     const capTags = capabilityTagsForEngine(eng);
     const metaLinks = renderEngineMetaLinks(eng, liveStatus, Boolean(state.canOpenSkills));
+    const updateInfo = eng.updateInfo;
+    const upgradeSession = state.installsByEngine?.get(eng.engine) ?? eng.activeInstall;
+    const isUpgradeSession = upgradeSession?.action === 'upgrade';
+    const isUpgrading = Boolean(isUpgradeSession && (upgradeSession?.status === 'running' || upgradeSession?.status === 'verifying'));
+    const hasNewVersion = Boolean(eng.installed && updateInfo?.status === 'update-available' && updateInfo.latestVersion);
+    const displayVersion = eng.version ?? updateInfo?.installedVersion;
+    const versionBadgeHtml = hasNewVersion
+      ? `<code class="ea-hero-ver is-upgradable" title="${esc(updateInfo?.canUpgradeInApp ? `有新版本 v${updateInfo.latestVersion}` : (updateInfo?.reason ?? `有新版本 v${updateInfo?.latestVersion ?? ''}`))}">${displayVersion ? `v${esc(displayVersion)} → ` : ''}v${esc(updateInfo?.latestVersion ?? '')}</code>`
+      : displayVersion
+        ? `<code class="ea-hero-ver">v${esc(displayVersion)}</code>`
+        : '';
+    const upgradeHeroBtnHtml = isUpgrading && upgradeSession
+      ? `<button type="button" class="btn-line ea-btn-sm" data-ea-cancel-install="${esc(upgradeSession.installId)}"${dis}>取消升级</button>`
+      : hasNewVersion && updateInfo?.canUpgradeInApp
+        ? `<button type="button" class="btn-ink ea-btn-sm" data-ea-start-upgrade="${esc(eng.engine)}"${dis}>${EA_ICONS.upgradeSm}<span>升级到 v${esc(updateInfo.latestVersion ?? '')}</span></button>`
+        : '';
+    const upgradePanelHtml = isUpgradeSession && upgradeSession
+      ? renderInlineUpgradePanel(upgradeSession)
+      : '';
 
     const heroHtml = `<div class="ea-hero" data-ea-engine-hero="${esc(eng.engine)}">
       <div class="ea-hero-main">
@@ -1554,13 +1646,14 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
           <h2>${esc(engineDisplayLabel(eng))}</h2>
           <div class="ea-hero-meta">
             <span class="ea-chip">${esc(protocolDisplayLabel(eng.protocol, eng.engine))}</span>
-            ${eng.version ? `<code class="ea-hero-ver">v${esc(eng.version)}</code>` : ''}
+            ${versionBadgeHtml}
             <span class="ea-chip">${esc(safetyTierLabel(eng.safetyTier, eng.engine))}</span>
             ${metaLinks}
           </div>
         </div>
       </div>
       <div class="ea-hero-actions">
+        ${upgradeHeroBtnHtml}
         <button type="button" class="btn-line ea-btn-sm" data-ea-test-cmd${dis}>测试连接</button>
         ${isCustom ? (state.confirmDeleteCustom === eng.engine
           ? `<button type="button" class="btn-line ea-btn-sm is-danger" data-ea-confirm-delete-custom="${esc(eng.engine)}"${dis}>确认删除</button>
@@ -1574,13 +1667,34 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
       </div>
     </div>
     ${alertBanner}
+    ${upgradePanelHtml}
     ${capTags.length ? `<div class="ea-cap-strip" aria-label="引擎能力标签">
       ${capTags.map(tag => `<span class="ea-cap-item"><i class="ea-cap-dot" aria-hidden="true"></i><span>${esc(tag)}</span></span>`).join('')}
     </div>` : ''}`;
 
+    const cliUpdateRowHtml = eng.installed && updateInfo
+      ? `<div class="ea-cli-update-row" data-ea-update-row="${esc(eng.engine)}">
+          <div class="ea-cli-update-meta">
+            <span>来源：${esc(formatInstallOriginLabel(updateInfo.installOrigin, updateInfo.originPackage))}</span>
+            ${updateInfo.status === 'up-to-date' && updateInfo.latestVersion ? `<span class="ea-chip is-ok">已是最新 v${esc(updateInfo.latestVersion)}</span>` : ''}
+            ${updateInfo.upgradeCommand ? `<code>${esc(updateInfo.upgradeCommand)}</code>` : ''}
+            ${updateInfo.reason ? `<span>${esc(updateInfo.reason)}</span>` : ''}
+          </div>
+          <div class="ea-inline-actions">
+            ${updateInfo.canUpgradeInApp && !isUpgrading && !hasNewVersion && updateInfo.installOrigin === 'script'
+              ? `<button type="button" class="btn-line ea-btn-sm" data-ea-start-upgrade="${esc(eng.engine)}"${dis}>运行官方脚本更新</button>`
+              : ''}
+            ${updateInfo.upgradeCommand
+              ? `<button type="button" class="btn-ghost ea-btn-sm" data-ea-copy-cmd="${esc(updateInfo.upgradeCommand)}">复制升级命令</button>`
+              : ''}
+          </div>
+        </div>`
+      : '';
+
     const cliDrawerHtml = `<details class="ea-cli-drawer">
-      <summary class="ea-cli-summary">${EA_ICONS.sliders}<span>二进制路径、启动参数与环境变量覆盖（免重启生效）</span></summary>
+      <summary class="ea-cli-summary">${EA_ICONS.sliders}<span>二进制路径、版本来源与环境变量覆盖（免重启生效）</span></summary>
       <div class="ea-cli-panel">
+        ${cliUpdateRowHtml}
         ${eng.candidates.length > 1 ? `<div class="ea-candidates"><span>已发现安装：</span>${eng.candidates.map(c => `<button type="button" class="btn-ghost ea-btn-sm" data-ea-pick-candidate="${esc(c.path)}">${esc(c.path)}${c.version ? ` (v${esc(c.version)})` : ''}</button>`).join('')}</div>` : ''}
         <div class="ea-cli-grid">
           <label class="cockpit-branch-field"><span>自定义启动命令（空格分隔，留空恢复自动扫描）</span>
@@ -1669,10 +1783,12 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
         ${state.testResult ? `<p class="${state.testResult.ok ? 'ea-ok' : 'ea-error'}" role="status">${esc(state.testResult.message)}</p>` : ''}
         <div class="ea-toolbar-group">
           ${!eng.installed && !isCustom ? `<div class="ea-install-card">
-            <span class="ea-install-title">安装命令</span>
+            <span class="ea-install-title">${eng.installHint.manualOnly ? '手动安装指引' : '安装命令'}</span>
             <code class="ea-install-cmd">${esc(eng.installHint.command)}</code>
             <button type="button" class="btn-line ea-btn-xs" data-ea-copy-cmd="${esc(eng.installHint.command)}">复制</button>
-            <button type="button" class="btn-ink ea-btn-xs" data-ea-start-install="${esc(eng.engine)}"${dis}>下载并启用</button>
+            ${eng.installHint.manualOnly
+              ? `<button type="button" class="btn-ink ea-btn-xs" data-ea-open-docs="${esc(eng.installHint.docsUrl)}">官方文档</button>`
+              : `<button type="button" class="btn-ink ea-btn-xs" data-ea-start-install="${esc(eng.engine)}"${dis}>下载并启用</button>`}
           </div>` : ''}
           ${cliDrawerHtml}
         </div>
@@ -1690,6 +1806,7 @@ export function renderEnginesAccountsPageBody(state: EnginesAccountsViewState): 
       </div>
       <div class="ea-header-right">
         <span class="ea-global-stat">已装 ${installedCount} · 已启 ${enabledCount} · 7D <b class="${globalCostCls}">${esc(globalCostText)}</b> (<span class="ea-cat-tok">${esc(formatCompactTokens(global7d.tokens))}</span>)${latestProbeLabel ? ` · ${esc(latestProbeLabel)}` : ''}</span>
+        <button type="button" class="btn-line ea-top-btn" data-ea-check-updates${dis || (state.checkingUpdates ? ' disabled' : '')}>${EA_ICONS.upgrade}<span>${state.checkingUpdates ? '检查中…' : '检查更新'}</span></button>
         <button type="button" class="btn-line ea-top-btn" data-ea-scan${dis || (state.scanning ? ' disabled' : '')}>${EA_ICONS.scan}<span>${state.scanning ? '扫描中…' : '扫描本机'}</span></button>
         ${showAddAccountBtn ? `<button type="button" class="btn-ink ea-top-btn" data-ea-open-add="oauth"${dis}>${EA_ICONS.plus}<span>添加账号</span></button>` : ''}
       </div>
