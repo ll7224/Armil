@@ -252,3 +252,60 @@ test('CD2-05 Redline 6: loop detector triggers blockedReason=loop_detected on re
     h.cleanup();
   }
 });
+
+test('CD2-05 Redline 6: 解除循环熔断只放行被拦下的那一次——复检与重复派发各多走一轮后仍会熔断，新消息不算放行', async () => {
+  const h = setupHarness();
+  const send = (op, body) => sendFileBoxRequest({ dir: h.attached.collabDir, nonce: h.attached.nonce, stageId: h.attached.stageId }, op, body);
+  const settle = id => h.coordinator.onChildRoundSettled(h.store.getDelegation(id).childStageId, { sessionState: 'review', conclusion: '仍有问题' });
+  // 主会话空闲：每轮结果立即送达，放行时没有待送达结果可顺带唤醒
+  h.setParentRunning(false);
+  try {
+    const first = await send('delegate', { to: 'codex', mode: 'readonly', title: '持续复检', task: '首轮检查' });
+    assert.equal(first.ok, true);
+    const id = first.data.delegationId;
+    await settle(id);
+    for (let run = 1; run <= 3; run++) {
+      const cont = await send('delegate', { continueDelegationId: id, task: `第 ${run} 次复检`, evidence: `证据 ${run}` });
+      assert.equal(cont.ok, true, cont.error);
+      await settle(id);
+    }
+    const blocked = await send('delegate', { continueDelegationId: id, task: '第 4 次复检', evidence: '证据 4' });
+    assert.equal(blocked.code, 'LOOP_DETECTED');
+    assert.match(blocked.error, /解除循环熔断/);
+
+    // 用户只发新消息（开新链）不等于放行
+    h.coordinator.beginUserChain(h.parent.id, '继续处理');
+    assert.equal((await send('delegate', { continueDelegationId: id, task: '第 4 次复检', evidence: '证据 4' })).code, 'LOOP_DETECTED');
+
+    // 停靠条「解除循环熔断」：提示消失，空闲主会话收到一次提醒，第 4 次复检真正启动
+    const wakeupsBefore = h.wakeups.length;
+    const state = await h.coordinator.setAutoResumePaused(h.parent.id, false);
+    assert.equal(state.blockedReason, undefined);
+    assert.equal(h.wakeups.length, wakeupsBefore + 1);
+    assert.match(h.wakeups.at(-1).msg, /^\[循环熔断已解除\] 用户已放行子任务「持续复检」再复检一轮/);
+    const released = await send('delegate', { continueDelegationId: id, task: '第 4 次复检', evidence: '证据 4' });
+    assert.equal(released.ok, true, released.error);
+    assert.equal(released.data.runNumber, 4);
+    await settle(id);
+    // 只放行一轮：第 5 次复检再次熔断
+    assert.equal((await send('delegate', { continueDelegationId: id, task: '第 5 次复检', evidence: '证据 5' })).code, 'LOOP_DETECTED');
+
+    // 同链重复派发同理：放行后第 3 次能派出，第 4 次再次熔断
+    h.coordinator.beginUserChain(h.parent.id, '重复派发');
+    const same = { to: 'codex', mode: 'readonly', title: '重复审查', task: '检查同一段边界逻辑' };
+    for (let i = 0; i < 2; i++) {
+      const r = await send('delegate', same);
+      assert.equal(r.ok, true, r.error);
+      await settle(r.data.delegationId);
+    }
+    assert.equal((await send('delegate', same)).code, 'LOOP_DETECTED');
+    await h.coordinator.setAutoResumePaused(h.parent.id, false);
+    assert.match(h.wakeups.at(-1).msg, /用户已放行重复派发「重复审查」一次/);
+    const third = await send('delegate', same);
+    assert.equal(third.ok, true, third.error);
+    await settle(third.data.delegationId);
+    assert.equal((await send('delegate', same)).code, 'LOOP_DETECTED');
+  } finally {
+    h.cleanup();
+  }
+});

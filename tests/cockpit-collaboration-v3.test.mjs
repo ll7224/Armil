@@ -257,6 +257,87 @@ test('AC-05: no duplicate dispatch, unchanged recheck needs new evidence, old re
   assert.equal(h.deliveries.length, 2);
 });
 
+test('AC-05: 收口回执换了 evidence 措辞会追加新条目——响应列出仍卡住的原文 evidence，照抄后才收口，状态点名是哪个任务', async t => {
+  const h = fixture(t);
+  const d = await h.start();
+  await h.settle(d, success);
+  const pendingEvidence = 'Armil/App/AppState.swift, ArmilTests/SyncTests.swift';
+  const first = await h.receipt(h.get(d), [{ decision: 'pending', evidence: pendingEvidence, reason: '已修复，发起复检 #4' }]);
+  assert.equal(first.data.handled, false);
+  assert.deepEqual(first.data.unresolved.map(f => [f.delegationId, f.decision, f.evidence]), [[d.id, 'pending', pendingEvidence]]);
+  assert.match(first.data.nextAction, /逐字相同/);
+
+  // 现场复现：收口时 evidence 多列了文件，回执被追加，旧的待处理条目原样保留
+  const reworded = await h.receipt(h.get(d), [{ ...finding, evidence: `${pendingEvidence}, Armil/Core/APIClient.swift` }]);
+  assert.equal(reworded.data.handled, false);
+  assert.equal(reworded.data.deliveryGap, '还有待处理的发现');
+  assert.deepEqual(reworded.data.unresolved.map(f => f.evidence), [pendingEvidence]);
+  assert.equal(h.get(d).task.findings.length, 2);
+  const state = h.c.buildCollaborationState(h.parent.id);
+  assert.equal(state.deliveryGap, '还有待处理的发现');
+  assert.deepEqual(state.deliveryGapDelegationIds, [d.id]);
+  const sidebar = h.c.buildCollaborationSummariesBatch([h.store.getWorkItem(h.parent.id)]).get(h.parent.id);
+  assert.deepEqual(sidebar.deliveryGapDelegationIds, [d.id]);
+
+  // 照抄原 evidence 但漏写验证：换成「缺验证」缺口，仍点名同一任务
+  const unverified = await h.receipt(h.get(d), [{ ...finding, evidence: pendingEvidence, verification: undefined }]);
+  assert.deepEqual(unverified.data.unresolved.map(f => [f.decision, f.evidence]), [['adopted', pendingEvidence]]);
+  assert.equal(h.c.buildCollaborationState(h.parent.id).deliveryGap, '已采用的发现尚缺验证依据');
+  assert.deepEqual(h.c.buildCollaborationState(h.parent.id).deliveryGapDelegationIds, [d.id]);
+
+  // 照抄原 evidence 并附验证：覆盖旧条目，缺口和点名一起消失
+  const closed = await h.receipt(h.get(d), [{ ...finding, evidence: pendingEvidence }]);
+  assert.equal(closed.data.handled, true);
+  assert.equal(closed.data.unresolved, undefined);
+  const after = h.c.buildCollaborationState(h.parent.id);
+  assert.equal(after.deliveryGap, undefined);
+  assert.equal(after.deliveryGapDelegationIds, undefined);
+});
+
+test('AC-05: 复检熔断时提醒主 Agent 原样收口待处理回执；用户解除后同一任务能再复检一轮，新一轮清掉旧回执', async t => {
+  const h = fixture(t);
+  const d = await h.start();
+  await h.settle(d, success);
+  for (let run = 1; run <= 3; run++) {
+    await h.receipt(h.get(d), [{ decision: 'pending', evidence: `复检 ${run} 范围`, reason: '已修复，发起复检' }]);
+    const next = await h.start({ continueDelegationId: d.id, task: `复检 #${run}`, evidence: `新证据 ${run}` });
+    await h.settle(next, { ...success, execution: { ...execution, inputSeq: run + 1 } });
+  }
+  await h.receipt(h.get(d), [{ decision: 'pending', evidence: '复检 4 范围', reason: '已修复，发起复检 #4' }]);
+  const blocked = await h.delegate({ continueDelegationId: d.id, task: '复检 #4', evidence: '新证据 4' });
+  assert.equal(blocked.code, 'LOOP_DETECTED');
+  assert.match(blocked.error, /解除循环熔断/);
+  assert.match(blocked.error, /按原 evidence 逐字改写本任务的 1 条待处理发现/);
+  assert.equal(h.c.buildCollaborationState(h.parent.id).blockedReason, 'loop_detected');
+
+  await h.c.setAutoResumePaused(h.parent.id, false);
+  const released = await h.start({ continueDelegationId: d.id, task: '复检 #4', evidence: '新证据 4' });
+  assert.equal(released.task.runNo, 5);
+  assert.equal(released.task.findings, undefined, '新一轮复检清掉上一轮的回执');
+});
+
+test('§3.2: 用户开了新链但还没委派时，时间线头部汇总回退到卡片所在的链，不再显示「全链共启动 0 次」', async t => {
+  const h = fixture(t);
+  const d = await h.start();
+  await h.settle(d, success);
+  await h.receipt(h.get(d));
+  const oldChain = h.get(d).chainId;
+  h.c.beginUserChain(h.parent.id, '提交并推送');
+  const state = h.c.buildCollaborationState(h.parent.id);
+  assert.notEqual(state.activeChainId, oldChain, '新消息开了新链');
+  assert.equal(state.activeChainUsed, 0, '额度仍按当前链计算');
+  assert.equal(state.activeChainSummary.chainId, oldChain);
+  assert.equal(state.activeChainSummary.startedCount, 1);
+  const sidebar = h.c.buildCollaborationSummariesBatch([h.store.getWorkItem(h.parent.id)]).get(h.parent.id);
+  assert.deepEqual(sidebar.activeChainSummary, state.activeChainSummary);
+
+  // 当前链一旦有了委派，头部就回到当前链
+  h.tree = 'v2';
+  const next = await h.start({ task: '核查推送前的改动' });
+  assert.equal(next.chainId, state.activeChainId);
+  assert.equal(h.c.buildCollaborationState(h.parent.id).activeChainSummary.chainId, state.activeChainId);
+});
+
 test('AC-05: dual review uses two distinct real engines on the same tree; one valid report survives a retry', async t => {
   const h = fixture(t, dual, [relay, official, second]);
   const a = await h.start();

@@ -560,6 +560,20 @@ export function delegationWorkbenchHtml(opts: DelegationWorkbenchRenderOptions):
 }
 
 /**
+ * 会话主区上方的交付缺口提示条（子任务都结束后才显示）。
+ * 缺口来自未处理完的发现时，按核心给出的 deliveryGapDelegationIds 点名是哪个协作任务；
+ * 否则用户在时间线里只看到一排「已完成」，找不到卡在哪。
+ */
+export function deliveryGapBarHtml(collab: SessionCollaborationState | undefined): string {
+  if (!collab?.deliveryGap || collab.delegations.some(d => isActiveDelegationStatus(d.status))) return '';
+  const titles = (collab.deliveryGapDelegationIds ?? [])
+    .map(id => collab.delegations.find(d => d.id === id)?.title)
+    .filter((title): title is string => !!title);
+  const named = titles.length === 0 ? '' : titles.length === 1 ? `：${titles[0]}` : `：${titles[0]} 等 ${titles.length} 项`;
+  return `<div class="cv-gap" role="status">${esc(collab.deliveryGap + named)} <button type="button" data-collab-timeline-open>查看协作</button></div>`;
+}
+
+/**
  * B+C 融合：右侧分屏工作台内的「协作链路时间线」总览视图（与子会话透视/Diff 共享右侧工作台）。
  */
 export function collaborationTimelineWorkbenchHtml(opts: {
@@ -576,6 +590,8 @@ export function collaborationTimelineWorkbenchHtml(opts: {
   const strategyText = policy?.enabled ? collaborationStrategyLabel(strategy) : '未开启';
   const delegations = collab?.delegations ?? [];
   const active = delegations.filter(d => isActiveDelegationStatus(d.status));
+  /** 核心点名的、结果还卡在未处理发现上的任务 */
+  const gapIds = new Set(collab?.deliveryGapDelegationIds ?? []);
   const used = collab?.activeChainUsed ?? 0;
   const limit = collab?.activeChainLimit ?? policy?.maxDelegationsPerChain ?? 6;
   const readinessLabel = !policy?.enabled
@@ -653,6 +669,8 @@ export function collaborationTimelineWorkbenchHtml(opts: {
         const isActive = isActiveDelegationStatus(d.status);
         const canDiff = d.changedFilesCount > 0 || Boolean(d.readonlyBreachFiles?.length);
         const snippet = singleLineExcerpt(d.error || (isActive ? d.livePreview : d.conclusion) || delegationStatusLabel(d.status), 110);
+        // 子会话跑完≠已收口：结果卡在未处理完的发现上时，改用透视页同款任务状态，别再只写「已完成」。
+        const statusText = d.task && gapIds.has(d.id) ? taskStatus(d) : delegationStatusLabel(d.status);
         return `<div class="wb-tl-node ${tone}" data-wb-tl-node="${esc(d.id)}">
           <div class="wb-tl-axis">
             <span class="wb-tl-dot ${tone}" aria-hidden="true"></span>
@@ -667,7 +685,7 @@ export function collaborationTimelineWorkbenchHtml(opts: {
                 ${d.continuedFromRun > 0 ? `<span class="dlg-pill is-muted">复检 #${d.continuedFromRun}</span>` : ''}
               </div>
               <div class="wb-tl-card-right">
-                <span class="dlg-status-pill ${tone}">${esc(delegationStatusLabel(d.status))}</span>
+                <span class="dlg-status-pill ${tone}">${esc(statusText)}</span>
                 <span class="n wb-tl-elapsed" data-dlg-elapsed="${esc(d.id)}">${esc(elapsed)}</span>
               </div>
             </div>

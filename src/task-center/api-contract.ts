@@ -1416,6 +1416,7 @@ export const ChainExecutionSummarySchema = z.object({
 
 export const SessionCollaborationStateSchema = z.object({
   deliveryGap: z.string().optional(),
+  deliveryGapDelegationIds: z.array(z.string()).optional(),
   policy: SessionCollaborationPolicySchema,
   activeChainId: z.string().optional(),
   activeChainUsed: z.number().int(),
