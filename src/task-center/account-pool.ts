@@ -14,6 +14,7 @@
 import type {
   EngineAccountRegistry,
   LocalAccountRecord,
+  LocalEngineRecord,
 } from './engine-account-registry.js';
 import {
   classifyRuntimeAlert,
@@ -159,10 +160,14 @@ export class AccountPoolSelector {
    * 按与 `pickAccount` 完全一致的就绪过滤、预切阈值分区与策略排序，计算该引擎当前真实的自动接力顺序。
    * 仅包含 `enabled && status === 'ready'` 的可调度账号，与重复调用 `pickAccount(excludeAccountIds)` 保持 1:1 一致。
    */
-  failoverOrder(engine: SessionModelEngine, modelHint?: string): LocalAccountRecord[] {
-    const eng = this.registry.getEngine(engine);
+  failoverOrder(
+    engine: SessionModelEngine,
+    modelHint?: string,
+    preloaded?: { engineRecord?: LocalEngineRecord; accounts?: readonly LocalAccountRecord[] },
+  ): LocalAccountRecord[] {
+    const eng = preloaded?.engineRecord ?? this.registry.getEngine(engine);
     if (!eng.enabled) return [];
-    const enabled = this.registry.listAccounts(engine).filter(a => a.enabled);
+    const enabled = (preloaded?.accounts ?? this.registry.listAccounts(engine)).filter(a => a.enabled);
     if (enabled.length === 0) return [];
     if (!eng.rotationEnabled) {
       const chosen = enabled.find(a => a.id === eng.activeAccountId) ?? enabled[0];

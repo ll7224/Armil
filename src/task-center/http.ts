@@ -279,7 +279,7 @@ export interface TaskCenterApiDeps {
   maxSseReplayEvents?: number;
   /** 激活会话 SSE 增量流的合并节流间隔（毫秒），默认 50ms */
   sessionStreamThrottleMs?: number;
-  controls?: Pick<TaskScheduler, 'workItemControls' | 'controlWorkItem' | 'publishOptions' | 'requestedAgentsReason' | 'instructWorkItem' | 'decideInstruction'> & Partial<Pick<TaskScheduler, 'runExclusiveSessionAction'>>;
+  controls?: Pick<TaskScheduler, 'workItemControls' | 'controlWorkItem' | 'publishOptions' | 'requestedAgentsReason' | 'instructWorkItem' | 'decideInstruction'> & Partial<Pick<TaskScheduler, 'runExclusiveSessionAction' | 'nudge'>>;
   releaseRecovery?: Pick<ReleaseGateExecutor, 'missingReceipt' | 'attachReceipt'>;
   /** 桌面接入配置；旧核心与只读调用者可以不启用 */
   setup?: SetupService;
@@ -845,6 +845,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       notifyParentChanged: (_parentWorkItemId, parentStageId) => {
         deps.cockpit?.executor.notifySessionChange(parentStageId);
       },
+      nudgeScheduler: deps.controls?.nudge ? () => deps.controls!.nudge!() : undefined,
     }))
     : undefined;
   if (delegationCoordinator && !deps.cockpit?.delegationCoordinator) {

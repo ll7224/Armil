@@ -63,7 +63,7 @@ import { withSystemProxyEnv } from './system-proxy.js';
 import { buildRoundError, buildSessionSystemEventsState, classifyProviderFault, classifySessionFault, claudeResultText, cloneSessionGoalState, CODEX_THREAD_STATUS_PROMPT, createClaudeReplayParser, goalCapabilitiesForEngine, inputActor, inputAttachments, inputClientId, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, publicSessionError, redactSessionSecrets, rpcErrorText, roundHasSideEffects, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type NativeSubagentRecord, type SessionContextUsage, type SessionFault, type SessionGoalState, type SessionInput, type SessionQueuedInput, type SessionQueuePausedReason, type SessionRound, type SessionRoundError, type SessionRoundHandoff, type SessionRoundRetrySource, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode, type UnifiedCockpitPermissionMode } from './permission.js';
 import { adaptEffortForModel, adaptServiceTierForModel, classifyRuntimeAlert, codexConfigFingerprint, codexConfigWatchFiles, isSessionModelEngine, normalizeEffortLevels, normalizeRequestedEffort, normalizeRequestedModel, normalizeRequestedServiceTier, readCodexConfiguredDefault, readCodexConfiguredEffort, validateSessionEffort, validateSessionModel, validateSessionServiceTier, type LocalModelCatalog, type SessionModelEngine, type SessionModelOption, type SessionServiceTierOption } from './session-model.js';
-import type { EngineAccountRegistry } from './engine-account-registry.js';
+import type { EngineAccountRegistry, LocalAccountRecord, LocalEngineRecord, ProjectAccountPolicy } from './engine-account-registry.js';
 import type { AccountPoolSelector } from './account-pool.js';
 import { applyAccountEnvironment, prepareAccountEnvironment } from './account-isolation.js';
 import { captureFsSnapshot, diffFsSnapshotsStrict, formatFsSnapshotStat, hasGitAncestor, isFsSnapshotRef } from './fs-snapshot.js';
@@ -901,11 +901,13 @@ function computeRunningLastActivityAt(params: {
 
 export class LocalStageExecutor implements StageExecutor {
   private readonly sessionCache = new Map<string, {
-    signature: string;
-    value: LocalCockpitSession;
-    currentAttemptRounds: SessionRound[];
-    stageStatus: StageTask['status'];
-    stageUpdatedAt: string;
+    signature?: string;
+    baseSignature?: string;
+    value?: LocalCockpitSession;
+    currentAttemptRounds?: SessionRound[];
+    stageStatus?: StageTask['status'];
+    stageUpdatedAt?: string;
+    runtime?: { baseSignature: string; value: LocalCockpitSession };
   }>();
   /** Read-only view cache for `session().resume` so 1.5s cockpit polls never block the event loop on synchronous lsof/ps/git checks. */
   private readonly resumeViewCache = new Map<string, {
@@ -1134,14 +1136,18 @@ export class LocalStageExecutor implements StageExecutor {
   }
 
   /** 判断某活跃父会话是否已在运行中且未注入协作环境（开启协作时给用户轻提示，空闲时可无缝休眠重建） */
-  hasLiveCollaborationEnv(stage: StageTask): { live: boolean; hasEnv: boolean; idle: boolean } {
+  hasLiveCollaborationEnv(stage: StageTask, options: { allowCachedProcess?: boolean } = {}): { live: boolean; hasEnv: boolean; idle: boolean } {
     const record = this.record(stage);
     if (!record) return { live: false, hasEnv: false, idle: true };
-    const states = this.processStates(record, this.dir(stage));
+    const states = this.processStates(record, this.dir(stage), options.allowCachedProcess ? { allowCached: true } : {});
     const live = states.relay === 'alive' || states.cli === 'alive';
-    const view = this.session(stage);
+    const hasEnv = Boolean(record.collaborationEnabled && record.collabDir);
+    if (!live || hasEnv) {
+      return { live, hasEnv, idle: !live };
+    }
+    const view = this.sessionSnapshotForRuntime(stage);
     const idle = view.state !== 'running' && !view.pendingInputs.length && !view.approvals.some(a => a.status === 'pending');
-    return { live, hasEnv: Boolean(record.collaborationEnabled && record.collabDir), idle };
+    return { live, hasEnv, idle };
   }
 
   /** 获取某工作项最新尝试记录中的工作区上下文（供 DelegationCoordinator 为子会话共享工作区） */
@@ -4841,7 +4847,7 @@ export class LocalStageExecutor implements StageExecutor {
     // 必须校验 attempt、stage.status 与 stage.updatedAt，避免阶段转为 completed/needs_attention 后仍返回旧热缓存状态
     const cached = this.sessionCache.get(stage.id);
     if (
-      cached
+      cached?.value
       && cached.value.attempt === stage.attempts
       && cached.stageStatus === stage.status
       && cached.stageUpdatedAt === stage.updatedAt
@@ -4943,6 +4949,32 @@ export class LocalStageExecutor implements StageExecutor {
     };
   }
 
+  /**
+   * 仅供协作协调器、推送与内部状态查询使用（只读 rounds / state / approvals / pendingInputs / goal）：
+   * 优先 O(1) 复用 `sessionCache` 中底层文件版本（`baseSignature`）一致的主视图，
+   * 绝不因 `workspaceMeta` 或初始参数差异驱逐 `sessionForWorkItem` 的主缓存。
+   */
+  sessionSnapshotForRuntime(stage: StageTask): LocalCockpitSession {
+    if (!stage.attempts) return this.sessionUncached(stage, 'auto', []).value;
+    const chain = this.sessionChain(stage);
+    const baseSignature = this.sessionBaseSignature(stage, chain);
+    const existing = this.sessionCache.get(stage.id);
+    if (existing?.value && existing.baseSignature === baseSignature) {
+      return existing.value;
+    }
+    if (existing?.runtime && existing.runtime.baseSignature === baseSignature) {
+      return existing.runtime.value;
+    }
+    const { value } = this.sessionUncached(stage, 'auto', chain);
+    if (existing) {
+      existing.runtime = { baseSignature, value };
+    } else {
+      this.sessionCache.set(stage.id, { runtime: { baseSignature, value } });
+      if (this.sessionCache.size > 100) this.sessionCache.delete(this.sessionCache.keys().next().value!);
+    }
+    return value;
+  }
+
   session(
     stage: StageTask,
     initialPermissionMode: CockpitPermissionMode = 'auto',
@@ -4954,7 +4986,8 @@ export class LocalStageExecutor implements StageExecutor {
     if (!stage.attempts) return this.sessionUncached(stage, initialPermissionMode, [], initialModel, initialEffort, workspaceMeta, initialServiceTier).value;
     const chain = this.sessionChain(stage);
     const key = stage.id;
-    const signature = this.sessionSignature(stage, initialPermissionMode, initialModel, initialEffort, chain, workspaceMeta, initialServiceTier);
+    const baseSignature = this.sessionBaseSignature(stage, chain);
+    const signature = this.sessionSignatureFromBase(baseSignature, initialPermissionMode, initialModel, initialEffort, workspaceMeta, initialServiceTier);
     const attachLiveOverlays = (view: LocalCockpitSession): LocalCockpitSession => {
       let next = view;
       const latestRecord = chain.at(-1)?.record;
@@ -4986,7 +5019,7 @@ export class LocalStageExecutor implements StageExecutor {
       return { ...next, workspace: restWorkspace };
     };
     const cached = this.sessionCache.get(key);
-    if (cached?.signature === signature) {
+    if (cached?.value && cached.signature === signature) {
       this.sessionCache.delete(key);
       const updated = attachLiveOverlays(cached.value);
       cached.value = updated;
@@ -4996,7 +5029,7 @@ export class LocalStageExecutor implements StageExecutor {
         const prevResume = updated.resume;
         if (prevResume?.available === resume.available && prevResume?.reason === resume.reason) {
           if (resume.available) return updated;
-          const restart = this.publicRestartState(this.restartStateCoreSync(stage, resume, cached.currentAttemptRounds));
+          const restart = this.publicRestartState(this.restartStateCoreSync(stage, resume, cached.currentAttemptRounds ?? []));
           const prevRestart = updated.restart;
           if (prevRestart?.available === restart.available && prevRestart?.reason === restart.reason && prevRestart?.kind === restart.kind) {
             return updated;
@@ -5011,6 +5044,7 @@ export class LocalStageExecutor implements StageExecutor {
     this.sessionCache.delete(key);
     this.sessionCache.set(key, {
       signature,
+      baseSignature,
       value,
       currentAttemptRounds,
       stageStatus: stage.status,
@@ -6947,61 +6981,98 @@ export class LocalStageExecutor implements StageExecutor {
 
   /** 只读取已接入账号与已知目录，不做网络探测，不将连接配置交给桌面。 */
   collaborationRoutes(agent: AgentConfig, projectId: string): Route[] {
-    const { engine } = agent;
-    const capabilities = this.engineCatalog().get(engine)?.capabilities;
-    if (!isSessionModelEngine(engine) || !capabilities?.collaboration.asChild) return [];
-    const tier = capabilities.collaboration.safetyTier === 'L1-sandbox' ? 1 : capabilities.collaboration.safetyTier === 'L2-host-gate' ? 2 : 3;
+    return this.collaborationRoutesForAgents([agent], projectId);
+  }
+
+  /** 批量生成多个 Agent 的可用协作组合：一次预取引擎/账号/项目策略，消除 N×6 次重复 SQLite 查询与 O(M²) 模型扫描。 */
+  collaborationRoutesForAgents(agents: readonly AgentConfig[], projectId: string): Route[] {
+    if (!agents.length) return [];
     const registry = this.options.engineAccounts;
-    const eng = registry?.hasEngine(engine) ? registry.getEngine(engine) : undefined;
-    if (eng && !eng.enabled) return [];
-    const accounts = eng ? registry!.listAccounts(engine) : [];
-    const policy = eng ? registry!.getProjectPolicy(projectId, engine) : undefined;
-    const catalog = this.options.modelCatalog?.catalogForAgent({ engine, model: agent.model, models: agent.models, modelPrefs: eng?.modelPrefs });
-    const order = this.options.accountPool && eng ? this.options.accountPool.failoverOrder(engine, agent.model) : [];
-    const pool = [...new Set([...order.map(a => a.id), ...accounts.map(a => a.id)])].map(id => accounts.find(a => a.id === id));
-    if (!accounts.length && (!policy || (!policy.blockRelays && policy.mode === 'inherit'))) pool.push(undefined);
+    const enginesByKey = new Map<string, LocalEngineRecord>();
+    const accountsByEngine = new Map<string, LocalAccountRecord[]>();
+    let policiesByEngine: Record<string, ProjectAccountPolicy> | undefined;
+    if (registry) {
+      const allEngines = registry.listEngines();
+      for (const e of allEngines) enginesByKey.set(e.engine, e);
+      for (const acct of registry.listAccounts()) {
+        let list = accountsByEngine.get(acct.engine);
+        if (!list) { list = []; accountsByEngine.set(acct.engine, list); }
+        list.push(acct);
+      }
+      policiesByEngine = registry.listProjectPolicies(projectId, allEngines);
+    }
     const routes: Route[] = [];
-    for (const a of pool) {
-      if (a && (!a.enabled || (policy && policy.mode !== 'inherit' && !policy.allowedAccountIds.includes(a.id))
-        || (policy?.blockRelays && isRelayAccount(a)))) continue;
-      const acct = a && this.options.modelCatalog?.accountCatalog(engine, a.id);
-      const acctOptions = acct?.options.length
-        ? applyModelPreferences(acct.options, eng?.modelPrefs, modelId => ({ value: modelId, label: modelId })).options
-        : undefined;
-      const explicit = a?.config?.models?.length ? a.config.models : acctOptions?.map(o => o.value);
-      const configured = a?.config?.defaultModel ?? eng?.modelPrefs?.defaultModel ?? acct?.detectedDefault;
-      const preferred = configured ?? (agent.model && agent.model !== 'default' ? agent.model : catalog?.resolvedDefaultModel);
-      const models = explicit?.length ? [...explicit] : a && isRelayAccount(a) ? [configured ?? 'default']
-        : [...(catalog?.options.map(o => o.value) ?? agent.models ?? [])];
-      if (preferred && (!explicit?.length && (!a || !isRelayAccount(a) || configured) || models.includes(preferred))) models.unshift(preferred);
-      const known = [...new Set(models.filter(m => m && m !== 'default'))];
-      const routeLabel = publicExecutionLabel(a?.routeLabel ?? acct?.routeLabel) ?? (a && isRelayAccount(a) ? '中转渠道' : a ? '官方渠道' : '本机配置');
-      const accountLabel = publicExecutionLabel(a?.label) ?? '本机默认';
-      const group = a?.baseUrl ? accounts.filter(b => b.baseUrl?.replace(/\/+$/, '') === a.baseUrl!.replace(/\/+$/, '')).map(b => b.id).sort()[0] : undefined;
-      const channel = a && isRelayAccount(a) ? `relay:${group ?? routeLabel}` : 'native';
-      for (const model of capabilities.modelSwitch === 'none' || !known.length ? ['default'] : known) {
-        const opt = acct?.options.find(o => o.value === model) ?? catalog?.options.find(o => o.value === model);
-        const supported = capabilities.effort
-          ? normalizeEffortLevels([
-            ...(opt?.supportedEfforts ?? []),
-            ...(opt?.defaultEffort ? [opt.defaultEffort] : []),
-          ])
+    for (const agent of agents) {
+      const { engine } = agent;
+      const capabilities = this.engineCatalog().get(engine)?.capabilities;
+      if (!isSessionModelEngine(engine) || !capabilities?.collaboration.asChild) continue;
+      const tier = capabilities.collaboration.safetyTier === 'L1-sandbox' ? 1 : capabilities.collaboration.safetyTier === 'L2-host-gate' ? 2 : 3;
+      const eng = enginesByKey.get(engine);
+      if (eng && !eng.enabled) continue;
+      const accounts = eng ? (accountsByEngine.get(engine) ?? []) : [];
+      const policy = eng ? policiesByEngine?.[engine] : undefined;
+      const catalog = this.options.modelCatalog?.catalogForAgent({ engine, model: agent.model, models: agent.models, modelPrefs: eng?.modelPrefs });
+      const catalogOptByModel = new Map((catalog?.options ?? []).map(o => [o.value, o]));
+      const order = this.options.accountPool && eng
+        ? this.options.accountPool.failoverOrder(engine, agent.model, { engineRecord: eng, accounts })
+        : [];
+      const accountById = new Map(accounts.map(a => [a.id, a]));
+      const pool: Array<LocalAccountRecord | undefined> = [...new Set([...order.map(a => a.id), ...accounts.map(a => a.id)])]
+        .map(id => accountById.get(id));
+      if (!accounts.length && (!policy || (!policy.blockRelays && policy.mode === 'inherit'))) pool.push(undefined);
+      const relayGroupByBaseUrl = new Map<string, string>();
+      for (const b of accounts) {
+        if (!b.baseUrl) continue;
+        const norm = b.baseUrl.replace(/\/+$/, '');
+        const prev = relayGroupByBaseUrl.get(norm);
+        if (!prev || b.id < prev) relayGroupByBaseUrl.set(norm, b.id);
+      }
+      const displayName = engine === 'agy' && agent.role.trim().toLowerCase() === 'agy' ? 'Antigravity' : (agent.role || agent.id);
+      for (const a of pool) {
+        if (a && (!a.enabled || (policy && policy.mode !== 'inherit' && !policy.allowedAccountIds.includes(a.id))
+          || (policy?.blockRelays && isRelayAccount(a)))) continue;
+        const acct = a && this.options.modelCatalog?.accountCatalog(engine, a.id);
+        const acctOptByModel = acct?.options.length ? new Map(acct.options.map(o => [o.value, o])) : undefined;
+        const acctOptions = acct?.options.length
+          ? applyModelPreferences(acct.options, eng?.modelPrefs, modelId => ({ value: modelId, label: modelId })).options
           : undefined;
-        const efforts: Array<string | undefined> = supported?.length ? supported : [undefined];
-        const defaultEffort = supported?.length
-          ? (opt?.defaultEffort && supported.includes(opt.defaultEffort) ? opt.defaultEffort
-            : supported.includes('high') ? 'high' : supported.includes('medium') ? 'medium' : supported[0])
-          : undefined;
-        for (const effort of efforts) {
-          const id = [agent.id, engine, model, effort ?? '', a?.id ?? '', channel].map(encodeURIComponent).join('|');
-          const unavailable = a && a.status !== 'ready' ? (a.status === 'cooling' ? `冷却中${a.cooldownUntil ? ` · ${a.cooldownUntil}` : ''}`
-            : a.status === 'auth_expired' ? '认证失效' : '未登录') : undefined;
-          const displayName = engine === 'agy' && agent.role.trim().toLowerCase() === 'agy' ? 'Antigravity' : (agent.role || agent.id);
-          routes.push({ id, agentId: agent.id, name: displayName, engine, tier, model, effort,
-            ...(defaultEffort && effort === defaultEffort ? { defaultEffort: true } : {}),
-            accountId: a?.id, accountLabel, channel, routeLabel, unavailable, unverified: !acct?.probedAt || !!acct?.error,
-            ...(capabilities.modelSwitch === 'none' ? { cannotPinModel: true } : {}),
-            fixedAccount: !!eng && !eng.rotationEnabled });
+        const explicit = a?.config?.models?.length ? a.config.models : acctOptions?.map(o => o.value);
+        const configured = a?.config?.defaultModel ?? eng?.modelPrefs?.defaultModel ?? acct?.detectedDefault;
+        const preferred = configured ?? (agent.model && agent.model !== 'default' ? agent.model : catalog?.resolvedDefaultModel);
+        const models = explicit?.length ? [...explicit] : a && isRelayAccount(a) ? [configured ?? 'default']
+          : [...(catalog?.options.map(o => o.value) ?? agent.models ?? [])];
+        if (preferred && (!explicit?.length && (!a || !isRelayAccount(a) || configured) || models.includes(preferred))) models.unshift(preferred);
+        const known = [...new Set(models.filter(m => m && m !== 'default'))];
+        const routeLabel = publicExecutionLabel(a?.routeLabel ?? acct?.routeLabel) ?? (a && isRelayAccount(a) ? '中转渠道' : a ? '官方渠道' : '本机配置');
+        const accountLabel = publicExecutionLabel(a?.label) ?? '本机默认';
+        const group = a?.baseUrl ? relayGroupByBaseUrl.get(a.baseUrl.replace(/\/+$/, '')) : undefined;
+        const channel = a && isRelayAccount(a) ? `relay:${group ?? routeLabel}` : 'native';
+        const unavailable = a && a.status !== 'ready' ? (a.status === 'cooling' ? `冷却中${a.cooldownUntil ? ` · ${a.cooldownUntil}` : ''}`
+          : a.status === 'auth_expired' ? '认证失效' : '未登录') : undefined;
+        const unverified = !acct?.probedAt || !!acct?.error;
+        const cannotPinModel = capabilities.modelSwitch === 'none';
+        const fixedAccount = !!eng && !eng.rotationEnabled;
+        for (const model of cannotPinModel || !known.length ? ['default'] : known) {
+          const opt = acctOptByModel?.get(model) ?? catalogOptByModel.get(model);
+          const supported = capabilities.effort
+            ? normalizeEffortLevels([
+              ...(opt?.supportedEfforts ?? []),
+              ...(opt?.defaultEffort ? [opt.defaultEffort] : []),
+            ])
+            : undefined;
+          const efforts: Array<string | undefined> = supported?.length ? supported : [undefined];
+          const defaultEffort = supported?.length
+            ? (opt?.defaultEffort && supported.includes(opt.defaultEffort) ? opt.defaultEffort
+              : supported.includes('high') ? 'high' : supported.includes('medium') ? 'medium' : supported[0])
+            : undefined;
+          for (const effort of efforts) {
+            const id = [agent.id, engine, model, effort ?? '', a?.id ?? '', channel].map(encodeURIComponent).join('|');
+            routes.push({ id, agentId: agent.id, name: displayName, engine, tier, model, effort,
+              ...(defaultEffort && effort === defaultEffort ? { defaultEffort: true } : {}),
+              accountId: a?.id, accountLabel, channel, routeLabel, unavailable, unverified,
+              ...(cannotPinModel ? { cannotPinModel: true } : {}),
+              fixedAccount });
+          }
         }
       }
     }
@@ -7065,10 +7136,10 @@ export class LocalStageExecutor implements StageExecutor {
     return this.options.env?.HOME ?? process.env.HOME ?? homedir();
   }
 
-  private sessionSignature(stage: StageTask, initialPermissionMode: CockpitPermissionMode, initialModel: string, initialEffort: string,
+  private sessionBaseSignature(
+    stage: StageTask,
     chain: Array<{ attempt: number; dir: string; record: LocalRecord }>,
-    workspaceMeta?: SessionWorkspaceViewMeta,
-    initialServiceTier = 'default'): string {
+  ): string {
     const attempts = chain.map(({ attempt, dir, record }) => {
       const log = stageLogPath(this.options.dataDir, stage.id, attempt);
       const logVer = fileVersion(log);
@@ -7104,6 +7175,23 @@ export class LocalStageExecutor implements StageExecutor {
       }
       return [attempt, `${log}:${logVer ?? '-'}`, ...paths.map(path => `${path}:${fileVersion(path) ?? '-'}`)];
     });
+    const retriedVer = fileVersion(this.retriedFilePath(stage.id)) ?? '-';
+    const restartInputVer = `${fileVersion(this.restartInputFilePath(stage.id)) ?? '-'}:${fileVersion(this.failedRestartsFilePath(stage.id)) ?? '-'}`;
+    const preWakeupVer = !chain.length ? (fileVersion(join(this.dir(stage), 'pending-wakeup.json')) ?? '-') : '-';
+    const subLogPaths = this.activeSubagentLogPaths.get(stage.id) ?? [];
+    const subVers = subLogPaths.length ? subLogPaths.map(p => `${p}:${fileVersion(p) ?? '-'}`) : null;
+    return JSON.stringify([stage.id, stage.attempts, stage.status, stage.updatedAt, stage.error, stage.attentionReason, stage.resumedFrom, Boolean(stage.resumeRequest), stage.agentId,
+      retriedVer, restartInputVer, preWakeupVer, subVers, attempts]);
+  }
+
+  private sessionSignatureFromBase(
+    baseSignature: string,
+    initialPermissionMode: CockpitPermissionMode,
+    initialModel: string,
+    initialEffort: string,
+    workspaceMeta?: SessionWorkspaceViewMeta,
+    initialServiceTier = 'default',
+  ): string {
     const sigWorkspaceMeta = workspaceMeta
       ? {
           ...(workspaceMeta.mode ? { mode: workspaceMeta.mode } : {}),
@@ -7114,13 +7202,7 @@ export class LocalStageExecutor implements StageExecutor {
           ...(workspaceMeta.initialPrompt?.text ? { initialPromptText: workspaceMeta.initialPrompt.text } : {}),
         }
       : null;
-    const retriedVer = fileVersion(this.retriedFilePath(stage.id)) ?? '-';
-    const restartInputVer = `${fileVersion(this.restartInputFilePath(stage.id)) ?? '-'}:${fileVersion(this.failedRestartsFilePath(stage.id)) ?? '-'}`;
-    const preWakeupVer = !chain.length ? (fileVersion(join(this.dir(stage), 'pending-wakeup.json')) ?? '-') : '-';
-    const subLogPaths = this.activeSubagentLogPaths.get(stage.id) ?? [];
-    const subVers = subLogPaths.length ? subLogPaths.map(p => `${p}:${fileVersion(p) ?? '-'}`) : null;
-    return JSON.stringify([stage.id, stage.attempts, stage.status, stage.updatedAt, stage.error, stage.attentionReason, stage.resumedFrom, Boolean(stage.resumeRequest), stage.agentId,
-      initialPermissionMode, normalizeRequestedModel(initialModel), normalizeRequestedEffort(initialEffort), normalizeRequestedServiceTier(initialServiceTier), sigWorkspaceMeta, retriedVer, restartInputVer, preWakeupVer, subVers, attempts]);
+    return JSON.stringify([baseSignature, initialPermissionMode, normalizeRequestedModel(initialModel), normalizeRequestedEffort(initialEffort), normalizeRequestedServiceTier(initialServiceTier), sigWorkspaceMeta]);
   }
 
   private codexHome(): string {

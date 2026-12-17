@@ -24,7 +24,7 @@ import { MergeGateExecutor } from './merge-gate.js';
 import { ReleaseGateExecutor } from './release-gate.js';
 import { DockerStageExecutor, readStageLog } from './docker-executor.js';
 import { LocalStageExecutor } from './local-executor.js';
-import { LocalModelCatalog, isSessionModelEngine, normalizeRequestedEffort, normalizeRequestedModel } from './session-model.js';
+import { LocalModelCatalog, isSessionModelEngine } from './session-model.js';
 import { HostKeepAwakeService } from './host-keep-awake.js';
 import { extractCockpitPushCandidate, PushRelayService } from './push-relay.js';
 import { LocalSkillCatalog } from './session-skills.js';
@@ -368,14 +368,7 @@ const buildLivePushCandidate = (stageId: string) => {
   if (!stage) return undefined;
   const item = store.getWorkItem(stage.workItemId);
   if (!item || item.template !== 'session' || item.archivedAt) return undefined;
-  const cockpitAgents = engineAccounts ? engineAccounts.cockpitAgents() : config.agents;
-  const agent = cockpitAgents.find(candidate => candidate.id === (stage.agentId ?? item.requestedAgents?.develop));
-  const session = localCli.session(
-    stage,
-    item.permissionMode ?? agent?.permissionMode ?? 'auto',
-    normalizeRequestedModel(item.model ?? agent?.model),
-    normalizeRequestedEffort(item.effort),
-  );
+  const session = localCli.sessionSnapshotForRuntime(stage);
   const pendingApp = session.approvals.find(req => req.status === 'pending' && !req.questions?.length);
   const pendingQ = session.approvals.find(req => req.status === 'pending' && Boolean(req.questions?.length));
   const activeDelegations = !item.parentWorkItemId ? store.listActiveDelegations(item.id) : [];

@@ -407,11 +407,23 @@ export class TaskScheduler {
     this.store.settleInstructions(workItemId);
   }
 
+  private nudgePending = false;
+
   /** 立即执行一轮，然后按 pollIntervalMs 周期执行 */
   start(): void {
     this.stopping = false;
     void this.tick();
     this.timer = setInterval(() => void this.tick(), this.options.pollIntervalMs);
+  }
+
+  /** 合并微任务立即唤醒一次调度，避免新建协作子会话等待 pollIntervalMs 轮询周期 */
+  nudge(): void {
+    if (this.stopping || this.nudgePending) return;
+    this.nudgePending = true;
+    queueMicrotask(() => {
+      this.nudgePending = false;
+      if (!this.stopping) void this.tick();
+    });
   }
 
   /** 停止调度并中止全部执行；认领保留在数据库，由下一个核心核对 */

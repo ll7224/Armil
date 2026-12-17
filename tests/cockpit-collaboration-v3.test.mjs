@@ -1150,3 +1150,111 @@ test('reviewEvidence: non-Codex reviewer locked effort falls back to requestedEf
   await hCodex.receipt(hCodex.get(dCodex));
   assert.ok(hCodex.gap(), 'Codex reviewer with mismatched reportedEffort must fail verification');
 });
+
+test('Perf: sessionSnapshotForRuntime reuses sessionCache without eviction, collaborationRoutesForAgents batches registry reads, TaskScheduler.nudge coalesces ticks, and config stat cache invalidates on change', async t => {
+  const { mkdirSync, unlinkSync, writeFileSync } = await import('node:fs');
+  const { TaskScheduler } = await import('../src/task-center/scheduler.ts');
+  const { readClaudeConfiguredDefault, readCodexConfiguredDefault } = await import('../src/task-center/session-model.ts');
+
+  const dir = mkdtempSync(join(tmpdir(), 'collab-perf-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { db } = openDatabase(join(dir, 'task-center.sqlite'));
+  t.after(() => db.close());
+  const registry = new EngineAccountRegistry({ db, dataDir: dir });
+
+  // 1) collaborationRoutesForAgents batches listEngines/listAccounts/listProjectPolicies to 1 call each
+  let listEnginesCalls = 0;
+  let listAccountsCalls = 0;
+  let listPoliciesCalls = 0;
+  const origListEngines = registry.listEngines.bind(registry);
+  const origListAccounts = registry.listAccounts.bind(registry);
+  const origListPolicies = registry.listProjectPolicies.bind(registry);
+  registry.listEngines = (...args) => { listEnginesCalls++; return origListEngines(...args); };
+  registry.listAccounts = (...args) => { listAccountsCalls++; return origListAccounts(...args); };
+  registry.listProjectPolicies = (...args) => { listPoliciesCalls++; return origListPolicies(...args); };
+
+  const fakeCatalog = {
+    catalogForAgent: ({ engine }) => ({
+      defaultModel: engine === 'codex' ? 'gpt-5' : 'claude-haiku-5-5',
+      resolvedDefaultModel: engine === 'codex' ? 'gpt-5' : 'claude-haiku-5-5',
+      allowCustom: true,
+      options: [
+        {
+          value: engine === 'codex' ? 'gpt-5' : 'claude-haiku-5-5',
+          label: engine === 'codex' ? 'GPT-5' : 'Haiku',
+          source: 'cli',
+          defaultEffort: 'high',
+          supportedEfforts: ['high', 'low', 'medium'],
+        },
+      ],
+    }),
+    accountCatalog: () => undefined,
+  };
+  const executor = new LocalStageExecutor({ dataDir: dir, engineAccounts: registry, modelCatalog: fakeCatalog });
+
+  const routes = executor.collaborationRoutesForAgents([
+    { id: 'claude', role: 'Claude', engine: 'claude-code', models: ['claude-haiku-5-5'], capabilities: ['develop'] },
+    { id: 'codex', role: 'Codex', engine: 'codex', models: ['gpt-5'], capabilities: ['develop'] },
+  ], 'p1');
+  assert.equal(listEnginesCalls, 1, 'listEngines should be fetched once across all agents');
+  assert.equal(listAccountsCalls, 1, 'listAccounts should be fetched once across all agents');
+  assert.equal(listPoliciesCalls, 1, 'listProjectPolicies should be fetched once across all agents');
+  assert.deepEqual(routes.filter(r => r.agentId === 'claude').map(r => r.effort), ['low', 'medium', 'high']);
+  assert.equal(routes.find(r => r.agentId === 'claude' && r.effort === 'high')?.defaultEffort, true);
+
+  // 2) sessionSnapshotForRuntime hits the sessionCache entry populated with workspaceMeta without thrashing
+  const stage = {
+    id: 'st-cache-1', workItemId: 'wi-cache-1', stage: 'develop', status: 'claimed',
+    attempts: 1, maxAttempts: 3, agentId: 'claude', createdAt: '2026-12-14T00:00:00.000Z', updatedAt: '2026-12-14T00:00:00.000Z',
+  };
+  const wsMeta = { mode: 'local', projectWorkspaceDir: dir, projectBaseRef: 'HEAD' };
+  const full1 = executor.session(stage, 'auto', 'claude-haiku-5-5', 'high', wsMeta, 'default');
+  const snap = executor.sessionSnapshotForRuntime(stage);
+  const full2 = executor.session(stage, 'auto', 'claude-haiku-5-5', 'high', wsMeta, 'default');
+  assert.equal(snap, full1, 'sessionSnapshotForRuntime must reuse cached full view when baseSignature matches');
+  assert.equal(full2, full1, 'subsequent session() with workspaceMeta must remain a cache hit without eviction');
+
+  // Calling sessionSnapshotForRuntime first on an uncached stage must not break sessionSidebarSummary
+  const stage2 = {
+    id: 'st-cache-2', workItemId: 'wi-cache-2', stage: 'develop', status: 'claimed',
+    attempts: 1, maxAttempts: 3, agentId: 'claude', createdAt: '2026-12-14T00:00:00.000Z', updatedAt: '2026-12-14T00:00:00.000Z',
+  };
+  const snap2 = executor.sessionSnapshotForRuntime(stage2);
+  const summary2 = executor.sessionSidebarSummary(stage2);
+  assert.equal(snap2.stageId, 'st-cache-2');
+  assert.equal(summary2.summaryOnly, true);
+
+  // 3) TaskScheduler.nudge coalesces multiple calls into a single immediate microtask tick
+  const store = new TaskStore(db);
+  let ticks = 0;
+  const scheduler = new TaskScheduler(store, { run: async () => ({ outcome: 'completed', summary: '' }) }, () => [], {
+    owner: 'test', agents: new Map(), pollIntervalMs: 60_000,
+  });
+  scheduler.tick = async () => { ticks++; };
+  scheduler.nudge();
+  scheduler.nudge();
+  scheduler.nudge();
+  assert.equal(ticks, 0);
+  await new Promise(resolve => queueMicrotask(resolve));
+  assert.equal(ticks, 1, 'multiple rapid nudges should coalesce into one immediate tick');
+
+  // 4) session-model config stat cache updates when file changes or is removed
+  const claudeDir = join(dir, 'claude-home');
+  const codexDir = join(dir, 'codex-home');
+  mkdirSync(claudeDir, { recursive: true });
+  mkdirSync(codexDir, { recursive: true });
+  const claudeSettings = join(claudeDir, 'settings.json');
+  const codexConfig = join(codexDir, 'config.toml');
+  writeFileSync(claudeSettings, JSON.stringify({ model: 'claude-sonnet-4' }));
+  writeFileSync(codexConfig, 'model = "gpt-5.1"\n');
+  assert.equal(readClaudeConfiguredDefault({ CLAUDE_CONFIG_DIR: claudeDir }), 'claude-sonnet-4');
+  assert.equal(readCodexConfiguredDefault({ CODEX_HOME: codexDir, HOME: dir }), 'gpt-5.1');
+  writeFileSync(claudeSettings, JSON.stringify({ model: 'claude-opus-4-updated' }));
+  writeFileSync(codexConfig, 'model = "gpt-5.4-updated"\n');
+  assert.equal(readClaudeConfiguredDefault({ CLAUDE_CONFIG_DIR: claudeDir }), 'claude-opus-4-updated');
+  assert.equal(readCodexConfiguredDefault({ CODEX_HOME: codexDir, HOME: dir }), 'gpt-5.4-updated');
+  unlinkSync(claudeSettings);
+  unlinkSync(codexConfig);
+  assert.equal(readClaudeConfiguredDefault({ CLAUDE_CONFIG_DIR: claudeDir }), undefined);
+  assert.equal(readCodexConfiguredDefault({ CODEX_HOME: codexDir, HOME: dir }), undefined);
+});
