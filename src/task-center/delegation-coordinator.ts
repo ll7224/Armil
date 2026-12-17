@@ -9,7 +9,7 @@
  * 5. 按 Q15 分流安全审批（冒泡给人类）与文本提问（回传父 Agent 自治）；
  * 6. 维护非阻塞唤醒屏障与核心重启幂等恢复（按 delivered_to_parent=0 原子认领，防丢回调、防重复唤醒）。
  */
-import { evaluateDelivery, pendingUserRequest, reviewEvidence, reviewSlotKey } from './collaboration-delivery.js';
+import { RECEIPT_OVERWRITE_RULE, assessDelivery, evaluateDelivery, pendingUserRequest, reviewEvidence, reviewSlotKey, unresolvedFindings } from './collaboration-delivery.js';
 import { allowedAgent, choices, matchesLocks, confirmRoute, affected, decideRelay, handled, summarizeChainExecution, type ChainExecutionSummary, type TaskCommand, type CollaborationTask, type Route, type RouteLock } from './collaboration-v3.js';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
@@ -141,14 +141,55 @@ function normalizeLoopFingerprint(targetAgentId: string, mode: DelegationMode, t
 const MAX_IDENTICAL_DELEGATIONS_PER_CHAIN = 2; // 第 3 次完全重复派发触发红线 6 循环熔断
 const MAX_CONSECUTIVE_CONTINUE_PER_DELEGATION = 3; // 同一子任务超过 3 次连续复检仍未收敛触发循环熔断
 
+/**
+ * 红线 6 熔断记录：被拦下的是哪一次操作。
+ * key 精确到「哪个子任务的第几次复检」或「哪条链上第几次重复派发」，用户放行只对这一次生效。
+ */
+interface LoopBlock {
+  chainId: string;
+  /** 展示给用户的熔断说明（侧栏与停靠条） */
+  detail: string;
+  key: string;
+  kind: 'continue' | 'repeat';
+  /** 被拦下的任务标题，放行后唤醒主 Agent 时用 */
+  title: string;
+}
+
+/** 连续复检的放行键：复检计数前进后键自然失效，下一次超限仍会熔断。 */
+function continueLoopKey(delegationId: string, continuedFromRun: number): string {
+  return `continue:${delegationId}@${continuedFromRun}`;
+}
+
+/** 同链重复派发的放行键：同一链、同一指纹、同一重复次数。 */
+function repeatLoopKey(chainId: string, fingerprint: string, repeats: number): string {
+  return `repeat:${chainId}:${fingerprint}@${repeats}`;
+}
+
+/**
+ * 时间线头部「全链共启动 N 次」要和下面的卡片对得上。
+ * 当前链还没启动过任何委派（例如用户刚发新消息开了新链）时，改为汇总最近一次有执行的委派所在的链；
+ * 否则仍汇总当前链。只用已加载的数据判断，不额外查库。
+ */
+function chainIdForSummary(chain: DelegationChainState | undefined, delegations: readonly DelegationRecord[]): string | undefined {
+  if (chain && (chain.usedCount > 0 || delegations.some(d => d.chainId === chain.chainId))) return chain.chainId;
+  const at = (d: DelegationRecord) => Date.parse(d.finishedAt ?? d.startedAt ?? d.createdAt) || 0;
+  const latest = delegations.reduce<DelegationRecord | undefined>((best, d) => (!best || at(d) > at(best) ? d : best), undefined);
+  return latest?.chainId ?? chain?.chainId;
+}
+
 export class DelegationCoordinator {
   private readonly attached = new Map<string, AttachedParent>();
   private readonly activeChains = new Map<string, string>();
   private readonly wakingParents = new Set<string>();
   /** 等待停止收据时，CLI 可能先送来 turn/completed(interrupted)，由发起停止的路径统一结算。 */
   private readonly stoppingChildren = new Set<string>();
-  /** 红线 6：同链重复/循环委派触发的熔断提示（用户恢复或新链开始时自动解除） */
-  private readonly loopBlockedByParent = new Map<string, { chainId: string; detail: string }>();
+  /** 红线 6：同链重复/循环委派触发的熔断提示（用户解除或新链开始时清除提示） */
+  private readonly loopBlockedByParent = new Map<string, LoopBlock>();
+  /**
+   * 红线 6：用户点「解除循环熔断」后放行的操作键（只放行被拦下的那一次）。
+   * 与熔断提示一样只存内存：核心重启后放行失效，再触发时用户需重新确认。
+   */
+  private readonly loopReleasesByParent = new Map<string, Set<string>>();
   private longRunTimer?: ReturnType<typeof setInterval>;
   private stopped = false;
 
@@ -543,6 +584,12 @@ export class DelegationCoordinator {
   clearActiveChain(parentWorkItemId: string): void {
     this.activeChains.delete(parentWorkItemId);
     this.loopBlockedByParent.delete(parentWorkItemId);
+    this.loopReleasesByParent.delete(parentWorkItemId);
+  }
+
+  /** 这次操作是否已被用户放行过熔断（键见 continueLoopKey / repeatLoopKey） */
+  private loopReleased(parentWorkItemId: string, key: string): boolean {
+    return this.loopReleasesByParent.get(parentWorkItemId)?.has(key) ?? false;
   }
 
   /** 获取当前父会话活跃协作链 ID（没有则按已有最新链或自动新建） */
@@ -609,7 +656,12 @@ export class DelegationCoordinator {
         const actor = this.runtime.getParentContext(parent.id)?.parentAgentId;
         if (!actor) throw new WorkItemControlError(409, '主会话不可用');
         const updated = await this.control(delegationId, { ...fields, requestId: `receipt:${req.requestId}`, action: 'process' }, `agent:${actor}`);
-        return { ok: true, data: { delegationId, revision: updated.task!.revision, handled: handled(updated.task!), deliveryGap: this.deliveryGap(parent.id) } };
+        // 回执按 evidence 原文合并：措辞一变就会追加新条目、旧的待处理条目原样保留。
+        // 把仍卡住交付的条目连同原文 evidence 一起返回，主 Agent 照抄即可覆盖，不必再猜。
+        const unresolved = unresolvedFindings(this.store.listDelegationsForParent(parent.id))
+          .map(f => ({ ...f, reason: f.reason.length > 160 ? `${f.reason.slice(0, 160)}…` : f.reason }));
+        return { ok: true, data: { delegationId, revision: updated.task!.revision, handled: handled(updated.task!), deliveryGap: this.deliveryGap(parent.id),
+          ...(unresolved.length ? { unresolved, nextAction: RECEIPT_OVERWRITE_RULE } : {}) } };
       } catch (error) { return this.formatStoreError(error); }
     }
     if (!policy.enabled) {
@@ -712,16 +764,19 @@ export class DelegationCoordinator {
         if (params.model && params.model !== existing.targetModel || params.effort && params.effort !== existing.targetEffort || params.to && params.to !== existing.targetAgentId)
           return { ok: false, code: 'TARGET_NOT_ALLOWED', error: '复检不可更换原执行组合' };
       }
-      // 红线 6：同一子任务连续复检超过阈值仍未收敛时触发循环熔断（除非用户已显式放行）
-      const activeLoopBlock = this.loopBlockedByParent.get(parent.id);
-      if (
-        existing.continuedFromRun >= MAX_CONSECUTIVE_CONTINUE_PER_DELEGATION
-        && (!activeLoopBlock || activeLoopBlock.chainId === chainId)
-      ) {
+      // 红线 6：同一子任务连续复检超过阈值仍未收敛时触发循环熔断（除非用户已显式放行这一次）。
+      // 旧实现在用户解除后清掉熔断记录，判断反而落到「没有记录也熔断」，放行从未生效。
+      const loopKey = continueLoopKey(existing.id, existing.continuedFromRun);
+      if (existing.continuedFromRun >= MAX_CONSECUTIVE_CONTINUE_PER_DELEGATION && !this.loopReleased(parent.id, loopKey)) {
         const detail = `子任务「${existing.title}」已连续复检 ${existing.continuedFromRun} 次仍未收口，已触发循环委派熔断，等待用户确认是否继续`;
-        this.loopBlockedByParent.set(parent.id, { chainId, detail });
+        this.loopBlockedByParent.set(parent.id, { chainId, detail, key: loopKey, kind: 'continue', title: existing.title });
         this.runtime.notifyParentChanged(parent.id, ctx.parentStageId);
-        return { ok: false, code: 'LOOP_DETECTED', error: detail };
+        // 只给主 Agent 的补充说明：此前为「发起复检」写的待处理回执不会被新一轮清掉，放弃复检时必须原样收口。
+        const pending = (existing.task?.findings ?? []).filter(f => f.decision === 'pending').length;
+        const hint = pending > 0
+          ? `。请等用户在界面点「解除循环熔断」后再复检；若决定不再复检，须先用 receipt 按原 evidence 逐字改写本任务的 ${pending} 条待处理发现，否则交付仍受阻`
+          : '。请等用户在界面点「解除循环熔断」后再复检';
+        return { ok: false, code: 'LOOP_DETECTED', error: `${detail}${hint}` };
       }
       const prevAfterTree = existing.afterTree;
       const beforeTree = this.runtime.captureWorktreeTree(ctx.worktree);
@@ -825,14 +880,15 @@ export class DelegationCoordinator {
     const effectivePermissionMode = ctx.parentPermissionMode;
     const title = (params.title?.trim() || `${target.name} ${mode === 'readonly' ? '校验' : '协作'}：${task.split('\n')[0]}`).slice(0, 120);
 
-    // 红线 6：同链同目标重复循环委派检测（避免失控死循环消耗额度）
+    // 红线 6：同链同目标重复循环委派检测（避免失控死循环消耗额度）；用户放行只对被拦下的这一次生效
     const candidateFingerprint = normalizeLoopFingerprint(target.id, mode, title, task);
     const sameChainRepeats = this.store
       .listDelegationsForParent(parent.id)
       .filter(d => d.chainId === chainId && normalizeLoopFingerprint(d.targetAgentId, d.mode, d.title, d.instruction) === candidateFingerprint);
-    if (sameChainRepeats.length >= MAX_IDENTICAL_DELEGATIONS_PER_CHAIN) {
+    const repeatKey = repeatLoopKey(chainId, candidateFingerprint, sameChainRepeats.length);
+    if (sameChainRepeats.length >= MAX_IDENTICAL_DELEGATIONS_PER_CHAIN && !this.loopReleased(parent.id, repeatKey)) {
       const detail = `检测到对 ${target.name} 连续重复派发相同任务「${title}」（已重复 ${sameChainRepeats.length} 次），已触发循环委派熔断并交由用户确认`;
-      this.loopBlockedByParent.set(parent.id, { chainId, detail });
+      this.loopBlockedByParent.set(parent.id, { chainId, detail, key: repeatKey, kind: 'repeat', title });
       this.runtime.notifyParentChanged(parent.id, ctx.parentStageId);
       return { ok: false, code: 'LOOP_DETECTED', error: detail };
     }
@@ -1704,17 +1760,33 @@ export class DelegationCoordinator {
     };
   }
 
-  /** 暂停或恢复自动续跑（Q12：恢复时若子任务已跑完则立即唤醒父会话） */
+  /**
+   * 暂停或恢复自动续跑（Q12：恢复时若子任务已跑完则立即唤醒父会话）。
+   * 停靠条「解除循环熔断」也走这里：把被拦下的那次操作记为已放行，并在主会话空闲时提醒它继续。
+   */
   async setAutoResumePaused(parentWorkItemId: string, paused: boolean): Promise<SessionCollaborationState> {
     const chainId = this.currentChainId(parentWorkItemId);
     this.store.setDelegationChainPaused(chainId, paused);
+    const released = paused ? undefined : this.loopBlockedByParent.get(parentWorkItemId);
     if (!paused) {
+      if (released) {
+        const keys = this.loopReleasesByParent.get(parentWorkItemId) ?? new Set<string>();
+        keys.add(released.key);
+        this.loopReleasesByParent.set(parentWorkItemId, keys);
+      }
       this.loopBlockedByParent.delete(parentWorkItemId);
     }
     const ctx = this.runtime.getParentContext(parentWorkItemId);
     if (ctx) this.runtime.notifyParentChanged(parentWorkItemId, ctx.parentStageId);
     if (!paused) {
-      await this.maybeWakeParent(parentWorkItemId);
+      const woke = await this.maybeWakeParent(parentWorkItemId);
+      // 熔断时主 Agent 通常已结束本轮在等用户；只清提示不唤醒，用户还得再打字催一次。
+      if (released && !woke && ctx && !ctx.isRunningTurn && this.store.listActiveDelegations(parentWorkItemId).length === 0) {
+        const message = released.kind === 'continue'
+          ? `[循环熔断已解除] 用户已放行子任务「${released.title}」再复检一轮（仅此一次，之后再超限仍会熔断），请按原计划继续；若决定不再复检，请先用 receipt 按原 evidence 收口该任务的待处理发现。`
+          : `[循环熔断已解除] 用户已放行重复派发「${released.title}」一次，请按原计划继续。`;
+        await this.runtime.wakeParentSession(parentWorkItemId, ctx.parentStageId, message, []);
+      }
     }
     return this.buildCollaborationState(parentWorkItemId);
   }
@@ -1960,9 +2032,11 @@ export class DelegationCoordinator {
       instruction: '',
     }));
 
-    const activeChainSummary = chain
-      ? this.buildChainSummary(parentWorkItemId, chain.chainId, { chain, delegations })
+    const summaryChainId = chainIdForSummary(chain, delegations);
+    const activeChainSummary = summaryChainId
+      ? this.buildChainSummary(parentWorkItemId, summaryChainId, { chain: summaryChainId === chain?.chainId ? chain : lookupChain(summaryChainId), delegations })
       : undefined;
+    const delivery = assessDelivery(policy, chain, delegations);
 
     return {
       policy,
@@ -1975,7 +2049,8 @@ export class DelegationCoordinator {
       ...(blockedReason ? { blockedReason, blockedDetail } : {}),
       ...(pendingApprovals.length > 0 ? { pendingApprovals } : {}),
       delegations: compactDelegations,
-      deliveryGap: evaluateDelivery(policy, chain, delegations),
+      deliveryGap: delivery.gap,
+      ...(delivery.delegationIds?.length ? { deliveryGapDelegationIds: delivery.delegationIds } : {}),
     };
   }
 
@@ -2001,6 +2076,9 @@ export class DelegationCoordinator {
           extraChainIds.push(d.chainId);
         }
       }
+      // 最新链还空着时，头部汇总回退到卡片所在的链；一并批量预取，避免逐会话单查。
+      const summaryCid = (!activeCid || activeCid === latest?.chainId) ? chainIdForSummary(latest, list) : undefined;
+      if (summaryCid && summaryCid !== latest?.chainId) extraChainIds.push(summaryCid);
     }
     const extraChains = extraChainIds.length ? this.store.listDelegationChainsByIds(extraChainIds) : undefined;
     for (const w of eligible) {
@@ -2085,9 +2163,11 @@ export class DelegationCoordinator {
       return preview ? { ...d, livePreview: preview } : d;
     });
 
-    const activeChainSummary = chain
-      ? this.buildChainSummary(parentWorkItemId, chain.chainId, { chain, delegations })
+    const summaryChainId = chainIdForSummary(chain, delegations);
+    const activeChainSummary = summaryChainId
+      ? this.buildChainSummary(parentWorkItemId, summaryChainId, { chain: summaryChainId === chain?.chainId ? chain : undefined, delegations })
       : undefined;
+    const delivery = assessDelivery(policy, chain, delegations);
 
     return {
       policy,
@@ -2100,7 +2180,8 @@ export class DelegationCoordinator {
       ...(blockedReason ? { blockedReason, blockedDetail } : {}),
       ...(pendingApprovals.length > 0 ? { pendingApprovals } : {}),
       delegations: enrichedDelegations,
-      deliveryGap: evaluateDelivery(policy, chain, delegations),
+      deliveryGap: delivery.gap,
+      ...(delivery.delegationIds?.length ? { deliveryGapDelegationIds: delivery.delegationIds } : {}),
       ...(ctx?.envReady !== undefined ? { envReady: ctx.envReady } : {}),
       ...(ctx?.pendingRestartNotice ? { pendingRestartNotice: ctx.pendingRestartNotice } : {}),
     };

@@ -128,7 +128,7 @@ specs:
 
 - **交接与协作单测**：
   ```bash
-  npx tsx --test tests/cockpit-handoff.test.mjs tests/cockpit-inplace-switch.test.mjs tests/handoff-briefing.test.mjs tests/cockpit-delegation-store.test.mjs tests/cockpit-delegation-coordinator.test.mjs tests/cockpit-delegation-http.test.mjs tests/cockpit-delegation-safety.test.mjs tests/cockpit-delegation-write-gate.test.mjs tests/cockpit-collaboration-v3.test.mjs tests/cockpit-collaboration-defaults.test.mjs tests/desktop-delegation-ui.test.mjs tests/desktop-delegation-workbench.test.mjs
+  npx tsx --test tests/cockpit-{handoff,inplace-switch,multi-agent-collab-handoff}.test.mjs tests/handoff-briefing.test.mjs tests/cockpit-{delegation,collaboration}-*.test.mjs tests/desktop-delegation-*.test.mjs
   ```
 - **三引擎协作隔离探针（CLI 升级必重跑）**：`scripts/probes/cockpit/{codex,claude,agy}-delegation.mjs`。
 
@@ -139,3 +139,4 @@ specs:
 - **Codex `workspace-write` 下 Loopback/UDS 均 `EPERM`** → 保持零网络 File-Box IPC + `writableRoots` 放行，切勿改为本机监听端口回调（`codex-delegation.mjs`）。
 - **多档推理强度乱序与非 Codex `reportedEffort` 死锁** → `collaborationRoutes` 按 `normalizeEffortLevels` 排序、标 `defaultEffort` 并过滤 `hiddenModels`；UI 经 `groupRoutes()` 收口展开卡尺；`reviewEvidence` 对非 Codex 缺省 `reportedEffort` 回退核验 `requestedEffort`。
 - **默认策略并发、迟到 GET 与能力降级** → `collaboration-defaults-sync.ts` 串行队列保存并维护 `gen`/`resetEpoch`：迟到 GET 仅更新项目覆盖、不污染已确认全局默认；默认保存失败或能力降级中止未编辑提交；单轮复核与嵌套 `returnAfterTurn` 永不升级为 `session`（`cockpit-collaboration-defaults.test.mjs`、`desktop-delegation-ui.test.mjs`）。
+- **回执改 `evidence` 措辞后旧 `pending` 卡交付、解除熔断无效、新空链头部 0 次** → 回执返回 `unresolved` 原文，状态用 `deliveryGapDelegationIds` 点名；熔断按操作键只放行一次并唤醒主会话；头部汇总回退卡片所在链（`cockpit-collaboration-v3.test.mjs`、`cockpit-delegation-write-gate.test.mjs`）。
