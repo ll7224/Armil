@@ -7006,6 +7006,8 @@ button.session-user-fault-dot:disabled { opacity: 0.45; cursor: default; }
   color: var(--text-primary); background: var(--surface); padding: 4px 8px; text-overflow: ellipsis; font: inherit;
 }
 .cv-settings input[type="number"] { width: 80px; text-align: right; font-variant-numeric: tabular-nums; }
+.cv-skeleton-list { display: grid; gap: 8px; padding: 8px 0; }
+.cv-skeleton { height: 40px; border-radius: var(--radius-sm); background: var(--surface); }
 .cv-settings label.cv-line { min-height: 44px; }
 .cv-slot select, .cv-sim > select { width: 100%; }
 .cv-settings .cv-options { gap: 4px; padding: 4px; background: var(--surface); border-radius: var(--radius-md); }

@@ -326,7 +326,7 @@ export class CollaborationPanel {
 
   private combinations(p: Policy, id: string, inSheet = false): string {
     const agentRoutes = this.routes.filter(r => r.agentId === id);
-    if (!agentRoutes.length) return '<p>当前项目没有该 Agent 的可用配置。</p>';
+    if (!agentRoutes.length) return this.loading ? this.skeletonRows() : '<p>当前项目没有该 Agent 的可用配置。</p>';
     const groups = groupRoutes(agentRoutes);
     const first = choices(p, agentRoutes)[0];
     const firstGroupKey = first ? routeGroupKey(first) : undefined;
@@ -377,6 +377,10 @@ export class CollaborationPanel {
     return header + rows + `<button type="button" class="cv-link" data-open-engines-view="${esc(agentRoutes[0].engine)}">在接入中心管理 ${esc(agentRoutes[0].name)} 账号 ↗</button>`;
   }
 
+  private skeletonRows(): string {
+    return '<div class="cv-skeleton-list" aria-hidden="true"><div class="cv-skeleton"></div><div class="cv-skeleton"></div></div>';
+  }
+
   private root(p: Policy) {
     const agents = unique(this.routes.map(r => r.agentId)).filter(id => allowedAgent(p, id));
     const skip = unique(this.routes.filter(r => allowedRoute(p, r) && r.unavailable).map(r => `${r.accountLabel} · ${r.routeLabel}（${r.unavailable}）`));
@@ -386,7 +390,8 @@ export class CollaborationPanel {
       return `<button type="button" class="cv-line cv-default" data-cv-agent="${esc(id)}" title="${esc(r ? routeText(r) : '无可用组合')}"><span>${formatAgent(agent)}</span><span>${r ? `${esc(text(r))}<small>${esc(r.accountLabel)} · ${esc(r.routeLabel)}${r.unverified ? ' · 未验证' : ''}${r.cannotPinModel ? ' · 无法指定模型' : ''}${confirmRoute(p, r) ? ' · 先确认' : ''}</small>` : '无可用组合'}</span>›</button>`;
     }).join('');
     const more = agents.length > 5 && !this.expanded ? `<button type="button" class="cv-link" data-cv-edit="more">还有 ${agents.length - 5} 个</button>` : '';
-    return `${link('agents', '默认请求', `可调用 · ${agents.length} 个 Agent`)}${rows || (!this.loading ? '<p>没有已允许的 Agent。</p>' : '')}${more}
+    const coldEmpty = !rows && this.loading && !this.routes.length ? this.skeletonRows() : '';
+    return `${link('agents', '默认请求', `可调用 · ${agents.length} 个 Agent`)}${rows || coldEmpty || (!this.loading ? '<p>没有已允许的 Agent。</p>' : '')}${more}
       ${skip.length ? `<small class="cv-skip" title="${esc(skip.join('；'))}">跳过 ${esc(skip.join('；'))}</small>` : ''}
       <div class="cv-rule">${link('relay', '故障接力', relayLabel(p))}${link('confirm', '委派前确认', confirms[p.confirmation ?? 'never'])}${link('limits', '上限', `每链 ${p.maxDelegationsPerChain ?? 6} 次 · 只读并发 ${p.maxParallelReadonly ?? 3}`)}</div>`;
   }
@@ -454,15 +459,16 @@ export class CollaborationPanel {
     const models = unique(this.routes.filter(r => allowedRoute(p,r)).map(r => r.model));
     const confirmation = p.confirmation ?? 'never';
     const header = page === 'agent' ? this.routes.find(r => r.agentId === this.agent)?.name : titles[page];
+    const coldLoading = this.loading && !this.routes.length;
     return `<div class="cv-settings${all ? ' cv-sheet' : ''}" data-cv-settings="${page}">
       <div class="cv-line cv-title">${!sheet && page !== 'root' && page !== 'review' ? '<button type="button" data-cv-page="back" aria-label="上一级">‹</button>' : ''}<strong>${esc(header)}</strong>${page === 'root' || all ? toggle('process','自主协作', processOn(p)) : ''}${sheet ? '' : '<button type="button" data-cv-page="close" aria-label="关闭设置">×</button>'}</div>
-      ${this.loading ? '<small role="status">正在读取可用组合…</small>' : ''}${this.error ? `<p role="alert">${esc(this.error)} <button type="button" data-cv-page="reload">刷新</button></p>` : ''}
-      <fieldset${disabled(this.saving || this.loading)}>
+      ${coldLoading ? '<small role="status">正在读取可用组合…</small>' : ''}${this.error ? `<p role="alert">${esc(this.error)} <button type="button" data-cv-page="reload">刷新</button></p>` : ''}
+      <fieldset${disabled(coldLoading)}>
       ${section('root',()=>this.root(p))}${section('agents',()=>this.resources(p,all))}${section('agent',()=>this.combinations(p,this.agent))}${section('relay',()=>this.relay(p))}
       ${section('confirm',()=>`<label class="cv-line">只读委派<select data-cv-edit="confirmation">${entries(confirms).map(([k,v])=>option(k,v,confirmation === k)).join('')}</select></label>${confirmation === 'model' ? models.map(m=>check('model',m,esc(m),p.confirmModels?.includes(m) ?? false)).join('') : ''}<small>可写委派始终先确认。</small>`)}
       ${section('limits',()=>`${numberInput('maxDelegationsPerChain','每链委派次数',p.maxDelegationsPerChain ?? 6,1,50)}${numberInput('maxParallelReadonly','同时只读任务',p.maxParallelReadonly ?? 3,1,3)}${numberInput('longRunRemindMinutes','长时提醒（分钟，0 关闭）',p.longRunRemindMinutes ?? 30,0,1440)}<small>委派仅一层，子任务不能继续委派。</small>`)}
       ${section('review',()=>this.review(p,presets))}</fieldset>
-      <div class="cv-line cv-end">${check('defaults','', '同步为新会话默认',this.alsoDefault)}${this.saving ? '<small role="status">保存中…</small>' : !all ? '<button type="button" class="cv-link" data-cv-page="all">全部设置 ›</button>' : ''}</div></div>`;
+      <div class="cv-line cv-end">${check('defaults','', '同步为新会话默认',this.alsoDefault)}${!all ? '<button type="button" class="cv-link" data-cv-page="all">全部设置 ›</button>' : ''}</div></div>`;
   }
 }
 
