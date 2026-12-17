@@ -900,7 +900,13 @@ function computeRunningLastActivityAt(params: {
 }
 
 export class LocalStageExecutor implements StageExecutor {
-  private readonly sessionCache = new Map<string, { signature: string; value: LocalCockpitSession; currentAttemptRounds: SessionRound[] }>();
+  private readonly sessionCache = new Map<string, {
+    signature: string;
+    value: LocalCockpitSession;
+    currentAttemptRounds: SessionRound[];
+    stageStatus: StageTask['status'];
+    stageUpdatedAt: string;
+  }>();
   /** Read-only view cache for `session().resume` so 1.5s cockpit polls never block the event loop on synchronous lsof/ps/git checks. */
   private readonly resumeViewCache = new Map<string, {
     key: string;
@@ -4832,8 +4838,14 @@ export class LocalStageExecutor implements StageExecutor {
     }
 
     // 命中已有热缓存时直接投影为轻量摘要（剥离 rounds 正文，零日志重放）
+    // 必须校验 attempt、stage.status 与 stage.updatedAt，避免阶段转为 completed/needs_attention 后仍返回旧热缓存状态
     const cached = this.sessionCache.get(stage.id);
-    if (cached && cached.value.attempt === stage.attempts) {
+    if (
+      cached
+      && cached.value.attempt === stage.attempts
+      && cached.stageStatus === stage.status
+      && cached.stageUpdatedAt === stage.updatedAt
+    ) {
       return {
         ...cached.value,
         rounds: [],
@@ -4997,7 +5009,13 @@ export class LocalStageExecutor implements StageExecutor {
     const { value: uncachedValue, currentAttemptRounds } = this.sessionUncached(stage, initialPermissionMode, chain, initialModel, initialEffort, workspaceMeta, initialServiceTier);
     const value = attachLiveOverlays(uncachedValue);
     this.sessionCache.delete(key);
-    this.sessionCache.set(key, { signature, value, currentAttemptRounds });
+    this.sessionCache.set(key, {
+      signature,
+      value,
+      currentAttemptRounds,
+      stageStatus: stage.status,
+      stageUpdatedAt: stage.updatedAt,
+    });
     if (this.sessionCache.size > 100) this.sessionCache.delete(this.sessionCache.keys().next().value!);
     return value;
   }
@@ -9551,6 +9569,7 @@ export class LocalStageExecutor implements StageExecutor {
       seq = this.inbox(stage).send(nextSeq => claudeModeLine(nextSeq, claudeTargetMode), { kind: 'permission_mode', actor, text: normalized });
     }
     writeJson(join(this.dir(stage), 'local.json'), { ...record, permissionMode: normalized });
+    this.sessionCache.delete(stage.id);
     if (normalized === 'bypassPermissions') {
       const responder = permProto === 'acp' ? agyApprovalLine : permProto === 'pi-rpc' ? piApprovalLine : permProto === 'codex-rpc' ? codexApprovalLine : undefined;
       const inbox = this.inbox(stage);

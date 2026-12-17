@@ -10,6 +10,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { hostname as osHostname } from 'node:os';
+import { gzip, gzipSync } from 'node:zlib';
 import { buildOpenApiDocument, CoreRestartRequestSchema, DesktopActivityRequestSchema, HostKeepAwakePatchSchema, PairChallengeRequestSchema, PairRedeemRequestSchema, PushRelayPatchSchema, CockpitProjectsAddSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, WorktreeFileWriteSchema, PolicySetSchema, StageInputSchema, StageQueueUpdateSchema, StageQueueSteerSchema, StageCommandSchema, StageRetryInputSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, SessionServiceTierChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionSwitchSchema, SessionForkSummarySchema, SessionHistoryPageSchema, StageCollaborationPatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, StageDelegationDispatchSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema } from './api-contract.js';
 import { isBlockedStage, WorkItemControlError } from './work-item-control.js';
 import { diffStreamRound, roundBaseline, type StreamRoundBaseline } from './session-stream.js';
@@ -274,6 +275,8 @@ export interface TaskCenterApiDeps {
   heartbeatMs?: number;
   /** SSE 令牌有效性复核周期（毫秒），默认 3 秒 */
   tokenCheckMs?: number;
+  /** SSE `/api/v1/events` 单次重连最多允许补发的历史事件数，超过则发送 reset 让客户端拉取快照；默认 250 */
+  maxSseReplayEvents?: number;
   /** 激活会话 SSE 增量流的合并节流间隔（毫秒），默认 50ms */
   sessionStreamThrottleMs?: number;
   controls?: Pick<TaskScheduler, 'workItemControls' | 'controlWorkItem' | 'publishOptions' | 'requestedAgentsReason' | 'instructWorkItem' | 'decideInstruction'> & Partial<Pick<TaskScheduler, 'runExclusiveSessionAction'>>;
@@ -348,17 +351,135 @@ class HttpError extends Error {
   }
 }
 
-/** 发送 JSON 响应（单次 UTF-8 编码，避免 Buffer.byteLength + res.end 双重扫描） */
-function send(res: ServerResponse, status: number, body: unknown): void {
-  const payload = Buffer.from(JSON.stringify(body), 'utf8');
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': payload.length });
+/** 启用 gzip 压缩的最小 JSON 响应体积（字节） */
+const MIN_GZIP_BYTES = 1024;
+/** 同步 gzip 快速路径体积上限（字节）；超过 64 KiB 改走异步 zlib.gzip 避免阻塞 Core 主事件循环 */
+const MAX_SYNC_GZIP_BYTES = 64 * 1024;
+/** SSE `/api/v1/events` 单次重连最大补发条数上限，避免过旧 Last-Event-ID 触发数 MB 历史事件重放风暴 */
+const DEFAULT_MAX_SSE_REPLAY_EVENTS = 250;
+
+/** 按 RFC 9110 q-value 规则判断客户端是否允许 gzip（显式 gzip;q=0 优先于通配符 *;q=1） */
+function acceptsGzip(req: IncomingMessage | undefined): boolean {
+  const header = req?.headers?.['accept-encoding'];
+  const raw = Array.isArray(header) ? header.join(',') : header;
+  if (!raw) return false;
+  let explicitGzipQ: number | undefined;
+  let wildcardQ: number | undefined;
+  for (const part of raw.split(',')) {
+    const tokens = part.trim().toLowerCase().split(';').map(s => s.trim()).filter(Boolean);
+    if (!tokens.length) continue;
+    const coding = tokens[0];
+    if (coding !== 'gzip' && coding !== '*') continue;
+    let q = 1;
+    for (const param of tokens.slice(1)) {
+      if (param.startsWith('q=')) {
+        const parsed = Number(param.slice(2));
+        if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1) {
+          q = parsed;
+        }
+      }
+    }
+    if (coding === 'gzip') {
+      explicitGzipQ = explicitGzipQ === undefined ? q : Math.max(explicitGzipQ, q);
+    } else {
+      wildcardQ = wildcardQ === undefined ? q : Math.max(wildcardQ, q);
+    }
+  }
+  if (explicitGzipQ !== undefined) return explicitGzipQ > 0;
+  if (wildcardQ !== undefined) return wildcardQ > 0;
+  return false;
+}
+
+/** 合并已有的 Vary 响应头（例如保留 CORS 的 Vary: Origin 并追加 Accept-Encoding） */
+function mergedVaryHeader(res: ServerResponse): string {
+  const existing = res.getHeader('vary');
+  const existingValues = (Array.isArray(existing) ? existing.join(',') : String(existing ?? ''))
+    .split(',')
+    .map(v => v.trim())
+    .filter(Boolean);
+  if (!existingValues.some(v => v.toLowerCase() === 'accept-encoding')) {
+    existingValues.push('Accept-Encoding');
+  }
+  return existingValues.join(', ');
+}
+
+interface SendJsonOptions {
+  /** 预压缩好的 gzip Buffer（如静态 OpenAPI 文档），命中时零 CPU 开销直接发送 */
+  precompressed?: Buffer;
+  /** 敏感响应（配对、令牌等）显式禁用压缩，避免压缩侧信道 */
+  noCompress?: boolean;
+  /** 敏感响应附加 Cache-Control: no-store */
+  noStore?: boolean;
+}
+
+/** 发送 JSON Buffer：小响应同步压缩，大响应（> 64 KiB）异步 gzip 卸载出主事件循环，且正确保留 Vary: Origin */
+function sendJsonBuffer(res: ServerResponse, status: number, payload: Buffer, options?: SendJsonOptions): void {
+  const baseHeaders: Record<string, string | number> = {
+    'content-type': 'application/json; charset=utf-8',
+    ...(options?.noStore ? { 'cache-control': 'no-store' } : {}),
+  };
+  const compressible = !options?.noCompress && payload.length >= MIN_GZIP_BYTES;
+  if (compressible) {
+    baseHeaders.vary = mergedVaryHeader(res);
+  }
+  if (compressible && acceptsGzip(res.req)) {
+    if (options?.precompressed && options.precompressed.length < payload.length) {
+      res.writeHead(status, {
+        ...baseHeaders,
+        'content-encoding': 'gzip',
+        'content-length': options.precompressed.length,
+      });
+      res.end(options.precompressed);
+      return;
+    }
+    if (payload.length <= MAX_SYNC_GZIP_BYTES) {
+      const compressed = gzipSync(payload, { level: 3 });
+      if (compressed.length < payload.length) {
+        res.writeHead(status, {
+          ...baseHeaders,
+          'content-encoding': 'gzip',
+          'content-length': compressed.length,
+        });
+        res.end(compressed);
+        return;
+      }
+    } else {
+      gzip(payload, { level: 3 }, (err, compressed) => {
+        if (res.writableEnded || res.destroyed) return;
+        if (!err && compressed && compressed.length < payload.length) {
+          res.writeHead(status, {
+            ...baseHeaders,
+            'content-encoding': 'gzip',
+            'content-length': compressed.length,
+          });
+          res.end(compressed);
+          return;
+        }
+        res.writeHead(status, {
+          ...baseHeaders,
+          'content-length': payload.length,
+        });
+        res.end(payload);
+      });
+      return;
+    }
+  }
+  res.writeHead(status, {
+    ...baseHeaders,
+    'content-length': payload.length,
+  });
   res.end(payload);
 }
 
+/** 发送 JSON 响应（单次 UTF-8 编码 + 按体积与客户端能力自适应同步/异步 gzip） */
+function send(res: ServerResponse, status: number, body: unknown, options?: SendJsonOptions): void {
+  const payload = Buffer.from(JSON.stringify(body), 'utf8');
+  sendJsonBuffer(res, status, payload, options);
+}
+
 /** 发送预序列化静态 JSON Buffer */
-function sendRawJson(res: ServerResponse, status: number, payload: Buffer): void {
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': payload.length });
-  res.end(payload);
+function sendRawJson(res: ServerResponse, status: number, payload: Buffer, options?: SendJsonOptions): void {
+  sendJsonBuffer(res, status, payload, options);
 }
 
 /** 工作项 id 的合法字符；与桌面端 deep-link.ts 的校验一致，核心生成的是 UUID */
@@ -485,10 +606,16 @@ function streamEvents(req: IncomingMessage, res: ServerResponse, url: URL, deps:
   res.write('retry: 2000\n\n');
 
   const latestSeq = store.latestEventSeq();
+  const maxReplayEvents = Math.max(1, deps.maxSseReplayEvents ?? DEFAULT_MAX_SSE_REPLAY_EVENTS);
   if (requested !== undefined) {
     const oldest = store.oldestEventSeq();
-    // gap：requested+1 已被清理，无法无缝补发；requested === latestSeq 时无需补发，不算 gap
-    const reason = requested > latestSeq ? 'ahead' : requested < latestSeq && (oldest === undefined || requested < oldest - 1) ? 'gap' : undefined;
+    // gap：requested+1 已被清理，或落后超过单次补发上限（默认 250 条）时直接发送 reset，
+    // 引导客户端拉取一次压缩快照并用最新 latestSeq 续传，避免弱网/移动端断线重连触发数 MB 事件重放风暴。
+    const reason = requested > latestSeq
+      ? 'ahead'
+      : requested < latestSeq && (oldest === undefined || requested < oldest - 1 || (latestSeq - requested) > maxReplayEvents)
+        ? 'gap'
+        : undefined;
     if (reason) {
       res.end(`event: reset\ndata: ${JSON.stringify({ reason, latestSeq })}\n\n`);
       return;
@@ -973,6 +1100,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
   };
   const openApi = buildOpenApiDocument(API_VERSION);
   const openApiJsonBuffer = Buffer.from(JSON.stringify(openApi), 'utf8');
+  const openApiJsonGzipBuffer = gzipSync(openApiJsonBuffer, { level: 6 });
   let cockpitUsageCache: { key: string; atMs: number; value: ReturnType<typeof collectAccountUsageSummaries> } | undefined;
 
   /** 工作项详情（含全部阶段、越界请求与网络拒绝记录）；不存在时 404 */
@@ -1037,7 +1165,9 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         runtime,
       });
     }
-    if (path === '/api/v1/openapi.json' && method === 'GET') return sendRawJson(res, 200, openApiJsonBuffer);
+    if (path === '/api/v1/openapi.json' && method === 'GET') {
+      return sendRawJson(res, 200, openApiJsonBuffer, { precompressed: openApiJsonGzipBuffer });
+    }
     if (path === '/api/v1/auth/pair' && method === 'POST') {
       const remoteIp = req.socket.remoteAddress ?? 'unknown';
       acquirePairRateLimitSlot(remoteIp);
@@ -1056,7 +1186,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           actor: redeemed.actor,
           token: redeemed.token,
           protocolVersion: MOBILE_PROTOCOL_VERSION,
-        });
+        }, { noCompress: true, noStore: true });
       } finally {
         releasePairRateLimitSlot(remoteIp, outcome);
       }
@@ -1178,7 +1308,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         endpoint,
         qrPayload,
         tailscale,
-      });
+      }, { noCompress: true, noStore: true });
     }
     if (path === '/api/v1/auth/devices' && method === 'GET') {
       return send(res, 200, { devices: tokens.listDevices() });
@@ -1504,7 +1634,9 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const cockpit = deps.cockpit;
       if (!cockpit) return send(res, 200, { available: false, reason: '当前核心未启用本机执行器，请使用 executor: local 的驾驶舱配置', agents: [], todayInterventions: { called: 0, proactive: 0, acceptance: 0, handoff: 0, escape: 0 }, items: [] });
       const summary = url.searchParams.get('history') === 'summary';
-      const sidebarMode = url.searchParams.get('view') === 'sidebar';
+      const viewParam = url.searchParams.get('view');
+      const sidebarMode = viewParam === 'sidebar';
+      const mobileMode = viewParam === 'mobile';
       const selectedWorkItemId = url.searchParams.get('selectedWorkItemId') || undefined;
       const rawLimit = url.searchParams.get('limit');
       const limit = rawLimit === null ? 10 : Number(rawLimit);
@@ -1599,15 +1731,25 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         workItemsToRender = store.listSessionWorkItems(currentCockpitIds);
       }
       const stageByWorkItemId = store.listPrimaryStageTasksByWorkItemIds(workItemsToRender.map(w => w.id));
-      const batchedCollabSummaries = sidebarMode && delegationCoordinator
-        ? delegationCoordinator.buildCollaborationSummariesBatch(
-          workItemsToRender.filter(w => w.id !== selectedWorkItemId),
-        )
+      // 移动端 view=mobile 保守降级策略：仅对「已归档」或「已完成（completed）」的历史终态会话走轻量摘要，
+      // 严禁把未归档的 needs_attention（含休眠待验收 review/canAccept=true）或 failed（含 fault）误降级。
+      const isLightweightForMobile = (wi: WorkItem, st: StageTask | undefined): boolean =>
+        wi.id !== selectedWorkItemId
+        && (Boolean(wi.archivedAt) || st?.status === 'completed');
+      const lightweightWorkItems = sidebarMode
+        ? workItemsToRender.filter(w => w.id !== selectedWorkItemId)
+        : mobileMode
+          ? workItemsToRender.filter(w => isLightweightForMobile(w, stageByWorkItemId.get(w.id)))
+          : [];
+      const batchedCollabSummaries = lightweightWorkItems.length && delegationCoordinator
+        ? delegationCoordinator.buildCollaborationSummariesBatch(lightweightWorkItems)
         : undefined;
       const sessionItems = workItemsToRender.map(workItem => {
         const stage = stageByWorkItemId.get(workItem.id) ?? store.listStageTasks(workItem.id)[0];
         const projectForItem = findAnyProject(workItem.projectId) ?? cockpitProject;
-        if (sidebarMode && workItem.id !== selectedWorkItemId) {
+        const useLightweight = (sidebarMode && workItem.id !== selectedWorkItemId)
+          || (mobileMode && isLightweightForMobile(workItem, stage));
+        if (useLightweight) {
           const baseLight = sessionSummaryForWorkItem(cockpit, workItem, stage, projectForItem);
           const preloadedCollab = batchedCollabSummaries?.get(workItem.id);
           const light = preloadedCollab
@@ -1617,7 +1759,11 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
               : attachCollaborationState(workItem, baseLight, true);
           return { workItem, stage, session: light };
         }
-        const full = attachCollaborationState(workItem, sessionForWorkItem(cockpit, workItem, stage, projectForItem, { includeChangeStatus: true }));
+        // 移动端列表轮询跳过每个 Worktree 的同步 git status 扫描，单会话详情再按需拉取
+        const full = attachCollaborationState(
+          workItem,
+          sessionForWorkItem(cockpit, workItem, stage, projectForItem, { includeChangeStatus: !mobileMode }),
+        );
         if (!summary) return { workItem, stage, session: decorateSessionInterventions(full, store, workItem.id, stage) };
         const rounds = full.rounds.slice(-limit);
         const recent = { ...full, rounds,
@@ -1682,6 +1828,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const defaultProjectView = defaultProjectId ? projectViews.find(view => view.id === defaultProjectId) : undefined;
       return send(res, 200, { available: true,
         sessionStream: true,
+        latestEventSeq: store.latestEventSeq(),
         // project 保留为默认项目，兼容只认单项目的旧桌面端；0 项目时省略 project 与 defaultProjectId
         ...(defaultProjectView ? { project: defaultProjectView } : {}),
         ...(defaultProjectId ? { defaultProjectId } : {}),
