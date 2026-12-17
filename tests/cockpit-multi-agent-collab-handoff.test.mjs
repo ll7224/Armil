@@ -25,6 +25,7 @@ import { ensureCollabMcpScript } from '../src/task-center/collab-mcp-server.ts';
 import { computeHandoffPreflight } from '../src/task-center/handoff-preflight.ts';
 import { AcpRegistrySyncService } from '../src/task-center/engines/index.ts';
 import { createCockpitDelegationCoordinator } from '../src/task-center/delegation-runtime.ts';
+import { stopLocalSessions } from './helpers/session-processes.mjs';
 
 const GENERIC_ACP_FIXTURE = resolve('tests/fixtures/generic-acp.cjs');
 const PI_RPC_FIXTURE = resolve('tests/fixtures/pi-rpc.cjs');
@@ -389,9 +390,11 @@ test('MA-03 E2E: ACP master auto-mounts MCP to delegate to Pi child, L2 redlines
   t.after(async () => {
     coordinator.stop();
     await scheduler.stop();
-    for (const wi of store.listWorkItems()) for (const st of store.listStageTasks(wi.id)) await local.ensureStopped(st).catch(() => {});
+    // listWorkItems() 默认不列委派子任务，原来的逐个停止漏掉了 Pi 子会话的 relay
+    const { leftovers, stopErrors } = await stopLocalSessions({ root, store, executor: local });
     db.close();
     rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+    assert.deepEqual(leftovers, [], `测试结束后不应残留本机会话进程${stopErrors.length ? `（停止失败：${stopErrors.join('；')}）` : ''}`);
   });
   scheduler.start();
 
