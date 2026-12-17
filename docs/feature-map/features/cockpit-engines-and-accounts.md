@@ -135,3 +135,4 @@ specs:
 - **Pi / OMP 权限诚实降级** → 内置工具默认不发宿主确认，`safetyTier` 标 `L3-snapshot`，仅扩展发 `extension_ui_request` 时走宿主拦截。
 - **内置预设安装防 404 与跨渠道升级冲突** → 改预设必跑 `verify-preset-installs.mjs`；升级按 `realPath` 识别同源，禁止覆盖 App Bundle / 自定义命令；远端版本仅存 `RemoteVersionCache`，本机方案读取时现算。
 - **防检查更新 SSE 死循环** → 探测统一经 `probe-env.ts` 补齐 PATH（含 `~/.bun/bin`）并按二进制指纹缓存+失败退避；`syncScanResults` 语义脏检查+同事务合并事件；切勿在读路径触发写库（`tests/cockpit-engine-architecture-invariants.test.mjs`）。
+- **测试漏本机 relay 与假 Agent（曾积 600+ 进程、3 GB）** → relay 在核心停止、临时目录删除后仍空转；起真实会话的测试收尾须调 `tests/helpers/session-processes.mjs` 的 `stopLocalSessions`（含委派子任务），有残留即判失败。

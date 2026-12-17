@@ -25,6 +25,7 @@ import {
   ProcessPolicyUpdateResponseSchema,
   SessionCollaborationStateSchema,
 } from '../src/task-center/api-contract.ts';
+import { stopLocalSessions } from './helpers/session-processes.mjs';
 
 function git(cwd, ...args) {
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -372,11 +373,13 @@ rl.on('line', line => {
   t.after(async () => {
     await scheduler.stop();
     await new Promise(resolve => server.close(resolve));
-    executor.stopProcessGovernance?.();
+    // relay 会在核心停止后继续存活，删目录前必须先结束主会话与委派子会话
+    const { leftovers, stopErrors } = await stopLocalSessions({ root, store, executor });
     db.close();
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
     rmSync(root, { recursive: true, force: true });
+    assert.deepEqual(leftovers, [], `测试结束后不应残留本机会话进程${stopErrors.length ? `（停止失败：${stopErrors.join('；')}）` : ''}`);
   });
 
   scheduler.start();
