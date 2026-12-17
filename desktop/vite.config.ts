@@ -11,7 +11,7 @@ function readDesktopVersion(): string {
     const pkg = JSON.parse(readFileSync(join(desktopDir, 'package.json'), 'utf8')) as { version?: unknown };
     if (typeof pkg.version === 'string' && pkg.version.trim()) return pkg.version.trim();
   } catch { /* ignore */ }
-  return '0.1.0';
+  return '1.0.0';
 }
 
 function readExpectedSchemaVersion(): number {

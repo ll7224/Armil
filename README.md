@@ -12,6 +12,7 @@
 
 *Local-first cockpit & task center for coding agents on your Mac — with a native macOS desktop app and an iOS remote companion.*
 
+[![Release](https://img.shields.io/github/v/release/ll7224/Armil?label=release)](https://github.com/ll7224/Armil/releases)
 [![Node Version](https://img.shields.io/badge/node-%3E%3D22.13-brightgreen.svg)](https://nodejs.org/)
 [![pnpm Version](https://img.shields.io/badge/pnpm-%3E%3D10.0-orange.svg)](https://pnpm.io/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-blue.svg)](https://www.typescriptlang.org/)
@@ -19,7 +20,7 @@
 [![iOS Companion](https://img.shields.io/badge/iOS-SwiftUI%20(armil--ios)-007AFF.svg)](https://github.com/ll7224/armil-ios)
 [![License: ISC](https://img.shields.io/badge/License-ISC-yellow.svg)](https://opensource.org/licenses/ISC)
 
-[macOS 桌面端](#macos-桌面端armilapp) · [iOS 伴侣端](#ios-伴侣端armil-ios) · [快速上手](#快速上手) · [部署与远端 Worker](docs/deployment.md) · [English Overview](#english-overview) · [旧飞书入口](docs/legacy-feishu.md)
+[macOS 桌面端](#macos-桌面端armilapp) · [iOS 伴侣端](#ios-伴侣端armil-ios) · [快速上手](#快速上手) · [版本发布](https://github.com/ll7224/Armil/releases) · [功能地图](docs/feature-map/README.md) · [English Overview](#english-overview)
 
 </div>
 
@@ -27,38 +28,43 @@
 
 ## 简介
 
-**Armil**（`/ˈɑːr.mɪl/`，源自拉丁语 *armilla*——精密浑仪枢环）是一套**本地优先（Local-First）**的多引擎 AI 编程 Agent 指挥与协作系统。它由常驻本机的 **Armil Core** 驱动，配合 **macOS 原生桌面端** 与独立开源的 **iOS 伴侣端（[`ll7224/armil-ios`](https://github.com/ll7224/armil-ios)）**，让你在电脑前或离开工位时，都能安全、透明、低打扰地指挥多款 AI 编程 CLI 完成研发交付。
+**Armil**（`/ˈɑːr.mɪl/`，源自拉丁语 *armilla*——精密浑仪枢环）是一套**本地优先（Local-First）**的多 Agent 编程指挥与协作系统。它由常驻本机的 **Armil Core** 驱动，配合 **macOS 原生桌面端** 与独立开源的 **iOS 伴侣端（[`ll7224/armil-ios`](https://github.com/ll7224/armil-ios)）**，让你在电脑前或离开工位时，都能安全、透明、低打扰地指挥多款 AI 编程 CLI 完成研发交付。
 
-- **多引擎统一编排**：原生接入 **Claude Code**、**OpenAI Codex** 与 **Antigravity (`agy`)**，不锁定单一模型或厂商。
-- **人只在关键节点出手**：把工具审批、结构化提问、方案/合并/发布门禁集中呈现，其余流程安静推进；所有决定绑定对象版本、全程可审计。
+- **开放式多 Agent 接入**：4 个协议内核（Claude Code `stream-json`、Codex `app-server`、ACP、Pi RPC）纳管 **33 款内置预设**——除 **Claude Code**、**OpenAI Codex**、**Antigravity（`agy`）** 外，还覆盖 Gemini CLI、Qwen Code、Kimi CLI、Cursor CLI、GitHub Copilot CLI、OpenCode、Pi 等国内外主流与开源 Agent，不锁定单一模型或厂商。
+- **人只在关键节点出手**：工具审批、结构化提问、交付复核与验收集中呈现，其余流程安静推进；子会话的审批与提问冒泡回主会话，全程留痕、可审计。
 - **家机直连，零云端中转**：Core 默认仅监听本机 `127.0.0.1:7420`，iOS 端经 **Tailscale Serve HTTPS** 点对点直连家机，代码与对话不经过任何第三方中转服务器。
+
+> **1.0.0 的范围**：本机驾驶舱（会话、Worktree、交接与自主协作、移动端配对）是主线。原工厂容器流水线、总协调大厅与旧飞书多 Bot 链路已划入 **Deprecated 隔离区**，冻结新功能并计划逐步移除（见下文[「工厂模式（Deprecated）」](#4-工厂模式deprecated)）。
 
 ---
 
 ## 系统架构
 
 ```text
-┌─────────────────────────────────────┐         ┌─────────────────────────────────────────┐
-│     Armil for macOS (Tauri 2)       │         │   Armil for iOS (SwiftUI · armil-ios)   │
-│  • 本机驾驶舱 · Worktree · 协作工作台  │         │  • Focus Stack 审批 / 提问 / 验收叠层     │
-│  • 工厂看板 · 门禁审批 · 总协调       │         │  • 实时对话 · 切模 / 交接 · 纵向 Diff     │
-│  • 信任根：扫码出码 · 设备吊销 · 保活  │         │  • 独立设备令牌 (Keychain) · 脱敏推送    │
-└──────────────────┬──────────────────┘         └────────────────────┬────────────────────┘
-                   │ HTTP JSON + SSE (127.0.0.1:7420)                │ Tailscale Serve HTTPS
-                   │ 管理员令牌 (aos_*)                               │ 设备令牌 (aos_dev_*)
-                   └───────────────────────┬─────────────────────────┘
-                                           ▼
-              ┌──────────────────────────────────────────────────────────┐
-              │                Armil Core (Node.js + SQLite)             │
-              │  • 唯一事实来源 · 双主体鉴权与审计 · 核心自省与平滑重启    │
-              │  • 本机 CLI 编排 · Worktree 治理 · Goal Mode · 自主协作   │
-              │  • 容器化 Worker / 远端机器 · caffeinate 防休眠 · Push Relay│
-              └────────────┬───────────────────────────────┬─────────────┘
-                           │ 本地 CLI 会话                  │ 隔离容器 / 远端 Worker
-                           ▼                               ▼
-           ┌───────────────────────────────┐  ┌────────────────────────────────┐
-           │ Claude Code · Codex · agy CLI │  │ Docker Worker · GitHub PR / CI │
-           └───────────────────────────────┘  └────────────────────────────────┘
+┌─────────────────────────────────────────┐       ┌─────────────────────────────────────────┐
+│       Armil for macOS（Tauri 2）        │       │  Armil for iOS（SwiftUI · armil-ios）   │
+│  • 本机驾驶舱 · Worktree · 分屏工作台   │       │  • Focus Stack 审批 / 提问 / 验收叠层   │
+│  • Agent 接入中心 · 交接与自主协作      │       │  • 实时对话 · 切模 / 交接 · 纵向 Diff   │
+│  • 信任根：扫码配对 · 设备吊销 · 保活   │       │  • 独立设备令牌（Keychain）· 脱敏推送   │
+└────────────────────┬────────────────────┘       └────────────────────┬────────────────────┘
+                     │ HTTP JSON + SSE（127.0.0.1:7420）               │ Tailscale Serve HTTPS
+                     │ 管理员令牌（aos_*）                             │ 设备令牌（aos_dev_*）
+                     └────────────────────────┬────────────────────────┘
+                                              ▼
+           ┌──────────────────────────────────────────────────────────────────────┐
+           │                    Armil Core（Node.js + SQLite）                    │
+           │  • 唯一事实来源 · 双主体鉴权与审计 · 核心自省与平滑重启              │
+           │  • 多 Agent 编排 · Worktree 治理 · Goal Mode · 交接与自主协作        │
+           │  • 多账号池 · 进程治理 · caffeinate 防休眠 · Push Relay              │
+           └──────────────────────────────────┬───────────────────────────────────┘
+                                              │ 独立 relay 进程托管会话（核心重启不中断）
+                                              ▼
+           ┌──────────────────────────────────────────────────────────────────────┐
+           │      本机 Agent CLI（33 款内置预设 + 自定义 ACP / Pi RPC 接入）      │
+           │  Claude Code · Codex · Antigravity · Gemini CLI · Qwen Code · Kimi   │
+           │  Cursor · GitHub Copilot CLI · OpenCode · Pi / OMP 等                │
+           │  协议内核：stream-json · app-server · ACP · Pi RPC                   │
+           └──────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -68,23 +74,27 @@
 桌面端位于本仓库 [`desktop/`](desktop/) 目录，基于 **Tauri 2 + TypeScript** 构建，既是日常研发的主驾驶舱，也是整个体系的**家机信任根（Root of Trust）**。
 
 ### 1. 本机驾驶舱（Cockpit）
-- **三引擎原生会话控制**：统一启动与管理本机 **Claude Code**（`stream-json`）、**OpenAI Codex**（`app-server`）与 **Antigravity (`agy`)**（ACP）会话；支持多账号管理与 429 限流切号，会话内随时切换**模型、思考强度（Effort）与速度档位**。
-- **按轮阅读与富交互**：运行过程按轮折叠、工具调用入参输出可展开、连续只读操作自动合组；支持图片/文件粘贴与拖放上传；支持随时追加要求、打断当前轮、原生终端交出与安全接回。
+- **Agent 接入中心**：左侧全局工具栏统一管理 33 款内置预设——两级扫描本机 CLI、受控白名单安装、按安装来源检查新版本并一键同源升级（升级后自动回收旧进程）；支持从官方 ACP Registry 只读发现，或按 ACP / Pi RPC 握手自定义接入。
+- **多账号池与进程治理**：支持的引擎可按账号隔离独立 HOME 与凭证、展示 5H / 7D 额度、遇 429 限流按顺位切号（限额自动轮换默认关闭，开启前需确认上游服务条款风险）；空闲会话自动休眠、LRU 回收，CLI 配置或版本变化后旧进程即时退场。
+- **会话控制与按轮阅读**：三档统一权限（`default` / `auto` / `bypassPermissions`），会话内随时切换**模型、推理强度与速度档位**；运行过程按轮折叠、工具调用入参与输出可展开；结构化提问卡片、工具审批、验收与归档；支持原生终端交出与安全接回。
+- **Follow-Up Dock 引导队列**：Agent 运行中可以继续输入——`↩` 排队、`⌥↩` 立即引导（支持的引擎在当前步骤间隙直接注入本轮）或打断并引导、`⇧↩` 换行；排队消息可编辑、撤回、移至队首，遇到待审批或出错时自动暂停。中文输入法组字时的回车不会误发送。
 - **本地优先多项目与 Worktree 治理**：直接添加任意本机文件夹为项目（无需先配线上仓库）；支持 `Local` 与独立 `Worktree`（Detached HEAD 零分支污染）两种工作区模式，支持一键从 Local 转出到 Worktree、逐轮与累计 Diff 只读审阅、归档自动冻结快照至 Git ref、一键「应用回本地」或「创建分支」。
-- **三引擎原生目标模式（Goal Mode）**：为会话设定明确目标后自主持续推进，底部内缩停靠条（Goal Dock Bar）实时显示目标进度与耗时，活跃期间自动豁免空闲休眠。
-- **自主协作 2.0（多引擎交叉复核与安全红线）**：
-  - 主会话可按需开启协作，通过零网络 File-Box 轻 CLI（`yanshi-collab`）委派子任务给其他引擎/模型进行只读复核、双引擎交叉验证或串行修改；
-  - 右侧分屏工作台实时并排透视子会话，审批与提问双向冒泡；
-  - 内置穿透 `bypassPermissions` 的**四大安全红线硬门禁**（破坏本地文件与历史、目录/权限越权、敏感凭据访问、自主写操作启动前确认与循环委派熔断）。
+- **右侧分屏工作台**：文件树（全部 / 改动）、CodeMirror 6 编辑与内联 / 分栏 Diff、`⌘S` 保存与冲突对比、选中行「引用到对话」；粘贴或拖放的图片与文件按各引擎原生格式送达；本机技能目录与 `/` 斜杠命令。
+- **三引擎原生目标模式（Goal Mode）**：为 Claude Code / Codex / Antigravity 会话设定明确目标后自主持续推进，底部停靠条（Goal Dock Bar）实时显示目标进度与耗时，支持预算提额恢复，活跃期间自动豁免空闲休眠。
 
-### 2. 工厂模式与总协调（Factory & Coordination）
-- **流水线与门禁审批**：面向容器化 Worker（本机 Docker 或远端机器）与 GitHub Issue/PR/CI 流程，提供「方案审核 / 合并审批 / 发布审批」三道版本绑定门禁与越界请求拦截。
-- **总管对话与任务治理**：跨项目总协调对话、运行中纠正与迟到结果隔离、跨项目任务前置依赖（`depends_on`）与资料关联（`context`）、按项目精细化用量与费用统计。
+### 2. 交接与自主协作 3.0
+- **跨 Agent 交接**：同一会话原地换 Agent（优先原生续接，不支持时降级为 16K 分层交接摘要，交接前透明预检能力落差）；或把稳定轮次封为快照，在新 Agent 的独立 Worktree 中继续。
+- **自主协作**：主会话经零网络 File-Box CLI（`yanshi-collab`）或本机 stdio MCP 工具委派隐藏子会话——只读复核最多 3 路并发、可写任务互斥、可 `--continue` 复检；「自主协作」与「交付复核（自主判断 / 指定复核 / 双引擎复核）」两个开关相互独立，可点名 Agent、模型与推理强度，调用失败时自动故障接力。
+- **交付有回执、过程可透视**：子任务交付附带回执与发现（findings），尚未处理的发现会在回执和交付缺口提示中逐条点名；右侧工作台透视 Tab 并排查看子会话过程，审批与提问在主、子会话两侧同步呈现。
+- **四大安全红线与诚实保护分级**：破坏本地文件与历史、权限 / 目录越权、敏感凭据访问、自主写操作启动前确认与同链循环熔断——即使在 `bypassPermissions` 下也强制挂起、冒泡给人审批（循环熔断可单次放行）；子会话深度固定为 1、权限不超过父会话；按引擎如实标注保护等级（L1 沙箱 / L2 主机拦截 / L3 事后核验）。
 
 ### 3. 家机管理与系统集成
-- **移动端配对中心**（顶栏「配对手机…」与「设置 → 移动端」）：纯本地内联 SVG 生成 2 分钟一次性配对二维码与 8 位文字码、自动探测 Tailscale Serve 状态、已配对设备盘点与单台即时吊销。
+- **移动端配对中心**（左侧全局工具栏「核心连接」菜单 →「配对手机…」）：纯本地内联 SVG 生成 2 分钟一次性配对二维码与 8 位文字码、自动探测 Tailscale Serve 状态、已配对设备盘点与单台即时吊销。
 - **防休眠与推送控制**：一键启停 `caffeinate -i -s`（绑定 Core PID 零孤儿进程）并如实展示 AC/电池供电状态；可视化配置 Push Relay 通道与脱敏策略；桌面活跃时自动上报心跳，驱动 60 秒手机静默防打扰。
-- **原生体验与版本自省**：管理员令牌仅存 macOS 钥匙串；支持系统通知、`armil://` 与 `agent-os://` 双协议深链接；自动感知 Core 代码/配置更新并支持界面一键平滑重启。
+- **原生体验与版本自省**：管理员令牌仅存 macOS 钥匙串；支持系统通知、`armil://` 与 `agent-os://` 双协议深链接；自动感知 Core 代码 / 配置更新，「核心连接」菜单一键平滑重启核心——运行中的会话由独立 relay 进程托管，不会因重启中断。
+
+### 4. 工厂模式（Deprecated）
+原「工厂」流水线（Docker / 远端 Worker、GitHub Issue / PR / CI 与方案 / 合并 / 发布门禁）、总协调大厅与旧飞书多 Bot 链路已划入 **Deprecated 隔离区**：代码仍在、入口保留在左侧工具栏「工厂大厅」，但不再新增功能并计划逐步移除。新用户使用本机驾驶舱**无需** Docker、GitHub App 或模型代理。隔离边界见[功能地图](docs/feature-map/README.md)。
 
 ---
 
@@ -103,7 +113,7 @@ iOS 客户端独立开源在 **[`ll7224/armil-ios`](https://github.com/ll7224/ar
 
 ### 安全、网络与零门槛自签
 - **Tailscale Serve HTTPS 点对点直连**：无需暴露公网端口或租用中转服务器，手机直接通过 `https://<your-mac>.ts.net` 连接家机 Core。
-- **每设备独立令牌与机械权限隔离**：扫描 Mac 端 2 分钟一次性二维码（或手输配对码）换取可单独吊销的设备令牌（`aos_dev_*`，存入 iOS Keychain），审计轨迹精确标记为 `mobile:<deviceId>`；Core 在 HTTP 层**机械拦截工厂门禁审批与密钥配置（`403 DESKTOP_ONLY`）**，移动端仅可操作本机驾驶舱会话。
+- **每设备独立令牌与机械权限隔离**：扫描 Mac 端 2 分钟一次性二维码（或手输配对码）换取可单独吊销的设备令牌（`aos_dev_*`，存入 iOS Keychain），审计轨迹精确标记为 `mobile:<deviceId>`；Core 在 HTTP 层**机械拦截门禁审批、密钥配置、Agent 增删与账号登录等管理接口（`403 DESKTOP_ONLY`）**，移动端仅可操作本机驾驶舱会话。
 - **脱敏推送中继（Push Relay）**：支持 `ntfy` / `Bark` / 自定义 Webhook（APNs Relay），默认仅推送脱敏事件摘要（不外发命令、路径与代码原文），点击深链接直达对应会话；你在 Mac 前活跃时自动静默 60 秒。
 - **`$0` 免费个人自签**：基于 XcodeGen (`project.yml`) 工程生成，支持个人 Apple ID 零成本自签安装并内置 7 天续签提醒。
 
@@ -115,9 +125,8 @@ iOS 客户端独立开源在 **[`ll7224/armil-ios`](https://github.com/ll7224/ar
 
 ### 1. 环境要求
 - **基础运行**：Node.js `22.13+`、pnpm `10+`
-- **本机驾驶舱**：已安装并登录至少一个受支持的 CLI（`claude` / `codex` / `agy`）
+- **本机驾驶舱**：已安装并登录至少一个受支持的 Agent CLI（如 `claude` / `codex` / `agy`）；也可以启动后在「Agent 接入中心」扫描与安装
 - **macOS 桌面端构建**：macOS + Xcode Command Line Tools + Rust 工具链
-- **工厂容器模式（可选）**：Docker
 
 ### 2. 安装与启动本机驾驶舱（Core + macOS）
 
@@ -140,11 +149,11 @@ cp config/task-center.local.example.json config/task-center.json
    # 开发模式运行
    pnpm desktop:dev
 
-   # 或构建打包 Armil.app（签名部署可使用 pnpm app:deploy）
+   # 或构建打包 Armil.app（产物在 desktop/src-tauri/target/release/bundle/macos/）
    pnpm desktop:build
    ```
 3. 打开 **Armil**，连接 `http://127.0.0.1:7420` 并粘贴管理员令牌（仅保存在 macOS 钥匙串）。
-4. 点击侧栏 `+`（`⇧⌘O`）添加任意本机项目文件夹，即可向 Claude Code / Codex / `agy` 派发第一个任务。
+4. 首次进入驾驶舱点击「扫描 / 添加本机 CLI」发现本机 Agent，再点侧栏 `+`（`⇧⌘O`）添加任意本机项目文件夹，即可派发第一个任务。
 
 ### 3. 连接 iOS 伴侣端
 
@@ -152,26 +161,39 @@ cp config/task-center.local.example.json config/task-center.json
    ```bash
    tailscale serve --bg http://127.0.0.1:7420
    ```
-2. 在 macOS 端 Armil 顶栏打开 **「配对手机…」**（或 **工厂 → 设置 → 移动端**），点击 **「生成配对二维码」**。
+2. 在 macOS 端 Armil 左侧工具栏打开 **「核心连接」→「配对手机…」**，点击 **「生成配对二维码」**。
 3. 在 iPhone 上打开 [`Armil for iOS`](https://github.com/ll7224/armil-ios)，扫码（或手动输入 Tailscale 地址与 8 位一次性配对码）即可完成配对。
-4. 可选：在同一设置页开启 **防休眠（`caffeinate -i -s`）** 与 **Push Relay（`ntfy` / `Bark` / Webhook）**。
+4. 可选：在同一窗口开启 **防休眠（`caffeinate -i -s`）** 与 **Push Relay（`ntfy` / `Bark` / Webhook）**。
 
 ### 4. 常用运维与测试命令
 
 ```bash
-# 查看/轮换令牌与管理已配对移动设备（默认 rotate 不吊销已配对手机）
+# 查看/轮换令牌与管理已配对移动设备（rotate 默认不吊销已配对手机，加 --all 全量吊销）
 pnpm center:token devices
 pnpm center:token rotate
 pnpm center:token revoke-device <deviceId>
 
-# 构建工厂容器 Worker 镜像（使用工厂模式时需要）
-pnpm center:worker-image
-
-# 健康检查、数据备份与全量测试
+# 健康检查与数据备份
 pnpm center:health
 pnpm center:backup
+
+# 一站式签名构建、安装 Armil.app 到 ~/Applications，并按需平滑重启本机核心
+pnpm app:deploy
+
+# 全量测试与功能地图防漂移校验
 pnpm test
+pnpm map:check
 ```
+
+把核心迁到另一台常开主机（`pnpm center:migrate`）与服务器部署见 [docs/deployment.md](docs/deployment.md)。
+
+---
+
+## 版本与发布
+
+- 首个正式版本为 **1.0.0**，各版本说明见 [GitHub Releases](https://github.com/ll7224/Armil/releases)。Core（根目录 `package.json`）与 macOS 桌面端（`desktop/`）使用同一版本号。
+- 数据库迁移只追加、不回退：旧版本代码打不开新版本的数据库，升级前建议先 `pnpm center:backup`。
+- 移动端协议 `/api/v1/*` 只做向后兼容的增量扩展，已安装的旧版 iOS 客户端可继续使用。
 
 ---
 
@@ -180,14 +202,16 @@ pnpm test
 ```text
 Armil/
 ├── src/
-│   ├── task-center/        # Armil Core：SQLite 状态机、HTTP/SSE API、三引擎本机编排、Worktree、协作、配对鉴权与推送
-│   └── ...                 # 独立飞书机器人模式入口与 MCP 工具服务（历史兼容）
+│   ├── task-center/        # Armil Core：SQLite 状态机、HTTP/SSE API、多 Agent 编排、Worktree、交接与协作、配对鉴权与推送
+│   │   └── engines/        # 开放式 Agent 注册表：4 协议驱动与 33 款内置预设
+│   └── ...                 # 旧飞书机器人模式入口与 MCP 工具服务（Deprecated）
 ├── desktop/                # Armil macOS 桌面端（Tauri 2 + TypeScript Web UI + Keystone Joint 图标）
-├── config/                 # 核心与机器人配置模板（task-center.local.example.json 等）
-├── scripts/                # 构建、图标生成、部署（deploy-app.sh）与运维脚本
+├── docker/worker/          # 本机会话 relay（agent-os-relay）与按轮快照（local-snapshots.cjs）；其余为 Deprecated 容器镜像
+├── config/                 # 核心配置模板（task-center.local.example.json 等）
+├── scripts/                # 桌面构建、部署（ops/deploy-app.sh）、协作 CLI（cockpit/yanshi-collab*）与运维脚本
 ├── deploy/                 # nginx / systemd 部署示例
-├── docs/                   # 架构设计、部署手册、接入指南与归档文档
-└── tests/                  # 自动化单元测试与端到端集成测试
+├── docs/                   # 功能地图（feature-map/）、设计规格、部署手册与归档文档
+└── tests/                  # 单元测试、端到端集成测试与功能地图防漂移校验
 ```
 
 ---
@@ -197,24 +221,33 @@ Armil/
 | 文档 | 内容说明 |
 | :--- | :--- |
 | [docs/cockpit-quickstart.md](docs/cockpit-quickstart.md) | 本机驾驶舱快速上手与执行边界 |
+| [docs/feature-map/README.md](docs/feature-map/README.md) | 活功能地图：各功能域的架构不变量、代码导航、验证命令与踩坑记录（参与开发先读） |
 | [desktop/PRODUCT.md](desktop/PRODUCT.md) & [desktop/DESIGN.md](desktop/DESIGN.md) | 产品能力边界、设计原则与视觉规范 |
 | [CONTEXT.md](CONTEXT.md) | 任务中心与驾驶舱核心领域术语表 |
-| [docs/deployment.md](docs/deployment.md) | 生产环境部署、托管运行与反向代理指南 |
-| [docs/agent-connections.md](docs/agent-connections.md) | 模型供应商、API Key / 中转与定价接入说明 |
-| [docs/remote-workers.md](docs/remote-workers.md) | Docker 容器与远端 Worker 机器配置 |
-| [docs/approval-policies.md](docs/approval-policies.md) | 门禁审批规则与自动代办边界 |
-| [docs/personal-coordination.md](docs/personal-coordination.md) | 总协调、运行中纠正与跨项目任务关系 |
+| [SETUP.md](SETUP.md) | 本机模式（BYOS）多账号池与合规边界；后半为旧 Bot 部署流程 |
+| [docs/deployment.md](docs/deployment.md) | 部署到常开服务器、运维命令与跨主机迁移 / 回退 |
 | [ll7224/armil-ios](https://github.com/ll7224/armil-ios) | 独立开源 iOS 伴侣端（SwiftUI、Protocol Contract、XcodeGen 自签） |
-| [docs/legacy-feishu.md](docs/legacy-feishu.md) | 旧独立飞书机器人模式完整中英文指南（归档） |
+
+**归档（Deprecated 隔离区，仅维护历史功能时参考）**
+
+| 文档 | 内容说明 |
+| :--- | :--- |
+| [docs/agent-connections.md](docs/agent-connections.md) | 工厂 Agent 的模型连接、API Key / 中转与定价接入 |
+| [docs/remote-workers.md](docs/remote-workers.md) | Docker 容器与远端 Worker 机器配置 |
+| [docs/approval-policies.md](docs/approval-policies.md) | 工厂门禁审批规则与总管代办边界 |
+| [docs/personal-coordination.md](docs/personal-coordination.md) | 总协调对话、运行中纠正与跨项目任务关系 |
+| [docs/legacy-feishu.md](docs/legacy-feishu.md) | 旧独立飞书机器人模式完整中英文指南 |
 
 ---
 
 ## English Overview
 
-**Armil** is a local-first orchestration core and cockpit for running coding agents (**Claude Code**, **OpenAI Codex**, and **Antigravity `agy`**) on your Mac, with two native clients:
+**Armil** is a local-first orchestration core and cockpit for running coding agents on your Mac. Four protocol drivers (Claude Code `stream-json`, Codex `app-server`, ACP and Pi RPC) cover **33 built-in agent presets** — **Claude Code**, **OpenAI Codex**, **Antigravity `agy`**, Gemini CLI, Qwen Code, Kimi CLI, Cursor CLI, GitHub Copilot CLI, OpenCode, Pi and more — plus custom ACP / Pi RPC agents. It ships with two native clients:
 
-- **Armil for macOS (`desktop/`, Tauri 2)**: Your primary local cockpit and root of trust. Manage multi-project local/worktree sessions, turn-by-turn diffs, Goal Mode, multi-engine autonomous collaboration with hard safety guardrails, factory pipelines with version-bound approval gates, and mobile pairing / keep-awake / push relay settings.
+- **Armil for macOS (`desktop/`, Tauri 2)**: Your primary local cockpit and root of trust. An Agent Access Center to scan, install and upgrade agent CLIs with isolated multi-account pools; local/worktree sessions with turn-by-turn diffs; a Follow-Up Dock to queue or steer messages while an agent is running; a split workbench with file tree, editor and diff; Goal Mode; in-place agent handoff; and **Autonomous Collaboration 3.0** — delegated sub-sessions over a File-Box CLI or local MCP, independent delivery review (auto / designated / dual-engine), delivery receipts that name unresolved findings, and hard safety guardrails that hold even under `bypassPermissions`. Plus mobile pairing, keep-awake and push relay settings.
 - **Armil for iOS ([`ll7224/armil-ios`](https://github.com/ll7224/armil-ios), SwiftUI iOS 17+)**: An open-source remote companion that connects directly to your Mac Core over **Tailscale Serve HTTPS** — no third-party cloud relay. Built around a **Focus Stack** workflow with center-origin slide-to-confirm rails, structured question cards, live model/effort/agent switching, diff review, per-device revocable Keychain tokens (`mobile:<deviceId>`), and redacted Push Relay notifications (`ntfy` / `Bark` / Webhook).
+
+The former factory pipeline (Docker / remote workers, PR / CI gates), the coordination lobby and the legacy Feishu bots are **deprecated** and scheduled for removal; the local cockpit needs no Docker, GitHub App or model proxy. Release notes live on [GitHub Releases](https://github.com/ll7224/Armil/releases); 1.0.0 is the first stable release.
 
 ### Quick Start (macOS Local Cockpit)
 
@@ -231,7 +264,7 @@ pnpm start:center
 pnpm desktop:dev
 ```
 
-Connect to `http://127.0.0.1:7420`, paste the admin token (stored in macOS Keychain), add any local folder as a project, and start your first session. To pair your iPhone, expose Core over your Tailnet with `tailscale serve --bg http://127.0.0.1:7420`, generate a 2-minute QR code in Armil on macOS, and scan it with [`Armil for iOS`](https://github.com/ll7224/armil-ios).
+Connect to `http://127.0.0.1:7420`, paste the admin token (stored in macOS Keychain), scan for local agent CLIs, add any local folder as a project, and start your first session. To pair your iPhone, expose Core over your Tailnet with `tailscale serve --bg http://127.0.0.1:7420`, open **Core connection → Pair phone…** in Armil on macOS to generate a 2-minute QR code, and scan it with [`Armil for iOS`](https://github.com/ll7224/armil-ios).
 
 ---
 
