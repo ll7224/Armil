@@ -469,15 +469,37 @@ export function builtinModelsForEngine(engine: SessionModelEngine): SessionModel
   return [];
 }
 
-function readClaudeSettingsJson(env: NodeJS.ProcessEnv = process.env): Record<string, unknown> | undefined {
-  const home = env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), '.claude');
-  const file = join(home, 'settings.json');
+const claudeSettingsFileCache = new Map<string, { sig: string; value?: Record<string, unknown> }>();
+
+function fileStatSig(file: string): string | undefined {
   try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8'));
-    return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : undefined;
+    const st = statSync(file);
+    return `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
   } catch {
     return undefined;
   }
+}
+
+function readClaudeSettingsJson(env: NodeJS.ProcessEnv = process.env): Record<string, unknown> | undefined {
+  const home = env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), '.claude');
+  const file = join(home, 'settings.json');
+  const sig = fileStatSig(file);
+  if (!sig) {
+    claudeSettingsFileCache.delete(file);
+    return undefined;
+  }
+  const cached = claudeSettingsFileCache.get(file);
+  if (cached?.sig === sig) return cached.value;
+  let value: Record<string, unknown> | undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    value = parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : undefined;
+  } catch {
+    value = undefined;
+  }
+  claudeSettingsFileCache.set(file, { sig, value });
+  if (claudeSettingsFileCache.size > 32) claudeSettingsFileCache.delete(claudeSettingsFileCache.keys().next().value!);
+  return value;
 }
 
 /** 只读读取本机 ~/.claude/settings.json 的默认 model 字段 */
@@ -511,11 +533,22 @@ function resolveCodexConfigPathValue(rawPath: string, codexHome: string, homeDir
   return isAbsolute(trimmed) ? trimmed : resolve(codexHome, trimmed);
 }
 
-function readCodexTopLevelConfig(env: NodeJS.ProcessEnv = process.env): { model?: string; reasoningEffort?: string; modelProvider?: string; baseUrl?: string; modelCatalogJson?: string; serviceTier?: string } {
+type CodexTopLevelConfig = { model?: string; reasoningEffort?: string; modelProvider?: string; baseUrl?: string; modelCatalogJson?: string; serviceTier?: string };
+const codexTopLevelConfigCache = new Map<string, { sig: string; value: CodexTopLevelConfig }>();
+
+function readCodexTopLevelConfig(env: NodeJS.ProcessEnv = process.env): CodexTopLevelConfig {
   const homeDir = env.HOME || homedir();
   const home = env.CODEX_HOME || join(homeDir, '.codex');
   const file = join(home, 'config.toml');
-  const result: { model?: string; reasoningEffort?: string; modelProvider?: string; baseUrl?: string; modelCatalogJson?: string; serviceTier?: string } = {};
+  const cacheKey = `${file}\0${homeDir}`;
+  const sig = fileStatSig(file);
+  if (!sig) {
+    codexTopLevelConfigCache.delete(cacheKey);
+    return {};
+  }
+  const cached = codexTopLevelConfigCache.get(cacheKey);
+  if (cached?.sig === sig) return cached.value;
+  const result: CodexTopLevelConfig = {};
   try {
     const lines = readFileSync(file, 'utf8').split(/\r?\n/);
     let section = '';
@@ -566,6 +599,8 @@ function readCodexTopLevelConfig(env: NodeJS.ProcessEnv = process.env): { model?
       }
     }
   } catch { /* ignore absent or unreadable user config */ }
+  codexTopLevelConfigCache.set(cacheKey, { sig, value: result });
+  if (codexTopLevelConfigCache.size > 32) codexTopLevelConfigCache.delete(codexTopLevelConfigCache.keys().next().value!);
   return result;
 }
 

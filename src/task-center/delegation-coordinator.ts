@@ -66,6 +66,8 @@ export interface DelegationRuntimeAdapter {
   listRoutes?(projectId: string): Route[];
   /** 枚举当前驾驶舱已接入的本地 Agent */
   listAgents(projectId: string): DelegationTargetAgent[];
+  /** 可选轻量版：仅查询协作环境就绪状态，供 buildCollaborationState 避免无谓读取工作区与会话快照 */
+  getParentEnvStatus?(parentWorkItemId: string, policyEnabled?: boolean): { envReady?: boolean; pendingRestartNotice?: string } | undefined;
   /** 获取父会话当前运行上下文（工作区、基线、权限、轮次号、是否正在跑一轮） */
   getParentContext(parentWorkItemId: string): {
     parentStageId: string;
@@ -288,6 +290,7 @@ export class DelegationCoordinator {
     if (!chain) return routes;
     const failures = [...this.store.chainAttempts(chain.chainId), ...this.store.listDelegationsForParent(id)]
       .filter(d => d.chainId === chain.chainId && d.task && (d.faultKind === 'client_not_allowed' || d.faultKind === 'model_unavailable'));
+    if (!failures.length) return routes;
     return routes.map(r => {
       const denied = failures.find(d => affected(d.faultKind!, d.task!.route, r));
       return denied ? { ...r, unavailable: `本链受限 · ${denied.faultKind}`, restrictedSince: denied.finishedAt } : r;
@@ -2155,7 +2158,9 @@ export class DelegationCoordinator {
     }
 
     const pendingApprovals = this.collectPendingApprovals(parentWorkItemId, activeDelegations);
-    const ctx = this.runtime.getParentContext(parentWorkItemId);
+    const ctx = this.runtime.getParentEnvStatus
+      ? this.runtime.getParentEnvStatus(parentWorkItemId, policy.enabled)
+      : this.runtime.getParentContext(parentWorkItemId);
 
     const enrichedDelegations = delegations.map(d => {
       if (!isActiveDelegationStatus(d.status)) return d;

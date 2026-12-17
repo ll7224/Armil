@@ -1719,10 +1719,32 @@ export class EngineAccountRegistry implements EngineRegistryReader {
     };
   }
 
-  listProjectPolicies(projectId: string): Record<string, ProjectAccountPolicy> {
+  listProjectPolicies(projectId: string, preloadedEngines?: readonly LocalEngineRecord[]): Record<string, ProjectAccountPolicy> {
+    const rows = this.db.prepare(
+      'SELECT * FROM local_project_account_policies WHERE project_id = ?',
+    ).all(projectId) as unknown as RawPolicyRow[];
+    const byEngine = new Map<string, ProjectAccountPolicy>();
+    for (const row of rows) {
+      byEngine.set(row.engine, {
+        projectId: row.project_id,
+        engine: row.engine as SessionModelEngine,
+        mode: row.mode as ProjectAccountPolicyMode,
+        allowedAccountIds: parseJson<string[]>(row.allowed_account_ids_json) ?? [],
+        blockRelays: row.block_relays === 1,
+        updatedAt: row.updated_at,
+      });
+    }
     const out: Record<string, ProjectAccountPolicy> = {};
-    for (const engine of new Set([...BUILTIN_COCKPIT_ENGINES, ...this.listEngines().map(e => e.engine)])) {
-      out[engine] = this.getProjectPolicy(projectId, engine);
+    const engineIds = preloadedEngines ? preloadedEngines.map(e => e.engine) : this.listEngines().map(e => e.engine);
+    for (const engine of new Set([...BUILTIN_COCKPIT_ENGINES, ...engineIds])) {
+      out[engine] = byEngine.get(engine) ?? {
+        projectId,
+        engine,
+        mode: 'inherit',
+        allowedAccountIds: [],
+        blockRelays: false,
+        updatedAt: '',
+      };
     }
     return out;
   }

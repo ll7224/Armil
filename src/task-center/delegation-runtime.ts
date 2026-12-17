@@ -38,6 +38,7 @@ export interface DelegationRuntimeDeps {
     work: (helpers: { stopActiveRun: (stopReason?: string) => Promise<void> }) => Promise<T> | T,
   ) => Promise<T>;
   notifyParentChanged?: (parentWorkItemId: string, parentStageId: string) => void;
+  nudgeScheduler?: () => void;
 }
 
 export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps): DelegationCoordinator {
@@ -89,11 +90,33 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
     store.recordStageInput(stage, seq, text, 'core');
   };
 
+  const readSession = (stage: Parameters<LocalStageExecutor['session']>[0]) =>
+    typeof executor.sessionSnapshotForRuntime === 'function'
+      ? executor.sessionSnapshotForRuntime(stage)
+      : executor.session(stage);
+
   const runtime: DelegationRuntimeAdapter = {
     listAgents,
     listRoutes(projectId) {
-      return getAgents().filter(a => resolveAgentProjectIds(a.id).includes(projectId))
-        .flatMap(a => executor.collaborationRoutes(a, projectId));
+      const eligible = getAgents().filter(a => resolveAgentProjectIds(a.id).includes(projectId));
+      return typeof executor.collaborationRoutesForAgents === 'function'
+        ? executor.collaborationRoutesForAgents(eligible, projectId)
+        : eligible.flatMap(a => executor.collaborationRoutes(a, projectId));
+    },
+    getParentEnvStatus(parentWorkItemId: string, policyEnabled?: boolean) {
+      const stage = store.listStageTasks(parentWorkItemId)[0];
+      if (!stage) return undefined;
+      const enabled = policyEnabled ?? Boolean(store.getWorkItem(parentWorkItemId)?.collaboration?.enabled);
+      if (!enabled) return { envReady: false };
+      if (!executor.workspaceContextForWorkItem(stage)) return undefined;
+      const liveEnv = executor.hasLiveCollaborationEnv(stage, { allowCachedProcess: true });
+      const envReady = !liveEnv.live || liveEnv.hasEnv;
+      const pendingRestartNotice = liveEnv.live && !liveEnv.hasEnv
+        ? (liveEnv.idle
+          ? '协作已开启，当前进程暂不满足自动休眠条件，重启会话后环境变量将生效'
+          : '协作已开启，将在当前轮结束后自动生效')
+        : undefined;
+      return { envReady, ...(pendingRestartNotice ? { pendingRestartNotice } : {}) };
     },
     getParentContext(parentWorkItemId: string) {
       const item = store.getWorkItem(parentWorkItemId);
@@ -101,7 +124,7 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
       if (!item || !stage) return undefined;
       const ws = executor.workspaceContextForWorkItem(stage);
       if (!ws) return undefined;
-      const session = executor.session(stage);
+      const session = readSession(stage);
       const lastRound = session.rounds.at(-1);
       const parentRoundNumber = lastRound
         ? (lastRound.state !== 'running' && session.pendingInputs.length > 0 ? lastRound.number + 1 : lastRound.number)
@@ -109,7 +132,7 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
       const currentAgents = getAgents();
       const agentId = stage.agentId ?? item.requestedAgents?.develop ?? currentAgents[0]?.id ?? 'unknown';
       const agent = currentAgents.find(a => a.id === agentId);
-      const liveEnv = executor.hasLiveCollaborationEnv(stage);
+      const liveEnv = executor.hasLiveCollaborationEnv(stage, { allowCachedProcess: true });
       const envReady = Boolean(item.collaboration?.enabled) && (!liveEnv.live || liveEnv.hasEnv);
       const pendingRestartNotice = item.collaboration?.enabled && liveEnv.live && !liveEnv.hasEnv
         ? (liveEnv.idle
@@ -144,7 +167,7 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
       const parent = store.getWorkItem(parentWorkItemId);
       const stage = store.listStageTasks(parentWorkItemId)[0];
       if (!parent || !stage) return undefined;
-      const view = stage.attempts > 0 ? executor.session(stage) : undefined;
+      const view = stage.attempts > 0 ? readSession(stage) : undefined;
       const rounds = view?.rounds ?? [];
       return buildHandoffBriefing({
         intro: [],
@@ -163,7 +186,8 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
     },
     async startChildSession(_delegation: DelegationRecord, _worktree: string, _initialPrompt: string) {
       // 子工作项已由 createDelegationAtomic 以 template='session' + ready 阶段入库并触发 work_item.created，
-      // 调度循环自动认领并经 LocalStageExecutor.run() 拉起共享工作区子会话。
+      // 立即轻推调度器认领，避免等待 pollIntervalMs 周期才拉起共享工作区子会话。
+      deps.nudgeScheduler?.();
     },
     async continueChildSession(delegation: DelegationRecord, _worktree: string, prompt: string) {
       await deliverToStage(delegation.childWorkItemId, delegation.childStageId, prompt);
@@ -226,7 +250,7 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
       for (const d of active) {
         const childStage = store.getStageTask(d.childStageId);
         if (!childStage || childStage.attempts < 1) continue;
-        const view = executor.session(childStage);
+        const view = readSession(childStage);
         for (const approval of view.approvals) {
           if (approval.status !== 'pending') continue;
           out.push({
@@ -257,7 +281,7 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
       const stage = store.getStageTask(delegation.childStageId);
       if (!stage || stage.attempts < 1) return undefined;
       try {
-        const view = executor.session(stage);
+        const view = readSession(stage);
         const lastRound = view.rounds.at(-1);
         const steps = lastRound?.steps ?? [];
         for (let i = steps.length - 1; i >= 0; i--) {
@@ -284,7 +308,7 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
       if (stage.status === 'ready') return { alive: true }; // 已在调度队列里，不能重复启动。
       if (stage.attempts < 1) return { alive: false, settled: { sessionState: 'failed', error: '核心重启时子任务尚未启动' } };
       const live = await executor.liveState(stage);
-      const view = executor.session(stage);
+      const view = readSession(stage);
       if (live.available && (view.state === 'running' || view.approvals.some(a => a.status === 'pending'))) {
         return { alive: true };
       }
