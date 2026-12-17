@@ -972,6 +972,8 @@ export interface DelegationPendingApproval {
 
 export interface SessionCollaborationState {
   deliveryGap?: string;
+  /** 缺口来自未处理完的发现时，核心点名的协作任务 ID（旧核心不返回） */
+  deliveryGapDelegationIds?: string[];
   policy: SessionCollaborationPolicy;
   activeChainId?: string;
   activeChainUsed: number;

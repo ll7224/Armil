@@ -372,10 +372,13 @@ export interface DelegationPendingApproval {
 
 export interface SessionCollaborationState {
   deliveryGap?: string;
+  /** 缺口来自未处理完的发现时，指出是哪几个协作任务（界面据此点名，不必再翻透视页） */
+  deliveryGapDelegationIds?: string[];
   policy: SessionCollaborationPolicy;
   activeChainId?: string;
   activeChainUsed: number;
   activeChainLimit: number;
+  /** 全链执行汇总；当前链还没启动过任何委派时，改为汇总最近一条有委派的链（与时间线卡片一致） */
   activeChainSummary?: ChainExecutionSummary;
   waitingForDelegations: boolean;
   autoResumePaused: boolean;

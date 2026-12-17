@@ -41,6 +41,7 @@ import {
   delegationApprovalCardsHtml,
   delegationFeedCardsHtml,
   delegationWorkbenchHtml,
+  deliveryGapBarHtml,
   nativeSubagentWorkbenchHtml,
   reviewerAgentOptionsHtml,
   reviewerEffortButtonsHtml,
@@ -7161,6 +7162,7 @@ export class CockpitApp {
         collab.waitingForDelegations,
         collab.autoResumePaused,
         collab.deliveryGap,
+        collab.deliveryGapDelegationIds ?? [],
         collab.blockedReason ?? '',
         collab.blockedDetail ?? '',
         collab.pendingRestartNotice ?? '',
@@ -7177,8 +7179,7 @@ export class CockpitApp {
     const nudgeHtml = showSkillNudge
       ? `<div class="collab-skill-nudge" data-collab-skill-nudge="session" role="status"><span>检测到协作技能模板，但本会话未开启自主协作。</span><button type="button" class="btn-line" data-collab-nudge-enable="session"${busy ? ' disabled' : ''}>一键开启 ⇄ 协作</button></div>`
       : '';
-    const gap = collab?.deliveryGap && !collab.delegations.some(d => isActiveDelegationStatus(d.status))
-      ? `<div class="cv-gap" role="status">${esc(collab.deliveryGap)} <button type="button" data-collab-timeline-open>查看协作</button></div>` : '';
+    const gap = deliveryGapBarHtml(collab);
     const html = `${guardHtml}${nudgeHtml}${gap}${dockHtml}`;
     slot.hidden = !html;
     slot.innerHTML = html;

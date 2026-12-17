@@ -122,7 +122,7 @@ async function main() {
       usage: [
         'yanshi-collab agents',
         'yanshi-collab status [--id <delegationId>]',
-        'yanshi-collab receipt --id <任务> --revision <版本> --run <工作轮> --attempt <尝试> --decision <adopted|rejected|pending> --evidence <证据位置> --reason <决定依据> [--verification <验证结果>]',
+        'yanshi-collab receipt --id <任务> --revision <版本> --run <工作轮> --attempt <尝试> --decision <adopted|rejected|pending> --evidence <证据位置；改写已有条目须与原记录逐字相同> --reason <决定依据> [--verification <验证结果>]',
         'yanshi-collab delegate --to <codex|claude|agy|agentId> --title <一句话> --task <要求> [--reason <触发原因>] [--mode readonly|write] [--model <模型>] [--effort <强度>] [--files a.ts,b.ts] [--include-context] [--intent <意图>] [--expected <交付条件>] [--continue <delegationId> --evidence <新证据>]',
       ],
     }, 0);

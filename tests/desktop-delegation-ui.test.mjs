@@ -11,6 +11,7 @@ import {
   delegationApprovalCardsHtml,
   delegationFeedCardsHtml,
   delegationWorkbenchHtml,
+  deliveryGapBarHtml,
   extractDelegationVerdict,
   extractSubtaskTouchedFiles,
   roundCollaborationStepperHtml,
@@ -3283,4 +3284,34 @@ test('CollaborationDefaultsSync module: session alsoDefault persistence, project
   const flushRes = await pending;
   assert.equal(flushRes.ok, false, 'defaults-only downgrade during in-flight PUT must return ok=false so submit aborts');
   assert.equal(sync.confirmedDefault, undefined);
+});
+
+test('交付缺口点名：提示条写出卡在哪个任务，时间线卡片显示「已返回 · 待处理」而不是「已完成」', () => {
+  const route = { id: 'codex|relay', agentId: 'codex', name: 'Codex', engine: 'codex', tier: 1, model: 'gpt-5', accountLabel: '中转号', routeLabel: '中转渠道', channel: 'relay' };
+  const task = { revision: 13, runNo: 4, attemptNo: 1, recoveries: 0, policyRevision: 1, owner: 'agent', origin: 'auto', intent: '验证', expected: '核对', locks: {}, route, minProtection: 1, startedCount: 4 };
+  const finished = { status: 'completed', deliveredToParent: true, finishedAt: '2026-12-04T09:00:00.000Z', livePreview: undefined, conclusion: '复检结论' };
+  // 现场形态：旧的「发起复检」待处理条目 + 换了 evidence 措辞的收口条目并存
+  const stuck = makeDelegation({ ...finished, id: 'd_stuck', parentRoundNumber: 15, continuedFromRun: 3, title: '复核 armil-ios <P0> 同步',
+    task: { ...task, findings: [{ decision: 'pending', evidence: 'a.swift', reason: '发起复检 #4' }, { decision: 'adopted', evidence: 'a.swift, b.swift', reason: '收口', verification: '92/92' }] } });
+  const done = makeDelegation({ ...finished, id: 'd_done', parentRoundNumber: 13, title: '复核 Mac Core',
+    task: { ...task, findings: [{ decision: 'adopted', evidence: 'x.ts', reason: '通过', verification: '35/35' }] } });
+  const collab = {
+    policy: { enabled: true, version: 3, strategy: 'auto', maxDelegationsPerChain: 6, maxParallelReadonly: 3, maxDepth: 1, longRunRemindMinutes: 30 },
+    activeChainUsed: 0, activeChainLimit: 6, waitingForDelegations: false, autoResumePaused: false,
+    delegations: [done, stuck], deliveryGap: '还有待处理的发现', deliveryGapDelegationIds: ['d_stuck'],
+  };
+
+  const bar = deliveryGapBarHtml(collab);
+  assert.match(bar, /还有待处理的发现：复核 armil-ios &lt;P0&gt; 同步 <button type="button" data-collab-timeline-open>查看协作<\/button>/);
+  assert.match(deliveryGapBarHtml({ ...collab, deliveryGapDelegationIds: ['d_stuck', 'd_done'] }), /还有待处理的发现：复核 armil-ios &lt;P0&gt; 同步 等 2 项/);
+  // 旧核心不返回点名：只显示缺口文字，与改动前一致
+  assert.match(deliveryGapBarHtml({ ...collab, deliveryGapDelegationIds: undefined }), /<div class="cv-gap" role="status">还有待处理的发现 <button/);
+  assert.equal(deliveryGapBarHtml({ ...collab, deliveryGap: undefined }), '');
+  assert.equal(deliveryGapBarHtml({ ...collab, delegations: [...collab.delegations, makeDelegation({ id: 'd_run' })] }), '', '仍有子任务在跑时不提示');
+
+  const timeline = collaborationTimelineWorkbenchHtml({ collab, agents: AGENTS, parentRoundsCount: 15 });
+  const doc = new JSDOM(`<div>${timeline}</div>`).window.document;
+  const pill = id => doc.querySelector(`[data-wb-tl-node="${id}"] .dlg-status-pill`).textContent.trim();
+  assert.equal(pill('d_stuck'), '已返回 · 待处理');
+  assert.equal(pill('d_done'), '已完成');
 });
