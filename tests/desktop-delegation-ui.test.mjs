@@ -3315,3 +3315,105 @@ test('交付缺口点名：提示条写出卡在哪个任务，时间线卡片�
   assert.equal(pill('d_stuck'), '已返回 · 待处理');
   assert.equal(pill('d_done'), '已完成');
 });
+
+test('V3 settings 0ms optimistic caliper/prefer + serial revision queue + SWR route cache keep fieldset unlocked', async t => {
+  const mk = (model, effort, isDef = false) => ({
+    id: `claude|claude-code|${model}|${effort}|acc1|relay:vm2api`,
+    agentId: 'claude', name: 'Claude', engine: 'claude-code', tier: 2, model, effort,
+    ...(isDef ? { defaultEffort: true } : {}),
+    accountId: 'acc1', accountLabel: '本机默认', routeLabel: '中转 · vm2api', channel: 'relay:vm2api',
+  });
+  const routes = [
+    mk('vm2api/claude-fable-5-2[1m]', 'low'),
+    mk('vm2api/claude-fable-5-2[1m]', 'high', true),
+    mk('vm2api/claude-fable-5-2[1m]', 'xhigh'),
+    mk('vm2api/claude-haiku-5-5[1m]', 'high', true),
+    mk('vm2api/claude-haiku-5-5[1m]', 'xhigh'),
+    mk('vm2api/claude-haiku-5-5[1m]', 'max'),
+  ];
+  const { app, root, calls, flush, collab } = await mountDelegationApp(t, true, routes);
+  // 1) Background prefetch populates routes before opening the popover
+  assert.ok(calls.some(c => c.path === '/api/v1/collaboration/routes'), 'selecting a V3 session must prefetch collaboration routes in background');
+  root.querySelector('[data-cv-open="root"]').click();
+  assert.equal(root.querySelector('[data-cv-settings] fieldset')?.disabled, false, 'prefetched routes must render immediately without disabling fieldset');
+  assert.ok(root.querySelector('[data-cv-agent="claude"]'), 'prefetched collaborative agents must appear immediately at 0ms');
+  root.querySelector('[data-cv-page="close"]').click();
+
+  const origFetch = globalThis.fetch;
+  const patchResolvers = [];
+  let routeFetches = 0;
+  let forceNextPatchError = false;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = new URL(String(url));
+    if (u.pathname === '/api/v1/collaboration/routes') {
+      routeFetches++;
+      return Response.json({ routes });
+    }
+    if (u.pathname === '/api/v1/stages/st-p1/collaboration' && init.method === 'PATCH') {
+      const body = JSON.parse(init.body);
+      calls.push({ method: 'PATCH', path: u.pathname, body });
+      if (forceNextPatchError) {
+        forceNextPatchError = false;
+        return Response.json({ error: '策略冲突' }, { status: 409 });
+      }
+      return await new Promise(resolve => {
+        patchResolvers.push(() => {
+          assert.equal(body.revision, collab.policy.revision, 'queued V3 PATCH must carry latest server revision');
+          Object.assign(collab.policy, body, { revision: body.revision + 1 });
+          resolve(Response.json({ collaboration: structuredClone(collab) }));
+        });
+      });
+    }
+    if (u.pathname === '/api/v1/stages/st-p1/delegations' && (!init.method || init.method === 'GET')) {
+      return Response.json({ collaboration: structuredClone(collab) });
+    }
+    return origFetch(url, init);
+  };
+
+  // 2) Cold open fetches routes once; reopening within fresh cache window reuses SWR cache without locking fieldset
+  app.collabRoutesCache.clear();
+  app.collabPanel = undefined;
+  root.querySelector('[data-cv-open="root"]').click();
+  await flush();
+  assert.equal(routeFetches, 1);
+  root.querySelector('[data-cv-page="close"]').click();
+  root.querySelector('[data-cv-open="root"]').click();
+  assert.equal(root.querySelector('[data-cv-settings] fieldset')?.disabled, false, 'reopen with cached routes must not disable fieldset');
+  assert.equal(routeFetches, 1, 'reopening within fresh cache window must reuse cached routes without redundant fetch');
+
+  // 3) Drill into Claude -> expand haiku group -> click xhigh caliper stop & prefer while PATCH #1 stays deferred
+  root.querySelector('[data-cv-agent="claude"]').click();
+  const haikuRow = root.querySelectorAll('[data-cv-group-row]')[1];
+  assert.ok(haikuRow, 'haiku route group row should exist');
+  haikuRow.querySelector('[data-cv-toggle-group]').click();
+  const haikuXhigh = mk('vm2api/claude-haiku-5-5[1m]', 'xhigh').id;
+  const haikuMax = mk('vm2api/claude-haiku-5-5[1m]', 'max').id;
+  root.querySelector(`[data-cv-edit="effort"][value="${haikuXhigh}"]`).click();
+
+  // Immediately (0ms, before server responds): caliper & fieldset stay interactive!
+  assert.equal(patchResolvers.length, 1);
+  assert.equal(root.querySelector('[data-cv-settings] fieldset')?.disabled, false);
+  assert.equal(root.querySelector('[data-cv-caliper-val]')?.textContent, 'xhigh');
+
+  // Rapidly click 设为默认请求 + switch effort to max while first PATCH is still in-flight -> queued, updates UI at 0ms
+  root.querySelector(`[data-cv-edit="prefer"][value="${haikuXhigh}"]`).click();
+  root.querySelector(`[data-cv-edit="effort"][value="${haikuMax}"]`).click();
+  assert.equal(root.querySelector('[data-cv-caliper-val]')?.textContent, 'max');
+  assert.equal(patchResolvers.length, 1, 'follow-up PATCHes must wait for first PATCH revision before sending');
+
+  // Resolve PATCH #1 -> automatically flushes coalesced PATCH #2 with incremented revision!
+  patchResolvers.shift()();
+  await flush();
+  assert.equal(patchResolvers.length, 1, 'queued coalesced PATCH must flush automatically');
+  patchResolvers.shift()();
+  await flush();
+  assert.equal(collab.policy.preferredRoutes.claude, haikuMax);
+  assert.equal(collab.policy.revision, 3);
+
+  // 4) 409 conflict rolls back to authoritative server policy and displays error alert
+  forceNextPatchError = true;
+  root.querySelector(`[data-cv-edit="effort"][value="${haikuXhigh}"]`).click();
+  await flush();
+  assert.match(root.querySelector('[data-cv-settings] [role="alert"]')?.textContent ?? '', /策略冲突/);
+  assert.equal(root.querySelector('[data-cv-caliper-val]')?.textContent, 'max');
+});

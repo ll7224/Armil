@@ -1,6 +1,6 @@
 import { applyCollabCaliperVisual, CollaborationPanel, newPolicy, parseCollabCaliperStops, settingsButtons, type Scope } from './collaboration-settings.js';
 import { CollaborationDefaultsSync } from './collaboration-defaults-sync.js';
-import type { TaskCommand } from '../../../src/task-center/collaboration-v3.js';
+import type { Route, TaskCommand } from '../../../src/task-center/collaboration-v3.js';
 import { Marked } from 'marked';
 import DOMPurify from 'dompurify';
 import { CoreClient, type HealthCapabilitiesResponse } from '../api.js';
@@ -2067,6 +2067,18 @@ export class CockpitApp {
   private readonly recentConfirmedCollab = new Map<string, { baseline?: SessionCollaborationPolicy; confirmed: SessionCollaborationPolicy; confirmedAt: number }>();
   private readonly collabPatchInFlight = new Set<string>();
   private readonly collabPatchQueued = new Map<string, { workItemId: string; seq: number; patch: StageCollaborationPatch }>();
+  private readonly v3CollabPending = new Map<string, {
+    project: string;
+    workItemId: string;
+    panel: CollaborationPanel;
+    patch: StageCollaborationPatch;
+    hasReviewEdit: boolean;
+    hasNonReviewEdit: boolean;
+    wasTurnOnlyReview: boolean;
+  }>();
+  private readonly v3CollabBaseline = new Map<string, SessionCollaborationState | undefined>();
+  private readonly collabRoutesCache = new Map<string, { routes: Route[]; fetchedAt: number }>();
+  private readonly collabRoutesInFlight = new Map<string, Promise<Route[]>>();
   /** 在途 PATCH 期间若收到来自其他标签页的差异 collaborationOnly 事件，标记该 stage 在队列排空后做轻量单阶段对账 */
   private readonly collabNeedsReconcile = new Set<string>();
   /** 核心版本自省、顶栏非阻断提示条与一键平滑重启状态（CR-02 / CR-03） */
@@ -2447,6 +2459,10 @@ export class CockpitApp {
           }
         }
         if (ev && (ev.type === 'cockpit.engines.updated' || ev.type === 'cockpit.accounts.updated')) {
+          this.collabRoutesCache.clear();
+          if (this.collabPanel && (this.collabPopoverScope || activeWorkbenchTab(this.workbench)?.id === 'collab:settings')) {
+            void this.loadCollabRoutes(this.collabPanel, { force: true });
+          }
           this.enginesCtrl?.notifyEvent(ev);
         }
         void this.refresh();
@@ -2527,6 +2543,10 @@ export class CockpitApp {
     this.coreRestartNoticeTimer = undefined;
     this.collabPatchInFlight.clear();
     this.collabPatchQueued.clear();
+    this.v3CollabPending.clear();
+    this.v3CollabBaseline.clear();
+    this.collabRoutesCache.clear();
+    this.collabRoutesInFlight.clear();
     this.collabNeedsReconcile.clear();
     this.pendingCollabLocks.clear();
     this.recentConfirmedCollab.clear();
@@ -3329,6 +3349,7 @@ export class CockpitApp {
     this.cancelActiveEffortDrag();
     this.render();
     this.syncSessionStream();
+    this.prefetchCollabRoutes();
     const activeRefs = id ? this.getSessionRefs(id) : undefined;
     const field = activeRefs?.replyEditor
       ?? activeRefs?.input
@@ -3991,6 +4012,7 @@ export class CockpitApp {
           }
           if (this.current) this.renderSession(this.current);
           else this.syncNewCollabControl();
+          if (this.supportsCollaborationV3()) this.prefetchCollabRoutes();
         }
       }
     } catch {
@@ -5897,6 +5919,26 @@ export class CockpitApp {
     return Boolean(this.data?.collaborationDefault || Object.keys(this.data?.collaborationProjectDefaults ?? {}).length);
   }
 
+  private collabRoutesCacheKey(scope: Scope, key: string): string {
+    return `${scope === 'new' ? 'project' : 'stage'}:${key}`;
+  }
+
+  private cachedCollabRoutes(scope: Scope, key: string, projectId?: string): Route[] | undefined {
+    const exact = this.collabRoutesCache.get(this.collabRoutesCacheKey(scope, key));
+    if (exact) return exact.routes;
+    if (scope === 'session' && projectId) {
+      return this.collabRoutesCache.get(`project:${projectId}`)?.routes;
+    }
+    return undefined;
+  }
+
+  private seedPanelRoutes(panel: CollaborationPanel): void {
+    if (panel.routes.length || !panel.key) return;
+    const projectId = panel.scope === 'new' ? panel.key : this.current?.workItem.projectId;
+    const cached = this.cachedCollabRoutes(panel.scope, panel.key, projectId);
+    if (cached?.length) panel.routes = cached;
+  }
+
   private panelFor(scope: Scope): CollaborationPanel {
     const key = (scope === 'session' ? this.current?.stage.id : this.newProject()?.id) ?? '';
     if (this.collabPanel?.key !== key || this.collabPanel.scope !== scope) {
@@ -5904,6 +5946,7 @@ export class CockpitApp {
       const remembered = this.collabDefaults.alsoDefaultFor(scope, key);
       if (remembered !== undefined) this.collabPanel.alsoDefault = remembered;
     }
+    this.seedPanelRoutes(this.collabPanel);
     return this.collabPanel;
   }
 
@@ -5969,17 +6012,95 @@ export class CockpitApp {
     }
   }
 
-  private async loadCollabRoutes(panel: CollaborationPanel): Promise<void> {
-    if (panel.loading || !panel.key) return;
-    panel.loading = true;
-    panel.error = '';
-    this.refreshPanel(panel);
+  private fetchCollabRoutes(scope: Scope, key: string, projectId?: string, force = false): Promise<Route[]> {
+    const cacheKey = this.collabRoutesCacheKey(scope, key);
+    if (!force) {
+      const inflight = this.collabRoutesInFlight.get(cacheKey);
+      if (inflight) return inflight;
+    }
+    const query = scope === 'new' ? { projectId: key } : { stageId: key };
+    const req = this.client.collaborationRoutes(query).then(({ routes }) => {
+      const now = Date.now();
+      this.collabRoutesCache.delete(cacheKey);
+      this.collabRoutesCache.set(cacheKey, { routes, fetchedAt: now });
+      if (scope === 'session' && projectId) {
+        const projKey = `project:${projectId}`;
+        const existingProj = this.collabRoutesCache.get(projKey);
+        if (!existingProj || now - existingProj.fetchedAt > 30_000) {
+          const cleanProjRoutes = routes.map(r => r.unavailable?.startsWith('本链受限')
+            ? { ...r, unavailable: undefined, restrictedSince: undefined }
+            : r);
+          this.collabRoutesCache.delete(projKey);
+          this.collabRoutesCache.set(projKey, { routes: cleanProjRoutes, fetchedAt: now });
+        }
+      }
+      while (this.collabRoutesCache.size > 32) {
+        this.collabRoutesCache.delete(this.collabRoutesCache.keys().next().value!);
+      }
+      return routes;
+    }).finally(() => {
+      if (this.collabRoutesInFlight.get(cacheKey) === req) {
+        this.collabRoutesInFlight.delete(cacheKey);
+      }
+    });
+    this.collabRoutesInFlight.set(cacheKey, req);
+    return req;
+  }
+
+  private prefetchCollabRoutes(): void {
+    if (this.lifetime.signal.aborted || !this.online || !this.supportsCollaborationV3()) return;
+    if (typeof this.client.collaborationRoutes !== 'function') return;
+    const item = this.current;
+    const canSession = item && !item.workItem.archivedAt && item.session.state !== 'accepted' && !item.workItem.parentWorkItemId;
+    const scope: Scope = canSession ? 'session' : 'new';
+    const key = canSession ? item.stage.id : (this.newProject()?.id ?? '');
+    const projectId = canSession ? item.workItem.projectId : key;
+    if (!key) return;
+    const cacheKey = this.collabRoutesCacheKey(scope, key);
+    const cached = this.collabRoutesCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < 30_000) return;
+    if (this.collabRoutesInFlight.has(cacheKey)) return;
+    void this.fetchCollabRoutes(scope, key, projectId).then(routes => {
+      if (this.lifetime.signal.aborted) return;
+      if (this.collabPanel?.scope === scope && this.collabPanel.key === key && !this.collabPanel.routes.length) {
+        this.collabPanel.routes = routes;
+        this.collabPanel.loading = false;
+        this.refreshPanel(this.collabPanel);
+      }
+    }).catch(() => { /* 后台预取失败静默忽略，点开面板时按需重拉并显错 */ });
+  }
+
+  private async loadCollabRoutes(panel: CollaborationPanel, options: { force?: boolean } = {}): Promise<void> {
+    if (!panel.key) return;
+    this.seedPanelRoutes(panel);
+    const projectId = panel.scope === 'new' ? panel.key : this.current?.workItem.projectId;
+    const cacheKey = this.collabRoutesCacheKey(panel.scope, panel.key);
+    const exactCached = this.collabRoutesCache.get(cacheKey);
+    if (!options.force && exactCached && panel.routes.length > 0 && Date.now() - exactCached.fetchedAt < 5_000) {
+      return;
+    }
+    const cold = panel.routes.length === 0;
+    if (cold && panel.loading) return;
+    if (cold) {
+      panel.loading = true;
+      panel.error = '';
+      this.refreshPanel(panel);
+    } else if (options.force) {
+      panel.error = '';
+    }
     try {
-      const query = panel.scope === 'new' ? { projectId: panel.key } : { stageId: panel.key };
-      const { routes } = await this.client.collaborationRoutes(query);
+      const routes = await this.fetchCollabRoutes(panel.scope, panel.key, projectId, options.force);
+      const changed = cold || panel.error !== '' || panel.routes.length !== routes.length || JSON.stringify(panel.routes) !== JSON.stringify(routes);
       panel.routes = routes;
-    } catch (err) { panel.error = (err as Error).message; panel.routes = []; }
-    finally { panel.loading = false; this.refreshPanel(panel); }
+      panel.error = '';
+      panel.loading = false;
+      if (changed) this.refreshPanel(panel);
+    } catch (err) {
+      panel.error = (err as Error).message;
+      if (cold) panel.routes = [];
+      panel.loading = false;
+      this.refreshPanel(panel);
+    }
   }
 
   private openCollabSettings(scope: Scope, page: 'root' | 'review' | 'all'): void {
@@ -6016,10 +6137,149 @@ export class CockpitApp {
     backTo?.focus();
   }
 
+  private applyV3PatchOptimistic(
+    current: SessionCollaborationPolicy | undefined,
+    patch: StageCollaborationPatch,
+  ): SessionCollaborationPolicy {
+    const prev: SessionCollaborationPolicy = current ?? {
+      enabled: false,
+      version: 3,
+      revision: 0,
+      processEnabled: false,
+      strategy: 'auto',
+      maxDelegationsPerChain: 6,
+      maxParallelReadonly: 3,
+      maxDepth: 1,
+      longRunRemindMinutes: 30,
+    };
+    const nextBase = newPolicy(prev, patch);
+    return {
+      ...nextBase,
+      version: 3,
+      strategy: nextBase.strategy ?? 'auto',
+      maxDelegationsPerChain: nextBase.maxDelegationsPerChain ?? prev.maxDelegationsPerChain ?? 6,
+      maxParallelReadonly: nextBase.maxParallelReadonly ?? prev.maxParallelReadonly ?? 3,
+      maxDepth: prev.maxDepth ?? 1,
+      longRunRemindMinutes: nextBase.longRunRemindMinutes ?? prev.longRunRemindMinutes ?? 30,
+      revision: prev.revision ?? 0,
+      ...(prev.turnBinding ? { turnBinding: prev.turnBinding } : {}),
+      ...(prev.strategyActivatedAt ? { strategyActivatedAt: prev.strategyActivatedAt } : {}),
+    };
+  }
+
+  private mergeV3Patches(a: StageCollaborationPatch, b: StageCollaborationPatch): StageCollaborationPatch {
+    return {
+      ...a,
+      ...b,
+      ...(a.allowedRoutes || b.allowedRoutes ? { allowedRoutes: { ...a.allowedRoutes, ...b.allowedRoutes } } : {}),
+      ...(a.preferredRoutes || b.preferredRoutes ? { preferredRoutes: { ...a.preferredRoutes, ...b.preferredRoutes } } : {}),
+    };
+  }
+
+  private async flushV3CollabPatch(
+    stageId: string,
+    workItemId: string,
+    initialProject: string,
+    initialPanel: CollaborationPanel,
+    initialPatch: StageCollaborationPatch,
+    initialMeta: { hasReviewEdit: boolean; hasNonReviewEdit: boolean; wasTurnOnlyReview: boolean },
+  ): Promise<void> {
+    this.collabPatchInFlight.add(stageId);
+    let project = initialProject;
+    let panel = initialPanel;
+    let patch: StageCollaborationPatch | undefined = initialPatch;
+    let meta = initialMeta;
+    try {
+      while (patch) {
+        const baselineCollab = this.v3CollabBaseline.get(stageId);
+        const confirmedRevision = baselineCollab?.policy.revision ?? 0;
+        const { collaboration } = await this.client.patchStageCollaboration(stageId, { ...patch, version: 3, revision: confirmedRevision });
+        if (this.lifetime.signal.aborted) return;
+        const prevBaselinePolicy = baselineCollab?.policy;
+        this.v3CollabBaseline.set(stageId, collaboration);
+        const nextIsTurnOnlyReview = Boolean(collaboration.policy.strategy && collaboration.policy.strategy !== 'auto' && collaboration.policy.strategyScope !== 'session');
+        const skipDefaultSync = meta.hasReviewEdit && !meta.hasNonReviewEdit
+          && (nextIsTurnOnlyReview || (meta.wasTurnOnlyReview && collaboration.policy.strategy === 'auto'));
+        if (panel.alsoDefault && !skipDefaultSync) {
+          this.saveCollabDefault(project, collaboration.policy, 'session', { preserveExistingReview: !meta.hasReviewEdit || nextIsTurnOnlyReview });
+        }
+        const queued = this.v3CollabPending.get(stageId);
+        if (queued) {
+          this.v3CollabPending.delete(stageId);
+          project = queued.project;
+          panel = queued.panel;
+          patch = queued.patch;
+          meta = {
+            hasReviewEdit: queued.hasReviewEdit,
+            hasNonReviewEdit: queued.hasNonReviewEdit,
+            wasTurnOnlyReview: queued.wasTurnOnlyReview,
+          };
+          continue;
+        }
+        patch = undefined;
+        this.collabPatchInFlight.delete(stageId);
+        this.v3CollabBaseline.delete(stageId);
+        this.pendingCollabLocks.delete(stageId);
+        this.recentConfirmedCollab.set(stageId, {
+          baseline: prevBaselinePolicy,
+          confirmed: collaboration.policy,
+          confirmedAt: Date.now(),
+        });
+        const needsReconcile = this.collabNeedsReconcile.delete(stageId);
+        const target = this.data?.items.find(c => c.workItem.id === workItemId && c.stage.id === stageId);
+        if (target && (target.session.collaboration?.policy.revision ?? 0) <= (collaboration.policy.revision ?? 0)) {
+          const prevCollab = target.session.collaboration;
+          const nextCanAccept = collaboration.deliveryGap ? false : target.session.canAccept;
+          target.session = { ...target.session, collaboration, canAccept: nextCanAccept };
+          this.collabStageVersion.set(stageId, (this.collabStageVersion.get(stageId) ?? 0) + 1);
+          this.sessionLru?.set(target);
+          if (this.current?.stage.id === stageId) {
+            this.refreshPanel(panel);
+            const barSlot = this.root.querySelector<HTMLElement>('[data-session-collab-bar]');
+            if (barSlot) this.renderCollaborationBar(target, barSlot);
+            if (prevCollab?.deliveryGap !== collaboration.deliveryGap || prevCollab?.waitingForDelegations !== collaboration.waitingForDelegations) {
+              this.renderSession(target);
+            }
+          }
+        }
+        if (needsReconcile) {
+          const latestSeq = this.collabLatestSeq.get(stageId) ?? 0;
+          this.reconcileStageCollaboration(stageId, workItemId, latestSeq);
+        }
+      }
+    } catch (err) {
+      this.v3CollabPending.delete(stageId);
+      this.collabPatchInFlight.delete(stageId);
+      this.pendingCollabLocks.delete(stageId);
+      this.collabNeedsReconcile.delete(stageId);
+      const fallbackCollab = this.v3CollabBaseline.get(stageId);
+      this.v3CollabBaseline.delete(stageId);
+      if (this.lifetime.signal.aborted) return;
+      panel.error = (err as Error).message;
+      let recovered: SessionCollaborationState | undefined;
+      try { recovered = (await this.client.stageDelegations(stageId)).collaboration; } catch { /* 保留错误，回退到已确认基线 */ }
+      const target = this.data?.items.find(c => c.workItem.id === workItemId && c.stage.id === stageId);
+      if (target) {
+        const nextCollab = recovered ?? fallbackCollab;
+        if (nextCollab) target.session = { ...target.session, collaboration: nextCollab };
+        else { const { collaboration: _drop, ...rest } = target.session; target.session = rest; }
+        this.collabStageVersion.set(stageId, (this.collabStageVersion.get(stageId) ?? 0) + 1);
+        this.sessionLru?.set(target);
+        if (this.current?.stage.id === stageId) {
+          const barSlot = this.root.querySelector<HTMLElement>('[data-session-collab-bar]');
+          if (barSlot) this.renderCollaborationBar(target, barSlot);
+        }
+      }
+      this.refreshPanel(panel);
+    } finally {
+      panel.saving = this.collabPatchInFlight.has(stageId);
+    }
+  }
+
   private async editCollabSettings(el: HTMLInputElement | HTMLButtonElement | HTMLSelectElement): Promise<void> {
     const panel = this.collabPanel;
     const key = el.dataset.cvEdit;
-    if (!panel || panel.saving || !key || !this.online || this.busy) return;
+    if (!panel || !key || !this.online || this.busy) return;
     const project = panel.scope === 'new' ? panel.key : this.current?.workItem.projectId;
     if (!project) return;
     const policy = this.v3Policy(panel.scope);
@@ -6035,7 +6295,7 @@ export class CockpitApp {
 
   private async applyCollabEdit(key: string, value: string): Promise<void> {
     const panel = this.collabPanel;
-    if (!panel || panel.saving || !key || !this.online || this.busy) return;
+    if (!panel || !key || !this.online || this.busy) return;
     const project = panel.scope === 'new' ? panel.key : this.current?.workItem.projectId;
     if (!project) return;
     const policy = this.v3Policy(panel.scope);
@@ -6055,26 +6315,44 @@ export class CockpitApp {
       }
       this.refreshPanel(panel); return;
     }
-    if (panel.key !== this.current?.stage.id) return;
+    const item = this.current;
+    if (!item || panel.key !== item.stage.id) return;
+    const stageId = panel.key;
+    const workItemId = item.workItem.id;
     panel.error = '';
-    panel.saving = true;
-    const update = (collaboration: SessionCollaborationState) => {
-      const item = this.current;
-      if (item?.stage.id !== panel.key || (item.session.collaboration?.policy.revision ?? 0) > (collaboration.policy.revision ?? 0)) return;
-      this.replaceSessionItem({ ...item, session: { ...item.session, collaboration } });
-    };
-    try {
-      const { collaboration } = await this.client.patchStageCollaboration(panel.key, { ...patch, version: 3, revision: policy.revision ?? 0 });
-      const nextIsTurnOnlyReview = Boolean(collaboration.policy.strategy && collaboration.policy.strategy !== 'auto' && collaboration.policy.strategyScope !== 'session');
-      const skipDefaultSync = isReviewKey && (nextIsTurnOnlyReview || (wasTurnOnlyReview && collaboration.policy.strategy === 'auto'));
-      if (panel.alsoDefault && !skipDefaultSync) {
-        this.saveCollabDefault(project, collaboration.policy, 'session', { preserveExistingReview: !isReviewKey });
-      }
-      update(collaboration);
-    } catch (err) {
-      panel.error = (err as Error).message;
-      try { update((await this.client.stageDelegations(panel.key)).collaboration); } catch { /* 保留错误，不能把未保存的输入当成已授权 */ }
-    } finally { panel.saving = false; this.refreshPanel(panel); }
+    if (!this.collabPatchInFlight.has(stageId)) {
+      this.v3CollabBaseline.set(stageId, item.session.collaboration);
+    }
+    const seq = ++this.collabRequestSeq;
+    this.collabLatestSeq.set(stageId, seq);
+    const nextPolicy = this.applyV3PatchOptimistic(item.session.collaboration?.policy, patch);
+    this.pendingCollabLocks.set(stageId, { seq, policy: nextPolicy });
+    this.recentConfirmedCollab.delete(stageId);
+    const optimisticCollab = this.mergeCollabPolicyUpdate(item.session.collaboration, { policy: nextPolicy });
+    item.session = { ...item.session, collaboration: optimisticCollab };
+    this.collabStageVersion.set(stageId, (this.collabStageVersion.get(stageId) ?? 0) + 1);
+    this.sessionLru?.set(item);
+    this.refreshPanel(panel);
+    const barSlot = this.root.querySelector<HTMLElement>('[data-session-collab-bar]');
+    if (barSlot) this.renderCollaborationBar(item, barSlot);
+    if (this.collabPatchInFlight.has(stageId)) {
+      const prev = this.v3CollabPending.get(stageId);
+      this.v3CollabPending.set(stageId, {
+        project,
+        workItemId,
+        panel,
+        patch: prev ? this.mergeV3Patches(prev.patch, patch) : patch,
+        hasReviewEdit: (prev?.hasReviewEdit ?? false) || isReviewKey,
+        hasNonReviewEdit: (prev?.hasNonReviewEdit ?? false) || !isReviewKey,
+        wasTurnOnlyReview: prev ? prev.wasTurnOnlyReview : wasTurnOnlyReview,
+      });
+      return;
+    }
+    void this.flushV3CollabPatch(stageId, workItemId, project, panel, patch, {
+      hasReviewEdit: isReviewKey,
+      hasNonReviewEdit: !isReviewKey,
+      wasTurnOnlyReview,
+    });
   }
 
   private commitCollabCaliper(editKey: string, routeId: string): void {
@@ -6152,7 +6430,7 @@ export class CockpitApp {
     const panel = this.collabPanel;
     if (panel && (data.cvPage || data.cvAgent)) {
       if (data.cvPage === 'all') this.openCollabSettings(panel.scope,'all');
-      else if (data.cvPage === 'reload') { void this.loadCollabRoutes(panel); void this.refresh(); }
+      else if (data.cvPage === 'reload') { this.collabRoutesCache.clear(); void this.loadCollabRoutes(panel, { force: true }); void this.refresh(); }
       else if (data.cvPage === 'close' || data.cvPage === 'back') { this.leaveCollabPage(panel, data.cvPage === 'close'); return true; }
       else if (data.cvAgent) panel.openAgent(data.cvAgent);
       else panel.page = data.cvPage as CollaborationPanel['page'];
@@ -11258,14 +11536,24 @@ export class CockpitApp {
     const aScope = a.enabled && aStrategy !== 'auto' ? normalizeCollaborationStrategyScopeUi(a.strategyScope, 'turn') : '';
     const bScope = b.enabled && bStrategy !== 'auto' ? normalizeCollaborationStrategyScopeUi(b.strategyScope, 'turn') : '';
     return Boolean(a.enabled) === Boolean(b.enabled)
+      && (a.version ?? 2) === (b.version ?? 2)
+      && (a.revision ?? 0) === (b.revision ?? 0)
+      && Boolean(a.processEnabled) === Boolean(b.processEnabled)
       && aStrategy === bStrategy
       && aScope === bScope
+      && (a.confirmation ?? 'never') === (b.confirmation ?? 'never')
+      && (a.relayLimit ?? 4) === (b.relayLimit ?? 4)
+      && (a.maxRecoveries ?? 2) === (b.maxRecoveries ?? 2)
       && (a.maxDelegationsPerChain ?? 6) === (b.maxDelegationsPerChain ?? 6)
       && (a.maxParallelReadonly ?? 3) === (b.maxParallelReadonly ?? 3)
       && (a.longRunRemindMinutes ?? 30) === (b.longRunRemindMinutes ?? 30)
       && Boolean(a.strategyActivatedAt) === Boolean(b.strategyActivatedAt)
       && JSON.stringify(a.reviewers ?? []) === JSON.stringify(b.reviewers ?? [])
-      && JSON.stringify(a.allowedAgentIds ?? []) === JSON.stringify(b.allowedAgentIds ?? []);
+      && JSON.stringify(a.allowedAgentIds ?? []) === JSON.stringify(b.allowedAgentIds ?? [])
+      && JSON.stringify(a.excludedAgentIds ?? []) === JSON.stringify(b.excludedAgentIds ?? [])
+      && JSON.stringify(a.allowedRoutes ?? {}) === JSON.stringify(b.allowedRoutes ?? {})
+      && JSON.stringify(a.preferredRoutes ?? {}) === JSON.stringify(b.preferredRoutes ?? {})
+      && JSON.stringify(a.confirmModels ?? []) === JSON.stringify(b.confirmModels ?? []);
   }
 
   /** 在途 PATCH 期间若检测到其他标签页并发改了策略，队列排空后通过单阶段只读接口对账（不拉整份 /api/v1/cockpit；发起期间若有更新的权威策略事件则丢弃旧对账结果） */
