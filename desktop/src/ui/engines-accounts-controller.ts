@@ -55,6 +55,10 @@ export interface EnginesAccountsControllerOptions {
   onOpenProcesses?: () => void;
   getProcessSummary?: () => string | undefined;
   getLiveEngineStatuses?: () => readonly CockpitEngineStatus[] | undefined;
+  /** 远端 Mac 配对模式：只读查看，拦截所有修改/安装/登录/排序命令 */
+  readOnly?: boolean;
+  /** 是否指向本机同机核心（影响 OAuth 链接自动打开策略） */
+  isLocalCore?: () => boolean;
 }
 
 type RenderSlotName = 'rail' | 'detail' | 'modal';
@@ -140,9 +144,10 @@ function formatErrorText(error: unknown): string {
 export function shouldAutoOpenAuthUrl(
   baseUrl: string,
   login: Pick<CockpitLoginSessionView, 'engine' | 'authUrl' | 'outputTail'>,
+  isLocal?: boolean,
 ): boolean {
   if (!login.authUrl) return false;
-  if (!isLoopbackCoreUrl(baseUrl)) return true;
+  if (!(isLocal ?? isLoopbackCoreUrl(baseUrl))) return true;
   const tail = login.outputTail ?? '';
   if (/\bopening\s+(?:your\s+)?browser\b|starting\s+local\s+login\s+server/i.test(tail)) {
     return false;
@@ -376,12 +381,13 @@ export class EnginesAccountsController {
       });
 
       const activeVisible = this.isViewVisible();
+      const canPollInstalls = activeVisible && !this.options.readOnly;
       const serverActiveEngines = new Set<string>();
       for (const eng of this.store.engines) {
         if (eng.activeInstall) {
           serverActiveEngines.add(eng.engine);
           this.store.installsByEngine.set(eng.engine, eng.activeInstall);
-          if (activeVisible && (eng.activeInstall.status === 'running' || eng.activeInstall.status === 'verifying')) {
+          if (canPollInstalls && (eng.activeInstall.status === 'running' || eng.activeInstall.status === 'verifying')) {
             this.scheduleInstallPoll(eng.engine, eng.activeInstall.installId, 700);
           }
         }
@@ -397,7 +403,7 @@ export class EnginesAccountsController {
           if (item.activeInstall) {
             serverActiveEngines.add(item.engine);
             this.store.installsByEngine.set(item.engine, item.activeInstall);
-            if (activeVisible && (item.activeInstall.status === 'running' || item.activeInstall.status === 'verifying')) {
+            if (canPollInstalls && (item.activeInstall.status === 'running' || item.activeInstall.status === 'verifying')) {
               this.scheduleInstallPoll(item.engine, item.activeInstall.installId, 700);
             }
           }
@@ -406,7 +412,7 @@ export class EnginesAccountsController {
 
       // 若离开视图期间某个安装/升级已在后台终结，服务端不再返回 activeInstall；
       // 立即对本地仍为 running/verifying 的会话补一次终态轮询，防止进度面板永久卡住。
-      if (activeVisible) {
+      if (canPollInstalls) {
         for (const [eng, sess] of this.store.installsByEngine) {
           if ((sess.status === 'running' || sess.status === 'verifying') && !serverActiveEngines.has(eng)) {
             this.scheduleInstallPoll(eng, sess.installId, 0);
@@ -516,6 +522,7 @@ export class EnginesAccountsController {
       testResult: cur ? this.store.testResultByEngine.get(cur.engine) : undefined,
       modal: this.store.modal,
       online: this.options.isOnline(),
+      readOnly: Boolean(this.options.readOnly),
     };
   }
 
@@ -651,6 +658,7 @@ export class EnginesAccountsController {
     this.boundHost = host;
 
     host.addEventListener('dragstart', event => {
+      if (this.options.readOnly) return;
       const target = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-ea-drag-engine]');
       if (!target?.dataset.eaDragEngine) return;
       this.draggedEngineId = target.dataset.eaDragEngine;
@@ -668,6 +676,7 @@ export class EnginesAccountsController {
     });
 
     host.addEventListener('drop', event => {
+      if (this.options.readOnly) { this.draggedEngineId = undefined; return; }
       if (!this.draggedEngineId) return;
       const target = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-ea-drag-engine]');
       const fromId = this.draggedEngineId;
@@ -716,6 +725,66 @@ export class EnginesAccountsController {
         this.dismissLogin();
         this.deactivate();
         this.options.onClose();
+        return;
+      }
+      if (this.options.readOnly) {
+        if (target.dataset.eaOpenInstall) {
+          event.stopPropagation();
+          this.openInstallPanel(target.dataset.eaOpenInstall);
+          return;
+        }
+        if (target.dataset.eaOpenDocs) {
+          const docsUrl = target.dataset.eaOpenDocs.trim();
+          if (/^https?:\/\//i.test(docsUrl)) {
+            void this.openBrowserUrl(docsUrl, { manual: true });
+          }
+          return;
+        }
+        if (target.hasAttribute('data-ea-toggle-uninstalled')) {
+          this.store.uninstalledOpen = !this.store.uninstalledOpen;
+          this.render();
+          return;
+        }
+        if (target.hasAttribute('data-ea-expand-uninstalled-all')) {
+          this.store.uninstalledShowAll = true;
+          this.render();
+          return;
+        }
+        if (target.hasAttribute('data-ea-toggle-expand-all')) {
+          this.toggleExpandAll();
+          return;
+        }
+        if (target.dataset.eaOpenSkills) {
+          event.stopPropagation();
+          this.options.onOpenSkills?.(target.dataset.eaOpenSkills);
+          return;
+        }
+        if (target.hasAttribute('data-ea-open-processes')) {
+          this.options.onOpenProcesses?.();
+          return;
+        }
+        if (target.dataset.eaToggleExpand) {
+          if (eventEl?.closest('button, details.ea-more-menu')) return;
+          this.toggleAccountExpand(target.dataset.eaToggleExpand);
+          return;
+        }
+        if (target.dataset.eaSelectEngine) {
+          const next = target.dataset.eaSelectEngine as EnginesViewTab;
+          this.store.selectedTab = next;
+          if (next !== 'all') this.store.selectedEngine = next;
+          this.store.clearNotice();
+          this.store.updateGuideEngine = undefined;
+          this.render();
+          return;
+        }
+        if (target.dataset.eaCopyInstall) {
+          void this.copyText(target.dataset.eaCopyCmd ?? '', target.dataset.eaCopyInstall);
+          return;
+        }
+        if (target.dataset.eaCopyCmd) {
+          void this.copyText(target.dataset.eaCopyCmd);
+          return;
+        }
         return;
       }
       if (target.hasAttribute('data-ea-scan')) { void this.scanEngines(); return; }
@@ -1007,6 +1076,7 @@ export class EnginesAccountsController {
     });
 
     host.addEventListener('change', event => {
+      if (this.options.readOnly) return;
       const target = event.target as HTMLInputElement | HTMLSelectElement | null;
       if (!target) return;
       if (target.hasAttribute('data-ea-engine-enabled')) {
@@ -1098,6 +1168,7 @@ export class EnginesAccountsController {
       const target = eventTargetElement(event.target) as HTMLInputElement | null;
       if (!target) return;
       if (target.hasAttribute('data-ea-pty-input')) {
+        if (this.options.readOnly) return;
         if (consumeImeKeyEvent(event, { target })) return;
         if (event.key === 'Enter' && this.store.modal?.login) {
           event.preventDefault();
@@ -1106,6 +1177,7 @@ export class EnginesAccountsController {
           void this.sendPtyInput(this.store.modal.login.loginId, text);
         }
       } else if (target.hasAttribute('data-ea-custom-model-input')) {
+        if (this.options.readOnly) return;
         if (consumeImeKeyEvent(event, { target })) return;
         if (event.key === 'Enter') {
           event.preventDefault();
@@ -1178,6 +1250,7 @@ export class EnginesAccountsController {
   }
 
   private async syncRegistry(): Promise<void> {
+    if (this.options.readOnly) return;
     if (!this.store.modal || this.store.modal.kind !== 'discovery') return;
     this.store.modal.syncingRegistry = true;
     this.render();
@@ -1196,6 +1269,7 @@ export class EnginesAccountsController {
   }
 
   private async quickEnableEngine(engine: string): Promise<void> {
+    if (this.options.readOnly) return;
     try {
       const res = await this.options.client.updateCockpitEngine(engine, { enabled: true });
       this.store.applyEnginesProjection(res.engines, { asOfSeq: res.asOfSeq });
@@ -1212,6 +1286,7 @@ export class EnginesAccountsController {
   }
 
   private async reorderEngines(fromId: string, toId: string): Promise<void> {
+    if (this.options.readOnly) return;
     const ids = this.store.engines.map(e => e.engine);
     const fromIdx = ids.indexOf(fromId);
     const toIdx = ids.indexOf(toId);
@@ -1229,6 +1304,7 @@ export class EnginesAccountsController {
   }
 
   private async probeCustomEngine(): Promise<void> {
+    if (this.options.readOnly) return;
     if (!this.store.modal || this.store.modal.kind !== 'discovery') return;
     const parts = splitCommandLine(this.store.modal.customCommand ?? '');
     if (!parts.length) {
@@ -1257,6 +1333,7 @@ export class EnginesAccountsController {
   }
 
   private async createCustomEngine(): Promise<void> {
+    if (this.options.readOnly) return;
     if (!this.store.modal || this.store.modal.kind !== 'discovery') return;
     const displayName = (this.store.modal.customName ?? '').trim();
     const parts = splitCommandLine(this.store.modal.customCommand ?? '');
@@ -1292,6 +1369,7 @@ export class EnginesAccountsController {
   }
 
   private async deleteCustomEngine(engine: string): Promise<void> {
+    if (this.options.readOnly) return;
     try {
       const res = await this.options.client.deleteCustomEngine(engine);
       this.store.deleteEngineEphemeral(engine);
@@ -1308,6 +1386,7 @@ export class EnginesAccountsController {
   }
 
   private async saveEnvProfile(): Promise<void> {
+    if (this.options.readOnly) return;
     if (!this.store.modal || this.store.modal.kind !== 'add-env-profile') return;
     const label = (this.store.modal.label ?? '').trim();
     if (!label) { this.store.modal.error = '请填写 Profile 名称'; this.render(); return; }
@@ -1336,6 +1415,7 @@ export class EnginesAccountsController {
   }
 
   private async setDefaultModel(modelId: string): Promise<void> {
+    if (this.options.readOnly) return;
     const cur = this.currentEngine();
     if (!cur) return;
     try {
@@ -1353,6 +1433,7 @@ export class EnginesAccountsController {
   }
 
   private async toggleHideModel(modelId: string): Promise<void> {
+    if (this.options.readOnly) return;
     const cur = this.currentEngine();
     if (!cur) return;
     const hidden = new Set(cur.modelPrefs?.hiddenModels ?? []);
@@ -1372,6 +1453,7 @@ export class EnginesAccountsController {
   }
 
   private async addCustomModel(): Promise<void> {
+    if (this.options.readOnly) return;
     const cur = this.currentEngine();
     if (!cur) return;
     const nextModel = this.store.getDraft(cur.engine).customModelDraft.trim();
@@ -1424,6 +1506,7 @@ export class EnginesAccountsController {
   }
 
   private async scanEngines(): Promise<void> {
+    if (this.options.readOnly) return;
     if (!this.store.beginCommand('scan')) return;
     this.store.clearNotice();
     this.render();
@@ -1452,6 +1535,7 @@ export class EnginesAccountsController {
   }
 
   private async toggleEngineById(engine: string, enabled: boolean): Promise<void> {
+    if (this.options.readOnly) return;
     try {
       const res = await this.options.client.updateCockpitEngine(engine, { enabled });
       this.store.applyEnginesProjection(res.engines, { asOfSeq: res.asOfSeq });
@@ -1507,7 +1591,7 @@ export class EnginesAccountsController {
   }
 
   private scheduleInstallPoll(engine: string, installId: string, delayMs: number): void {
-    if (this.destroyed || !this.isViewVisible()) return;
+    if (this.options.readOnly || this.destroyed || !this.isViewVisible()) return;
     this.clearInstallPoll(engine);
     const timer = setTimeout(() => {
       this.installPollTimers.delete(engine);
@@ -1522,7 +1606,7 @@ export class EnginesAccountsController {
    * 后端保证该命令纯读不写库、不广播噪声 SSE；响应经 `store.applyUpdatesResult` 代际守卫合入。
    */
   private checkEngineUpdates(): Promise<void> {
-    if (this.destroyed || !this.options.isOnline()) return Promise.resolve();
+    if (this.options.readOnly || this.destroyed || !this.options.isOnline()) return Promise.resolve();
     if (this.checkUpdatesPromise) return this.checkUpdatesPromise;
     if (typeof this.options.client.checkCockpitEngineUpdates !== 'function') {
       this.store.setNotice({ text: '当前核心版本暂不支持检查 Agent 更新', tone: 'error', source: 'command' });
@@ -1574,7 +1658,7 @@ export class EnginesAccountsController {
   }
 
   private async startUpgradeEngine(engine: string): Promise<void> {
-    if (this.destroyed || !this.options.isOnline()) return;
+    if (this.options.readOnly || this.destroyed || !this.options.isOnline()) return;
     if (typeof this.options.client.upgradeCockpitEngine !== 'function') {
       this.store.setNotice({
         text: '当前核心版本暂不支持应用内升级，请在终端手动更新后点击「扫描本机」',
@@ -1611,7 +1695,7 @@ export class EnginesAccountsController {
   }
 
   private async startInstallEngine(engine: string): Promise<void> {
-    if (this.destroyed || !this.options.isOnline()) return;
+    if (this.options.readOnly || this.destroyed || !this.options.isOnline()) return;
     if (typeof this.options.client.installCockpitEngine !== 'function') {
       this.store.setNotice({
         text: '当前核心版本暂不支持应用内安装，请复制命令在终端安装后点击「扫描本机」',
@@ -1642,7 +1726,7 @@ export class EnginesAccountsController {
   }
 
   private async pollInstall(engine: string, installId: string): Promise<void> {
-    if (this.destroyed || !this.isViewVisible() || typeof this.options.client.getCockpitInstall !== 'function') return;
+    if (this.options.readOnly || this.destroyed || !this.isViewVisible() || typeof this.options.client.getCockpitInstall !== 'function') return;
     try {
       const res = await this.options.client.getCockpitInstall(installId);
       if (this.destroyed || !this.isViewVisible()) return;
@@ -1705,6 +1789,7 @@ export class EnginesAccountsController {
   }
 
   private async cancelInstallEngine(installId: string): Promise<void> {
+    if (this.options.readOnly) return;
     if (typeof this.options.client.cancelCockpitInstall !== 'function') return;
     try {
       const res = await this.options.client.cancelCockpitInstall(installId);
@@ -1726,6 +1811,7 @@ export class EnginesAccountsController {
   }
 
   private async testCommand(): Promise<void> {
+    if (this.options.readOnly) return;
     const cur = this.currentEngine();
     if (!cur) return;
     const draft = this.store.getDraft(cur.engine);
@@ -1744,6 +1830,7 @@ export class EnginesAccountsController {
   }
 
   private async saveCommand(): Promise<void> {
+    if (this.options.readOnly) return;
     const cur = this.currentEngine();
     if (!cur) return;
     const draft = this.store.getDraft(cur.engine);
@@ -1766,6 +1853,7 @@ export class EnginesAccountsController {
   }
 
   private async toggleRotation(enabled: boolean): Promise<void> {
+    if (this.options.readOnly) return;
     const cur = this.currentEngine();
     if (!cur) return;
     if (enabled && !cur.tosAcknowledgedAt) {
@@ -1777,6 +1865,7 @@ export class EnginesAccountsController {
   }
 
   private async confirmRotationTos(): Promise<void> {
+    if (this.options.readOnly) return;
     if (!this.store.modal || this.store.modal.kind !== 'tos-confirm') return;
     this.store.modal.busy = true;
     this.render();
@@ -1803,6 +1892,7 @@ export class EnginesAccountsController {
     rotationStrategy?: CockpitRotationStrategy;
     rotationPreemptPercent?: number | null;
   }): Promise<void> {
+    if (this.options.readOnly) return;
     const cur = this.currentEngine();
     if (!cur) return;
     try {
@@ -1816,6 +1906,7 @@ export class EnginesAccountsController {
   }
 
   private async refreshPool(accountId?: string, engineHint?: string): Promise<void> {
+    if (this.options.readOnly) return;
     if (!this.store.beginCommand('refreshPool')) return;
     this.render();
     try {
@@ -1862,6 +1953,7 @@ export class EnginesAccountsController {
   }
 
   private async activateAccount(accountId: string, engineHint?: string): Promise<void> {
+    if (this.options.readOnly) return;
     if (this.store.accountFeedback.get(accountId)?.tone === 'busy') return;
     const targetEng = this.engineForAccount(accountId, engineHint);
     if (!targetEng) return;
@@ -1885,6 +1977,7 @@ export class EnginesAccountsController {
   }
 
   private async clearCooldown(accountId: string): Promise<void> {
+    if (this.options.readOnly) return;
     if (this.store.accountFeedback.get(accountId)?.tone === 'busy') return;
     this.setAccountFeedback(accountId, { tone: 'busy', action: 'clearCooldown', text: '正在解除冷却…' });
     this.render();
@@ -1910,6 +2003,7 @@ export class EnginesAccountsController {
   }
 
   private async recoverAccount(accountId: string): Promise<void> {
+    if (this.options.readOnly) return;
     if (this.store.accountFeedback.get(accountId)?.tone === 'busy') return;
     this.setAccountFeedback(accountId, { tone: 'busy', action: 'recover', text: '正在恢复就绪…' });
     this.render();
@@ -1936,6 +2030,7 @@ export class EnginesAccountsController {
   }
 
   private async toggleAccount(accountId: string, enabled: boolean): Promise<void> {
+    if (this.options.readOnly) return;
     try {
       const res = await this.options.client.updateCockpitAccount(accountId, { enabled });
       this.store.applySingleEngineProjection(res.engine, { asOfSeq: res.asOfSeq });
@@ -1947,6 +2042,7 @@ export class EnginesAccountsController {
   }
 
   private async deleteAccount(accountId: string): Promise<void> {
+    if (this.options.readOnly) return;
     try {
       const res = await this.options.client.deleteCockpitAccount(accountId);
       this.store.applySingleEngineProjection(res.engine, { asOfSeq: res.asOfSeq });
@@ -1959,6 +2055,7 @@ export class EnginesAccountsController {
   }
 
   private async moveAccount(accountId: string, delta: -1 | 1, engineHint?: string): Promise<void> {
+    if (this.options.readOnly) return;
     const targetEng = this.engineForAccount(accountId, engineHint);
     if (!targetEng) return;
     const ids = targetEng.accounts.map(a => a.id);
@@ -1978,12 +2075,14 @@ export class EnginesAccountsController {
 
   private maybeAutoOpenAuthUrl(login?: CockpitLoginSessionView): void {
     if (!login?.authUrl || this.autoOpenedLoginId === login.loginId) return;
-    if (!shouldAutoOpenAuthUrl(this.options.client.baseUrl, login)) return;
+    const isLocal = this.options.isLocalCore ? this.options.isLocalCore() : undefined;
+    if (!shouldAutoOpenAuthUrl(this.options.client.baseUrl, login, isLocal)) return;
     this.autoOpenedLoginId = login.loginId;
     void this.openBrowserUrl(login.authUrl, { manual: false });
   }
 
   private async reloginAccount(accountId: string, engineHint?: string): Promise<void> {
+    if (this.options.readOnly) return;
     const targetEng = this.engineForAccount(accountId, engineHint);
     if (!targetEng) return;
     this.store.modal = { kind: 'add-account', engine: targetEng.engine, tab: 'oauth', busy: true };
@@ -2003,6 +2102,7 @@ export class EnginesAccountsController {
   }
 
   private async startOAuth(): Promise<void> {
+    if (this.options.readOnly) return;
     if (!this.store.modal || this.store.modal.kind !== 'add-account') return;
     this.store.modal.busy = true;
     this.store.modal.error = undefined;
@@ -2095,6 +2195,7 @@ export class EnginesAccountsController {
   }
 
   private async sendPtyInput(loginId: string, text: string): Promise<void> {
+    if (this.options.readOnly) return;
     try {
       const res = await this.options.client.sendCockpitLoginInput(loginId, text);
       if (this.store.modal?.kind === 'add-account') {
@@ -2109,6 +2210,7 @@ export class EnginesAccountsController {
   }
 
   private async cancelOAuth(loginId: string): Promise<void> {
+    if (this.options.readOnly) return;
     this.stopLoginPoll();
     try {
       await this.options.client.cancelCockpitLogin(loginId);
@@ -2188,6 +2290,7 @@ export class EnginesAccountsController {
   }
 
   private async testRelay(): Promise<void> {
+    if (this.options.readOnly) return;
     if (!this.store.modal || this.store.modal.kind !== 'add-account') return;
     const modal = this.store.modal;
     modal.busy = true;
@@ -2218,6 +2321,7 @@ export class EnginesAccountsController {
   }
 
   private async saveRelay(): Promise<void> {
+    if (this.options.readOnly) return;
     if (!this.store.modal || this.store.modal.kind !== 'add-account') return;
     this.store.modal.busy = true;
     this.store.modal.error = undefined;

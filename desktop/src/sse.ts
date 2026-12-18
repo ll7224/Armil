@@ -49,8 +49,15 @@ export interface StreamHandlers {
   /** 连接已建立（收到 200），此时即可视为在线 */
   onOpen?(): void;
   onEvent(event: TaskEvent): void;
+  /** 服务端为设备令牌过滤掉非驾驶舱事件后下发的轻量游标推进帧 */
+  onSync?(seq: number): void;
   /** 核心无法补发（所需事件已清理或序号超前），应重新拉取快照 */
   onReset(reason: string): void;
+}
+
+async function readAuthError(res: Response): Promise<AuthError> {
+  const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
+  return new AuthError(body.error ?? '令牌无效或已被吊销', body.code);
 }
 
 /**
@@ -63,7 +70,7 @@ export async function streamEvents(baseUrl: string, token: string, lastEventId: 
     headers: { authorization: `Bearer ${token}`, 'last-event-id': String(lastEventId), accept: 'text/event-stream' },
     signal,
   });
-  if (res.status === 401) throw new AuthError('令牌无效或已被吊销');
+  if (res.status === 401) throw await readAuthError(res);
   if (!res.ok || !res.body) throw new Error(`订阅事件失败：HTTP ${res.status}`);
   handlers.onOpen?.();
   const parser = new SseParser();
@@ -77,13 +84,27 @@ export async function streamEvents(baseUrl: string, token: string, lastEventId: 
         handlers.onReset((JSON.parse(frame.data) as { reason: string }).reason);
         return;
       }
+      if (frame.event === 'sync') {
+        const parsed = JSON.parse(frame.data) as { seq?: number };
+        const seq = typeof parsed.seq === 'number' ? parsed.seq : Number(frame.id);
+        if (Number.isInteger(seq) && seq >= 0) handlers.onSync?.(seq);
+        continue;
+      }
       handlers.onEvent(JSON.parse(frame.data) as TaskEvent);
     }
   }
 }
 
-/** 令牌无效：重连没有意义，需要用户重新输入 */
-export class AuthError extends Error {}
+/** 令牌无效或被吊销：保留 Core 返回的机器错误码（DEVICE_TOKEN_REVOKED / INVALID_TOKEN），区分真正的令牌失效与代理 401 */
+export class AuthError extends Error {
+  readonly status = 401;
+  readonly code?: string;
+  constructor(message: string, code?: string) {
+    super(message);
+    this.name = 'AuthError';
+    if (code) this.code = code;
+  }
+}
 
 /** 核心不支持激活会话流接口（405/501），桌面端自动静默回退轮询；旧核心不在 /cockpit 里声明 sessionStream，不会走到这里 */
 export class StreamUnsupportedError extends Error {}
@@ -116,7 +137,7 @@ export async function streamSessionEvents(
     headers: { authorization: `Bearer ${token}`, accept: 'text/event-stream' },
     signal,
   });
-  if (res.status === 401) throw new AuthError('令牌无效或已被吊销');
+  if (res.status === 401) throw await readAuthError(res);
   if (res.status === 405 || res.status === 501) {
     throw new StreamUnsupportedError(`会话增量流不可用：HTTP ${res.status}`);
   }

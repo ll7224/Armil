@@ -1129,7 +1129,7 @@ export interface Session {
   fault?: SessionFault;
   nativeSubagents?: NativeSubagentRecord[];
 }
-export interface CockpitItem { workItem: WorkItem; stage: StageTask; session: Session }
+export interface CockpitItem { workItem: WorkItem; stage: StageTask; session: Session; actorLabels?: Record<string, string> }
 export interface SessionArchiveResult {
   workItem: WorkItem;
   changed: boolean;
@@ -1274,6 +1274,10 @@ export interface CockpitSnapshot {
   collaborationDefault?: import('./types.js').SessionCollaborationPolicy;
   collaborationProjectDefaults?: Record<string, import('./types.js').SessionCollaborationPolicy>;
   archivedPagination?: { total: number; loaded: number; hasMore: boolean; nextOffset?: number };
+  /** 快照生成时刻的核心全局事件序号，供驾驶舱直接初始化 SSE 游标（免调用 /api/v1/snapshot） */
+  latestEventSeq?: number;
+  /** 轮次输入涉及的远端设备 actor 最小显示名映射（mobile:* / desktop:* -> deviceName） */
+  actorLabels?: Record<string, string>;
 }
 export interface SessionStreamSnapshot {
   revision: number;

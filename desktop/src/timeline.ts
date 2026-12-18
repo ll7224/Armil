@@ -75,17 +75,22 @@ export const POLICY_ACTION_TEXT: Record<PolicyAction['action'], string> = {
   'approve-gate': '批准合并', 'approve-escalation': '批准越界请求', retry: '重试当前阶段', answer: '回答澄清问题',
 };
 
-/** 将 `mobile:<deviceId>` 映射为设备名（「来自 iPhone 16 Pro」），找不到时回退短 ID。 */
+/** 将 `mobile:<deviceId>` 或 `desktop:<deviceId>` 映射为设备名（「来自 iPhone 16 Pro」/「来自 公司 Mac」），找不到时回退短 ID。 */
 export function formatMobileActor(actor: string, deviceNames?: ReadonlyMap<string, string>): string {
-  if (!actor.startsWith('mobile:')) return actor;
-  const deviceId = actor.slice('mobile:'.length);
-  const name = deviceNames?.get(deviceId) ?? deviceNames?.get(actor);
+  const prefix = actor.startsWith('mobile:')
+    ? 'mobile:'
+    : actor.startsWith('desktop:')
+      ? 'desktop:'
+      : null;
+  if (!prefix) return actor;
+  const deviceId = actor.slice(prefix.length);
+  const name = deviceNames?.get(actor) ?? deviceNames?.get(deviceId);
   if (name) return `来自 ${name}`;
   const shortId = deviceId.length > 12 ? `${deviceId.slice(0, 12)}…` : deviceId;
-  return `mobile:${shortId}`;
+  return `${prefix}${shortId}`;
 }
 
-/** 检测事件序列里是否出现过移动端操作者（用于按需懒加载设备名表）。 */
+/** 检测事件序列里是否出现过移动端或远端 Mac 设备操作者（用于按需懒加载设备名表）。 */
 export function hasMobileActor(events: readonly HistoryEvent[]): boolean {
   for (const event of events) {
     const p = event.payload as Record<string, unknown>;
@@ -102,15 +107,15 @@ export function hasMobileActor(events: readonly HistoryEvent[]): boolean {
       candidates.push(rel.actor, rel.decidedBy);
     }
     if (p.action && typeof p.action === 'object') candidates.push((p.action as { decidedBy?: unknown }).decidedBy);
-    if (candidates.some(v => typeof v === 'string' && v.startsWith('mobile:'))) return true;
+    if (candidates.some(v => typeof v === 'string' && (v.startsWith('mobile:') || v.startsWith('desktop:')))) return true;
   }
   return false;
 }
 
-/** 操作者的显示：桌面端的管理员为「你」，移动端为设备名或短 ID，飞书操作者为「<名字>（飞书）」，审批规则为「总管（规则：…）」 */
+/** 操作者的显示：桌面端的管理员为「你」，移动端/远端 Mac 为设备名或短 ID，飞书操作者为「<名字>（飞书）」，审批规则为「总管（规则：…）」 */
 function formatPerson(decidedBy?: string, deviceNames?: ReadonlyMap<string, string>): string {
   if (!decidedBy || decidedBy === 'admin') return '你';
-  if (decidedBy.startsWith('mobile:')) return formatMobileActor(decidedBy, deviceNames);
+  if (decidedBy.startsWith('mobile:') || decidedBy.startsWith('desktop:')) return formatMobileActor(decidedBy, deviceNames);
   if (decidedBy.startsWith('feishu:')) return `${decidedBy.slice('feishu:'.length)}（飞书）`;
   if (decidedBy.startsWith('policy:')) {
     const rule = decidedBy.slice('policy:'.length);

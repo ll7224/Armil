@@ -13,6 +13,7 @@ import { CoordinationUi, historyHtml } from './coordination.js';
 import { ConnectionDiagnosticsUi, readConnectionForm } from '../connection-diagnostics.js';
 import { CoreClient, type PendingDecisions } from '../api.js';
 import { restartAndWaitForCore } from '../core-sync.js';
+import { isLocalHostContext } from '../hosts.js';
 import { defaultPermissionModeForEngine, permissionGroupForEngine, type ProcessInventoryResponse, type WorktreeCleanupTarget, type WorktreeInventoryResponse } from '../cockpit.js';
 import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, worktreesInventoryHtml, worktreesSettingsHtml, type WorktreePolicyDraft } from './worktrees-settings.js';
 import { processesSettingsHtml, type ProcessPolicyDraft } from './processes-settings.js';
@@ -209,10 +210,24 @@ export class App {
 
   private readonly lifetime = new AbortController();
 
-  constructor(private readonly client: CoreClient, mount: HTMLElement, private readonly onSignOut: (message?: string) => void, private readonly onCockpit?: () => void) {
+  constructor(
+    private readonly client: CoreClient,
+    mount: HTMLElement,
+    private readonly onSignOut: (message?: string) => void,
+    private readonly onCockpit?: () => void,
+    private readonly hostOptions?: {
+      isLocalCore?: () => boolean;
+      onAuthRevoked?: (code: string | undefined, reason: string) => void;
+      onDisconnect?: () => Promise<void> | void;
+    },
+  ) {
     this.root = mount;
     this.coordination = new CoordinationUi(client, id => this.focusTask(id), id => this.select({ kind: 'history', id }), id => this.projectName(id), id => this.select({ kind: 'project', id }));
     this.connectionDiagnostics = new ConnectionDiagnosticsUi(client, () => this.setupData?.pricing ?? []);
+  }
+
+  private isLocalCore(): boolean {
+    return this.hostOptions?.isLocalCore ? this.hostOptions.isLocalCore() : isLocalHostContext(this.client.baseUrl);
   }
 
   // ───────────── 启动与数据 ─────────────
@@ -558,7 +573,11 @@ export class App {
     if (state.kind === 'live' && this.view === 'settings' && this.settingsTab === 'processes') void this.loadProcesses(true);
     if (state.kind === 'unauthorized') {
       this.stop();
-      void deleteToken(this.client.baseUrl).then(() => this.onSignOut('令牌已失效，请重新输入'));
+      if (this.hostOptions?.onAuthRevoked) {
+        this.hostOptions.onAuthRevoked(state.code, state.reason);
+      } else {
+        void deleteToken(this.client.baseUrl).then(() => this.onSignOut('令牌已失效，请重新输入'));
+      }
       return;
     }
     this.renderTop();
@@ -920,7 +939,7 @@ export class App {
       notice: this.worktreesNotice,
       selectedIds: this.worktreesSelected,
       forceConfirm: this.worktreesForceConfirm,
-      canRevealInFinder: inTauri(),
+      canRevealInFinder: inTauri() && this.isLocalCore(),
       policyDraft: this.worktreesPolicyDraft,
     };
   }
@@ -1042,6 +1061,14 @@ export class App {
   private async revealWorktreeRoot(): Promise<void> {
     const dir = this.worktreesData?.settings.worktreeDir;
     if (!dir) return;
+    if (!inTauri() || !this.isLocalCore()) {
+      this.worktreesNotice = {
+        message: `当前连接的是远端核心，无法直接打开本机 Finder：${dir}`,
+        error: true,
+      };
+      this.renderDesk();
+      return;
+    }
     try {
       await invoke('open_worktree_path', { worktree: dir, path: '.', reveal: true });
     } catch (error) {
@@ -1786,6 +1813,7 @@ export class App {
       force,
       reason: 'DESKTOP_SETTINGS_RESTART',
       previousHealth,
+      isLocalCore: () => this.isLocalCore(),
       signal: this.lifetime.signal,
     });
     if (this.lifetime.signal.aborted) return;
@@ -2032,6 +2060,10 @@ export class App {
     if (hit('[data-back]')) return this.closeDrawer();
     if (hit('[data-signout]')) {
       this.stop();
+      if (this.hostOptions?.onDisconnect) {
+        await this.hostOptions.onDisconnect();
+        return;
+      }
       await deleteToken(this.client.baseUrl);
       return this.onSignOut();
     }
@@ -2278,8 +2310,10 @@ export class App {
   }
 
   private async detectLocalCli(): Promise<void> {
-    if (!inTauri()) {
-      this.setupError = '请在 Armil 桌面应用中检测本机 CLI；浏览器不读取本机程序。';
+    if (!inTauri() || !this.isLocalCore()) {
+      this.setupError = inTauri()
+        ? '当前连接的是远端核心，不能在本机检测远端 CLI。'
+        : '请在 Armil 桌面应用中检测本机 CLI；浏览器不读取本机程序。';
       this.localCli = undefined;
       this.renderDesk();
       return;

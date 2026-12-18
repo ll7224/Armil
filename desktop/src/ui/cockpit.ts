@@ -3,7 +3,7 @@ import { CollaborationDefaultsSync } from './collaboration-defaults-sync.js';
 import type { Route, TaskCommand } from '../../../src/task-center/collaboration-v3.js';
 import { Marked } from 'marked';
 import DOMPurify from 'dompurify';
-import { CoreClient, type HealthCapabilitiesResponse } from '../api.js';
+import { CoreClient, type HealthCapabilitiesResponse, type HostIdentityView } from '../api.js';
 import {
   DESKTOP_EXPECTED_CORE,
   evaluateCoreSyncState,
@@ -18,7 +18,7 @@ import { deleteToken, loadPreference, rememberTheme, savePreference, savedTheme 
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { AuthError, StreamGoneError, StreamUnsupportedError, streamSessionEvents } from '../sse.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
-import { desktopSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
+import { desktopSessionTerminal, scopedSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
 import { adaptEffortForModel, adaptServiceTierForModel, agentDisplayName, agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitEngineId, type CockpitProjectAccountPolicy, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatServiceTierCopy, formatServiceTierDisabledReason, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveModelServiceTierMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ProcessInventoryResponse, type ResolvedEffortMeta, type ResolvedServiceTierMeta, type SessionAttachment, type SessionDeletePreview, type SessionEffortState, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionModelState, type SessionNativeAgentInfo, type SessionRound, type SessionServiceTierState, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, type WorktreeTreeResponse, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
 import type { EnginesAccountsController } from './engines-accounts-controller.js';
 import { formatGoalElapsed, formatGoalTokenProgress, goalStatusLabel, mergeSessionRoundsByNumber, parseTokenBudgetInput, protocolDisplayLabel, safetyTierLabel, supportsGoalMode, supportsNativeResume, delegationStatusLabel, formatDelegationElapsed, isActiveDelegationStatus, isCollabCallbackText, normalizeCollaborationStrategyScopeUi, normalizeCollaborationStrategyUi, parseCollabCallbackSummary, partitionSessionDelegations, partitionSystemEvents, resolveEffectiveReviewers, reviewerEffortOptions, type CollaborationPresetRecord, type DelegationRecord, type SessionCollaborationState, type StageCollaborationPatch } from '../cockpit.js';
@@ -52,6 +52,8 @@ import {
 import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, WORKTREE_KIND_LABELS } from './worktrees-settings.js';
 import { processesDialogHtml, type ProcessPolicyDraft } from './processes-settings.js';
 import type { MobileSettingsController } from './mobile-settings.js';
+import { HostSwitcherController } from './host-switcher.js';
+import { displayHostLabel, hostPreferenceScopeKey, isLocalHostContext, shortenEndpointLabel, type HostRegistry, type SavedHostProfile } from '../hosts.js';
 import type { CollaborationReturnTarget, CollaborationReviewerSpec, CollaborationStrategy, CollaborationStrategyScope, CoreRestartRunningSession, SessionCollaborationPolicy, SessionCollaborationPolicyInput, TaskEvent, WorkspaceMode } from '../types.js';
 import { questionCardHtml, readAllQuestionDrafts, readQuestionAnswers } from './question-card.js';
 import { callsign, esc, since } from './dom.js';
@@ -70,7 +72,7 @@ import {
 } from '../session-switch.js';
 import { ComposerAttachments, composerAttachmentsHtml, inputAttachmentsHtml, transferFiles, type ComposerAttachment } from '../attachments.js';
 import { classifyHref, fileSizeLabel, isImagePath, linkifyText, looksLikeFilePath, parseFileRef, pathCrumbs, resolveRelativePath, splitUrlTail, stepFilePaths, type FileRef } from '../links.js';
-import { desktopOpener, isLoopbackCoreUrl, type ExternalFileApp, type NativeOpener } from '../native-open.js';
+import { desktopOpener, isLoopbackCoreUrl, scopedOpener, type ExternalFileApp, type NativeOpener } from '../native-open.js';
 import {
   activeWorkbenchTab,
   buildWorkbenchTree,
@@ -1108,7 +1110,7 @@ function goalContinuationLabel(_round: SessionRound): string {
 }
 
 function mobileInputSourceTag(actor: string | undefined, deviceNames?: ReadonlyMap<string, string>): string {
-  if (!actor || !actor.startsWith('mobile:')) return '';
+  if (!actor || (!actor.startsWith('mobile:') && !actor.startsWith('desktop:'))) return '';
   return `<span class="session-user-source" data-mobile-actor="${esc(actor)}">${esc(formatMobileActor(actor, deviceNames))}</span>`;
 }
 
@@ -1730,6 +1732,21 @@ function estimateClientRoundBytes(round: SessionRound): number {
   return total;
 }
 
+/** 多主机上下文：由 main.ts 注入，用于远端 Mac 权限/本机外壳收口、主机切换与单主机 401 恢复 */
+export interface CockpitHostContext {
+  profile?: SavedHostProfile;
+  authKind?: 'admin' | 'device';
+  remoteProjectAddAllowed?: boolean;
+  registry?: HostRegistry;
+  capabilities?: HealthCapabilitiesResponse['capabilities'];
+  onSwitchHost?: (profile: SavedHostProfile) => void;
+  onOpenAddRemote?: () => void;
+  onAuthRevoked?: (code: string | undefined, reason: string) => void;
+  onProfileRemoved?: (profileId: string, wasActive: boolean) => void;
+  onHostRenamed?: (profile: SavedHostProfile) => void;
+  onSelfUnpaired?: () => void;
+}
+
 export class CockpitApp {
   private data?: CockpitSnapshot;
   private selected?: string;
@@ -1823,7 +1840,8 @@ export class CockpitApp {
    * 新建会话所选的项目；空或已不在列表里时用默认项目。
    * 启动时取上次新建会话的项目；从某个会话回到新建页时跟随那个会话的项目。
    */
-  private newProjectId = loadPreference<string>('newSessionProject', '') || '';
+  private newProjectId = '';
+  private disconnectArmed = false;
   private projectPopoverOpen = false;
   private contextPopoverOpen = false;
   private sessionMoreMenuOpen = false;
@@ -1968,6 +1986,7 @@ export class CockpitApp {
       } = null;
   private mobileSettingsCtrl?: MobileSettingsController;
   private mobileSettingsLoadSeq = 0;
+  private hostSwitcherCtrl?: HostSwitcherController;
   private mobileDeviceNames?: Map<string, string>;
   private mobileDeviceNamesPending = false;
   private confirmDialogKey = '';
@@ -2119,9 +2138,12 @@ export class CockpitApp {
   private readonly failedFileImages = new Set<string>();
   private fileImageEpoch = '';
 
+  private readonly terminal: SessionTerminal;
+  private readonly opener: NativeOpener;
+
   constructor(private readonly client: CoreClient, private readonly root: HTMLElement, private readonly onSignOut: (message?: string) => void,
     private readonly onFactory: (id?: string, settingsTab?: 'project') => void, initial?: CockpitSnapshot,
-    private readonly terminal: SessionTerminal = desktopSessionTerminal(), notificationTracker?: CockpitNotificationTracker,
+    terminal?: SessionTerminal, notificationTracker?: CockpitNotificationTracker,
     private readonly timing: {
       pollIntervalMs?: number;
       reconcileIntervalMs?: number;
@@ -2136,9 +2158,15 @@ export class CockpitApp {
       isTauriRuntime?: () => boolean;
       expectedCoreVersion?: ExpectedCoreVersion;
     } = {},
-    private readonly opener: NativeOpener = desktopOpener(),
-    private readonly editorHostFactory: FileEditorHostFactory = defaultFileEditorHostFactory()) {
+    opener?: NativeOpener,
+    private readonly editorHostFactory: FileEditorHostFactory = defaultFileEditorHostFactory(),
+    private readonly hostContext?: CockpitHostContext) {
+    const scopeLocalShell = Boolean(hostContext) || opener === undefined;
+    this.opener = scopeLocalShell ? scopedOpener(opener ?? desktopOpener(), () => this.isLocalCore()) : opener;
+    const scopeLocalTerminal = Boolean(hostContext) || terminal === undefined;
+    this.terminal = scopeLocalTerminal ? scopedSessionTerminal(terminal ?? desktopSessionTerminal(), () => this.isLocalCore()) : terminal;
     this.data = initial;
+    this.mergeActorLabels(initial?.actorLabels);
     this.collabDefaults = new CollaborationDefaultsSync({
       baseUrl: client.baseUrl,
       supportsDefaults: () => this.supportsCollaborationDefaults(),
@@ -2171,13 +2199,14 @@ export class CockpitApp {
     this.navWidthPx = loadNavWidthPx();
     this.wbAutoSave = loadWorkbenchAutoSave();
     this.wbTreeOpen = loadWorkbenchTreeOpen();
-    for (const id of CockpitApp.loadCollapsedProjects(client.baseUrl)) this.collapsedProjects.add(id);
-    this.dismissedSystemEvents = CockpitApp.loadDismissedSystemEvents();
+    this.newProjectId = loadPreference<string>('newSessionProject', '', this.hostPrefScope) || '';
+    for (const id of CockpitApp.loadCollapsedProjects(client.baseUrl, this.hostPrefScope)) this.collapsedProjects.add(id);
+    this.dismissedSystemEvents = CockpitApp.loadDismissedSystemEvents(this.hostPrefScope);
     this.attachments = new ComposerAttachments((file, name) => this.client.uploadAttachment(file, name), scope => {
       this.renderComposerAttachments(scope);
       if (scope !== 'new' && scope === this.selected) this.syncPrimaryButton();
     });
-    this.notificationTracker = notificationTracker ?? new CockpitNotificationTracker(client.baseUrl);
+    this.notificationTracker = notificationTracker ?? new CockpitNotificationTracker(client.baseUrl, undefined, hostContext?.profile?.hostId);
     if (initial) this.notificationTracker.seed(initial);
     this.slashCtrl = new SlashController({
       root: this.root,
@@ -2289,6 +2318,8 @@ export class CockpitApp {
           },
           getProcessSummary: () => this.computeProcessSummaryText(),
           getLiveEngineStatuses: () => this.data?.engines,
+          readOnly: this.isRemoteDevice,
+          isLocalCore: () => this.isLocalCore(),
         });
         this.enginesCtrl = ctrl;
         return ctrl;
@@ -2312,10 +2343,86 @@ export class CockpitApp {
     this.skillsCtrl?.syncCatalogVersion(key);
   }
 
+  private get authKind(): 'admin' | 'device' {
+    return this.hostContext?.authKind ?? 'admin';
+  }
+
+  private get isRemoteDevice(): boolean {
+    return this.authKind === 'device';
+  }
+
+  private get canAddRemoteProjects(): boolean {
+    return !this.isRemoteDevice || Boolean(this.hostContext?.remoteProjectAddAllowed);
+  }
+
+  private get hostPrefScope(): string | undefined {
+    return this.hostContext?.profile ? hostPreferenceScopeKey(this.hostContext.profile) : undefined;
+  }
+
+  private isLocalCore(): boolean {
+    if (this.hostContext?.profile) {
+      return isLocalHostContext(this.hostContext.profile, { kind: this.authKind });
+    }
+    if (this.isRemoteDevice) return false;
+    return isLoopbackCoreUrl(this.client.baseUrl);
+  }
+
+  private handleAuthFailure(code: string | undefined, reason: string): void {
+    if (this.hostContext?.onAuthRevoked) {
+      this.hostContext.onAuthRevoked(code, reason);
+      return;
+    }
+    this.onSignOut(reason);
+  }
+
+  private mergeActorLabels(labels?: Record<string, string>): void {
+    if (!labels || typeof labels !== 'object') return;
+    let changed = false;
+    if (!this.mobileDeviceNames) this.mobileDeviceNames = new Map();
+    for (const [actor, label] of Object.entries(labels)) {
+      if (!label) continue;
+      if (this.mobileDeviceNames.get(actor) !== label) {
+        this.mobileDeviceNames.set(actor, label);
+        changed = true;
+      }
+      const colonIdx = actor.indexOf(':');
+      if (colonIdx > 0) {
+        const rawId = actor.slice(colonIdx + 1);
+        if (rawId && this.mobileDeviceNames.get(rawId) !== label) {
+          this.mobileDeviceNames.set(rawId, label);
+          changed = true;
+        }
+      }
+    }
+    if (changed) this.logKey = '';
+  }
+
+  /** 切换主机前检查右侧工作台是否有未保存改动（供 main.ts switchHost 调用） */
+  guardUnsavedBeforeHostSwitch(proceed: () => void): void {
+    this.guardWorkbenchUnsaved(proceed, {
+      desc: '切换主机前是否保存以下文件的修改？',
+      saveLabel: '保存并切换',
+    });
+  }
+
+  /** 在驾驶舱内显示温和提示条（如深链未命中已保存主机），不使用系统 alert */
+  showHostNotice(text: string): void {
+    this.notificationNotice = text;
+    this.render();
+  }
+
   async start(): Promise<void> {
     this.currentTheme = savedTheme();
     document.documentElement.dataset.theme = this.currentTheme;
-    const coreHost = this.client.baseUrl.replace(/^https?:\/\//, '');
+    const coreHost = this.hostContext?.profile
+      ? shortenEndpointLabel(this.hostContext.profile.baseUrl)
+      : this.client.baseUrl.replace(/^https?:\/\//, '');
+    const hostTitle = this.hostContext?.profile ? displayHostLabel(this.hostContext.profile) : '';
+    const pairBtnLabel = this.isRemoteDevice
+      ? '远端主机与推送…'
+      : (this.hostContext?.capabilities?.multiHost || this.hostContext?.registry)
+        ? '配对与设备管理…'
+        : '配对手机…';
     this.root.innerHTML = `<main class="cockpit">
       <aside class="cockpit-rail" aria-label="全局工具栏">
         <div class="cockpit-rail-brand" title="Armil">${ARMIL_PLAN_CORE_ICON}</div>
@@ -2329,8 +2436,8 @@ export class CockpitApp {
           <div class="cockpit-rail-item">
             <button type="button" class="cockpit-rail-btn" data-rail-skills aria-label="技能管理" aria-pressed="false">${RAIL_ICONS.skills}<span class="cockpit-rail-badge" data-rail-skills-badge aria-hidden="true" hidden></span><span class="cockpit-rail-tip" data-rail-skills-tip>技能管理</span></button>
           </div>
-          <div class="cockpit-rail-item">
-            <button type="button" class="cockpit-rail-btn" data-factory aria-label="工厂大厅">${RAIL_ICONS.factory}<span class="cockpit-rail-tip">工厂大厅</span></button>
+          <div class="cockpit-rail-item"${this.isRemoteDevice ? ' hidden' : ''}>
+            <button type="button" class="cockpit-rail-btn" data-factory aria-label="工厂大厅"${this.isRemoteDevice ? ' hidden disabled' : ''}>${RAIL_ICONS.factory}<span class="cockpit-rail-tip">工厂大厅</span></button>
           </div>
         </div>
         <div class="cockpit-rail-spacer"></div>
@@ -2350,14 +2457,16 @@ export class CockpitApp {
             <button type="button" class="cockpit-rail-btn" data-rail-popover-toggle="core" aria-label="核心连接与切换" aria-expanded="false">${RAIL_ICONS.core}<span class="cockpit-rail-badge" data-rail-core-badge aria-hidden="true"></span><span class="cockpit-rail-tip" data-rail-core-tip>核心连接</span></button>
             <div class="cockpit-rail-popover cockpit-core-popover" data-rail-popover="core" role="dialog" aria-label="核心连接" hidden>
               <div class="cockpit-core-meta">
+                ${hostTitle ? `<strong class="cockpit-core-host-title" data-cockpit-host-title>${esc(hostTitle)}</strong>` : ''}
                 <span class="conn" data-cockpit-connection role="status">连接中…</span>
                 <code class="cockpit-core-url">${esc(coreHost)}</code>
                 <span class="cockpit-core-version" data-cockpit-core-version hidden></span>
                 <span class="cockpit-today" data-cockpit-today aria-label="今日介入"></span>
                 <span class="cockpit-notification-note" data-cockpit-notification role="status" hidden></span>
               </div>
+              ${this.hostContext?.registry ? '<div class="cockpit-host-switcher-slot" data-host-switcher-slot></div>' : ''}
               <div class="cockpit-popover-actions">
-                <button type="button" class="cockpit-menu-row" data-open-mobile-pairing>配对手机…</button>
+                <button type="button" class="cockpit-menu-row" data-open-mobile-pairing>${esc(pairBtnLabel)}</button>
                 <button type="button" class="cockpit-menu-row" data-open-process-governance>本机进程治理…</button>
                 <button type="button" class="cockpit-menu-row" data-restart-core><span>重启核心</span><span class="cockpit-menu-meta" data-restart-core-meta></span></button>
                 <button type="button" class="cockpit-menu-row" data-switch-core>切换核心</button>
@@ -2376,6 +2485,37 @@ export class CockpitApp {
       <dialog class="attachment-viewer" aria-label="查看图片" data-attachment-viewer></dialog>
       <dialog class="palette" aria-label="跳转到会话" data-session-palette><input placeholder="按标题、编号或 Agent 跳转" aria-label="搜索会话"><div data-session-results></div></dialog></main>`;
     this.root.querySelector<HTMLSelectElement>('[data-cockpit-theme]')!.value = this.currentTheme;
+    const switcherSlot = this.root.querySelector<HTMLElement>('[data-host-switcher-slot]');
+    if (switcherSlot && this.hostContext?.registry) {
+      this.hostSwitcherCtrl = new HostSwitcherController({
+        container: switcherSlot,
+        registry: this.hostContext.registry,
+        activeProfileId: this.hostContext.profile?.id,
+        onSelectHost: profile => {
+          this.railPopover = null;
+          this.renderRailState();
+          this.guardUnsavedBeforeHostSwitch(() => {
+            this.hostContext?.onSwitchHost?.(profile);
+          });
+        },
+        onOpenAddRemote: () => {
+          this.railPopover = null;
+          this.renderRailState();
+          this.hostContext?.onOpenAddRemote?.();
+        },
+        onProfileRemoved: (profileId, wasActive) => {
+          this.hostContext?.onProfileRemoved?.(profileId, wasActive);
+        },
+        onProfileRenamed: profile => {
+          if (profile.id === this.hostContext?.profile?.id) {
+            const titleEl = this.root.querySelector<HTMLElement>('[data-cockpit-host-title]');
+            if (titleEl) titleEl.textContent = displayHostLabel(profile);
+            this.renderRailState();
+          }
+          this.hostContext?.onHostRenamed?.(profile);
+        },
+      });
+    }
     this.bind(); this.render();
     let lastLiveEvent: TaskEvent | undefined;
     let resolveInitialLive: (() => void) | undefined;
@@ -2385,7 +2525,20 @@ export class CockpitApp {
           this.lifetime.signal.addEventListener('abort', () => resolve(), { once: true });
         })
       : undefined;
+    const useCockpitBootstrap = this.isRemoteDevice || !this.data || typeof this.data.latestEventSeq === 'number';
     this.live = new LiveBoard(this.client, {
+      bootstrapMode: useCockpitBootstrap ? 'cockpit' : 'snapshot',
+      initialSeq: this.data?.latestEventSeq,
+      allowLegacySnapshotFallback: !this.isRemoteDevice,
+      onCockpitRefresh: snap => {
+        this.mergeActorLabels(snap.actorLabels);
+        if (!this.data) {
+          this.data = snap;
+          this.render();
+        } else {
+          void this.refresh();
+        }
+      },
       onEvent: event => { lastLiveEvent = event; },
       onBoard: () => {
         const ev = lastLiveEvent;
@@ -2480,7 +2633,7 @@ export class CockpitApp {
           if (state.kind === 'live') void this.refreshCoreHealth(true);
         }
         this.render();
-        if (state.kind === 'unauthorized') this.onSignOut(state.reason);
+        if (state.kind === 'unauthorized') this.handleAuthFailure(state.code, state.reason);
       },
       ...(this.timing.minRetryMs !== undefined ? { minRetryMs: this.timing.minRetryMs } : {}),
       ...(this.timing.maxRetryMs !== undefined ? { maxRetryMs: this.timing.maxRetryMs } : {}),
@@ -2535,6 +2688,8 @@ export class CockpitApp {
     this.stopSessionStream();
     this.stopChildDelegationStream();
     this.enginesCtrl?.destroy();
+    this.hostSwitcherCtrl?.destroy();
+    this.hostSwitcherCtrl = undefined;
     this.mobileSettingsLoadSeq++;
     this.mobileSettingsCtrl?.destroy();
     this.mobileSettingsCtrl = undefined;
@@ -3142,7 +3297,7 @@ export class CockpitApp {
               this.schedulePoll();
             }
             if (error instanceof AuthError) {
-              this.onSignOut(error.message);
+              this.handleAuthFailure(error.code, error.message);
               return;
             }
             if (error instanceof StreamUnsupportedError) {
@@ -3180,6 +3335,27 @@ export class CockpitApp {
       this.requestSelect(id, {
         onAfterSelect: delegationId ? () => { void this.openDelegationTab(delegationId); } : undefined,
       });
+    } else if (this.isRemoteDevice) {
+      // 远端 Mac 配对会话永不跳转工厂大厅：改由 /cockpit 拉取一次确认会话是否刚同步或已归档
+      void this.client.cockpit(this.lifetime.signal, {
+        history: 'summary',
+        limit: SESSION_ROUNDS_PER_PAGE,
+        view: 'sidebar',
+        selectedWorkItemId: id,
+        archivedLimit: this.archivedPageLimit,
+      }).then(snap => {
+        if (this.lifetime.signal.aborted) return;
+        this.mergeActorLabels(snap.actorLabels);
+        if (snap.items.some(item => item.workItem.id === id)) {
+          this.data = snap;
+          this.render();
+          this.requestSelect(id, {
+            onAfterSelect: delegationId ? () => { void this.openDelegationTab(delegationId); } : undefined,
+          });
+        } else {
+          this.showHostNotice('当前主机未找到对应会话，可能已被移除或暂无权限访问。');
+        }
+      }).catch(() => undefined);
     } else {
       this.guardWorkbenchUnsaved(() => this.onFactory(id), {
         desc: '离开驾驶舱前是否保存以下文件的修改？',
@@ -3370,6 +3546,7 @@ export class CockpitApp {
         limit: SESSION_ROUNDS_PER_PAGE,
       });
       if (this.lifetime.signal.aborted || seq !== this.sessionDetailSeq || this.selected !== target.workItem.id) return;
+      this.mergeActorLabels(detail.actorLabels);
       const merged = this.applyPendingConfigLock(this.mergeOlderRoundsIntoItem(detail));
       this.replaceSessionItem(merged);
     } catch {
@@ -3533,6 +3710,7 @@ export class CockpitApp {
         data.projects = [...data.projects].sort((a, b) => rank(a.id) - rank(b.id));
       }
       this.data = data; this.loadError = '';
+      this.mergeActorLabels(data.actorLabels);
       this.collabDefaults.applySnapshot(data, collabDefaultGenAtStart, this.coreHealth?.capabilities?.collaborationV3 !== false);
       this.syncSkillCatalog?.(data.engines);
       this.notifyWaiting(data);
@@ -3540,7 +3718,12 @@ export class CockpitApp {
       this.syncSessionStream?.();
       void this.refreshCoreHealth(false);
     } catch (error) {
-      if (!this.lifetime.signal.aborted) { this.loadError = (error as Error).message; this.render(); }
+      if (this.lifetime.signal.aborted) return;
+      if (error instanceof AuthError) {
+        this.handleAuthFailure(error.code, error.message);
+        return;
+      }
+      this.loadError = (error as Error).message; this.render();
     } finally {
       this.reading = false;
       if (this.refreshAgain) {
@@ -3607,7 +3790,7 @@ export class CockpitApp {
       const projectGroups = groupActiveSessionsByProject(this.data?.items ?? [], projectList);
       const projectLabels = disambiguateProjectNames(projectList);
       const canDragProjects = projectList.length > 1 && this.online && !this.busy;
-      const canAddProjects = Boolean(this.data?.available) && this.online && !this.busy && !this.addingProjects;
+      const canAddProjects = Boolean(this.data?.available) && this.canAddRemoteProjects && this.online && !this.busy && !this.addingProjects;
       const endedItems = endedGroup.items.filter(item => sessionMatchesQuery(item, this.sessionAgentName(item), this.endedQuery, this.sessionProjectName(item)));
       const endedOpen = this.endedOpen || Boolean(this.endedQuery.trim()) || Boolean(this.selected && endedGroup.items.some(item => item.workItem.id === this.selected));
       const navItemSig = (item: CockpitItem, isEnded: boolean) => {
@@ -3716,14 +3899,16 @@ export class CockpitApp {
           const drag = canDragProjects && config ? ` draggable="true" data-project-drag="${esc(project.id)}" aria-keyshortcuts="Alt+Shift+ArrowUp Alt+Shift+ArrowDown"` : '';
           return `<details class="cockpit-project-group${project.items.length ? '' : ' is-empty'}" data-project-group="${esc(project.id)}"${missing ? ' data-project-missing="true"' : ''}${collapsed ? '' : ' open'}><summary class="${rowClass}" title="${esc(projectTip)}"${drag}><span class="cockpit-project-chevron" aria-hidden="true">${RAIL_ICONS.chevronRight}</span><span class="cockpit-project-folder" aria-hidden="true">${folderIcon}</span><span class="cockpit-project-name">${esc(label)}</span>${collapsedCount}${missingTag}<span class="cockpit-project-actions">${addBtn}${moreBtn}</span></summary>${bodyHtml}</details>`;
         }).join('');
-        const addProjectBtn = this.data?.available
+        const addProjectBtn = this.data?.available && this.canAddRemoteProjects
           ? `<button type="button" class="cockpit-projects-add" data-add-project aria-label="添加本地项目" aria-keyshortcuts="Shift+Meta+O" title="添加本地项目（⇧⌘O）"${canAddProjects ? '' : ' disabled'}><svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><path d="M7 2.5v9M2.5 7h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>`
           : '';
         const noticeHtml = this.projectNotice
           ? `<p class="cockpit-projects-notice${this.projectNotice.tone === 'error' ? ' is-error' : ''}" data-project-notice role="${this.projectNotice.tone === 'error' ? 'alert' : 'status'}">${esc(this.projectNotice.text)}</p>`
           : '';
         const noProjectsHtml = this.data?.available && !projectGroups.length
-          ? `<div class="cockpit-projects-empty" data-projects-empty><p>还没有项目</p><button type="button" class="btn-line" data-add-project${canAddProjects ? '' : ' disabled'}>选择本地文件夹</button></div>`
+          ? this.canAddRemoteProjects
+            ? `<div class="cockpit-projects-empty" data-projects-empty><p>还没有项目</p><button type="button" class="btn-line" data-add-project${canAddProjects ? '' : ' disabled'}>${this.isLocalCore() ? '选择本地文件夹' : '添加项目路径'}</button></div>`
+            : `<div class="cockpit-projects-empty" data-projects-empty><p>还没有项目</p><p class="setup-note">当前主机未开放远端新增项目，请在宿主机添加或配置授权根目录。</p></div>`
           : '';
         const activeHtml = `<div class="cockpit-projects-label"><span>项目</span>${addProjectBtn}</div>${noticeHtml}${noProjectsHtml}${projectGroupsHtml}`;
         const archivedTotal = this.data?.archivedPagination?.total ?? endedGroup.items.length;
@@ -3932,11 +4117,14 @@ export class CockpitApp {
     const totalInterventions = counts.called + counts.proactive + counts.escape;
     const coreTip = shell ? shell.coreTip : this.root.querySelector<HTMLElement>('[data-rail-core-tip]');
     if (coreTip) {
+      const hostPrefix = this.hostContext?.profile
+        ? displayHostLabel(this.hostContext.profile)
+        : this.isLocalCore() ? '本机核心' : '远端核心';
       coreTip.textContent = this.coreRestarting
         ? '核心重启中…'
         : this.online
-          ? (syncState.showBanner ? `本机核心 · 建议重启生效 · 今日介入 ${totalInterventions}` : `本机核心 · 已连接 · 今日介入 ${totalInterventions}`)
-          : '核心重连中';
+          ? (syncState.showBanner ? `${hostPrefix} · 建议重启生效 · 今日介入 ${totalInterventions}` : `${hostPrefix} · 已连接 · 今日介入 ${totalInterventions}`)
+          : `${hostPrefix} · 重连中`;
     }
     const coreVersionEl = shell ? shell.coreVersion : this.root.querySelector<HTMLElement>('[data-cockpit-core-version]');
     if (coreVersionEl) {
@@ -3962,6 +4150,11 @@ export class CockpitApp {
     }
     const corePanel = shell ? shell.corePanel : this.root.querySelector<HTMLElement>('[data-rail-popover="core"]');
     if (corePanel) corePanel.hidden = this.railPopover !== 'core';
+    if (this.railPopover !== 'core' && this.disconnectArmed) {
+      this.disconnectArmed = false;
+      const disconnectBtn = this.root.querySelector<HTMLButtonElement>('[data-cockpit-disconnect]');
+      if (disconnectBtn) disconnectBtn.textContent = '断开';
+    }
   }
 
   private isLegacyCollabCore(): boolean {
@@ -4162,6 +4355,7 @@ export class CockpitApp {
       reason: 'DESKTOP_COCKPIT_RESTART',
       previousHealth: this.coreHealth,
       signal: this.lifetime.signal,
+      isLocalCore: () => this.isLocalCore(),
       ...(this.timing.coreRestartPollIntervalMs !== undefined ? { pollIntervalMs: this.timing.coreRestartPollIntervalMs } : {}),
       ...(this.timing.coreRestartTimeoutMs !== undefined ? { timeoutMs: this.timing.coreRestartTimeoutMs } : {}),
       ...(this.timing.isTauriRuntime ? { isTauri: this.timing.isTauriRuntime } : {}),
@@ -4234,7 +4428,7 @@ export class CockpitApp {
   }
 
   private maybeLazyRefreshEngines(): void {
-    if (!this.online || this.enginesRefreshing) return;
+    if (this.isRemoteDevice || !this.online || this.enginesRefreshing) return;
     const engines = this.data?.engines ?? [];
     if (!engines.length || engines.some(item => Boolean(item.refreshing))) return;
     const now = Date.now();
@@ -4254,7 +4448,7 @@ export class CockpitApp {
     engine?: string,
     options?: { silent?: boolean; maxAgeMs?: number },
   ): Promise<void> {
-    if (this.enginesRefreshing || !this.online) return;
+    if (this.isRemoteDevice || this.enginesRefreshing || !this.online) return;
     const silent = Boolean(options?.silent);
     this.enginesRefreshing = true;
     if (!silent) this.error = '';
@@ -4301,6 +4495,7 @@ export class CockpitApp {
   }
 
   private renderNewEngineStripHtml(agent: CockpitAgent | undefined): string {
+    if (this.isRemoteDevice) return '';
     const status = agent ? this.data?.engines?.find(candidate => candidate.engine === agent.engine) : undefined;
     if (!status) return '';
     const refreshing = this.enginesRefreshing || Boolean(status.refreshing);
@@ -4449,7 +4644,7 @@ export class CockpitApp {
   private selectNewProject(projectId: string): void {
     if (!cockpitProjects(this.data).some(project => project.id === projectId)) return;
     this.newProjectId = projectId;
-    savePreference('newSessionProject', projectId);
+    savePreference('newSessionProject', projectId, this.hostPrefScope);
     this.projectPopoverOpen = false;
     const agents = this.newAgents();
     if (agents.length && !agents.some(agent => agent.id === this.newAgent)) this.selectNewAgent(agents[0].id);
@@ -5473,27 +5668,28 @@ export class CockpitApp {
     return '';
   }
 
-  /** 读这个核心上折叠了的项目组（偏好按核心地址分开存） */
-  private static loadCollapsedProjects(baseUrl: string): string[] {
-    const map = loadPreference<Record<string, unknown>>('collapsedProjects', {});
+  /** 读这个核心上折叠了的项目组（偏好按主机作用域与核心地址分开存） */
+  private static loadCollapsedProjects(baseUrl: string, scope?: string): string[] {
+    const map = loadPreference<Record<string, unknown>>('collapsedProjects', {}, scope);
     const list = map && typeof map === 'object' ? map[baseUrl] : undefined;
     return Array.isArray(list) ? list.filter((id): id is string => typeof id === 'string') : [];
   }
   private saveCollapsedProjects(): void {
-    const prev = loadPreference<Record<string, string[]>>('collapsedProjects', {});
+    const scope = this.hostPrefScope;
+    const prev = loadPreference<Record<string, string[]>>('collapsedProjects', {}, scope);
     const next = { ...(prev && typeof prev === 'object' ? prev : {}), [this.client.baseUrl]: [...this.collapsedProjects] };
-    savePreference('collapsedProjects', next);
+    savePreference('collapsedProjects', next, scope);
   }
-  private static loadRememberedWorkspaceMode(projectId: string): WorkspaceMode | undefined {
-    const map = loadPreference<Record<string, unknown>>('workspaceModes', {});
+  private static loadRememberedWorkspaceMode(projectId: string, scope?: string): WorkspaceMode | undefined {
+    const map = loadPreference<Record<string, unknown>>('workspaceModes', {}, scope);
     const saved = map && typeof map === 'object' ? map[projectId] : undefined;
     return saved === 'local' || saved === 'worktree' ? saved : undefined;
   }
 
-  private static rememberWorkspaceMode(projectId: string, mode: WorkspaceMode): void {
-    const prev = loadPreference<Record<string, WorkspaceMode>>('workspaceModes', {});
+  private static rememberWorkspaceMode(projectId: string, mode: WorkspaceMode, scope?: string): void {
+    const prev = loadPreference<Record<string, WorkspaceMode>>('workspaceModes', {}, scope);
     const next = prev && typeof prev === 'object' ? { ...prev, [projectId]: mode } : { [projectId]: mode };
-    savePreference('workspaceModes', next);
+    savePreference('workspaceModes', next, scope);
   }
 
   private bumpSessionDraftRev(workItemId: string): number {
@@ -6561,7 +6757,7 @@ export class CockpitApp {
     if (!project) return;
     if (this.hydratedWorkspaceProjectId !== project.id) {
       this.hydratedWorkspaceProjectId = project.id;
-      this.newWorkspaceMode = resolveDefaultWorkspaceMode(project, CockpitApp.loadRememberedWorkspaceMode(project.id));
+      this.newWorkspaceMode = resolveDefaultWorkspaceMode(project, CockpitApp.loadRememberedWorkspaceMode(project.id, this.hostPrefScope));
       this.newWorkspaceBaseRef = '';
     }
     if (project.isGitRepo === false && this.newWorkspaceMode !== 'local') {
@@ -6578,7 +6774,7 @@ export class CockpitApp {
     if (mode === 'worktree' && project?.isGitRepo === false) return;
     this.newWorkspaceMode = mode;
     if (mode === 'local') this.newWorkspaceBaseRef = '';
-    if (project) CockpitApp.rememberWorkspaceMode(project.id, mode);
+    if (project) CockpitApp.rememberWorkspaceMode(project.id, mode, this.hostPrefScope);
     this.syncNewWorkspaceControls();
   }
 
@@ -6877,7 +7073,7 @@ export class CockpitApp {
     const hasSessionId = Boolean(session.sessionId);
     const escapeDisabled = this.online && !this.busy && hasSessionId ? '' : ' disabled';
     const escapeTitle = hasSessionId ? '' : ' title="会话尚未建立 session id，暂时无法在别处打开"';
-    const escapeMenuItems = archived || session.state === 'elsewhere' || session.state === 'accepted'
+    const escapeMenuItems = !this.isLocalCore() || archived || session.state === 'elsewhere' || session.state === 'accepted'
       || (session.state === 'interrupted' && !hasSessionId) ? '' : session.state === 'running' ? (this.escapeOptions
       ? `<button type="button" class="cockpit-menu-row session-more-item" role="menuitem" data-session-escape-mode="wait"${escapeDisabled}${escapeTitle}>${HEAD_ICONS.external}<span>等这一轮结束后交出</span></button><button type="button" class="cockpit-menu-row session-more-item" role="menuitem" data-session-escape-mode="interrupt"${escapeDisabled}${escapeTitle}>${HEAD_ICONS.external}<span>打断并交出</span></button>`
       : `<button type="button" class="cockpit-menu-row session-more-item" role="menuitem" data-session-escape${escapeDisabled}${escapeTitle}>${HEAD_ICONS.external}<span>在别处打开</span></button>`)
@@ -8353,12 +8549,33 @@ export class CockpitApp {
       reconcileDelegationSlot(`leading:${group[0].parentRoundNumber}`, group);
     }
 
-    const hasMobileInputs = visibleRounds.some(r => r.inputs.some(inp => inp.actor?.startsWith('mobile:')))
-      || pendingInputs.some(inp => inp.actor?.startsWith('mobile:'));
-    if (hasMobileInputs && !this.mobileDeviceNames && !this.mobileDeviceNamesPending) {
+    const deviceActors = new Set<string>();
+    for (const r of visibleRounds) {
+      for (const inp of r.inputs) {
+        if (inp.actor && (inp.actor.startsWith('mobile:') || inp.actor.startsWith('desktop:'))) {
+          deviceActors.add(inp.actor);
+        }
+      }
+    }
+    for (const inp of pendingInputs) {
+      if (inp.actor && (inp.actor.startsWith('mobile:') || inp.actor.startsWith('desktop:'))) {
+        deviceActors.add(inp.actor);
+      }
+    }
+    const missingDeviceNames = [...deviceActors].some(actor => {
+      const colonIdx = actor.indexOf(':');
+      const rawId = colonIdx > 0 ? actor.slice(colonIdx + 1) : actor;
+      return !this.mobileDeviceNames?.has(actor) && !this.mobileDeviceNames?.has(rawId);
+    });
+    if (missingDeviceNames && !this.isRemoteDevice && !this.mobileDeviceNamesPending) {
       this.mobileDeviceNamesPending = true;
       void this.client.mobileDevices().then(res => {
-        this.mobileDeviceNames = new Map(res.devices.map(d => [d.deviceId, d.deviceName]));
+        const next = new Map(this.mobileDeviceNames);
+        for (const d of res.devices) {
+          next.set(d.deviceId, d.deviceName);
+          next.set(`${d.platform === 'macos' ? 'desktop' : 'mobile'}:${d.deviceId}`, d.deviceName);
+        }
+        this.mobileDeviceNames = next;
         if (!this.lifetime.signal.aborted) {
           this.logKey = '';
           this.render();
@@ -8941,6 +9158,7 @@ export class CockpitApp {
   }
 
   private async escapeToTerminal(item: CockpitItem, mode: 'now' | 'wait' | 'interrupt', stopActiveDelegations = false): Promise<void> {
+    if (!this.isLocalCore()) return;
     this.escapeOptions = false;
     await this.runGuardedLifecycleAction(item.workItem.id, '交出到终端', async stop => {
       // Retain intent on a lost response: a fresh snapshot will prove whether the core handed off.
@@ -10391,7 +10609,7 @@ export class CockpitApp {
   }
 
   private ensureExternalApps(): void {
-    if (this.externalAppsLoaded || !this.opener.canOpenPaths || typeof this.opener.availableApps !== 'function') return;
+    if (!this.isLocalCore() || this.externalAppsLoaded || !this.opener.canOpenPaths || typeof this.opener.availableApps !== 'function') return;
     this.externalAppsLoaded = true;
     void this.opener.availableApps().then(apps => {
       if (this.lifetime.signal.aborted || !Array.isArray(apps) || !apps.length) return;
@@ -11324,7 +11542,7 @@ export class CockpitApp {
             throw new Error('子会话增量流已断开');
           } catch (error) {
             if (abort.signal.aborted || this.lifetime.signal.aborted) return;
-            if (error instanceof AuthError) { this.onSignOut(error.message); return; }
+            if (error instanceof AuthError) { this.handleAuthFailure(error.code, error.message); return; }
             if (error instanceof StreamUnsupportedError) { this.sessionStreamUnsupported = true; return; }
             if (error instanceof StreamGoneError) { this.goneStreamStages.add(childStageId); return; }
             await new Promise<void>(resolve => {
@@ -12432,9 +12650,23 @@ export class CockpitApp {
   private async action(work: () => Promise<void>): Promise<void> {
     if (this.busy || !this.online) return;
     this.busy = true; this.error = ''; this.render();
+    let authFailed = false;
     try { await work(); }
-    catch (error) { this.error = (error as Error).message; }
-    finally { this.busy = false; await this.refresh(); this.render(); }
+    catch (error) {
+      if (error instanceof AuthError) {
+        authFailed = true;
+        this.handleAuthFailure(error.code, error.message);
+      } else {
+        this.error = (error as Error).message;
+      }
+    }
+    finally {
+      this.busy = false;
+      if (!authFailed && !this.lifetime.signal.aborted) {
+        await this.refresh();
+        this.render();
+      }
+    }
   }
   private confirmNewCustomModel(): void {
     const draft = this.newCustomModelDraft.trim();
@@ -13551,8 +13783,12 @@ export class CockpitApp {
       }
       if (target.dataset.railPopoverToggle) {
         const next = target.dataset.railPopoverToggle as 'theme' | 'core';
-        this.railPopover = this.railPopover === next ? null : next;
+        const opening = this.railPopover !== next;
+        this.railPopover = opening ? next : null;
         this.renderRailState();
+        if (opening && next === 'core') {
+          this.hostSwitcherCtrl?.onPopoverOpen();
+        }
         return;
       }
       if (target.dataset.themeChoice) {
@@ -13721,6 +13957,7 @@ export class CockpitApp {
       }
       if (target.dataset.fileImageZoom !== undefined) { this.openFileImage(target.dataset.fileImageZoom); return; }
       if (target.hasAttribute('data-factory')) {
+        if (this.isRemoteDevice) return;
         this.guardWorkbenchUnsaved(() => this.onFactory(), {
           desc: '离开驾驶舱前是否保存以下文件的修改？',
           saveLabel: '保存并离开',
@@ -13741,8 +13978,25 @@ export class CockpitApp {
         return;
       }
       if (target.hasAttribute('data-cockpit-disconnect')) {
+        const profile = this.hostContext?.profile;
+        if (profile && this.hostContext?.registry) {
+          if (!this.disconnectArmed) {
+            this.disconnectArmed = true;
+            const btn = this.root.querySelector<HTMLButtonElement>('[data-cockpit-disconnect]');
+            if (btn) btn.textContent = '确认清除凭据并断开';
+            return;
+          }
+          this.disconnectArmed = false;
+          const btn = this.root.querySelector<HTMLButtonElement>('[data-cockpit-disconnect]');
+          if (btn) btn.textContent = '断开';
+        }
         this.guardWorkbenchUnsaved(() => {
-          void deleteToken(this.client.baseUrl).then(() => this.onSignOut());
+          if (profile && this.hostContext?.registry) {
+            void this.hostContext.registry.revokeProfileCredential(profile.id, profile.credentialRevision)
+              .finally(() => this.onSignOut());
+          } else {
+            void deleteToken(this.client.baseUrl).then(() => this.onSignOut());
+          }
         }, {
           desc: '断开连接前是否保存以下文件的修改？',
           saveLabel: '保存并断开',
@@ -14196,8 +14450,8 @@ export class CockpitApp {
           target.remove();
         }
       }
-      if (target.hasAttribute('data-session-escape') && this.current) { this.escapeOptions = true; this.render(); }
-      if (target.hasAttribute('data-session-escape-mode') && this.current) { this.sessionMoreMenuOpen = false; this.escapeOptions = false; void this.escapeToTerminal(this.current, target.dataset.sessionEscapeMode as 'now' | 'wait' | 'interrupt'); }
+      if (target.hasAttribute('data-session-escape') && this.current) { if (!this.isLocalCore()) return; this.escapeOptions = true; this.render(); }
+      if (target.hasAttribute('data-session-escape-mode') && this.current) { if (!this.isLocalCore()) return; this.sessionMoreMenuOpen = false; this.escapeOptions = false; void this.escapeToTerminal(this.current, target.dataset.sessionEscapeMode as 'now' | 'wait' | 'interrupt'); }
       if (target.hasAttribute('data-session-terminal') && this.current) void this.openTerminal(this.current);
       if (target.hasAttribute('data-session-resume') && this.current) { const item = this.current; void this.action(async () => { await this.client.resumeSession(item.workItem.id, item.stage.id, item.stage.attempts); }); }
       if (target.hasAttribute('data-session-restart') && this.current) { const item = this.current; void this.action(async () => { await this.client.restartSession(item.workItem.id, item.stage.id, item.stage.attempts); }); }
@@ -15578,7 +15832,7 @@ export class CockpitApp {
             }
           }
           this.collabDefaults.clearNewDraft(projectId);
-          savePreference('newSessionProject', projectId);
+          savePreference('newSessionProject', projectId, this.hostPrefScope);
           this.newGoal = ''; this.newGoalMode = false; this.composerAddPopover = null; this.newCollabEnabled = false; this.newCollabStrategy = 'auto'; this.newCollabStrategyScope = 'turn'; this.newCollabReturnAfterTurn = undefined; this.newCollabReviewers = undefined; this.newCollabAllowedAgentIds = undefined; this.newCollabMaxPerChain = 6; this.collabPopoverScope = null; this.collabFocusedReviewerSlot = null; this.newModel = 'default'; this.newEffort = 'default'; this.newServiceTier = 'default'; this.newWorkspaceBaseRef = ''; this.newCustomModelOpen = false; this.newCustomModelDraft = ''; this.modelEffortPopover = null; this.serviceTierPopover = null; this.effortFallbackNotice = '';
           if (newEditor) { setComposerValue(newEditor, '', []); resetComposerUndo(newEditor, ''); }
           this.attachments.clear('new'); await this.refresh(); this.select(created.id);
@@ -16978,6 +17232,10 @@ export class CockpitApp {
       this.renderFile();
       return;
     }
+    if (!this.opener.canOpenPaths) {
+      this.updateActiveFileTab(tab => ({ ...tab, note: '远端主机不支持直接调用本机外部应用。' }));
+      return;
+    }
     const tabId = active.id;
     const targetPath = active.result.path;
     let note: string;
@@ -17081,13 +17339,13 @@ export class CockpitApp {
   }
 
   /** 读回忽略过的系统事件；没有记录、数据损坏或浏览器存储不可用时为空 */
-  private static loadDismissedSystemEvents(): Set<string> {
-    const parsed = loadPreference<unknown>('dismissedSystemEvents', []);
+  private static loadDismissedSystemEvents(scope?: string): Set<string> {
+    const parsed = loadPreference<unknown>('dismissedSystemEvents', [], scope);
     return Array.isArray(parsed) ? new Set(parsed.filter((v): v is string => typeof v === 'string')) : new Set();
   }
   /** 只保留最近 200 条，存储不可用时放弃（只影响下次是否还显示这些提示） */
   private saveDismissedSystemEvents(): void {
-    savePreference('dismissedSystemEvents', [...this.dismissedSystemEvents].slice(-200));
+    savePreference('dismissedSystemEvents', [...this.dismissedSystemEvents].slice(-200), this.hostPrefScope);
   }
   private dismissedEventsFor(workItemId: string): ReadonlySet<string> {
     const prefix = `${workItemId}:`;
@@ -17250,14 +17508,16 @@ export class CockpitApp {
     const legacyCount = project?.legacyCleanupCount ?? 0;
     const missing = project?.pathExists === false;
     const native = this.canOpenProjectNatively();
-    const nextKey = JSON.stringify([projectId, projectName, legacyCount, missing, native, x, y, this.online, this.busy]);
+    const hasHooks = Boolean(project?.worktree?.setupCommand?.trim() || project?.worktree?.cleanupCommand?.trim());
+    const canRelocate = this.canAddRemoteProjects && !(this.isRemoteDevice && hasHooks);
+    const nextKey = JSON.stringify([projectId, projectName, legacyCount, missing, native, canRelocate, x, y, this.online, this.busy]);
     if (this.projectMenuKey === nextKey && !menu.hidden) return;
     this.projectMenuKey = nextKey;
     const countTag = legacyCount > 0 ? `<span class="cockpit-project-legacy-badge">${legacyCount}</span>` : '';
     const row = (action: string, label: string, extra = '', off = false, tone = '') =>
       `<button type="button" class="cockpit-menu-row cockpit-context-item${tone}" role="menuitem" data-project-menu-action="${action}"${disabled || (off ? ' disabled' : '')}><span>${label}</span>${extra}</button>`;
     // 目录不在了：「重新定位文件夹…」置顶，依赖目录的操作停用
-    const relocate = row('relocate', '重新定位文件夹…');
+    const relocate = canRelocate ? row('relocate', '重新定位文件夹…') : '';
     menu.innerHTML = [
       missing ? relocate : '',
       row('new-session', '在此项目新建会话', '', missing),
@@ -17319,12 +17579,12 @@ export class CockpitApp {
 
   /** 同机核心且在偃师 App 里：可以直接用 macOS 原生文件夹选择器；否则用路径输入弹层 */
   private canPickNativeFolders(): boolean {
-    return this.opener.canOpenPaths && typeof this.opener.pickFolders === 'function' && isLoopbackCoreUrl(this.client.baseUrl);
+    return this.opener.canOpenPaths && typeof this.opener.pickFolders === 'function' && this.isLocalCore();
   }
 
   /** 侧栏「+」/ ⇧⌘O：同机直接弹原生选择器（可多选），远端核心或浏览器调试时弹路径输入框 */
   private async addProjects(): Promise<void> {
-    if (this.addingProjects || this.busy || !this.online || !this.data?.available) return;
+    if (this.addingProjects || this.busy || !this.online || !this.data?.available || !this.canAddRemoteProjects) return;
     this.projectPopoverOpen = false;
     this.closeProjectMenu();
     if (!this.canPickNativeFolders()) { this.openProjectAddPathDialog(); return; }
@@ -17484,7 +17744,7 @@ export class CockpitApp {
 
   /** 能在本机打开项目目录（Finder / 终端）：偃师 App 里、同机核心且外壳提供了这些命令 */
   private canOpenProjectNatively(): boolean {
-    return this.opener.canOpenPaths && isLoopbackCoreUrl(this.client.baseUrl)
+    return this.opener.canOpenPaths && this.isLocalCore()
       && typeof this.opener.openProjectInFinder === 'function' && typeof this.opener.openProjectInTerminal === 'function';
   }
 
@@ -17500,7 +17760,12 @@ export class CockpitApp {
       });
       return;
     }
-    if (action === 'relocate') { void this.relocateProject(projectId, projectName); return; }
+    if (action === 'relocate') {
+      const hasHooks = Boolean(project.worktree?.setupCommand?.trim() || project.worktree?.cleanupCommand?.trim());
+      if (!this.canAddRemoteProjects || (this.isRemoteDevice && hasHooks)) return;
+      void this.relocateProject(projectId, projectName);
+      return;
+    }
     if (action === 'rename') {
       const defaultName = project.workspaceDir?.split(/[\\/]+/).filter(Boolean).at(-1) ?? project.id;
       this.confirmDialog = { kind: 'project-rename', projectId, name: project.customName ? project.name : '', defaultName };
@@ -17539,6 +17804,7 @@ export class CockpitApp {
 
   /** 重新定位文件夹：同机直接弹原生单选；远端核心或浏览器调试用路径输入弹层 */
   private async relocateProject(projectId: string, projectName: string): Promise<void> {
+    if (!this.canAddRemoteProjects) return;
     if (!this.canPickNativeFolders()) { this.openProjectAddPathDialog({ projectId, projectName }); return; }
     let paths: string[];
     try {
@@ -17587,7 +17853,7 @@ export class CockpitApp {
 
   private async submitProjectSettings(): Promise<void> {
     const dlg = this.confirmDialog;
-    if (dlg?.kind !== 'project-settings' || this.busy) return;
+    if (dlg?.kind !== 'project-settings' || this.busy || this.isRemoteDevice) return;
     const setupCommand = dlg.setupCommand.trim();
     const cleanupCommand = dlg.cleanupCommand.trim();
     const patch: import('../cockpit.js').CockpitProjectPatch = {
@@ -18449,6 +18715,25 @@ export class CockpitApp {
             container: host,
             client: this.client,
             mode: 'dialog',
+            authKind: this.authKind,
+            capabilities: this.coreHealth?.capabilities ?? this.hostContext?.capabilities,
+            onHostIdentityUpdated: (identity: HostIdentityView) => {
+              const profile = this.hostContext?.profile;
+              if (profile && this.hostContext?.registry) {
+                const updated = this.hostContext.registry.updateCachedHostInfo(profile.id, { hostName: identity.hostName });
+                if (updated) {
+                  const titleEl = this.root.querySelector<HTMLElement>('[data-cockpit-host-title]');
+                  if (titleEl) titleEl.textContent = displayHostLabel(updated);
+                  this.hostSwitcherCtrl?.render();
+                  this.renderRailState();
+                  this.hostContext?.onHostRenamed?.(updated);
+                }
+              }
+            },
+            onSelfUnpaired: () => {
+              this.closeConfirmDialog();
+              this.hostContext?.onSelfUnpaired?.();
+            },
             onClose: () => this.closeConfirmDialog(),
           });
         }).catch(() => {
@@ -18516,7 +18801,7 @@ export class CockpitApp {
       </div>`;
     } else if (this.confirmDialog.kind === 'project-add-path') {
       const { path, relocate } = this.confirmDialog;
-      const where = isLoopbackCoreUrl(this.client.baseUrl) ? '本机' : '核心所在机器上';
+      const where = this.isLocalCore() ? '本机' : '核心所在机器上';
       dialog.innerHTML = `<form class="cockpit-confirm-card" data-project-add-form>
         <h2>${relocate ? '重新定位文件夹' : '添加本地项目'}</h2>
         ${relocate ? `<p class="cockpit-confirm-target">${esc(relocate.projectName)}</p><p class="cockpit-confirm-desc">项目和它的会话保持不变，只是改指向新的文件夹。</p>` : ''}
@@ -18679,6 +18964,8 @@ export class CockpitApp {
         const p = accountPolicies[eng];
         return p && (p.mode !== 'inherit' || p.blockRelays);
       });
+      const settingsReadOnly = this.isRemoteDevice;
+      const fieldDisabled = settingsReadOnly ? ' disabled' : disabled;
       const policyRows = (['claude-code', 'codex', 'agy'] as const).map(eng => {
         const p = accountPolicies[eng] ?? { mode: 'inherit' as const, allowedAccountIds: [], blockRelays: false };
         const accounts = this.data?.engines?.find(e => e.engine === eng)?.accountsPreview ?? [];
@@ -18687,24 +18974,25 @@ export class CockpitApp {
           : '<option value="">（无已配置账号）</option>';
         const choices = new Map(accounts.map(a => [a.id, a.label]));
         for (const id of p.allowedAccountIds) if (!choices.has(id)) choices.set(id, id);
-        const allowlist = p.mode === 'allowlist' ? `<div class="cockpit-policy-choices" role="group" aria-label="${esc(engineLabel(eng))} 允许的账号">${[...choices].map(([id,label]) => `<label class="cockpit-policy-check"><input type="checkbox" data-engine="${esc(eng)}" data-project-allow-account="${esc(id)}"${p.allowedAccountIds.includes(id) ? ' checked' : ''}${disabled}>${esc(label)}</label>`).join('') || '请先添加账号'}</div>` : '';
+        const allowlist = p.mode === 'allowlist' ? `<div class="cockpit-policy-choices" role="group" aria-label="${esc(engineLabel(eng))} 允许的账号">${[...choices].map(([id,label]) => `<label class="cockpit-policy-check"><input type="checkbox" data-engine="${esc(eng)}" data-project-allow-account="${esc(id)}"${p.allowedAccountIds.includes(id) ? ' checked' : ''}${fieldDisabled}>${esc(label)}</label>`).join('') || '请先添加账号'}</div>` : '';
         return `<div class="cockpit-policy-row" data-project-policy-engine="${esc(eng)}">
           <strong>${esc(engineLabel(eng))}</strong>
-          <select class="cockpit-policy-select" data-project-policy-mode="${esc(eng)}" aria-label="${esc(engineLabel(eng))} 账号策略"${disabled}>
+          <select class="cockpit-policy-select" data-project-policy-mode="${esc(eng)}" aria-label="${esc(engineLabel(eng))} 账号策略"${fieldDisabled}>
             <option value="inherit"${p.mode === 'inherit' ? ' selected' : ''}>跟随全局池</option>
             <option value="allowlist"${p.mode === 'allowlist' ? ' selected' : ''}>账号白名单</option>
             <option value="pin"${p.mode === 'pin' ? ' selected' : ''}>固定账号</option>
           </select>
-          ${p.mode === 'pin' ? `<select aria-label="固定账号" class="cockpit-policy-select" data-project-policy-account="${esc(eng)}"${disabled}>${accountOpts}</select>` : ''}
-          <label class="cockpit-policy-check"><input type="checkbox" data-project-policy-block-relays="${esc(eng)}"${p.blockRelays ? ' checked' : ''}${disabled}><span>禁用中转</span></label>${allowlist}
+          ${p.mode === 'pin' ? `<select aria-label="固定账号" class="cockpit-policy-select" data-project-policy-account="${esc(eng)}"${fieldDisabled}>${accountOpts}</select>` : ''}
+          <label class="cockpit-policy-check"><input type="checkbox" data-project-policy-block-relays="${esc(eng)}"${p.blockRelays ? ' checked' : ''}${fieldDisabled}><span>禁用中转</span></label>${allowlist}
         </div>`;
       }).join('');
       dialog.innerHTML = `<form class="cockpit-confirm-card" data-project-settings-form>
         <h2>项目设置</h2>
         <p class="cockpit-confirm-target">${esc(project?.name ?? projectId)}</p>
         <dl class="cockpit-project-facts" data-project-facts>${facts.map(([label, value]) => `<dt>${esc(label)}</dt><dd>${esc(value)}</dd>`).join('')}</dl>
-        <label class="cockpit-branch-field"><span>Worktree 准备命令</span><input type="text" class="cockpit-branch-input" data-project-setup-input value="${esc(setupCommand)}" maxlength="2000" placeholder="例如：cp $AGENT_OS_PROJECT_DIR/.env .env" autocomplete="off" spellcheck="false"${disabled}></label>
-        <label class="cockpit-branch-field"><span>Worktree 清理命令</span><input type="text" class="cockpit-branch-input" data-project-cleanup-input value="${esc(cleanupCommand)}" maxlength="2000" placeholder="例如：./scripts/stop-dev.sh" autocomplete="off" spellcheck="false"${disabled}></label>
+        ${settingsReadOnly ? '<p class="cockpit-confirm-desc" data-project-settings-readonly>远端配对模式下仅宿主机管理员可修改 Worktree 钩子与账号安全策略；重命名可在项目菜单中直接完成。</p>' : ''}
+        <label class="cockpit-branch-field"><span>Worktree 准备命令</span><input type="text" class="cockpit-branch-input" data-project-setup-input value="${esc(setupCommand)}" maxlength="2000" placeholder="例如：cp $AGENT_OS_PROJECT_DIR/.env .env" autocomplete="off" spellcheck="false"${fieldDisabled}></label>
+        <label class="cockpit-branch-field"><span>Worktree 清理命令</span><input type="text" class="cockpit-branch-input" data-project-cleanup-input value="${esc(cleanupCommand)}" maxlength="2000" placeholder="例如：./scripts/stop-dev.sh" autocomplete="off" spellcheck="false"${fieldDisabled}></label>
         <p class="cockpit-confirm-desc">准备命令在新建或恢复 Worktree 后执行（120 秒超时），清理命令在卸载或删除 Worktree 前执行（60 秒超时）；留空则不执行。保存后立即生效，不用重启核心。</p>
         <details class="cockpit-project-policies-details" data-project-policies-details${hasCustomPolicy ? ' open' : ''}>
           <summary>账号策略（可选）</summary>
@@ -18713,8 +19001,8 @@ export class CockpitApp {
         </details>
         <p class="cockpit-confirm-error" data-project-settings-error role="alert"${error ? '' : ' hidden'}>${esc(error ?? '')}</p>
         <div class="cockpit-confirm-actions">
-          <button type="button" class="btn-line" data-confirm-cancel${this.busy ? ' disabled' : ''}>取消</button>
-          <button type="submit" class="btn-ink" data-project-settings-submit${disabled}>保存</button>
+          <button type="button" class="btn-line" data-confirm-cancel${this.busy ? ' disabled' : ''}>${settingsReadOnly ? '关闭' : '取消'}</button>
+          ${settingsReadOnly ? '' : `<button type="submit" class="btn-ink" data-project-settings-submit${disabled}>保存</button>`}
         </div>
       </form>`;
     } else if (this.confirmDialog.kind === 'project-remove') {

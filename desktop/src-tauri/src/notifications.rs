@@ -1,5 +1,5 @@
 //! Native macOS `UNUserNotificationCenter` bridge for cockpit waiting alerts.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex, OnceLock,
@@ -22,10 +22,24 @@ pub struct NativeNotificationPayload {
 pub struct NativeNotificationExtra {
     pub work_item_id: String,
     pub key: String,
+    #[serde(default)]
+    pub host_id: Option<String>,
+    #[serde(default)]
+    pub delegation_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationClickTarget {
+    pub work_item_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegation_id: Option<String>,
 }
 
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
-static PENDING_TASK: Mutex<Option<String>> = Mutex::new(None);
+static PENDING_TASK: Mutex<Option<NotificationClickTarget>> = Mutex::new(None);
 static LISTENER_READY: AtomicBool = AtomicBool::new(false);
 
 pub fn is_valid_work_item_id(id: &str) -> bool {
@@ -36,11 +50,35 @@ pub fn is_valid_work_item_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-fn handle_notification_click(raw_id: &str) {
+pub fn is_valid_scoped_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn handle_notification_click(raw_id: &str, raw_host_id: Option<&str>, raw_delegation_id: Option<&str>) {
     if !is_valid_work_item_id(raw_id) {
         return;
     }
-    let id = raw_id.to_string();
+    let host_id = match raw_host_id {
+        Some(value) if !value.is_empty() => {
+            if !is_valid_scoped_id(value) {
+                return;
+            }
+            Some(value.to_string())
+        }
+        _ => None,
+    };
+    let delegation_id = raw_delegation_id
+        .filter(|value| is_valid_scoped_id(value))
+        .map(|value| value.to_string());
+    let target = NotificationClickTarget {
+        work_item_id: raw_id.to_string(),
+        host_id,
+        delegation_id,
+    };
     if let Some(app) = APP_HANDLE.get() {
         let focus_app = app.clone();
         let _ = app.run_on_main_thread(move || {
@@ -51,12 +89,12 @@ fn handle_notification_click(raw_id: &str) {
             }
         });
         if LISTENER_READY.load(Ordering::Acquire) {
-            let _ = app.emit(CLICKED_EVENT, &id);
+            let _ = app.emit(CLICKED_EVENT, &target);
             return;
         }
     }
     if let Ok(mut pending) = PENDING_TASK.lock() {
-        *pending = Some(id);
+        *pending = Some(target);
     }
 }
 
@@ -67,7 +105,7 @@ mod macos {
     use std::sync::mpsc;
 
     type StatusCallback = extern "C" fn(*mut c_void, i32, *const c_char);
-    type ClickCallback = extern "C" fn(*const c_char);
+    type ClickCallback = extern "C" fn(*const c_char, *const c_char, *const c_char);
 
     unsafe extern "C" {
         fn agent_os_un_init(click_callback: ClickCallback);
@@ -79,18 +117,34 @@ mod macos {
             body: *const c_char,
             group: *const c_char,
             work_item_id: *const c_char,
+            host_id: *const c_char,
+            delegation_id: *const c_char,
             ctx: *mut c_void,
             callback: StatusCallback,
         );
     }
 
-    extern "C" fn on_click(work_item_id: *const c_char) {
+    extern "C" fn on_click(
+        work_item_id: *const c_char,
+        host_id: *const c_char,
+        delegation_id: *const c_char,
+    ) {
         if work_item_id.is_null() {
             return;
         }
         let raw = unsafe { CStr::from_ptr(work_item_id) };
+        let host = if host_id.is_null() {
+            None
+        } else {
+            unsafe { CStr::from_ptr(host_id) }.to_str().ok()
+        };
+        let delegation = if delegation_id.is_null() {
+            None
+        } else {
+            unsafe { CStr::from_ptr(delegation_id) }.to_str().ok()
+        };
         if let Ok(id) = raw.to_str() {
-            super::handle_notification_click(id);
+            super::handle_notification_click(id, host, delegation);
         }
     }
 
@@ -153,6 +207,21 @@ mod macos {
             .map_err(|_| "通知分组无效".to_string())?;
         let work_item_id = CString::new(payload.extra.work_item_id.as_str())
             .map_err(|_| "工作项标识无效".to_string())?;
+        let host_id_c = match payload.extra.host_id.as_deref() {
+            Some(value) if !value.is_empty() => {
+                if !super::is_valid_scoped_id(value) {
+                    return Err("无效的主机标识".into());
+                }
+                Some(CString::new(value).map_err(|_| "主机标识无效".to_string())?)
+            }
+            _ => None,
+        };
+        let delegation_id_c = match payload.extra.delegation_id.as_deref() {
+            Some(value) if super::is_valid_scoped_id(value) => Some(
+                CString::new(value).map_err(|_| "子任务标识无效".to_string())?,
+            ),
+            _ => None,
+        };
         let (status, err) = await_status(|ctx, cb| unsafe {
             agent_os_un_send(
                 identifier.as_ptr(),
@@ -160,6 +229,8 @@ mod macos {
                 body.as_ptr(),
                 group.as_ptr(),
                 work_item_id.as_ptr(),
+                host_id_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                delegation_id_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
                 ctx,
                 cb,
             )
@@ -202,7 +273,7 @@ pub async fn send_native_notification(payload: NativeNotificationPayload) -> Res
 }
 
 #[tauri::command]
-pub fn take_pending_notification_task() -> Option<String> {
+pub fn take_pending_notification_task() -> Option<NotificationClickTarget> {
     LISTENER_READY.store(true, Ordering::Release);
     PENDING_TASK.lock().ok().and_then(|mut slot| slot.take())
 }
@@ -231,6 +302,8 @@ mod tests {
                 extra: NativeNotificationExtra {
                     work_item_id: "task-1".into(),
                     key: "key-1".into(),
+                    host_id: Some("host_mac_01".into()),
+                    delegation_id: Some("d_123".into()),
                 },
             };
             assert_eq!(send_native_notification(payload).await.unwrap(), "unavailable");
@@ -240,12 +313,23 @@ mod tests {
     #[test]
     fn pending_notification_task_is_delivered_once_and_cleared() {
         LISTENER_READY.store(false, Ordering::Release);
-        handle_notification_click("<invalid>");
+        handle_notification_click("<invalid>", None, None);
         assert_eq!(take_pending_notification_task(), None);
 
         LISTENER_READY.store(false, Ordering::Release);
-        handle_notification_click("task-abc-123");
-        assert_eq!(take_pending_notification_task(), Some("task-abc-123".into()));
+        handle_notification_click("task-abc-123", Some("../evil"), None);
+        assert_eq!(take_pending_notification_task(), None);
+
+        LISTENER_READY.store(false, Ordering::Release);
+        handle_notification_click("task-abc-123", Some("host_company"), Some("d_99"));
+        assert_eq!(
+            take_pending_notification_task(),
+            Some(NotificationClickTarget {
+                work_item_id: "task-abc-123".into(),
+                host_id: Some("host_company".into()),
+                delegation_id: Some("d_99".into()),
+            })
+        );
         assert_eq!(take_pending_notification_task(), None);
     }
 }

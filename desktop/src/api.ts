@@ -9,10 +9,13 @@ import type { ConnectionDiagnosticRequest, ConnectionDiagnosticResult, BoardItem
 export interface HealthCapabilitiesResponse {
   ok: boolean;
   protocolVersion?: number;
+  hostId?: string;
   capabilities?: {
     mobilePairing?: boolean;
     keepAwake?: boolean;
     pushRelay?: boolean;
+    multiHost?: boolean;
+    remoteDesktopPairing?: boolean;
     collaborationV2?: boolean;
     collaborationV3?: boolean;
     collaborationDefaults?: boolean;
@@ -23,10 +26,27 @@ export interface HealthCapabilitiesResponse {
   runtime?: CoreRuntimeMeta;
 }
 
+export type DevicePlatform = 'ios' | 'android' | 'macos' | 'other';
+export type DeviceScope = 'mobile_cockpit' | 'remote_desktop';
+
+export interface AuthWhoAmIResponse {
+  kind: 'admin' | 'device';
+  scope?: DeviceScope;
+  actor: string;
+  deviceId?: string;
+  deviceName?: string;
+  platform?: DevicePlatform;
+  hostId?: string;
+  hostName: string;
+  remoteProjectAddAllowed?: boolean;
+  protocolVersion: number;
+}
+
 export interface MobileDeviceView {
   deviceId: string;
   deviceName: string;
-  platform: 'ios' | 'android' | 'other';
+  platform: DevicePlatform;
+  scope?: DeviceScope;
   appVersion: string;
   actor: string;
   createdAt: string;
@@ -37,16 +57,65 @@ export interface MobileDeviceView {
 export interface PairChallengeResponse {
   challengeId: string;
   code: string;
+  scope?: DeviceScope;
+  hostId?: string;
+  hostName?: string;
   expiresAt: string;
   ttlSeconds: number;
   endpoint: string;
   qrPayload: string;
+  pairingBundle?: string;
   tailscale: {
     installed: boolean;
     serveUrl?: string;
     dnsName?: string;
     warning?: string;
   };
+}
+
+export interface PairChallengeStatusResponse {
+  challengeId: string;
+  scope: DeviceScope;
+  status: 'pending' | 'consumed' | 'expired';
+  expiresAt: string;
+  consumedDevice?: MobileDeviceView;
+}
+
+export interface PairRedeemResponse {
+  deviceId: string;
+  deviceName: string;
+  platform: DevicePlatform;
+  scope: DeviceScope;
+  actor: string;
+  token: string;
+  hostId: string;
+  hostName: string;
+  createdAt: string;
+}
+
+export interface HostIdentityView {
+  hostId: string;
+  hostName: string;
+  customName: string;
+  osHostname: string;
+}
+
+export interface RemoteHostPolicy {
+  allowedProjectRoots: string[];
+  permissionModeCap: 'default' | 'auto' | null;
+}
+
+export interface HostSummaryResponse {
+  hostId: string;
+  hostName: string;
+  protocolVersion: number;
+  cockpitAvailable: boolean;
+  attentionCount: number;
+  runningCount: number;
+  activeSessionCount: number;
+  keepAwakeActive: boolean;
+  acPower: boolean | null;
+  asOfSeq: number;
 }
 
 export interface HostKeepAwakeStatus {
@@ -66,6 +135,7 @@ export interface PushRelaySettings {
   hasSecret: boolean;
   secretPreview: string;
   redacted: boolean;
+  includeHostName?: boolean;
   suppressWhenDesktopActiveSeconds: number;
 }
 
@@ -77,6 +147,7 @@ export interface PushRelayPatch {
   clearSecret?: boolean;
   redacted?: boolean;
   confirmFullPreview?: boolean;
+  includeHostName?: boolean;
   suppressWhenDesktopActiveSeconds?: number;
 }
 
@@ -118,10 +189,7 @@ export class CoreClient {
     });
     if (res.status === 401) {
       const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
-      throw Object.assign(new AuthError(body.error ?? '令牌无效或已被吊销'), {
-        status: 401,
-        ...(body.code ? { code: body.code } : {}),
-      });
+      throw new AuthError(body.error ?? '令牌无效或已被吊销', body.code);
     }
     const body = await res.json().catch(() => ({})) as T & {
       error?: string;
@@ -308,10 +376,7 @@ export class CoreClient {
     });
     if (res.status === 401) {
       const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
-      throw Object.assign(new AuthError(body.error ?? '令牌无效或已被吊销'), {
-        status: 401,
-        ...(body.code ? { code: body.code } : {}),
-      });
+      throw new AuthError(body.error ?? '令牌无效或已被吊销', body.code);
     }
     const body = await res.json().catch(() => ({})) as import('./cockpit.js').WorktreeFileWriteOutcome & { error?: string; message?: string };
     if (res.status === 409 && 'conflict' in body && body.conflict) return body;
@@ -323,10 +388,7 @@ export class CoreClient {
     const res = await fetch(`${this.baseUrl}/api/v1/stages/${encodeURIComponent(stageId)}/files/raw?attempt=${attempt}&path=${encodeURIComponent(path)}`, { headers: { authorization: `Bearer ${this.token}` } });
     if (res.status === 401) {
       const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
-      throw Object.assign(new AuthError(body.error ?? '令牌无效或已被吊销'), {
-        status: 401,
-        ...(body.code ? { code: body.code } : {}),
-      });
+      throw new AuthError(body.error ?? '令牌无效或已被吊销', body.code);
     }
     if (!res.ok) { const body = await res.json().catch(() => ({})) as { error?: string }; throw new Error(body.error ?? `HTTP ${res.status}`); }
     return res.blob();
@@ -335,10 +397,7 @@ export class CoreClient {
     const res = await fetch(`${this.baseUrl}/api/v1/attachments/${encodeURIComponent(id)}`, { headers: { authorization: `Bearer ${this.token}` } });
     if (res.status === 401) {
       const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
-      throw Object.assign(new AuthError(body.error ?? '令牌无效或已被吊销'), {
-        status: 401,
-        ...(body.code ? { code: body.code } : {}),
-      });
+      throw new AuthError(body.error ?? '令牌无效或已被吊销', body.code);
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.blob();
@@ -761,10 +820,7 @@ export class CoreClient {
     });
     if (res.status === 401) {
       const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
-      throw Object.assign(new AuthError(body.error ?? '令牌无效或已被吊销'), {
-        status: 401,
-        ...(body.code ? { code: body.code } : {}),
-      });
+      throw new AuthError(body.error ?? '令牌无效或已被吊销', body.code);
     }
     const body = await res.json().catch(() => ({})) as import('./cockpit.js').SessionWorktreeApplyResult & { error?: string };
     if (res.status === 409 && body.conflict) return body;
@@ -1052,11 +1108,45 @@ export class CoreClient {
     });
   }
 
-  createPairingChallenge(input?: { endpointHint?: string; ttlSeconds?: number }): Promise<PairChallengeResponse> {
+  whoami(): Promise<AuthWhoAmIResponse> {
+    return this.request('/api/v1/auth/whoami');
+  }
+
+  hostIdentity(): Promise<HostIdentityView> {
+    return this.request('/api/v1/host/identity');
+  }
+
+  updateHostIdentity(customName: string): Promise<HostIdentityView> {
+    return this.request('/api/v1/host/identity', {
+      method: 'PATCH',
+      body: JSON.stringify({ customName }),
+    });
+  }
+
+  hostRemotePolicy(): Promise<RemoteHostPolicy> {
+    return this.request('/api/v1/host/remote-policy');
+  }
+
+  updateHostRemotePolicy(patch: Partial<RemoteHostPolicy>): Promise<RemoteHostPolicy> {
+    return this.request('/api/v1/host/remote-policy', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+  }
+
+  hostSummary(signal?: AbortSignal): Promise<HostSummaryResponse> {
+    return this.request('/api/v1/host/summary', signal ? { signal } : {});
+  }
+
+  createPairingChallenge(input?: { endpointHint?: string; ttlSeconds?: number; scope?: DeviceScope }): Promise<PairChallengeResponse> {
     return this.request('/api/v1/auth/pair/challenge', {
       method: 'POST',
       body: JSON.stringify(input ?? {}),
     });
+  }
+
+  pairingChallengeStatus(challengeId: string): Promise<PairChallengeStatusResponse> {
+    return this.request(`/api/v1/auth/pair/challenge/${encodeURIComponent(challengeId)}`);
   }
 
   mobileDevices(): Promise<{ devices: MobileDeviceView[] }> {
@@ -1065,6 +1155,13 @@ export class CoreClient {
 
   revokeMobileDevice(deviceId: string): Promise<{ ok: boolean; deviceId: string; alreadyRevoked: boolean }> {
     return this.request(`/api/v1/auth/devices/${encodeURIComponent(deviceId)}`, { method: 'DELETE' });
+  }
+
+  unpairSelf(signal?: AbortSignal): Promise<{ ok: boolean; deviceId: string }> {
+    return this.request('/api/v1/auth/devices/me', {
+      method: 'DELETE',
+      ...(signal ? { signal } : {}),
+    });
   }
 
   hostKeepAwake(): Promise<HostKeepAwakeStatus> {

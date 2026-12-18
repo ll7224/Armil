@@ -116,6 +116,8 @@ export interface EnginesAccountsViewState {
   testResult?: { ok: boolean; message: string };
   modal?: EnginesViewModalState;
   online: boolean;
+  /** 远端 Mac 配对模式：只读查看引擎与账号状态，隐藏并禁用所有修改/安装/登录操作 */
+  readOnly?: boolean;
 }
 
 export interface EnginesAccountsPageSlots {
@@ -411,10 +413,11 @@ function renderAccountLedgerRow(
   isOpen: boolean,
   feedback?: AccountActionFeedback,
   engines?: readonly CockpitEngineFullView[],
+  readOnly = false,
 ): string {
   const st = formatStatusBadge(acct);
   const busy = feedback?.tone === 'busy';
-  const dis = online && !busy ? '' : ' disabled';
+  const dis = online && !busy && !readOnly ? '' : ' disabled';
   const primaryIdentity = acct.accountLabel || acct.label;
   const routeMeta = deriveCompactRoute(acct);
   const u = acct.usageSummary ?? emptyUsage();
@@ -471,7 +474,7 @@ function renderAccountLedgerRow(
         <span class="ea-slot-num${activeSessions > 0 ? ' is-on' : ''}"><b>${activeSessions}</b> 会话</span>
       </div>
       <div class="ea-ledger-controls">
-        ${rowPinnedCta}
+        ${readOnly ? '' : `${rowPinnedCta}
         <button type="button" class="ea-pill-switch is-sm${acct.enabled ? ' is-on' : ''}" role="switch" aria-checked="${acct.enabled ? 'true' : 'false'}" aria-label="${acct.enabled ? '停用账号' : '启用账号'}" title="${acct.enabled ? '已启用（点击停用）' : '已停用（点击启用）'}" data-ea-toggle-acct="${esc(acct.id)}" data-ea-next-enabled="${acct.enabled ? '0' : '1'}"${dis}></button>
         <details class="ea-more-menu">
           <summary class="btn-ghost ea-more-trigger" aria-label="更多账号操作">${EA_ICONS.more}</summary>
@@ -484,7 +487,7 @@ function renderAccountLedgerRow(
             ${acct.kind === 'oauth' ? `<button type="button" class="ea-menu-item" role="menuitem" data-ea-relogin="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>重新拉起 OAuth 登录</button>` : ''}
             ${acct.kind !== 'host_default' ? `<button type="button" class="ea-menu-item is-danger" role="menuitem" data-ea-delete="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis}>删除托管账号</button>` : ''}
           </div>
-        </details>
+        </details>`}
         <span class="ea-ledger-chev" aria-hidden="true">${EA_ICONS.chevDown}</span>
       </div>
     </div>
@@ -505,7 +508,7 @@ function renderAccountLedgerRow(
           <span class="ea-order-badge">顺位 #${indexInEngine + 1}</span>
         </div>
         <div class="ea-expand-foot-right">
-          <button type="button" class="btn-line ea-btn-xs${acct.refreshing ? ' is-spinning' : ''}" data-ea-refresh-one="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis || (acct.refreshing ? ' disabled' : '')}>${acct.refreshing ? '探测中…' : '刷新额度'}</button>
+          ${readOnly ? '' : `<button type="button" class="btn-line ea-btn-xs${acct.refreshing ? ' is-spinning' : ''}" data-ea-refresh-one="${esc(acct.id)}" data-ea-acct-engine="${esc(acct.engine)}"${dis || (acct.refreshing ? ' disabled' : '')}>${acct.refreshing ? '探测中…' : '刷新额度'}</button>`}
         </div>
       </div>
     </div>
@@ -646,8 +649,8 @@ function capabilityTagsForEngine(eng: Pick<CockpitEngineFullView, 'engine' | 'pr
   return out;
 }
 
-function renderEnvProfilesSection(eng: CockpitEngineFullView, online: boolean): string {
-  const dis = online ? '' : ' disabled';
+function renderEnvProfilesSection(eng: CockpitEngineFullView, online: boolean, readOnly = false): string {
+  const dis = online && !readOnly ? '' : ' disabled';
   const mode = resolveAccountPoolMode(eng);
   const accounts = eng.accounts.length
     ? eng.accounts
@@ -693,8 +696,10 @@ function renderEnvProfilesSection(eng: CockpitEngineFullView, online: boolean): 
           : ''}
         ${acct.active
           ? '<span class="ea-chip is-accent">当前使用</span>'
-          : `<button type="button" class="btn-line ea-btn-sm" data-ea-activate="${esc(acct.id)}" data-ea-acct-engine="${esc(eng.engine)}"${dis}>切换使用</button>`}
-        ${acct.kind !== 'host_default'
+          : readOnly
+            ? ''
+            : `<button type="button" class="btn-line ea-btn-sm" data-ea-activate="${esc(acct.id)}" data-ea-acct-engine="${esc(eng.engine)}"${dis}>切换使用</button>`}
+        ${!readOnly && acct.kind !== 'host_default'
           ? `<button type="button" class="btn-ghost ea-btn-sm is-danger" data-ea-delete="${esc(acct.id)}" data-ea-acct-engine="${esc(eng.engine)}"${dis}>删除</button>`
           : ''}
       </div>
@@ -704,7 +709,7 @@ function renderEnvProfilesSection(eng: CockpitEngineFullView, online: boolean): 
   return `<section class="ea-block" data-ea-env-profiles>
     <div class="ea-block-head">
       <h3 class="ea-block-title">身份与环境配置</h3>
-      ${mode === 'env-profiles'
+      ${!readOnly && mode === 'env-profiles'
         ? `<button type="button" class="btn-line ea-btn-sm" data-ea-open-env-profile="${esc(eng.engine)}"${dis}>${EA_ICONS.plus}<span>新增环境 Profile</span></button>`
         : '<span class="ea-muted-sm">本机宿主默认凭据</span>'}
     </div>
@@ -713,9 +718,10 @@ function renderEnvProfilesSection(eng: CockpitEngineFullView, online: boolean): 
 }
 
 function renderModelPrefsSection(eng: CockpitEngineFullView, state: EnginesAccountsViewState): string {
-  const dis = state.online ? '' : ' disabled';
+  const readOnly = Boolean(state.readOnly);
+  const dis = state.online && !readOnly ? '' : ' disabled';
   const prefs = eng.modelPrefs;
-  const allowCustom = eng.capabilities?.allowCustomModel ?? true;
+  const allowCustom = !readOnly && (eng.capabilities?.allowCustomModel ?? true);
   const hiddenSet = new Set(prefs?.hiddenModels ?? []);
   const customModels = prefs?.customModels ?? [];
   const defaultModel = prefs?.defaultModel;
@@ -737,11 +743,15 @@ function renderModelPrefsSection(eng: CockpitEngineFullView, state: EnginesAccou
         const isHidden = hiddenSet.has(modelId);
         return `<div class="ea-model-row${isHidden ? ' is-hidden' : ''}">
           <div class="ea-model-left">
-            <button type="button" class="ea-chip${isDefault ? ' is-accent' : ''}" data-ea-set-default-model="${esc(modelId)}"${dis}>${isDefault ? '默认' : '设为默认'}</button>
+            ${readOnly
+              ? (isDefault ? '<span class="ea-chip is-accent">默认</span>' : '')
+              : `<button type="button" class="ea-chip${isDefault ? ' is-accent' : ''}" data-ea-set-default-model="${esc(modelId)}"${dis}>${isDefault ? '默认' : '设为默认'}</button>`}
             <code class="ea-model-id">${esc(modelId)}</code>
           </div>
           <div class="ea-model-actions">
-            <button type="button" class="btn-ghost ea-btn-sm" data-ea-toggle-hide-model="${esc(modelId)}"${dis}>${isHidden ? '已隐藏' : '显示中'}</button>
+            ${readOnly
+              ? (isHidden ? '<span class="ea-muted-sm">已隐藏</span>' : '')
+              : `<button type="button" class="btn-ghost ea-btn-sm" data-ea-toggle-hide-model="${esc(modelId)}"${dis}>${isHidden ? '已隐藏' : '显示中'}</button>`}
           </div>
         </div>`;
       }).join('')}
@@ -813,7 +823,9 @@ function renderUninstalledDetailPanel(
   const capTags = capabilityTagsForEngine(entry).filter(tag => tag !== protoLabel && tag !== safetyLabel);
 
   let ctaHtml: string;
-  if (manualOnly) {
+  if (state.readOnly) {
+    ctaHtml = `<button type="button" class="btn-line ea-btn-sm" data-ea-copy-cmd="${esc(entry.installHint.command)}">复制官方命令</button>`;
+  } else if (manualOnly) {
     ctaHtml = `<button type="button" class="btn-ink ea-btn-sm" data-ea-open-docs="${esc(entry.installHint.docsUrl || entry.docsUrl || '')}">打开官方文档</button>`;
   } else if (isRunning && install) {
     ctaHtml = `<button type="button" class="btn-line ea-btn-sm" data-ea-cancel-install="${esc(install.installId)}"${dis}>取消安装</button>`;
@@ -850,11 +862,13 @@ function renderUninstalledDetailPanel(
     : manualOnly && entry.installHint.note
       ? ''
       : `<div class="ea-install-note-row">
-        <span class="ea-muted-sm">${manualOnly
-          ? '官方暂未发布独立一键 CLI 安装包，请按官方文档在本机安装完成后点击顶部「扫描本机」即可自动识别启用。'
-          : prereqBlocked
-            ? `本机未检测到前置工具 ${prereq?.binary ?? ''}，请先安装前置工具后再点「扫描本机」，或复制上方命令自行安装。`
-            : `点击「下载并启用」后将在本机受控终端中执行上述官方安装命令，安装完成后自动扫描并启用。${entry.authHint?.command ? ` 启用后可在终端运行 ${entry.authHint.command} 登录。` : ''}`}</span>
+        <span class="ea-muted-sm">${state.readOnly
+          ? '远端配对模式仅提供官方安装命令参考；请在宿主机完成安装后再在远端查看。'
+          : manualOnly
+            ? '官方暂未发布独立一键 CLI 安装包，请按官方文档在本机安装完成后点击顶部「扫描本机」即可自动识别启用。'
+            : prereqBlocked
+              ? `本机未检测到前置工具 ${prereq?.binary ?? ''}，请先安装前置工具后再点「扫描本机」，或复制上方命令自行安装。`
+              : `点击「下载并启用」后将在本机受控终端中执行上述官方安装命令，安装完成后自动扫描并启用。${entry.authHint?.command ? ` 启用后可在终端运行 ${entry.authHint.command} 登录。` : ''}`}</span>
       </div>`;
 
   return `<section class="ea-install-panel" data-ea-install-panel="${esc(entry.engine)}">
@@ -1323,7 +1337,8 @@ function renderEngineMetaLinks(
 
 export function renderEnginesAccountsSlots(state: EnginesAccountsViewState): EnginesAccountsPageSlots {
   const isAll = state.selectedTab === 'all';
-  const dis = state.online ? '' : ' disabled';
+  const readOnly = Boolean(state.readOnly);
+  const dis = state.online && !readOnly ? '' : ' disabled';
   const railQuery = (state.railSearch ?? '').trim().toLowerCase();
   const expandedIds = state.expandedAccountIds ?? new Set<string>();
   const catalogEntries = Array.isArray(state.catalogEntries) ? state.catalogEntries : [];
@@ -1468,7 +1483,7 @@ export function renderEnginesAccountsSlots(state: EnginesAccountsViewState): Eng
         : item.hasUpdate
           ? `<i class="ea-rail-dot is-accent" title="${esc(item.canUpgradeInApp ? `可一键升级至 v${item.latestVersion ?? ''}` : `发现新版本 v${item.latestVersion ?? ''}（点击查看更新方式）`)}" aria-hidden="true"></i>`
           : '';
-    return `<div class="ea-rail-row is-brand-${brand}${active}${item.enabled ? '' : ' is-off'}" data-ea-rail-engine="${esc(item.engine)}" data-ea-select-engine="${esc(item.engine)}"${item.draggable ? ` data-ea-drag-engine="${esc(item.engine)}" draggable="true"` : ''}>
+    return `<div class="ea-rail-row is-brand-${brand}${active}${item.enabled ? '' : ' is-off'}" data-ea-rail-engine="${esc(item.engine)}" data-ea-select-engine="${esc(item.engine)}"${!readOnly && item.draggable ? ` data-ea-drag-engine="${esc(item.engine)}" draggable="true"` : ''}>
       <span class="ea-rail-icon ${agentEngineClass(item.engine)}" aria-hidden="true">${agentEngineIcon(item.iconKey)}</span>
       <span class="ea-rail-text">
         <span class="ea-rail-name-row">
@@ -1477,7 +1492,7 @@ export function renderEnginesAccountsSlots(state: EnginesAccountsViewState): Eng
         </span>
         <span class="ea-rail-sub">${esc(subParts.join(' · '))}</span>
       </span>
-      <button type="button" class="ea-pill-switch is-sm${item.enabled ? ' is-on' : ''}" role="switch" aria-checked="${item.enabled ? 'true' : 'false'}" aria-label="${item.enabled ? `停用 ${item.displayName}` : `启用 ${item.displayName}`}" title="${item.enabled ? '已启用（点击关闭）' : '未启用（点击开启）'}" data-ea-toggle-engine="${esc(item.engine)}" data-ea-next-enabled="${item.enabled ? '0' : '1'}"${dis}></button>
+      ${readOnly ? '' : `<button type="button" class="ea-pill-switch is-sm${item.enabled ? ' is-on' : ''}" role="switch" aria-checked="${item.enabled ? 'true' : 'false'}" aria-label="${item.enabled ? `停用 ${item.displayName}` : `启用 ${item.displayName}`}" title="${item.enabled ? '已启用（点击关闭）' : '未启用（点击开启）'}" data-ea-toggle-engine="${esc(item.engine)}" data-ea-next-enabled="${item.enabled ? '0' : '1'}"${dis}></button>`}
     </div>`;
   }).join('');
 
@@ -1507,9 +1522,11 @@ export function renderEnginesAccountsSlots(state: EnginesAccountsViewState): Eng
             </span>
             ${installing
               ? `<span class="ea-dl-pill is-installing" data-ea-open-install="${esc(entry.engine)}">${inst?.status === 'verifying' ? '探测中' : '安装中'}</span>`
-              : manualOnly
-                ? `<button type="button" class="ea-dl-pill" data-ea-open-install="${esc(entry.engine)}" title="查看官方手动安装指引"${dis}><span>指引</span></button>`
-                : `<button type="button" class="ea-dl-pill" data-ea-open-install="${esc(entry.engine)}" title="查看安装命令并下载启用"${dis}>${EA_ICONS.downloadSm}<span>下载</span></button>`}
+              : readOnly
+                ? `<button type="button" class="ea-dl-pill" data-ea-open-install="${esc(entry.engine)}" title="查看官方安装命令参考"><span>参考</span></button>`
+                : manualOnly
+                  ? `<button type="button" class="ea-dl-pill" data-ea-open-install="${esc(entry.engine)}" title="查看官方手动安装指引"${dis}><span>指引</span></button>`
+                  : `<button type="button" class="ea-dl-pill" data-ea-open-install="${esc(entry.engine)}" title="查看安装命令并下载启用"${dis}>${EA_ICONS.downloadSm}<span>下载</span></button>`}
           </div>`;
         }).join('')}
         ${!showAllUninstalled && visibleUninstalled.length > DEFAULT_UNINSTALLED_PREVIEW_COUNT
@@ -1521,7 +1538,7 @@ export function renderEnginesAccountsSlots(state: EnginesAccountsViewState): Eng
   const processFooterHtml = state.canOpenProcesses
     ? `<div class="ea-rail-proc-row">
         <span class="ea-rail-proc-text">${esc(state.processSummary || '本机进程状态')}</span>
-        <button type="button" class="btn-ghost ea-link-xs" data-ea-open-processes${dis}>进程治理 →</button>
+        <button type="button" class="btn-ghost ea-link-xs" data-ea-open-processes${state.online ? '' : ' disabled'}>进程治理 →</button>
       </div>`
     : '';
 
@@ -1598,6 +1615,7 @@ export function renderEnginesAccountsSlots(state: EnginesAccountsViewState): Eng
             expandedIds.has(acct.id),
             state.accountFeedback?.get(acct.id),
             state.engines,
+            readOnly,
           )).join('')}
         </div>
       </section>`;
@@ -1609,15 +1627,15 @@ export function renderEnginesAccountsSlots(state: EnginesAccountsViewState): Eng
         </div>
         <div class="ea-toolbar-right">
           ${allAccountIds.length ? `<button type="button" class="btn-ghost ea-btn-sm" data-ea-toggle-expand-all>${allExpanded ? '全部收起' : '全部展开'}</button>` : ''}
-          <button type="button" class="btn-line ea-btn-sm" data-ea-refresh-pool${dis || (state.refreshingAccounts ? ' disabled' : '')}>${state.refreshingAccounts ? '探测中…' : '刷新池额度'}</button>
+          ${readOnly ? '' : `<button type="button" class="btn-line ea-btn-sm" data-ea-refresh-pool${dis || (state.refreshingAccounts ? ' disabled' : '')}>${state.refreshingAccounts ? '探测中…' : '刷新池额度'}</button>`}
         </div>
       </div>
       ${lightweightStrip}
       ${ledgerGroupsHtml}
-      <button type="button" class="ea-add-row" data-ea-open-add="oauth"${dis}>
+      ${readOnly ? '' : `<button type="button" class="ea-add-row" data-ea-open-add="oauth"${dis}>
         ${EA_ICONS.plus}
         <span>添加账号或中转通道（独立隔离目录原生 OAuth 登录 · API Key / 自定义中转兜底）</span>
-      </button>`;
+      </button>`}`;
   } else {
     const eng = current!;
     const liveStatus = resolveEngineStatus(eng, state.liveEngineStatuses);
@@ -1673,7 +1691,7 @@ export function renderEnginesAccountsSlots(state: EnginesAccountsViewState): Eng
         </div>
       </div>
       <div class="ea-hero-actions">
-        ${upgradeHeroBtnHtml}
+        ${readOnly ? `<span class="ea-chip">${eng.enabled ? '已启用' : '已关闭'}</span>` : `${upgradeHeroBtnHtml}
         <button type="button" class="btn-line ea-btn-sm" data-ea-test-cmd${dis}>测试连接</button>
         ${isCustom ? (state.confirmDeleteCustom === eng.engine
           ? `<button type="button" class="btn-line ea-btn-sm is-danger" data-ea-confirm-delete-custom="${esc(eng.engine)}"${dis}>确认删除</button>
@@ -1683,7 +1701,7 @@ export function renderEnginesAccountsSlots(state: EnginesAccountsViewState): Eng
           <input type="checkbox" data-ea-engine-enabled${eng.enabled ? ' checked' : ''}${dis}>
           <span class="ea-switch-ui" aria-hidden="true"></span>
           <span>${eng.enabled ? '已启用' : '已关闭'}</span>
-        </label>
+        </label>`}
       </div>
     </div>
     ${alertBanner}
@@ -1732,7 +1750,7 @@ export function renderEnginesAccountsSlots(state: EnginesAccountsViewState): Eng
         </div>`
       : '';
 
-    const cliDrawerHtml = `<details class="ea-cli-drawer"${updateGuideOpen ? ' open' : ''}>
+    const cliDrawerHtml = readOnly ? '' : `<details class="ea-cli-drawer"${updateGuideOpen ? ' open' : ''}>
       <summary class="ea-cli-summary">${EA_ICONS.sliders}<span>二进制路径、版本来源与环境变量覆盖（免重启生效）</span></summary>
       <div class="ea-cli-panel">
         ${cliUpdateRowHtml}
@@ -1767,7 +1785,9 @@ export function renderEnginesAccountsSlots(state: EnginesAccountsViewState): Eng
             <div class="ea-toolbar-sep" aria-hidden="true"></div>
 
             <div class="ea-toolbar-mid">
-              <label class="ea-switch">
+              ${readOnly
+                ? `<span class="ea-muted-sm">轮换：${eng.rotationEnabled ? (eng.rotationStrategy === 'quota' ? '剩余额度优先' : '顺位粘性') : '未开启'}</span>`
+                : `<label class="ea-switch">
                 <input type="checkbox" data-ea-rotation-toggle${eng.rotationEnabled ? ' checked' : ''}${dis}>
                 <span class="ea-switch-ui" aria-hidden="true"></span>
                 <span>限额自动轮换</span>
@@ -1784,17 +1804,17 @@ export function renderEnginesAccountsSlots(state: EnginesAccountsViewState): Eng
                   <option value="95"${eng.rotationPreemptPercent === 95 ? ' selected' : ''}>≥ 95%</option>
                   <option value="98"${eng.rotationPreemptPercent === 98 ? ' selected' : ''}>≥ 98%</option>
                 </select>
-              </label>` : ''}
+              </label>` : ''}`}
               ${eng.rotationEnabled ? renderFailoverChain(eng) : ''}
             </div>
 
             <div class="ea-toolbar-right">
               ${engAcctIds.length ? `<button type="button" class="btn-ghost ea-btn-sm" data-ea-toggle-expand-all>${engAllExpanded ? '全部收起' : '全部展开'}</button>` : ''}
-              <button type="button" class="btn-line ea-btn-sm" data-ea-refresh-pool${dis || (state.refreshingAccounts ? ' disabled' : '')}>${state.refreshingAccounts ? '探测中…' : '刷新池内额度'}</button>
+              ${readOnly ? '' : `<button type="button" class="btn-line ea-btn-sm" data-ea-refresh-pool${dis || (state.refreshingAccounts ? ' disabled' : '')}>${state.refreshingAccounts ? '探测中…' : '刷新池内额度'}</button>`}
             </div>
           </div>
 
-          ${!eng.installed && eng.installHint?.command ? `<div class="ea-install-card">
+          ${!readOnly && !eng.installed && eng.installHint?.command ? `<div class="ea-install-card">
             <span class="ea-install-title">官方安装命令</span>
             <code class="ea-install-cmd">${esc(eng.installHint.command)}</code>
             <button type="button" class="btn-ink ea-btn-xs" data-ea-start-install="${esc(eng.engine)}"${dis}>下载并启用</button>
@@ -1813,18 +1833,19 @@ export function renderEnginesAccountsSlots(state: EnginesAccountsViewState): Eng
             expandedIds.has(acct.id),
             state.accountFeedback?.get(acct.id),
             state.engines,
+            readOnly,
           )).join('')}
         </div>
-        <button type="button" class="ea-add-row" data-ea-open-add="oauth"${dis}>
+        ${readOnly ? '' : `<button type="button" class="ea-add-row" data-ea-open-add="oauth"${dis}>
           ${EA_ICONS.plus}
           <span>添加 ${esc(engineDisplayLabel(eng))} 账号或中转通道</span>
-        </button>
+        </button>`}
         ${renderModelPrefsSection(eng, state)}`;
     } else {
       mainBody = `${heroHtml}
         ${state.testResult ? `<p class="${state.testResult.ok ? 'ea-ok' : 'ea-error'}" role="status">${esc(state.testResult.message)}</p>` : ''}
         <div class="ea-toolbar-group">
-          ${!eng.installed && !isCustom && eng.installHint?.command ? `<div class="ea-install-card">
+          ${!readOnly && !eng.installed && !isCustom && eng.installHint?.command ? `<div class="ea-install-card">
             <span class="ea-install-title">${eng.installHint.manualOnly ? '手动安装指引' : '安装命令'}</span>
             <code class="ea-install-cmd">${esc(eng.installHint.command)}</code>
             <button type="button" class="btn-line ea-btn-xs" data-ea-copy-cmd="${esc(eng.installHint.command)}">复制</button>
@@ -1834,12 +1855,12 @@ export function renderEnginesAccountsSlots(state: EnginesAccountsViewState): Eng
           </div>` : ''}
           ${cliDrawerHtml}
         </div>
-        ${renderEnvProfilesSection(eng, state.online)}
+        ${renderEnvProfilesSection(eng, state.online, readOnly)}
         ${renderModelPrefsSection(eng, state)}`;
     }
   }
 
-  const showAddAccountBtn = !selectedUninstalled && (isAll || (current && resolveAccountPoolMode(current) === 'full-isolated'));
+  const showAddAccountBtn = !readOnly && !selectedUninstalled && (isAll || (current && resolveAccountPoolMode(current) === 'full-isolated'));
 
   const header = `<div class="ea-header-left">
         <button type="button" class="btn-ghost ea-back-btn" data-ea-close>${EA_ICONS.back}<span>返回会话</span></button>
@@ -1847,9 +1868,11 @@ export function renderEnginesAccountsSlots(state: EnginesAccountsViewState): Eng
       </div>
       <div class="ea-header-right">
         <span class="ea-global-stat">已装 ${installedCount} · 已启 ${enabledCount} · 7D <b class="${globalCostCls}">${esc(globalCostText)}</b> (<span class="ea-cat-tok">${esc(formatCompactTokens(global7d.tokens))}</span>)${latestProbeLabel ? ` · ${esc(latestProbeLabel)}` : ''}</span>
-        <button type="button" class="btn-line ea-top-btn" data-ea-check-updates${dis || (state.checkingUpdates ? ' disabled' : '')}>${EA_ICONS.upgrade}<span>${state.checkingUpdates ? '检查中…' : '检查更新'}</span></button>
+        ${readOnly
+          ? '<span class="ea-chip" data-ea-readonly-badge>只读 · 需宿主机管理员修改</span>'
+          : `<button type="button" class="btn-line ea-top-btn" data-ea-check-updates${dis || (state.checkingUpdates ? ' disabled' : '')}>${EA_ICONS.upgrade}<span>${state.checkingUpdates ? '检查中…' : '检查更新'}</span></button>
         <button type="button" class="btn-line ea-top-btn" data-ea-scan${dis || (state.scanning ? ' disabled' : '')}>${EA_ICONS.scan}<span>${state.scanning ? '扫描中…' : '扫描本机'}</span></button>
-        ${showAddAccountBtn ? `<button type="button" class="btn-ink ea-top-btn" data-ea-open-add="oauth"${dis}>${EA_ICONS.plus}<span>添加账号</span></button>` : ''}
+        ${showAddAccountBtn ? `<button type="button" class="btn-ink ea-top-btn" data-ea-open-add="oauth"${dis}>${EA_ICONS.plus}<span>添加账号</span></button>` : ''}`}
       </div>`;
 
   const notice = state.notice
@@ -1867,10 +1890,10 @@ export function renderEnginesAccountsSlots(state: EnginesAccountsViewState): Eng
         </nav>
         <div class="ea-rail-footer">
           ${processFooterHtml}
-          <div class="ea-rail-foot-links">
+          ${readOnly ? '' : `<div class="ea-rail-foot-links">
             <button type="button" class="btn-ghost ea-rail-foot-link" data-ea-open-discovery="custom">${EA_ICONS.plus}<span>自定义 ACP</span></button>
             <button type="button" class="btn-ghost ea-rail-foot-link" data-ea-open-discovery="catalog">${EA_ICONS.search}<span>发现 / Registry</span></button>
-          </div>
+          </div>`}
         </div>`;
 
   return { header, notice, rail, detail: mainBody };

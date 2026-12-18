@@ -21,6 +21,7 @@ export type CockpitNotificationKind =
 export interface CockpitNotificationCandidate {
   key: string;
   workItemId: string;
+  hostId?: string;
   delegationId?: string;
   title: string;
   body: string;
@@ -32,7 +33,7 @@ export type CockpitNotificationPermission = 'granted' | 'denied' | 'prompt' | 'u
 export interface CockpitNotificationPayload {
   title: string;
   body: string;
-  extra: { workItemId: string; key: string };
+  extra: { workItemId: string; key: string; hostId?: string; delegationId?: string };
   autoCancel: boolean;
   sound: string;
   group: string;
@@ -279,20 +280,31 @@ export class CockpitNotificationTracker {
   private initialized: boolean;
   private readonly storage: SeenStore | undefined;
   private readonly storageKey: string;
+  private hostId?: string;
 
-  constructor(coreUrl: string, storage: SeenStore | undefined = browserStorage()) {
+  constructor(coreUrl: string, storage: SeenStore | undefined = browserStorage(), hostId?: string) {
     this.storage = storage;
-    this.storageKey = `${STORAGE_PREFIX}${coreUrl}`;
+    this.hostId = hostId?.trim() || undefined;
+    this.storageKey = this.hostId
+      ? `${STORAGE_PREFIX}host:${this.hostId}`
+      : `${STORAGE_PREFIX}${coreUrl}`;
     this.initialized = false;
     try {
-      const savedValue = storage?.getItem(this.storageKey);
+      const savedValue = storage?.getItem(this.storageKey)
+        ?? (this.hostId ? storage?.getItem(`${STORAGE_PREFIX}${coreUrl}`) : null);
       const saved = JSON.parse(savedValue ?? '[]');
       if (Array.isArray(saved)) for (const key of saved) if (typeof key === 'string') this.seen.add(key);
       // Treat the pre-marker seen list as an existing baseline during upgrade.
-      this.initialized = storage?.getItem(`${this.storageKey}${INITIALIZED_SUFFIX}`) === '1' || savedValue !== null && savedValue !== undefined;
+      this.initialized = storage?.getItem(`${this.storageKey}${INITIALIZED_SUFFIX}`) === '1'
+        || (this.hostId ? storage?.getItem(`${STORAGE_PREFIX}${coreUrl}${INITIALIZED_SUFFIX}`) === '1' : false)
+        || (savedValue !== null && savedValue !== undefined);
     } catch {
       // A malformed local preference must not prevent the cockpit from opening.
     }
+  }
+
+  setHostId(hostId?: string): void {
+    this.hostId = hostId?.trim() || undefined;
   }
 
   seed(snapshot: CockpitSnapshot): void {
@@ -311,7 +323,7 @@ export class CockpitNotificationTracker {
     for (const candidate of cockpitNotificationCandidates(snapshot)) {
       if (this.seen.has(candidate.key)) continue;
       this.seen.add(candidate.key);
-      result.push(candidate);
+      result.push(this.hostId ? { ...candidate, hostId: this.hostId } : candidate);
     }
     if (result.length) this.persist();
     return result;
@@ -339,17 +351,22 @@ export class CockpitNotificationTracker {
   }
 }
 
-export async function listenCockpitNotificationActions(onTask: (workItemId: string, delegationId?: string) => void): Promise<(() => void) | undefined> {
+export async function listenCockpitNotificationActions(
+  onTask: (workItemId: string, delegationId?: string, hostId?: string) => void,
+): Promise<(() => void) | undefined> {
   if (!inTauri()) return undefined;
-  const unlisten = await listen<string | { workItemId?: string; delegationId?: string }>('cockpit-notification-clicked', event => {
+  const unlisten = await listen<string | { workItemId?: string; delegationId?: string; hostId?: string }>('cockpit-notification-clicked', event => {
     const raw = typeof event.payload === 'string' ? { workItemId: event.payload } : (event.payload ?? {});
+    if (hasInvalidNotificationHostId(raw)) return;
     const id = notificationTaskId(raw);
-    if (id) onTask(id, notificationDelegationId(raw));
+    if (id) onTask(id, notificationDelegationId(raw), notificationHostId(raw));
   });
-  const pending = await invoke<string | { workItemId?: string; delegationId?: string } | null>('take_pending_notification_task');
+  const pending = await invoke<string | { workItemId?: string; delegationId?: string; hostId?: string } | null>('take_pending_notification_task');
   const pendingObj = typeof pending === 'string' ? { workItemId: pending } : (pending ?? undefined);
-  const pendingId = notificationTaskId(pendingObj);
-  if (pendingId) onTask(pendingId, notificationDelegationId(pendingObj));
+  if (!hasInvalidNotificationHostId(pendingObj)) {
+    const pendingId = notificationTaskId(pendingObj);
+    if (pendingId) onTask(pendingId, notificationDelegationId(pendingObj), notificationHostId(pendingObj));
+  }
   return unlisten;
 }
 
@@ -358,11 +375,18 @@ interface NotificationActionTransport {
   onAction(callback: Parameters<typeof tauriOnAction>[0]): Promise<PluginListener>;
 }
 
-export async function listenCockpitNotificationActionsWith(onTask: (workItemId: string, delegationId?: string) => void, transport: NotificationActionTransport): Promise<(() => void) | undefined> {
+export async function listenCockpitNotificationActionsWith(
+  onTask: (workItemId: string, delegationId?: string, hostId?: string) => void,
+  transport: NotificationActionTransport,
+): Promise<(() => void) | undefined> {
   if (!transport.available()) return undefined;
   const listener: PluginListener = await transport.onAction(event => {
-    const id = notificationTaskId(event.notification?.extra);
-    if (typeof id === 'string' && id.length > 0) onTask(id, notificationDelegationId(event.notification?.extra));
+    const extra = event.notification?.extra;
+    if (hasInvalidNotificationHostId(extra)) return;
+    const id = notificationTaskId(extra);
+    if (typeof id === 'string' && id.length > 0) {
+      onTask(id, notificationDelegationId(extra), notificationHostId(extra));
+    }
   });
   return () => { void listener.unregister(); };
 }
@@ -375,6 +399,17 @@ export function notificationTaskId(extra: Record<string, unknown> | null | undef
 export function notificationDelegationId(extra: Record<string, unknown> | null | undefined): string | undefined {
   const id = extra?.delegationId;
   return typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id) ? id : undefined;
+}
+
+export function notificationHostId(extra: Record<string, unknown> | null | undefined): string | undefined {
+  const id = extra?.hostId;
+  return typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id) ? id : undefined;
+}
+
+/** 显式携带了非空但不合法的 hostId 时按 fail-closed 整条拒绝，防止降级静默误开当前主机 */
+export function hasInvalidNotificationHostId(extra: Record<string, unknown> | null | undefined): boolean {
+  if (!extra || extra.hostId === undefined || extra.hostId === null || extra.hostId === '') return false;
+  return notificationHostId(extra) === undefined;
 }
 
 const defaultNotificationTransport: CockpitNotificationTransport = {
@@ -420,6 +455,7 @@ export async function sendCockpitNotification(candidate: CockpitNotificationCand
       extra: {
         workItemId: candidate.workItemId,
         key: candidate.key,
+        ...(candidate.hostId ? { hostId: candidate.hostId } : {}),
         ...(candidate.delegationId ? { delegationId: candidate.delegationId } : {}),
       },
       autoCancel: true,

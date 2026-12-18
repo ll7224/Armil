@@ -1,20 +1,24 @@
 /**
- * 移动端伴侣配对、已配对设备治理、家机防休眠与 Push Relay 视图（M-DESK-01 ~ M-DESK-03）
+ * 远程连接、多设备配对（手机伴侣 + 远端 Mac）、主机身份、防休眠与 Push Relay 视图（M-DESK-01 ~ MH-DESK-02）
  *
- * 驾驶舱「配对手机…」弹窗与工厂「设置 → 移动端」分页共用同一控制器与渲染器：
+ * 驾驶舱「远程连接与设备…」弹窗与工厂「设置 → 移动端」分页共用同一控制器与渲染器：
  * - 严守 desktop/DESIGN.md：90/10 中性灰、Geist / Geist Mono 14/16/18px、4px 栅格、1.5x 留白、
  *   单层扁平表面无嵌套盒无分割线、零标语副标题、绝不调用 window.confirm/alert/prompt；
- * - 二维码使用 desktop/src/qr.ts 纯本地内联 SVG，符合 CSP default-src 'self'；
+ * - 按 authKind 条件加载：remote_desktop 视角绝不调用 /auth/devices，避免 403 拖垮整个视图；
+ * - 二维码使用 desktop/src/qr.ts 纯本地内联 SVG（严格 4 字段最小载荷），远端 Mac 提供配对串；
  * - 推送密钥输入框永不将明文写入 DOM value 属性，保存后清空内存草稿。
  */
 import type {
   CoreClient,
+  DeviceScope,
+  HostIdentityView,
   HostKeepAwakeStatus,
   MobileDeviceView,
   PairChallengeResponse,
   PushRelayPatch,
   PushRelayProvider,
   PushRelaySettings,
+  RemoteHostPolicy,
 } from '../api.js';
 import { renderQrSvg } from '../qr.js';
 import { esc } from './dom.js';
@@ -29,12 +33,27 @@ export type MobileSettingsApi = Pick<
   | 'pushRelaySettings'
   | 'updatePushRelaySettings'
   | 'testPushRelay'
->;
+> & Partial<Pick<
+  CoreClient,
+  | 'pairingChallengeStatus'
+  | 'hostIdentity'
+  | 'updateHostIdentity'
+  | 'hostRemotePolicy'
+  | 'updateHostRemotePolicy'
+  | 'unpairSelf'
+>>;
 
 export interface MobileSettingsMountOptions {
   container: HTMLElement;
   client: MobileSettingsApi;
   mode: 'dialog' | 'tab';
+  authKind?: 'admin' | 'device';
+  capabilities?: {
+    multiHost?: boolean;
+    remoteDesktopPairing?: boolean;
+  };
+  onHostIdentityUpdated?: (identity: HostIdentityView) => void;
+  onSelfUnpaired?: () => void;
   onClose?: () => void;
   now?: () => number;
   copyText?: (text: string) => Promise<void>;
@@ -45,6 +64,7 @@ interface PushDraft {
   serverUrl: string;
   topic: string;
   redacted: boolean;
+  includeHostName: boolean;
   suppressWhenDesktopActiveSeconds: string;
   clearSecret: boolean;
 }
@@ -69,9 +89,10 @@ function formatRelativeTime(iso: string | undefined, nowMs: number): string {
   return `${Math.floor(hours / 24)} 天前`;
 }
 
-function platformLabel(platform: MobileDeviceView['platform']): string {
-  if (platform === 'ios') return 'iOS';
-  if (platform === 'android') return 'Android';
+function platformLabel(dev: Pick<MobileDeviceView, 'platform' | 'scope'>): string {
+  if (dev.platform === 'macos' || dev.scope === 'remote_desktop') return 'macOS · 远端驾驶舱';
+  if (dev.platform === 'ios') return 'iOS';
+  if (dev.platform === 'android') return 'Android';
   return 'Mobile';
 }
 
@@ -86,6 +107,10 @@ export class MobileSettingsController {
   private readonly container: HTMLElement;
   private readonly client: MobileSettingsApi;
   private readonly mode: 'dialog' | 'tab';
+  private readonly authKind: 'admin' | 'device';
+  private readonly capabilities?: { multiHost?: boolean; remoteDesktopPairing?: boolean };
+  private readonly onHostIdentityUpdated?: (identity: HostIdentityView) => void;
+  private readonly onSelfUnpaired?: () => void;
   private readonly onClose?: () => void;
   private readonly now: () => number;
   private readonly copyText: (text: string) => Promise<void>;
@@ -95,6 +120,12 @@ export class MobileSettingsController {
   private error = '';
   private notice: { text: string; isError?: boolean } | null = null;
 
+  private hostIdentity: HostIdentityView | null = null;
+  private hostNameDraft = '';
+  private remotePolicy: RemoteHostPolicy | null = null;
+  private remoteRootsDraft = '';
+  private remoteCapDraft: 'none' | 'auto' | 'default' = 'none';
+
   private devices: MobileDeviceView[] = [];
   private keepAwake: HostKeepAwakeStatus | null = null;
   private pushSettings: PushRelaySettings | null = null;
@@ -102,7 +133,9 @@ export class MobileSettingsController {
   private transientSecret = '';
   private confirmFullPreviewPending = false;
   private confirmRevokeId = '';
+  private confirmSelfUnpair = false;
 
+  private pairScope: DeviceScope = 'mobile_cockpit';
   private challenge: PairChallengeResponse | null = null;
   private challengeBaselineIds = new Set<string>();
   private countdownTimer: ReturnType<typeof setInterval> | undefined;
@@ -121,6 +154,16 @@ export class MobileSettingsController {
     }
     if (act === 'refresh') {
       void this.loadAll(true);
+      return;
+    }
+    if (act === 'pair-scope') {
+      const next: DeviceScope = target.dataset.mobPairScope === 'remote_desktop' ? 'remote_desktop' : 'mobile_cockpit';
+      if (next !== this.pairScope && !this.busy) {
+        this.pairScope = next;
+        this.challenge = null;
+        this.clearChallengeTimers();
+        this.render();
+      }
       return;
     }
     if (act === 'gen-challenge') {
@@ -173,12 +216,35 @@ export class MobileSettingsController {
     }
     if (act === 'test-push') {
       void this.runTestPush();
+      return;
+    }
+    if (act === 'arm-self-unpair') {
+      this.confirmSelfUnpair = true;
+      this.render();
+      return;
+    }
+    if (act === 'cancel-self-unpair') {
+      this.confirmSelfUnpair = false;
+      this.render();
+      return;
+    }
+    if (act === 'confirm-self-unpair') {
+      void this.runSelfUnpair();
     }
   };
 
   private readonly handleInput = (event: Event) => {
-    const el = event.target as HTMLInputElement | HTMLSelectElement | null;
-    if (!el || !el.closest('[data-mob-push-form]')) return;
+    const el = event.target as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null;
+    if (!el) return;
+    if (el.closest('[data-mob-host-form]') && el.name === 'customName') {
+      this.hostNameDraft = el.value;
+      return;
+    }
+    if (el.closest('[data-mob-policy-form]') && el.name === 'allowedProjectRoots') {
+      this.remoteRootsDraft = el.value;
+      return;
+    }
+    if (!el.closest('[data-mob-push-form]')) return;
     this.ensurePushDraft();
     if (!this.pushDraft) return;
     if (el.name === 'serverUrl') {
@@ -195,7 +261,13 @@ export class MobileSettingsController {
 
   private readonly handleChange = (event: Event) => {
     const el = event.target as HTMLInputElement | HTMLSelectElement | null;
-    if (!el || !el.closest('[data-mob-push-form]')) return;
+    if (!el) return;
+    if (el.closest('[data-mob-policy-form]') && el.name === 'permissionModeCap') {
+      const val = el.value;
+      this.remoteCapDraft = val === 'auto' || val === 'default' ? val : 'none';
+      return;
+    }
+    if (!el.closest('[data-mob-push-form]')) return;
     this.ensurePushDraft();
     if (!this.pushDraft) return;
     if (el.name === 'provider') {
@@ -212,6 +284,8 @@ export class MobileSettingsController {
         this.pushDraft.redacted = true;
       }
       this.render();
+    } else if (el.name === 'includeHostName' && el instanceof HTMLInputElement) {
+      this.pushDraft.includeHostName = el.checked;
     } else if (el.name === 'clearSecret' && el instanceof HTMLInputElement) {
       this.pushDraft.clearSecret = el.checked;
       if (el.checked) this.transientSecret = '';
@@ -220,11 +294,27 @@ export class MobileSettingsController {
   };
 
   private readonly handleSubmit = (event: Event) => {
+    const hostForm = (event.target as HTMLElement | null)?.closest<HTMLFormElement>('[data-mob-host-form]');
+    if (hostForm) {
+      event.preventDefault();
+      void this.saveHostIdentity();
+      return;
+    }
+    const policyForm = (event.target as HTMLElement | null)?.closest<HTMLFormElement>('[data-mob-policy-form]');
+    if (policyForm) {
+      event.preventDefault();
+      void this.saveRemotePolicy();
+      return;
+    }
     const form = (event.target as HTMLElement | null)?.closest<HTMLFormElement>('[data-mob-push-form]');
     if (!form) return;
     event.preventDefault();
     this.ensurePushDraft();
     if (!this.pushDraft) return;
+    if (this.authKind === 'device') {
+      void this.savePushSettings(false);
+      return;
+    }
     if (!this.pushDraft.redacted && this.pushSettings?.redacted !== false) {
       this.confirmFullPreviewPending = true;
       this.render();
@@ -237,6 +327,10 @@ export class MobileSettingsController {
     this.container = options.container;
     this.client = options.client;
     this.mode = options.mode;
+    this.authKind = options.authKind ?? 'admin';
+    this.capabilities = options.capabilities;
+    this.onHostIdentityUpdated = options.onHostIdentityUpdated;
+    this.onSelfUnpaired = options.onSelfUnpaired;
     this.onClose = options.onClose;
     this.now = options.now ?? (() => Date.now());
     this.copyText = options.copyText ?? defaultCopyText;
@@ -258,6 +352,20 @@ export class MobileSettingsController {
     this.container.removeEventListener('submit', this.handleSubmit);
   }
 
+  private supportsRemoteDesktopPairing(): boolean {
+    if (this.capabilities?.remoteDesktopPairing !== undefined) {
+      return this.capabilities.remoteDesktopPairing;
+    }
+    return Boolean(this.hostIdentity);
+  }
+
+  private supportsMultiHost(): boolean {
+    if (this.capabilities?.multiHost !== undefined) {
+      return this.capabilities.multiHost;
+    }
+    return Boolean(this.hostIdentity) || typeof this.pushSettings?.includeHostName === 'boolean';
+  }
+
   private clearChallengeTimers(): void {
     if (this.countdownTimer) {
       clearInterval(this.countdownTimer);
@@ -276,6 +384,7 @@ export class MobileSettingsController {
       serverUrl: this.pushSettings.serverUrl,
       topic: this.pushSettings.topic,
       redacted: this.pushSettings.redacted,
+      includeHostName: Boolean(this.pushSettings.includeHostName),
       suppressWhenDesktopActiveSeconds: String(this.pushSettings.suppressWhenDesktopActiveSeconds),
       clearSecret: false,
     };
@@ -288,21 +397,53 @@ export class MobileSettingsController {
     this.error = '';
     this.render();
     try {
-      const [devicesRes, keepAwake, push] = await Promise.all([
-        this.client.mobileDevices(),
-        this.client.hostKeepAwake(),
-        this.client.pushRelaySettings(),
-      ]);
-      if (this.destroyed || seq !== this.loadSeq) return;
-      this.devices = devicesRes.devices;
-      this.keepAwake = keepAwake;
-      this.pushSettings = push;
+      const identityPromise = typeof this.client.hostIdentity === 'function'
+        ? this.client.hostIdentity().catch(() => null)
+        : Promise.resolve(null);
+
+      if (this.authKind === 'device') {
+        // remote_desktop 视角严禁调用 mobileDevices()（403 HOST_ADMIN_ONLY）
+        const [keepAwake, push, identity] = await Promise.all([
+          this.client.hostKeepAwake(),
+          this.client.pushRelaySettings(),
+          identityPromise,
+        ]);
+        if (this.destroyed || seq !== this.loadSeq) return;
+        this.devices = [];
+        this.keepAwake = keepAwake;
+        this.pushSettings = push;
+        this.hostIdentity = identity;
+      } else {
+        const policyPromise = typeof this.client.hostRemotePolicy === 'function'
+          ? this.client.hostRemotePolicy().catch(() => null)
+          : Promise.resolve(null);
+        const [devicesRes, keepAwake, push, identity, policy] = await Promise.all([
+          this.client.mobileDevices(),
+          this.client.hostKeepAwake(),
+          this.client.pushRelaySettings(),
+          identityPromise,
+          policyPromise,
+        ]);
+        if (this.destroyed || seq !== this.loadSeq) return;
+        this.devices = devicesRes.devices;
+        this.keepAwake = keepAwake;
+        this.pushSettings = push;
+        this.hostIdentity = identity;
+        if (identity) this.hostNameDraft = identity.customName;
+        this.remotePolicy = policy;
+        if (policy) {
+          this.remoteRootsDraft = policy.allowedProjectRoots.join('\n');
+          this.remoteCapDraft = policy.permissionModeCap ?? 'none';
+        }
+      }
+      if (!this.pushSettings) return;
       this.pushDraft = {
-        provider: push.provider,
-        serverUrl: push.serverUrl,
-        topic: push.topic,
-        redacted: push.redacted,
-        suppressWhenDesktopActiveSeconds: String(push.suppressWhenDesktopActiveSeconds),
+        provider: this.pushSettings.provider,
+        serverUrl: this.pushSettings.serverUrl,
+        topic: this.pushSettings.topic,
+        redacted: this.pushSettings.redacted,
+        includeHostName: Boolean(this.pushSettings.includeHostName),
+        suppressWhenDesktopActiveSeconds: String(this.pushSettings.suppressWhenDesktopActiveSeconds),
         clearSecret: false,
       };
       this.transientSecret = '';
@@ -319,6 +460,59 @@ export class MobileSettingsController {
     }
   }
 
+  private async saveHostIdentity(): Promise<void> {
+    if (this.busy || !this.client.updateHostIdentity) return;
+    this.busy = true;
+    this.notice = null;
+    this.render();
+    try {
+      const updated = await this.client.updateHostIdentity(this.hostNameDraft);
+      if (this.destroyed) return;
+      this.hostIdentity = updated;
+      this.hostNameDraft = updated.customName;
+      this.notice = { text: `本机显示名已更新为「${updated.hostName}」` };
+      this.onHostIdentityUpdated?.(updated);
+    } catch (err) {
+      if (this.destroyed) return;
+      this.notice = { text: err instanceof Error ? err.message : String(err), isError: true };
+    } finally {
+      if (!this.destroyed) {
+        this.busy = false;
+        this.render();
+      }
+    }
+  }
+
+  private async saveRemotePolicy(): Promise<void> {
+    if (this.busy || !this.client.updateHostRemotePolicy) return;
+    this.busy = true;
+    this.notice = null;
+    this.render();
+    try {
+      const roots = this.remoteRootsDraft
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(Boolean);
+      const updated = await this.client.updateHostRemotePolicy({
+        allowedProjectRoots: roots,
+        permissionModeCap: this.remoteCapDraft === 'none' ? null : this.remoteCapDraft,
+      });
+      if (this.destroyed) return;
+      this.remotePolicy = updated;
+      this.remoteRootsDraft = updated.allowedProjectRoots.join('\n');
+      this.remoteCapDraft = updated.permissionModeCap ?? 'none';
+      this.notice = { text: '远端 Mac 访问策略已保存' };
+    } catch (err) {
+      if (this.destroyed) return;
+      this.notice = { text: err instanceof Error ? err.message : String(err), isError: true };
+    } finally {
+      if (!this.destroyed) {
+        this.busy = false;
+        this.render();
+      }
+    }
+  }
+
   private async generateChallenge(): Promise<void> {
     if (this.busy) return;
     this.busy = true;
@@ -327,7 +521,12 @@ export class MobileSettingsController {
     this.render();
     try {
       this.challengeBaselineIds = new Set(this.devices.filter(d => !d.revokedAt).map(d => d.deviceId));
-      const ch = await this.client.createPairingChallenge();
+      // 旧 Core 不认识 scope（.strict() 400），仅在确认支持双作用域或选 remote_desktop 时传 scope
+      const ch = this.pairScope === 'remote_desktop'
+        ? await this.client.createPairingChallenge({ scope: 'remote_desktop' })
+        : this.capabilities?.remoteDesktopPairing === true
+          ? await this.client.createPairingChallenge({ scope: 'mobile_cockpit' })
+          : await this.client.createPairingChallenge();
       if (this.destroyed) return;
       this.challenge = ch;
       this.startChallengeTimers();
@@ -364,7 +563,10 @@ export class MobileSettingsController {
     }, 1000);
 
     const expectedChallengeId = this.challenge.challengeId;
-    // 配对码存活期间每 2 秒轻轮询设备表，检测新配对手机即刻收起二维码并给回执（绑定当前 challengeId，忽略过期旧响应）
+    const useStatusEndpoint = Boolean(this.challenge.scope && typeof this.client.pairingChallengeStatus === 'function');
+    let fallbackToDevices = !useStatusEndpoint;
+
+    // 新 Core 按 challengeId 精准查询状态（防止手机码与远端 Mac 码并存时互串）；旧 Core 退回设备集合比对
     this.pollTimer = setInterval(() => {
       if (this.destroyed || !this.challenge || this.challenge.challengeId !== expectedChallengeId) {
         this.clearChallengeTimers();
@@ -373,6 +575,31 @@ export class MobileSettingsController {
       if (this.now() >= expiresAtMs) {
         this.clearChallengeTimers();
         this.render();
+        return;
+      }
+      if (!fallbackToDevices && this.client.pairingChallengeStatus) {
+        void this.client.pairingChallengeStatus(expectedChallengeId).then(async st => {
+          if (this.destroyed || !this.challenge || this.challenge.challengeId !== expectedChallengeId) return;
+          if (st.status === 'consumed') {
+            this.challenge = null;
+            this.clearChallengeTimers();
+            const dev = st.consumedDevice;
+            const list = await this.client.mobileDevices().catch(() => null);
+            if (this.destroyed) return;
+            if (list) this.devices = list.devices;
+            this.notice = dev
+              ? { text: `已配对：${dev.deviceName} · ${dev.actor}` }
+              : { text: '配对成功' };
+            this.render();
+          } else if (st.status === 'expired') {
+            this.clearChallengeTimers();
+            this.render();
+          }
+        }).catch(err => {
+          if ((err as { status?: number }).status === 404) {
+            fallbackToDevices = true;
+          }
+        });
         return;
       }
       void this.client.mobileDevices().then(res => {
@@ -413,6 +640,24 @@ export class MobileSettingsController {
     }
   }
 
+  private async runSelfUnpair(): Promise<void> {
+    if (this.busy || !this.client.unpairSelf) return;
+    this.busy = true;
+    this.confirmSelfUnpair = false;
+    this.notice = null;
+    this.render();
+    try {
+      await this.client.unpairSelf();
+      if (this.destroyed) return;
+      this.onSelfUnpaired?.();
+    } catch (err) {
+      if (this.destroyed) return;
+      this.notice = { text: err instanceof Error ? err.message : String(err), isError: true };
+      this.busy = false;
+      this.render();
+    }
+  }
+
   private async toggleKeepAwake(enabled: boolean): Promise<void> {
     if (this.busy) return;
     this.busy = true;
@@ -449,16 +694,19 @@ export class MobileSettingsController {
     this.notice = null;
     this.render();
     try {
-      const patch: PushRelayPatch = {
-        provider: this.pushDraft.provider,
-        serverUrl: this.pushDraft.serverUrl.trim(),
-        topic: this.pushDraft.topic.trim(),
-        redacted: this.pushDraft.redacted,
-        suppressWhenDesktopActiveSeconds: suppressSec,
-        ...(confirmFullPreview ? { confirmFullPreview: true } : {}),
-        ...(this.pushDraft.clearSecret ? { clearSecret: true } : {}),
-        ...(this.transientSecret.trim() ? { secret: this.transientSecret.trim() } : {}),
-      };
+      const patch: PushRelayPatch = this.authKind === 'device'
+        ? { suppressWhenDesktopActiveSeconds: suppressSec }
+        : {
+            provider: this.pushDraft.provider,
+            serverUrl: this.pushDraft.serverUrl.trim(),
+            topic: this.pushDraft.topic.trim(),
+            redacted: this.pushDraft.redacted,
+            suppressWhenDesktopActiveSeconds: suppressSec,
+            ...(this.supportsMultiHost() ? { includeHostName: this.pushDraft.includeHostName } : {}),
+            ...(confirmFullPreview ? { confirmFullPreview: true } : {}),
+            ...(this.pushDraft.clearSecret ? { clearSecret: true } : {}),
+            ...(this.transientSecret.trim() ? { secret: this.transientSecret.trim() } : {}),
+          };
       const updated = await this.client.updatePushRelaySettings(patch);
       if (this.destroyed) return;
       this.pushSettings = updated;
@@ -467,6 +715,7 @@ export class MobileSettingsController {
         serverUrl: updated.serverUrl,
         topic: updated.topic,
         redacted: updated.redacted,
+        includeHostName: Boolean(updated.includeHostName),
         suppressWhenDesktopActiveSeconds: String(updated.suppressWhenDesktopActiveSeconds),
         clearSecret: false,
       };
@@ -506,26 +755,64 @@ export class MobileSettingsController {
     }
   }
 
+  private renderHostIdentitySection(): string {
+    const id = this.hostIdentity;
+    if (!id) return '';
+    const disabled = this.busy ? ' disabled' : '';
+    if (this.authKind === 'device') {
+      return `<section class="mob-section" aria-labelledby="mob-host-heading">
+        <div class="mob-section-head">
+          <h3 id="mob-host-heading" class="mob-h3">目标主机</h3>
+        </div>
+        <div class="mob-surface-row">
+          <div class="mob-row-main">
+            <span class="mob-text-16-m">${esc(id.hostName)}</span>
+            <span class="mob-text-14 mob-mono">${esc(id.hostId)}</span>
+          </div>
+        </div>
+      </section>`;
+    }
+    return `<section class="mob-section" aria-labelledby="mob-host-heading">
+      <div class="mob-section-head">
+        <h3 id="mob-host-heading" class="mob-h3">本机名称</h3>
+        <code class="mob-text-14 mob-mono">${esc(id.hostId)}</code>
+      </div>
+      <form class="mob-surface-row mob-host-form" data-mob-host-form novalidate>
+        <input class="mob-input" name="customName" type="text" maxlength="40" placeholder="${esc(id.osHostname)}" value="${esc(this.hostNameDraft)}" aria-label="本机显示名"${disabled} />
+        <button type="submit" class="mob-btn-subtle"${disabled}>保存名称</button>
+      </form>
+    </section>`;
+  }
+
   private renderChallengeSection(): string {
+    if (this.authKind === 'device') return '';
     const ch = this.challenge;
     const disabled = this.busy ? ' disabled' : '';
+    const showScopeTabs = this.supportsRemoteDesktopPairing();
+    const isRemoteMac = this.pairScope === 'remote_desktop';
+
+    const scopeTabsHtml = showScopeTabs
+      ? `<div class="hs-seg" role="tablist" aria-label="配对设备类型">
+          <button type="button" role="tab" class="hs-seg-btn${!isRemoteMac ? ' is-active' : ''}" aria-selected="${!isRemoteMac ? 'true' : 'false'}" data-mob-act="pair-scope" data-mob-pair-scope="mobile_cockpit"${disabled}>手机伴侣</button>
+          <button type="button" role="tab" class="hs-seg-btn${isRemoteMac ? ' is-active' : ''}" aria-selected="${isRemoteMac ? 'true' : 'false'}" data-mob-act="pair-scope" data-mob-pair-scope="remote_desktop"${disabled}>远端 Mac</button>
+        </div>`
+      : '';
+
+    const headingText = isRemoteMac ? '配对远端 Mac' : '配对手机';
+    const generateBtnText = isRemoteMac ? '生成远端配对码' : '生成配对二维码';
+
     if (!ch) {
       return `<section class="mob-section" aria-labelledby="mob-pair-heading">
         <div class="mob-section-head">
-          <h3 id="mob-pair-heading" class="mob-h3">配对手机</h3>
-          <button type="button" class="mob-btn-primary" data-mob-act="gen-challenge"${disabled}>生成配对二维码</button>
+          <h3 id="mob-pair-heading" class="mob-h3">${headingText}</h3>
+          <button type="button" class="mob-btn-primary" data-mob-act="gen-challenge"${disabled}>${generateBtnText}</button>
         </div>
+        ${scopeTabsHtml}
       </section>`;
     }
 
     const remainingMs = Date.parse(ch.expiresAt) - this.now();
     const expired = remainingMs <= 0;
-    let qrSvg = '';
-    try {
-      qrSvg = renderQrSvg(ch.qrPayload, { size: 200, label: 'Armil 手机配对二维码' });
-    } catch {
-      qrSvg = '<div class="mob-text-14">二维码超出容量，请使用下方手动配对码</div>';
-    }
     let localPort = '7420';
     try {
       const parsedPort = new URL(ch.endpoint).port;
@@ -547,11 +834,64 @@ export class MobileSettingsController {
         </div>`
       : '';
 
+    if (ch.scope === 'remote_desktop' || isRemoteMac) {
+      return `<section class="mob-section" aria-labelledby="mob-pair-heading">
+        <div class="mob-section-head">
+          <h3 id="mob-pair-heading" class="mob-h3">${headingText}</h3>
+          <button type="button" class="mob-btn-subtle" data-mob-act="gen-challenge"${disabled}>重新生成</button>
+        </div>
+        ${scopeTabsHtml}
+        ${tailscaleWarn}
+        <div class="mob-qr-stage mob-bundle-stage${expired ? ' is-expired' : ''}">
+          <div class="mob-qr-details">
+            ${ch.pairingBundle ? `<div class="mob-kv-row">
+              <span class="mob-kv-label">一键配对串</span>
+              <div class="mob-kv-val">
+                <button type="button" class="mob-btn-primary" data-mob-act="copy" data-copy-value="${esc(ch.pairingBundle)}"${expired ? ' disabled' : ''}>复制远端配对串</button>
+              </div>
+            </div>` : ''}
+            <div class="mob-kv-row">
+              <span class="mob-kv-label">本机地址</span>
+              <div class="mob-kv-val">
+                <code class="mob-mono">${esc(ch.endpoint)}</code>
+                <button type="button" class="mob-btn-ghost" data-mob-act="copy" data-copy-value="${esc(ch.endpoint)}">复制</button>
+              </div>
+            </div>
+            <div class="mob-kv-row">
+              <span class="mob-kv-label">一次性配对码</span>
+              <div class="mob-kv-val">
+                <code class="mob-code-lg">${esc(ch.code)}</code>
+                <button type="button" class="mob-btn-ghost" data-mob-act="copy" data-copy-value="${esc(ch.code)}">复制</button>
+              </div>
+            </div>
+            <div class="mob-kv-row">
+              <span class="mob-kv-label">有效期</span>
+              <div class="mob-kv-val">
+                ${
+                  expired
+                    ? `<span class="mob-tag-stop">已过期</span><button type="button" class="mob-btn-primary" data-mob-act="gen-challenge"${disabled}>重新生成</button>`
+                    : `<span class="mob-tag-accent mob-mono" data-mob-countdown>${formatCountdown(remainingMs)}</span>`
+                }
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>`;
+    }
+
+    let qrSvg = '';
+    try {
+      qrSvg = renderQrSvg(ch.qrPayload, { size: 200, label: 'Armil 手机配对二维码' });
+    } catch {
+      qrSvg = '<div class="mob-text-14">二维码超出容量，请使用下方手动配对码</div>';
+    }
+
     return `<section class="mob-section" aria-labelledby="mob-pair-heading">
       <div class="mob-section-head">
-        <h3 id="mob-pair-heading" class="mob-h3">配对手机</h3>
+        <h3 id="mob-pair-heading" class="mob-h3">${headingText}</h3>
         <button type="button" class="mob-btn-subtle" data-mob-act="gen-challenge"${disabled}>重新生成</button>
       </div>
+      ${scopeTabsHtml}
       ${tailscaleWarn}
       <div class="mob-qr-stage${expired ? ' is-expired' : ''}">
         <div class="mob-qr-frame" aria-hidden="${expired ? 'true' : 'false'}">${qrSvg}</div>
@@ -586,6 +926,7 @@ export class MobileSettingsController {
   }
 
   private renderDevicesSection(): string {
+    if (this.authKind === 'device') return '';
     const activeDevices = this.devices.filter(d => !d.revokedAt);
     const revokedDevices = this.devices.filter(d => Boolean(d.revokedAt));
     const disabled = this.busy ? ' disabled' : '';
@@ -593,12 +934,17 @@ export class MobileSettingsController {
     const activeRows = activeDevices.length
       ? activeDevices.map(dev => {
         const confirming = this.confirmRevokeId === dev.deviceId;
-        const platformText = `${platformLabel(dev.platform)}${dev.appVersion ? ` ${dev.appVersion}` : ''}`;
+        const platformText = `${platformLabel(dev)}${dev.appVersion ? ` ${dev.appVersion}` : ''}`;
         const activeText = formatRelativeTime(dev.lastSeenAt, this.now());
+        const metaParts = [
+          dev.actor ? esc(dev.actor) : '',
+          `<span class="mob-nowrap">${esc(platformText)}</span>`,
+          `<span class="mob-nowrap">${esc(activeText)}</span>`,
+        ].filter(Boolean);
         return `<div class="mob-surface-row" data-device-row="${esc(dev.deviceId)}">
           <div class="mob-row-main">
             <span class="mob-text-16-m">${esc(dev.deviceName)}</span>
-            <span class="mob-text-14 mob-mono">${esc(dev.actor)} · <span class="mob-nowrap">${esc(platformText)}</span> · <span class="mob-nowrap">${esc(activeText)}</span></span>
+            <span class="mob-text-14 mob-mono">${metaParts.join(' · ')}</span>
           </div>
           <div class="mob-row-actions">
             ${
@@ -610,7 +956,7 @@ export class MobileSettingsController {
           </div>
         </div>`;
       }).join('')
-      : '<div class="mob-surface-row"><span class="mob-text-14">暂无已配对移动设备</span></div>';
+      : '<div class="mob-surface-row"><span class="mob-text-14">暂无已配对设备</span></div>';
 
     const revokedRows = revokedDevices.length
       ? revokedDevices.map(dev => `<div class="mob-surface-row is-muted">
@@ -626,6 +972,35 @@ export class MobileSettingsController {
         <h3 id="mob-devices-heading" class="mob-h3">已配对设备（${activeDevices.length}）</h3>
       </div>
       <div class="mob-stack">${activeRows}${revokedRows}</div>
+    </section>`;
+  }
+
+  private renderRemotePolicySection(): string {
+    if (this.authKind === 'device' || !this.remotePolicy) return '';
+    const disabled = this.busy ? ' disabled' : '';
+    return `<section class="mob-section" aria-labelledby="mob-policy-heading">
+      <div class="mob-section-head">
+        <h3 id="mob-policy-heading" class="mob-h3">远端 Mac 访问边界</h3>
+      </div>
+      <form class="mob-form" data-mob-policy-form novalidate>
+        <div class="mob-form-grid">
+          <label class="mob-field mob-field-wide">
+            <span class="mob-kv-label">远端权限模式上限</span>
+            <select class="mob-input" name="permissionModeCap"${disabled}>
+              <option value="none"${this.remoteCapDraft === 'none' ? ' selected' : ''}>不限制（遵循各会话与引擎默认）</option>
+              <option value="auto"${this.remoteCapDraft === 'auto' ? ' selected' : ''}>最高允许自动判断（禁止远端 bypassPermissions）</option>
+              <option value="default"${this.remoteCapDraft === 'default' ? ' selected' : ''}>最高允许逐项询问（default）</option>
+            </select>
+          </label>
+          <label class="mob-field mob-field-wide">
+            <span class="mob-kv-label">允许远端新增/重定位项目的根目录（每行一个绝对路径，留空表示仅操作已有项目）</span>
+            <textarea class="mob-input mob-mono" name="allowedProjectRoots" rows="2" spellcheck="false" placeholder="/Users/me/code"${disabled}>${esc(this.remoteRootsDraft)}</textarea>
+          </label>
+        </div>
+        <div class="mob-row-actions">
+          <button type="submit" class="mob-btn-subtle"${disabled}>保存策略</button>
+        </div>
+      </form>
     </section>`;
   }
 
@@ -677,10 +1052,40 @@ export class MobileSettingsController {
     const saved = this.pushSettings;
     if (!d || !saved) return '';
     const disabled = this.busy ? ' disabled' : '';
+    const testDisabled = this.busy || saved.provider === 'none' ? ' disabled' : '';
+
+    if (this.authKind === 'device') {
+      const providerLabel = saved.provider === 'none' ? '未开启' : saved.provider;
+      const redactLabel = saved.redacted ? '脱敏推送' : '全文预览';
+      return `<section class="mob-section" aria-labelledby="mob-push-heading">
+        <div class="mob-section-head">
+          <h3 id="mob-push-heading" class="mob-h3">推送中继（Push Relay）</h3>
+        </div>
+        <div class="mob-surface-row">
+          <div class="mob-row-main">
+            <span class="mob-text-16-m">${esc(providerLabel)} · ${esc(redactLabel)}</span>
+            <span class="mob-text-14">目标地址、密钥与脱敏开关仅目标 Mac 本机可修改</span>
+          </div>
+        </div>
+        <form class="mob-form" data-mob-push-form novalidate>
+          <div class="mob-form-grid">
+            <label class="mob-field">
+              <span class="mob-kv-label">桌面活跃静默（秒）</span>
+              <input class="mob-input mob-mono" type="number" name="suppressSeconds" min="0" max="600" step="1" value="${esc(d.suppressWhenDesktopActiveSeconds)}"${disabled} />
+            </label>
+          </div>
+          <div class="mob-row-actions">
+            <button type="submit" class="mob-btn-primary"${disabled}>保存静默秒数</button>
+            <button type="button" class="mob-btn-subtle" data-mob-act="test-push"${testDisabled}>发送测试推送</button>
+          </div>
+        </form>
+      </section>`;
+    }
+
     const showServer = d.provider !== 'none';
     const showTopic = d.provider === 'ntfy';
     const showSecret = d.provider !== 'none';
-    const testDisabled = this.busy || saved.provider === 'none' ? ' disabled' : '';
+    const showIncludeHostName = this.supportsMultiHost();
     const hasSavedSecretForTarget = saved.hasSecret
       && d.provider === saved.provider
       && d.serverUrl.trim().replace(/\/+$/, '') === saved.serverUrl;
@@ -745,12 +1150,37 @@ export class MobileSettingsController {
           <input type="checkbox" name="redacted"${d.redacted ? ' checked' : ''}${disabled} />
           <span class="mob-text-14">推送内容脱敏（仅发会话编号与事件类型）</span>
         </label>
+        ${showIncludeHostName ? `<label class="mob-check-row">
+          <input type="checkbox" name="includeHostName"${d.includeHostName ? ' checked' : ''}${disabled} />
+          <span class="mob-text-14">推送标题包含本机名</span>
+        </label>` : ''}
         ${fullPreviewConfirm}
         <div class="mob-row-actions">
           <button type="submit" class="mob-btn-primary"${disabled}>保存配置</button>
           <button type="button" class="mob-btn-subtle" data-mob-act="test-push"${testDisabled}>发送测试推送</button>
         </div>
       </form>
+    </section>`;
+  }
+
+  private renderSelfUnpairSection(): string {
+    if (this.authKind !== 'device' || !this.client.unpairSelf) return '';
+    const disabled = this.busy ? ' disabled' : '';
+    return `<section class="mob-section" aria-labelledby="mob-unpair-heading">
+      <div class="mob-section-head">
+        <h3 id="mob-unpair-heading" class="mob-h3">远端绑定</h3>
+      </div>
+      <div class="mob-surface-row">
+        <div class="mob-row-main">
+          <span class="mob-text-16-m">解除当前 Mac 与目标主机的配对</span>
+        </div>
+        <div class="mob-row-actions">
+          ${this.confirmSelfUnpair
+            ? `<button type="button" class="mob-btn-subtle" data-mob-act="cancel-self-unpair"${disabled}>取消</button>
+               <button type="button" class="mob-btn-stop" data-mob-act="confirm-self-unpair"${disabled}>确认解除绑定</button>`
+            : `<button type="button" class="mob-btn-subtle" data-mob-act="arm-self-unpair"${disabled}>解除本机绑定</button>`}
+        </div>
+      </div>
     </section>`;
   }
 
@@ -770,12 +1200,17 @@ export class MobileSettingsController {
     const bodyHtml = this.error
       ? `<div class="mob-notice is-error" role="alert">${esc(this.error)}</div>`
       : this.loading && !this.keepAwake
-      ? '<div class="mob-surface-row"><span class="mob-text-14">正在读取移动端配置…</span></div>'
-      : `${this.renderChallengeSection()}${this.renderDevicesSection()}${this.renderKeepAwakeSection()}${this.renderPushRelaySection()}`;
+      ? '<div class="mob-surface-row"><span class="mob-text-14">正在读取连接配置…</span></div>'
+      : `${this.renderHostIdentitySection()}${this.renderChallengeSection()}${this.renderDevicesSection()}${this.renderRemotePolicySection()}${this.renderKeepAwakeSection()}${this.renderPushRelaySection()}${this.renderSelfUnpairSection()}`;
 
+    const titleText = this.authKind === 'device'
+      ? '远端主机设置'
+      : this.capabilities?.multiHost
+        ? '远程连接与设备'
+        : '移动端与家机连接';
     this.container.innerHTML = `<div class="mob-root${this.mode === 'dialog' ? ' is-dialog' : ''}">
       <div class="mob-top-head">
-        <h2 class="mob-h2">移动端与家机连接</h2>
+        <h2 class="mob-h2">${titleText}</h2>
         ${headActions}
       </div>
       ${noticeHtml}

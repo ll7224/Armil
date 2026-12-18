@@ -6,11 +6,14 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { HealthCapabilitiesResponse } from './api.js';
 import type { StageCollaborationPatch } from './cockpit.js';
+import { isLoopbackCoreUrl } from './hosts.js';
 import type {
   CoreManagedBy,
   CoreRestartResponse,
   CoreRestartRunningSession,
 } from './types.js';
+
+export { isLoopbackCoreUrl };
 
 export interface ExpectedCoreVersion {
   desktopVersion: string;
@@ -139,16 +142,6 @@ export function evaluateCoreSyncState(
   };
 }
 
-export function isLoopbackCoreUrl(baseUrl: string): boolean {
-  try {
-    const { hostname } = new URL(baseUrl);
-    const host = hostname.toLowerCase();
-    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
-  } catch {
-    return false;
-  }
-}
-
 export function isLegacyCollabPatchError(
   error: unknown,
   patch: { strategyScope?: unknown; returnAfterTurn?: unknown } | undefined,
@@ -217,6 +210,8 @@ export interface RestartAndWaitOptions {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** 覆盖 Tauri 探测，方便单测 */
   isTauri?: () => boolean;
+  /** 是否确认为本机同机核心（默认仅当 isLoopbackCoreUrl 为真；端口转发或显式远端应传 false） */
+  isLocalCore?: () => boolean;
   /** CR-03 macOS launchd 窄兜底命令（仅同机回环 404 时触发） */
   invokeLaunchdFallback?: () => Promise<string>;
   onPhase?: (phase: 'requesting' | 'fallback_launchd' | 'polling') => void;
@@ -249,6 +244,7 @@ export async function restartAndWaitForCore(options: RestartAndWaitOptions): Pro
     now = Date.now,
     sleep = defaultSleep,
     isTauri = isTauriRuntime,
+    isLocalCore,
     invokeLaunchdFallback = defaultInvokeLaunchdCoreRestart,
     onPhase,
   } = options;
@@ -289,8 +285,8 @@ export async function restartAndWaitForCore(options: RestartAndWaitOptions): Pro
       };
     }
     if (err.status === 404) {
-      const loopback = isLoopbackCoreUrl(client.baseUrl);
-      if (loopback && isTauri()) {
+      const localCore = isLocalCore ? isLocalCore() : isLoopbackCoreUrl(client.baseUrl);
+      if (localCore && isTauri()) {
         onPhase?.('fallback_launchd');
         try {
           await invokeLaunchdFallback();
@@ -309,7 +305,7 @@ export async function restartAndWaitForCore(options: RestartAndWaitOptions): Pro
       } else {
         return {
           outcome: 'remote_legacy',
-          message: loopback
+          message: localCore
             ? '当前核心版本较旧尚未提供重启接口，请在桌面端 App 中操作或在终端执行 launchctl kickstart -k gui/$(id -u)/local.agent-os.core'
             : '远端核心版本较旧，尚未支持接口重启，请先在远端主机重启核心服务并更新至最新版。',
         };

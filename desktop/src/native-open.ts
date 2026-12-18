@@ -1,6 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
 import { inTauri } from './credentials.js';
+import { isLoopbackCoreUrl } from './hosts.js';
 import { classifyHref } from './links.js';
+
+export { isLoopbackCoreUrl };
 
 /**
  * 把链接与文件交给系统：网页用默认浏览器打开，worktree 里的文件在 Finder 中显示或用默认应用打开，
@@ -36,28 +39,51 @@ export interface NativeOpener {
 }
 
 /**
- * 判断核心地址是否指向本机回环地址（`127.0.0.0/8`、`localhost`、`::1`）。
- * 桌面端用它区分「同机 Tauri 核心」与「远端核心 / 浏览器模式」，决定是否调用原生目录选择、Finder 与终端。
+ * 按当前连接是否为本机同机核心动态收口本地文件系统与外部应用能力：
+ * 远端 Mac、非默认回环端口隧道（未确认）或浏览器模式下，绝不调用 Finder / Terminal / IDE / 文件夹选择器，
+ * 但保留 `url()` 用于在本机默认浏览器打开网页链接。
  */
-export function isLoopbackCoreUrl(baseUrl: string): boolean {
-  const trimmed = baseUrl.trim();
-  if (!trimmed) return false;
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-  const host = parsed.hostname.toLowerCase();
-  if (host === 'localhost' || host === '::1' || host === '[::1]') return true;
-  if (/^127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(host)) {
-    return host.split('.').every(part => {
-      const value = Number(part);
-      return Number.isInteger(value) && value >= 0 && value <= 255;
-    });
-  }
-  return false;
+export function scopedOpener(base: NativeOpener, isLocal: () => boolean): NativeOpener {
+  const remoteErr = (action: string) => new Error(`远端主机不支持${action}`);
+  return {
+    get canOpenPaths(): boolean {
+      return Boolean(base.canOpenPaths && isLocal());
+    },
+    url: url => base.url(url),
+    async path(worktree, path, reveal) {
+      if (!isLocal()) throw remoteErr('打开本机文件');
+      return base.path(worktree, path, reveal);
+    },
+    async openWithApp(worktree, path, app) {
+      if (!isLocal()) throw remoteErr('用外部应用打开本机文件');
+      if (!base.openWithApp) throw new Error('当前环境不支持用外部应用打开本机文件');
+      return base.openWithApp(worktree, path, app);
+    },
+    async availableApps() {
+      if (!isLocal() || !base.availableApps) return [];
+      return base.availableApps();
+    },
+    async revealSkillPath(root, path) {
+      if (!isLocal()) throw remoteErr('在 Finder 中显示技能路径');
+      if (!base.revealSkillPath) throw new Error('当前环境不支持在 Finder 中显示');
+      return base.revealSkillPath(root, path);
+    },
+    async pickFolders(options) {
+      if (!isLocal()) throw remoteErr('调用系统文件夹选择器');
+      if (!base.pickFolders) throw new Error('当前环境不支持调用系统文件夹选择器');
+      return base.pickFolders(options);
+    },
+    async openProjectInFinder(workspaceDir) {
+      if (!isLocal()) throw remoteErr('在 Finder 中打开项目');
+      if (!base.openProjectInFinder) throw new Error('当前环境不支持在 Finder 中打开项目');
+      return base.openProjectInFinder(workspaceDir);
+    },
+    async openProjectInTerminal(workspaceDir) {
+      if (!isLocal()) throw remoteErr('在终端中打开项目');
+      if (!base.openProjectInTerminal) throw new Error('当前环境不支持在终端中打开项目');
+      return base.openProjectInTerminal(workspaceDir);
+    },
+  };
 }
 
 export function desktopOpener(): NativeOpener {

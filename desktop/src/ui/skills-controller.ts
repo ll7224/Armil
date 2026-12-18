@@ -397,7 +397,7 @@ export class SkillsController {
     const fallbackRoot = isSingleFile ? parentDirOf(skill.resolvedPath) : skill.resolvedPath;
     const rootPath = this.state.content?.skillId === skillId ? this.state.content.rootPath : fallbackRoot;
     const targetPath = this.state.content?.skillId === skillId ? this.state.content.resolvedPath : skill.entryFilePath;
-    if (!this.host.opener.revealSkillPath) {
+    if (!this.host.opener.canOpenPaths || !this.host.opener.revealSkillPath) {
       await this.copyPath(targetPath);
       return;
     }

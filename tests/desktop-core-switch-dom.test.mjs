@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 
 test('switching cores from the factory or cockpit preserves both saved tokens; disconnect still removes only the current token', async t => {
-  const dom = new JSDOM('<div id="app"></div>', { url: 'http://core-switch-component.invalid/' });
+  const dom = new JSDOM('<div id="app"></div>', { url: 'https://core-switch-component.invalid/' });
   const originals = new Map(['window', 'document', 'FormData', 'AbortController', 'fetch'].map(key => [key, globalThis[key]]));
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, FormData: dom.window.FormData, AbortController: dom.window.AbortController });
   const { CoreClient } = await import('../desktop/src/api.ts');
@@ -12,8 +12,8 @@ test('switching cores from the factory or cockpit preserves both saved tokens; d
   const { CockpitApp } = await import('../desktop/src/ui/cockpit.ts');
   const { topBar } = await import('../desktop/src/ui/lobby.ts');
   const { renderConnect } = await import('../desktop/src/ui/connect.ts');
-  const oldCore = 'http://core-switch-component.invalid';
-  const newCore = 'http://other-core-switch-component.invalid';
+  const oldCore = 'https://core-switch-component.invalid';
+  const newCore = 'https://other-core-switch-component.invalid';
   await saveToken(oldCore, 'old-core-fixture');
   await saveToken(newCore, 'new-core-fixture');
   const snapshot = { available: true, project: { id: 'p', name: '偃师' }, agents: [], items: [], todayInterventions: { called: 0, proactive: 0, acceptance: 0, handoff: 0, escape: 0 } };
@@ -63,19 +63,26 @@ test('switching cores from the factory or cockpit preserves both saved tokens; d
 
   const connected = [];
   const requests = [];
-  globalThis.fetch = async (url, options = {}) => { requests.push({ url, headers: options.headers }); return Response.json({ projects: [] }); };
+  globalThis.fetch = async (url, options = {}) => {
+    const pathname = new URL(url).pathname;
+    requests.push({ url, pathname, headers: options.headers });
+    if (pathname === '/api/v1/health') return Response.json({ ok: true });
+    if (pathname === '/api/v1/auth/whoami') return Response.json({ kind: 'admin', actor: 'admin', hostId: 'host_old', hostName: '旧机' });
+    return Response.json({ projects: [] });
+  };
   renderConnect(root, client => connected.push(client));
   root.querySelector('[name="url"]').value = oldCore;
   root.querySelector('form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
   const deadline = Date.now() + 2500;
   while (!connected.length) { if (Date.now() > deadline) throw new Error('saved connection timed out'); await new Promise(resolve => setTimeout(resolve, 5)); }
   assert.equal(connected[0].token, 'old-core-fixture');
-  assert.equal(requests.find(request => request.url.endsWith('/projects')).headers.authorization, 'Bearer old-core-fixture');
+  assert.equal(requests.find(request => request.pathname === '/api/v1/auth/whoami').headers.authorization, 'Bearer old-core-fixture');
 
+  const reqCountBeforeUnknown = requests.length;
   renderConnect(root, () => assert.fail('an unknown core must not receive another core’s saved token'));
-  root.querySelector('[name="url"]').value = 'http://unknown-core.invalid';
+  root.querySelector('[name="url"]').value = 'https://unknown-core.invalid';
   root.querySelector('form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
   await new Promise(resolve => setImmediate(resolve));
   assert.match(root.querySelector('[role="alert"]').textContent, /尚未保存令牌/);
-  assert.equal(requests.length, 2, 'the unknown core receives no health or authenticated requests');
+  assert.equal(requests.length, reqCountBeforeUnknown, 'the unknown core receives no health or authenticated requests');
 });

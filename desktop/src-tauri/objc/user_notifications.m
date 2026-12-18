@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-typedef void (*AgentOSClickCallback)(const char *work_item_id);
+typedef void (*AgentOSClickCallback)(const char *work_item_id, const char *host_id, const char *delegation_id);
 typedef void (*AgentOSStatusCallback)(void *ctx, int32_t status, const char *error_utf8);
 
 static AgentOSClickCallback g_click_callback = NULL;
@@ -63,7 +63,15 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     if ([workItemId isKindOfClass:[NSString class]] && g_click_callback != NULL) {
         const char *utf8 = [(NSString *)workItemId UTF8String];
         if (utf8 != NULL) {
-            g_click_callback(utf8);
+            id hostIdObj = userInfo[@"hostId"];
+            const char *hostUtf8 = ([hostIdObj isKindOfClass:[NSString class]] && [(NSString *)hostIdObj length] > 0)
+                ? [(NSString *)hostIdObj UTF8String]
+                : NULL;
+            id delegationIdObj = userInfo[@"delegationId"];
+            const char *delegationUtf8 = ([delegationIdObj isKindOfClass:[NSString class]] && [(NSString *)delegationIdObj length] > 0)
+                ? [(NSString *)delegationIdObj UTF8String]
+                : NULL;
+            g_click_callback(utf8, hostUtf8, delegationUtf8);
         }
     }
     completionHandler();
@@ -132,6 +140,8 @@ void agent_os_un_send(
     const char *body,
     const char *group,
     const char *work_item_id,
+    const char *host_id,
+    const char *delegation_id,
     void *ctx,
     AgentOSStatusCallback callback
 ) {
@@ -154,7 +164,19 @@ void agent_os_un_send(
     }
     NSString *taskId = utf8_or_empty(work_item_id);
     if (taskId.length > 0) {
-        content.userInfo = @{ @"workItemId": taskId, @"key": ident };
+        NSMutableDictionary *info = [NSMutableDictionary dictionaryWithDictionary:@{
+            @"workItemId": taskId,
+            @"key": ident,
+        }];
+        NSString *hostStr = utf8_or_empty(host_id);
+        if (hostStr.length > 0) {
+            info[@"hostId"] = hostStr;
+        }
+        NSString *delegationStr = utf8_or_empty(delegation_id);
+        if (delegationStr.length > 0) {
+            info[@"delegationId"] = delegationStr;
+        }
+        content.userInfo = info;
     }
     UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:ident content:content trigger:nil];
     [center addNotificationRequest:request withCompletionHandler:^(NSError * _Nullable error) {

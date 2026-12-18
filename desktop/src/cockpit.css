@@ -7311,3 +7311,410 @@ button.session-user-fault-dot:disabled { opacity: 0.45; cursor: default; }
     padding: 0 8px;
   }
 }
+
+
+/* ==================== 多主机切换器与远端 Mac 接入弹层（MH-DESK-02，严守 DESIGN.md） ==================== */
+.hs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 8px;
+}
+.hs-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: transparent;
+  transition: background-color 140ms ease;
+}
+.hs-row:hover {
+  background: var(--surface-hover);
+}
+.hs-row.is-active {
+  background: var(--accent-soft);
+}
+.hs-row.is-revoked {
+  opacity: 0.72;
+}
+.hs-row-hit {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.hs-row-hit:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+.hs-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 8px;
+  background: var(--text-secondary);
+}
+.hs-dot.is-active {
+  background: var(--accent);
+}
+.hs-dot.is-online {
+  background: var(--text-primary);
+}
+.hs-dot.is-hollow {
+  background: transparent;
+  border: 1.5px solid var(--text-secondary);
+  box-sizing: border-box;
+}
+.hs-row-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.hs-row-name {
+  font: 500 16px/1.35 var(--ui);
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hs-row-meta {
+  font: 400 14px/1.4 var(--mono);
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hs-badge {
+  flex: none;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font: 500 14px/24px var(--mono);
+  text-align: center;
+}
+.hs-row-reveal {
+  flex: none;
+  display: none;
+  align-items: center;
+  gap: 4px;
+}
+.hs-row:hover .hs-row-reveal,
+.hs-row:focus-within .hs-row-reveal {
+  display: inline-flex;
+}
+.hs-inline-form {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.hs-inline-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--canvas);
+  color: var(--text-primary);
+  font: 400 14px/1.5 var(--ui);
+}
+.hs-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.hs-inline-actions .hs-btn-accent,
+.hs-inline-actions .hs-btn-subtle {
+  padding: 8px 14px;
+}
+.hs-confirm-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font: 500 14px/1.5 var(--ui);
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hs-add-btn {
+  margin-top: 4px;
+  color: var(--accent);
+  font-weight: 500;
+}
+.hs-seg {
+  display: inline-flex;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--surface);
+  align-self: flex-start;
+}
+.hs-seg-btn {
+  padding: 8px 16px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: 500 14px/1.4 var(--ui);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.hs-seg-btn.is-active {
+  background: var(--canvas);
+  color: var(--text-primary);
+}
+.hs-dialog {
+  width: min(520px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 24px;
+  background: var(--canvas);
+  color: var(--text-primary);
+  overflow: auto;
+}
+.hs-dialog::backdrop {
+  background: rgba(24, 24, 24, 0.24);
+}
+.hs-dialog-box {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  padding: 36px;
+}
+.hs-dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.hs-dialog-title {
+  margin: 0;
+  font: 600 18px/1.35 var(--ui);
+  color: var(--text-primary);
+}
+.hs-dialog-form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.hs-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.hs-label {
+  font: 500 14px/1.4 var(--ui);
+  color: var(--text-secondary);
+}
+.hs-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--canvas);
+  color: var(--text-primary);
+  font: 400 14px/1.5 var(--ui);
+}
+.hs-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.hs-mono {
+  font-family: var(--mono);
+}
+.hs-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font: 400 14px/1.5 var(--ui);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.hs-error {
+  margin: 0;
+  padding: 12px 16px;
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text-primary);
+  font: 500 14px/1.5 var(--ui);
+}
+.hs-conflict {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--surface);
+}
+.hs-conflict-msg {
+  margin: 0;
+  font: 400 14px/1.5 var(--ui);
+  color: var(--text-primary);
+}
+.hs-dialog-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  margin-top: 8px;
+}
+.hs-btn-accent,
+.hs-btn-subtle,
+.hs-btn-ghost,
+.hs-btn-danger {
+  padding: 8px 16px;
+  border: 0;
+  border-radius: 8px;
+  font: 500 14px/1.4 var(--ui);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, opacity 140ms ease;
+}
+.hs-btn-accent {
+  background: var(--accent);
+  color: var(--on-accent);
+  padding: 12px 24px;
+}
+.hs-btn-subtle {
+  background: var(--surface);
+  color: var(--text-primary);
+  padding: 12px 20px;
+}
+.hs-btn-subtle:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+.hs-btn-ghost {
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 8px 12px;
+}
+.hs-btn-ghost:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+.hs-btn-danger {
+  background: var(--text-primary);
+  color: var(--text-inverse);
+}
+.hs-btn-accent:disabled,
+.hs-btn-subtle:disabled,
+.hs-btn-ghost:disabled,
+.hs-btn-danger:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.mob-host-form {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 12px;
+}
+.mob-host-form .mob-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: auto;
+}
+.mob-root select.mob-input {
+  padding-right: 28px;
+}
+.mob-bundle-stage {
+  grid-template-columns: 1fr;
+}
+.cockpit-core-host-title {
+  display: block;
+  font: 600 16px/1.35 var(--ui);
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cockpit-host-switcher-slot {
+  padding: 4px 0 8px;
+}
+.connect-saved-hosts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.host-recovery-card {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  width: min(480px, calc(100vw - 32px));
+  padding: 36px;
+  border: 1px solid var(--border);
+  border-radius: 24px;
+  background: var(--canvas);
+}
+.host-recovery-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.host-recovery-head h2,
+.host-recovery-title {
+  margin: 0;
+  font: 600 18px/1.35 var(--ui);
+  color: var(--text-primary);
+}
+.host-recovery-target,
+.host-recovery-meta {
+  margin: 0;
+  font: 400 14px/1.6 var(--mono);
+  color: var(--text-secondary);
+}
+.host-recovery-detail {
+  margin: 0;
+  font: 400 14px/1.6 var(--ui);
+  color: var(--text-primary);
+}
+.host-recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.host-recovery-others {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+}
+.host-recovery-others-title {
+  font: 500 14px/1.4 var(--ui);
+  color: var(--text-secondary);
+}
+.host-recovery-other-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .hs-row,
+  .hs-row-reveal,
+  .hs-seg-btn,
+  .hs-btn-accent,
+  .hs-btn-subtle,
+  .hs-btn-ghost,
+  .hs-btn-danger {
+    transition: none;
+  }
+}

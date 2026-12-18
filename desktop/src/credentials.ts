@@ -13,6 +13,28 @@ import { invoke } from '@tauri-apps/api/core';
 const URL_KEY = 'agent-os.coreUrl';
 const THEME_KEY = 'agent-os.theme';
 const SEEN_KEY = 'agent-os.lastSeen';
+/** 多主机注册表仅保存非机密主机元信息（hostId / baseUrl / alias / keychainAccount 引用），绝不保存令牌 */
+const HOST_METADATA_KEYS = new Set(['agent-os.savedHosts.v1', 'agent-os.activeHostId.v1']);
+
+export interface ScopedMetadataStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+/** 仅供 hosts.ts 读写白名单内的非机密主机清单键；禁止任意键落盘以保证令牌绝不进入浏览器存储 */
+export function hostMetadataStorage(): ScopedMetadataStorage | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    return {
+      getItem: key => (HOST_METADATA_KEYS.has(key) ? localStorage.getItem(key) : null),
+      setItem: (key, value) => { if (HOST_METADATA_KEYS.has(key)) localStorage.setItem(key, value); },
+      removeItem: key => { if (HOST_METADATA_KEYS.has(key)) localStorage.removeItem(key); },
+    };
+  } catch {
+    return null;
+  }
+}
 
 /**
  * 非机密的界面偏好（最近用过的斜杠命令、最近用过的模型、驾驶舱里手动忽略的系统事件）：只能读写这些具名的键，调用方不能传任意键，
@@ -21,20 +43,74 @@ const SEEN_KEY = 'agent-os.lastSeen';
 const PREFERENCE_KEYS = { collaborationDefaults: 'yanshi.cockpit.collaborationDefaults.v3', recentSlash: 'yanshi.cockpit.recentSlash.v1', recentModels: 'yanshi.cockpit.recentModels.v1', dismissedSystemEvents: 'yanshi:dismissed-system-events', workspaceModes: 'yanshi.cockpit.workspaceModes.v1', newSessionProject: 'yanshi.cockpit.newSessionProject.v1', collapsedProjects: 'yanshi.cockpit.collapsedProjects.v1', cockpitNavWidthPx: 'yanshi.cockpit.navWidthPx.v1', workbenchWidthPct: 'yanshi.cockpit.workbenchWidthPct.v1', workbenchAutoSave: 'yanshi.cockpit.workbenchAutoSave.v1', workbenchTreeOpen: 'yanshi.cockpit.workbenchTreeOpen.v1' } as const;
 export type PreferenceName = keyof typeof PREFERENCE_KEYS;
 
+/** 按主机分桶存储的业务状态（不同 Mac 的项目/会话上下文互不污染）；其余为跨机全局 UI 偏好 */
+const HOST_SCOPED_PREFERENCES = new Set<PreferenceName>([
+  'newSessionProject',
+  'collapsedProjects',
+  'workspaceModes',
+  'dismissedSystemEvents',
+]);
+
+let activePreferenceHostScope: string | undefined;
+
+/** 设置当前激活主机的偏好分桶命名空间（切机时由 main.ts 切换；undefined 表示默认主桶） */
+export function setActiveHostPreferenceScope(hostScope: string | undefined): void {
+  activePreferenceHostScope = hostScope?.trim() || undefined;
+}
+
+export function getActiveHostPreferenceScope(): string | undefined {
+  return activePreferenceHostScope;
+}
+
+/**
+ * 将按主机分桶的非机密偏好（折叠项目/新建默认项目/工作区模式/忽略系统事件）从旧作用域平滑迁移至新作用域
+ *（例如 `legacy-primary` 首次经 `/auth/whoami` 取得真实 `hostId` 时，同时兜底搬迁旧无后缀键）。
+ * 仅在目标键尚未存在时写入，绝不覆盖新桶已有配置。
+ */
+export function migrateHostPreferenceScope(fromScope: string, toScope: string): void {
+  const from = fromScope.trim();
+  const to = toScope.trim();
+  if (!from || !to || from === to) return;
+  try {
+    if (typeof localStorage === 'undefined') return;
+    for (const name of HOST_SCOPED_PREFERENCES) {
+      const baseKey = PREFERENCE_KEYS[name];
+      const destKey = `${baseKey}@${to}`;
+      if (localStorage.getItem(destKey) !== null) continue;
+      const fromVal = localStorage.getItem(`${baseKey}@${from}`)
+        ?? (from === 'legacy-primary' ? localStorage.getItem(baseKey) : null);
+      if (fromVal !== null) {
+        localStorage.setItem(destKey, fromVal);
+      }
+    }
+  } catch { /* best effort */ }
+}
+
 /** 读一项界面偏好（JSON）；没有、解析失败或浏览器存储不可用时返回 fallback */
-export function loadPreference<T>(name: PreferenceName, fallback: T): T {
+export function loadPreference<T>(name: PreferenceName, fallback: T, hostScope?: string): T {
   try {
     if (typeof localStorage === 'undefined') return fallback;
-    const raw = localStorage.getItem(PREFERENCE_KEYS[name]);
+    const baseKey = PREFERENCE_KEYS[name];
+    const scope = hostScope ?? activePreferenceHostScope;
+    if (scope && HOST_SCOPED_PREFERENCES.has(name)) {
+      const scopedRaw = localStorage.getItem(`${baseKey}@${scope}`);
+      if (scopedRaw !== null) return JSON.parse(scopedRaw) as T;
+      // 首次从旧单机升级到多主机：仅 legacy-primary 主桶兼容回退旧无后缀键，新远端主机不串读旧本机数据
+      if (scope !== 'legacy-primary') return fallback;
+    }
+    const raw = localStorage.getItem(baseKey);
     return raw ? JSON.parse(raw) as T : fallback;
   } catch { return fallback; }
 }
 
 /** 写一项界面偏好（JSON）；存储不可用或超出配额时放弃，只影响下次的便利 */
-export function savePreference(name: PreferenceName, value: unknown): void {
+export function savePreference(name: PreferenceName, value: unknown, hostScope?: string): void {
   try {
     if (typeof localStorage === 'undefined') return;
-    localStorage.setItem(PREFERENCE_KEYS[name], JSON.stringify(value));
+    const baseKey = PREFERENCE_KEYS[name];
+    const scope = hostScope ?? activePreferenceHostScope;
+    const key = scope && HOST_SCOPED_PREFERENCES.has(name) ? `${baseKey}@${scope}` : baseKey;
+    localStorage.setItem(key, JSON.stringify(value));
   } catch { /* ignore storage quota errors */ }
 }
 
