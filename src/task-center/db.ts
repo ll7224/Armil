@@ -1920,6 +1920,44 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       );
     `,
   },
+  {
+    // v72：多主机远端桌面设备令牌（扩展 platform='macos'、scope 作用域与表级联合约束，MH-CORE-01）
+    version: 72,
+    sql: `
+      CREATE TABLE device_tokens_v72 (
+        id TEXT PRIMARY KEY,
+        device_name TEXT NOT NULL,
+        platform TEXT NOT NULL CHECK (platform IN ('ios', 'android', 'macos', 'other')),
+        scope TEXT NOT NULL DEFAULT 'mobile_cockpit'
+          CHECK (scope IN ('mobile_cockpit', 'remote_desktop')),
+        app_version TEXT NOT NULL DEFAULT '',
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        last_seen_at TEXT,
+        revoked_at TEXT,
+        CHECK (
+          (scope = 'remote_desktop' AND platform = 'macos')
+          OR
+          (scope = 'mobile_cockpit' AND platform IN ('ios', 'android', 'other'))
+        )
+      );
+
+      INSERT INTO device_tokens_v72 (
+        id, device_name, platform, scope, app_version, token_hash, created_at, last_seen_at, revoked_at
+      )
+      SELECT
+        id, device_name, platform, 'mobile_cockpit', app_version, token_hash, created_at, last_seen_at, revoked_at
+      FROM device_tokens;
+
+      DROP TABLE device_tokens;
+      ALTER TABLE device_tokens_v72 RENAME TO device_tokens;
+      CREATE INDEX idx_device_tokens_active ON device_tokens(revoked_at, created_at);
+
+      ALTER TABLE pairing_challenges
+        ADD COLUMN scope TEXT NOT NULL DEFAULT 'mobile_cockpit'
+          CHECK (scope IN ('mobile_cockpit', 'remote_desktop'));
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

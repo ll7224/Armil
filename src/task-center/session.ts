@@ -371,9 +371,9 @@ export function inputAttachments(entry: Pick<InboxEntry, 'attachments'>): { atta
 export function inputSkills(entry: Pick<InboxEntry, 'skills'>): { skills?: SessionInputSkill[] } {
   return entry.skills?.length ? { skills: entry.skills } : {};
 }
-/** 移动端输入透出操作者标识（`mobile:<deviceId>`），桌面端默认不附加字段 */
+/** 已配对设备输入透出操作者标识（`mobile:<deviceId>` / `desktop:<deviceId>`），本机管理员默认不附加字段 */
 export function inputActor(entry: Pick<InboxEntry, 'actor'>): { actor?: string } {
-  return entry.actor?.startsWith('mobile:') ? { actor: entry.actor } : {};
+  return entry.actor?.startsWith('mobile:') || entry.actor?.startsWith('desktop:') ? { actor: entry.actor } : {};
 }
 export function inputClientId(entry: Pick<InboxEntry, 'clientMessageId'>): { clientMessageId?: string } {
   return typeof entry.clientMessageId === 'string' && entry.clientMessageId ? { clientMessageId: entry.clientMessageId } : {};

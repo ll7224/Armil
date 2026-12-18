@@ -73,7 +73,10 @@ export function childTurnOutcome(
   const state = last?.state ?? view.state;
   const lastSeq = last?.inputs.at(-1)?.seq;
   const interruptedByUser = state === 'interrupted' && lastSeq !== undefined && entries.some(entry =>
-    entry.kind === 'interrupt' && (entry.actor === 'admin' || entry.actor?.startsWith('mobile:')) && entry.seq > lastSeq && entryDelivered(entry, acked));
+    entry.kind === 'interrupt'
+    && (entry.actor === 'admin' || entry.actor?.startsWith('mobile:') || entry.actor?.startsWith('desktop:'))
+    && entry.seq > lastSeq
+    && entryDelivered(entry, acked));
   if (last?.cancelledByUser || last?.error?.kind === 'user_cancelled' || interruptedByUser) {
     return { sessionState: 'interrupted', faultKind: 'user_cancelled', error: '用户已打断子任务' };
   }

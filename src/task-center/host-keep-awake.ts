@@ -6,10 +6,11 @@
  * - 通过 `pmset -g batt` 只读探测 AC 供电/电池状态，供桌面端与移动端如实呈现。
  * - 开关持久化在 `mobile_host_settings('keep_awake')`，Core 重启后自动恢复。
  */
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
 
 const SETTINGS_KEY = 'keep_awake';
+const POWER_CACHE_TTL_MS = 30_000;
 
 export interface KeepAwakeChild {
   readonly pid?: number;
@@ -70,14 +71,19 @@ export class HostKeepAwakeService {
   private readonly parentPid: number;
   private readonly spawnKeepAwake: (parentPid: number) => KeepAwakeChild;
   private readonly readBatteryText: () => string | null;
+  private readonly hasCustomBatteryReader: boolean;
   private child: KeepAwakeChild | undefined;
   private enabled = false;
+  private cachedAcPower: boolean | null = null;
+  private cachedAcPowerAtMs = 0;
+  private powerRefreshInFlight = false;
 
   constructor(options: HostKeepAwakeOptions) {
     this.db = options.db;
     this.platform = options.platform ?? process.platform;
     this.parentPid = options.parentPid ?? process.pid;
     this.spawnKeepAwake = options.spawnKeepAwake ?? defaultSpawnKeepAwake;
+    this.hasCustomBatteryReader = Boolean(options.readBatteryText);
     this.readBatteryText = options.readBatteryText ?? defaultReadBatteryText;
     this.enabled = this.readPersistedEnabled();
   }
@@ -97,6 +103,10 @@ export class HostKeepAwakeService {
   status(): HostKeepAwakeStatus {
     const supported = this.supported;
     const acPower = supported ? parseAcPowerFromPmset(this.readBatteryText()) : null;
+    if (supported) {
+      this.cachedAcPower = acPower;
+      this.cachedAcPowerAtMs = Date.now();
+    }
     const active = Boolean(this.child);
     return {
       supported,
@@ -105,6 +115,30 @@ export class HostKeepAwakeService {
       ...(active && this.child?.pid ? { pid: this.child.pid } : {}),
       acPower,
     };
+  }
+
+  /**
+   * 面向 `/api/v1/host/summary` 的非阻塞保活与电源摘要（30s 异步缓存，绝不阻塞主请求路径执行同步 `pmset`）。
+   */
+  cachedSummaryStatus(nowMs = Date.now()): { active: boolean; acPower: boolean | null } {
+    const active = Boolean(this.child);
+    if (!this.supported) {
+      return { active: false, acPower: null };
+    }
+    if (nowMs - this.cachedAcPowerAtMs >= POWER_CACHE_TTL_MS) {
+      if (this.hasCustomBatteryReader) {
+        this.cachedAcPower = parseAcPowerFromPmset(this.readBatteryText());
+        this.cachedAcPowerAtMs = nowMs;
+      } else if (!this.powerRefreshInFlight) {
+        this.powerRefreshInFlight = true;
+        execFile('pmset', ['-g', 'batt'], { encoding: 'utf8', timeout: 1500 }, (err, stdout) => {
+          this.powerRefreshInFlight = false;
+          this.cachedAcPower = err ? null : parseAcPowerFromPmset(stdout);
+          this.cachedAcPowerAtMs = Date.now();
+        });
+      }
+    }
+    return { active, acPower: this.cachedAcPower };
   }
 
   setEnabled(nextEnabled: boolean): HostKeepAwakeStatus {

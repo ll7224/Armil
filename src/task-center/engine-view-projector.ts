@@ -124,11 +124,18 @@ function buildAccountView(
   activeAccountId: string | undefined,
   modelCatalog?: EngineProjectorContext['modelCatalog'],
   usageSummary?: CockpitAccountUsageSummary,
+  redactForDevice = false,
 ): CockpitAccountView {
   const catalog = modelCatalog?.accountCatalog(acct.engine, acct.id);
   const refreshing = modelCatalog?.isAccountRefreshing(acct.engine, acct.id);
+  const base: LocalAccountRecord = redactForDevice
+    ? (() => {
+        const { credentialSlot: _slot, baseUrl: _url, config: _cfg, secretRef: _ref, ...safe } = acct;
+        return safe;
+      })()
+    : acct;
   return {
-    ...acct,
+    ...base,
     active: acct.id === activeAccountId,
     ...(catalog?.quotaState ? { quotaState: catalog.quotaState } : {}),
     ...(catalog?.quota ? { quota: catalog.quota } : {}),
@@ -138,6 +145,10 @@ function buildAccountView(
     ...(refreshing ? { refreshing: true } : {}),
     ...(usageSummary ? { usageSummary } : {}),
   };
+}
+
+function isDeviceActor(actor: string | undefined): boolean {
+  return Boolean(actor?.startsWith('mobile:') || actor?.startsWith('desktop:'));
 }
 
 export function buildEngineFullView(
@@ -156,19 +167,19 @@ export function buildEngineFullView(
     activeSessionsByAccount: ctx.executor?.countActiveSessionsByAccount?.(),
     pricing: ctx.pricing,
   });
-  const accounts = rawAccounts.map(acct => buildAccountView(acct, activeAccountId, ctx.modelCatalog, usageMap.get(acct.id)));
+  const isDevice = isDeviceActor(ctx.actor);
+  const accounts = rawAccounts.map(acct => buildAccountView(acct, activeAccountId, ctx.modelCatalog, usageMap.get(acct.id), isDevice));
   const installed = Boolean(scan?.installed || rec.lastDetectedPath || rec.customCommand?.length);
   const baseStatus = ctx.modelCatalog?.engineStatus(engine);
   const skillCounts = ctx.skillCatalog ? ctx.skillCatalog.engineSkillCounts(engine, ctx.defaultProject?.()) : undefined;
   const spec = ctx.engineAccounts.catalog.get(engine);
   const capabilities = ctx.engineAccounts.catalog.capabilitiesFor(engine);
-  const isMobile = Boolean(ctx.actor?.startsWith('mobile:'));
   const selectedPath = scan?.selectedPath ?? rec.lastDetectedPath;
   const matchedCand = selectedPath
     ? scan?.candidates.find(c => c.path === selectedPath)
     : scan?.candidates[0];
   const resolvedVersion = scan?.version ?? rec.lastDetectedVersion ?? baseStatus?.version;
-  const activeInstall = isMobile ? undefined : ctx.cliInstaller?.getActiveForEngine(engine);
+  const activeInstall = isDevice ? undefined : ctx.cliInstaller?.getActiveForEngine(engine);
   const hasCustomCommand = Boolean(rec.customCommand?.length);
   const rawUpdateInfo = ctx.cliUpdater?.projectCached
     ? ctx.cliUpdater.projectCached({
@@ -184,7 +195,7 @@ export function buildEngineFullView(
       installedVersion: resolvedVersion,
       hasCustomCommand,
     });
-  const updateInfo = rawUpdateInfo && isMobile
+  const updateInfo = rawUpdateInfo && isDevice
     ? {
       engine: rawUpdateInfo.engine,
       status: rawUpdateInfo.status,
@@ -209,18 +220,18 @@ export function buildEngineFullView(
     ...(rec.modelPrefs ? { modelPrefs: rec.modelPrefs } : {}),
     enabled: rec.enabled,
     installed,
-    ...(selectedPath ? { selectedPath } : {}),
+    ...(!isDevice && selectedPath ? { selectedPath } : {}),
     ...(resolvedVersion ? { version: resolvedVersion } : {}),
     ...(scan?.versionProbe ? { versionProbe: scan.versionProbe } : {}),
-    ...(rec.customCommand ? { customCommand: rec.customCommand } : {}),
-    ...(rec.customEnv ? { customEnv: rec.customEnv } : {}),
+    ...(!isDevice && rec.customCommand ? { customCommand: rec.customCommand } : {}),
+    ...(!isDevice && rec.customEnv ? { customEnv: rec.customEnv } : {}),
     ...(activeAccountId ? { activeAccountId } : {}),
     rotationEnabled: rec.rotationEnabled,
     rotationStrategy: rec.rotationStrategy,
     ...(rec.rotationPreemptPercent !== undefined ? { rotationPreemptPercent: rec.rotationPreemptPercent } : {}),
     ...(rec.tosAcknowledgedAt ? { tosAcknowledgedAt: rec.tosAcknowledgedAt } : {}),
     ...(scan?.scannedAt ?? rec.lastScannedAt ? { lastScannedAt: scan?.scannedAt ?? rec.lastScannedAt } : {}),
-    candidates: scan?.candidates ?? [],
+    candidates: isDevice ? [] : (scan?.candidates ?? []),
     installHint: scan?.installHint ?? installHintForEngine(engine, ctx.engineAccounts.catalog),
     ...(spec?.meta.authHint ? { authHint: spec.meta.authHint } : {}),
     poolSummary: ctx.engineAccounts.poolSummary(engine),
@@ -245,19 +256,20 @@ export function buildAllEnginesFullView(ctx: EngineProjectorContext): CockpitEng
 }
 
 export function buildCockpitCatalogView(
-  ctx: Pick<EngineProjectorContext, 'engineAccounts' | 'cliScanner' | 'registrySync' | 'cliInstaller'>,
+  ctx: Pick<EngineProjectorContext, 'engineAccounts' | 'cliScanner' | 'registrySync' | 'cliInstaller' | 'actor'>,
 ): {
   items: CockpitCatalogItemView[];
   scannedAt: string;
   registry?: AcpRegistryCacheState;
 } {
+  const isDevice = isDeviceActor(ctx.actor);
   const specs = ctx.engineAccounts.catalog.listAll();
   const registeredMap = new Map(ctx.engineAccounts.listEngines().map(e => [e.engine, e]));
   const fastResults = ctx.cliScanner.scanFast(specs);
   const fastByEngine = new Map(fastResults.map(r => [r.engine, r]));
   const scannedAt = fastResults[0]?.scannedAt ?? new Date().toISOString();
   const prereqCache = new Map<string, string | null>();
-  const activeInstalls = new Map((ctx.cliInstaller?.listActive() ?? []).map(inst => [inst.engine, inst]));
+  const activeInstalls = isDevice ? new Map<string, CliInstallSessionView>() : new Map((ctx.cliInstaller?.listActive() ?? []).map(inst => [inst.engine, inst]));
   const items: CockpitCatalogItemView[] = specs.map(spec => {
     const reg = registeredMap.get(spec.id);
     const fast = fastByEngine.get(spec.id);
@@ -284,9 +296,9 @@ export function buildCockpitCatalogView(
       registered: Boolean(reg),
       enabled: Boolean(reg?.enabled),
       installed,
-      ...(selectedPath ? { selectedPath } : {}),
+      ...(!isDevice && selectedPath ? { selectedPath } : {}),
       ...(version ? { version } : {}),
-      ...(fast?.suggestedCommand ?? cached?.suggestedCommand ? { suggestedCommand: fast?.suggestedCommand ?? cached?.suggestedCommand } : {}),
+      ...(!isDevice && (fast?.suggestedCommand ?? cached?.suggestedCommand) ? { suggestedCommand: fast?.suggestedCommand ?? cached?.suggestedCommand } : {}),
       hostAuthDetected: fast?.hostAuthDetected ?? cached?.hostAuthDetected ?? 'none',
       safetyTier: spec.capabilities.collaboration.safetyTier,
       capabilities: spec.capabilities,

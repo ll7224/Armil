@@ -1,12 +1,14 @@
 ---
 id: mobile-companion-and-pairing
-title: 移动端伴侣接入、配对、防休眠与推送中继
+title: 移动端伴侣、多主机切换、远端 Mac 配对与推送中继
 status: active
 group: platform
-summary: 双主体令牌与 DESKTOP_ONLY 权限隔离、2 分钟一次性二维码与 Tailscale 配对、家机防休眠及脱敏 Push Relay
-keywords: [mobile, ios, armil, pairing, qr, token, device, tailscale, keep-awake, caffeinate, push, relay, desktop-only]
+summary: 主机稳定身份、双作用域设备令牌（mobile_cockpit / remote_desktop）、二维码与配对串、SSE 隔离、热缓存摘要、防休眠与推送中继
+keywords: [mobile, ios, armil, multi-host, remote-desktop, host-identity, pairing, qr, token, device, tailscale, keep-awake, caffeinate, push, relay, desktop-only, host-admin-only]
 owns:
   - src/task-center/auth.ts
+  - src/task-center/host-identity.ts
+  - src/task-center/device-route-policy.ts
   - src/task-center/host-keep-awake.ts
   - src/task-center/tailscale-probe.ts
   - src/task-center/push-relay.ts
@@ -18,9 +20,13 @@ touches:
     anchors:
       - isDeviceAllowedRoute
       - DESKTOP_ONLY
+      - HOST_ADMIN_ONLY
       - /api/v1/auth/pair
       - /api/v1/auth/pair/challenge
       - /api/v1/auth/devices
+      - /api/v1/host/identity
+      - /api/v1/host/remote-policy
+      - /api/v1/host/summary
       - /api/v1/host/keep-awake
       - /api/v1/notifications/push
       - /api/v1/desktop/activity
@@ -32,50 +38,53 @@ touches:
       - data-mobile-actor
 tests:
   - tests/mobile-companion-core.test.mjs
+  - tests/multi-host-core.test.mjs
   - tests/desktop-mobile-pairing.test.mjs
 specs:
   - docs/superpowers/specs/2026-12-08-mobile-companion-core-api-design.md
   - docs/superpowers/specs/2026-12-08-desktop-mobile-pairing-design.md
   - docs/superpowers/specs/2026-12-11-armil-ios-multi-agent-handoff.md
+  - docs/superpowers/specs/2026-12-17-multi-host-switching-and-remote-mac-design.md
 ---
 
-# 移动端伴侣接入、配对、防休眠与推送中继
+# 移动端伴侣、多主机切换、远端 Mac 配对与推送中继
 
 ## 1. 功能边界（What Exists & Non-goals）
 
 - **当前提供**：
-  - 双主体令牌与审计身份：桌面管理员 `aos_*`（`actor: 'admin'`）与每设备独立令牌 `aos_dev_*`（`actor: 'mobile:<deviceId>'`），仅存 SHA-256 哈希；支持单设备随时吊销与 `center:token devices / revoke-device`。
-  - 2 分钟一次性配对码与纯本地内联 SVG 二维码、Tailscale Serve 探测与配置指引。
-  - 家机防休眠管理（`caffeinate -i -s -w <pid>` 随核心同生共死，附 AC 电源状态读取）。
-  - 通用 Push Relay（`ntfy / Bark / Webhook`）：默认脱敏、支持测试推送、经桌面窗口聚焦 15s 活跃心跳驱动 60s 桌面活跃期手机静默。
-  - 面向独立开源 iOS 端（`armil-ios`）的稳定 `/api/v1/*` 协议契约与 `armil://session/<id>` 深链接。
+  - 主机稳定身份与远端策略：`HostIdentityService` 持久化 128-bit 随机 `hostId` 与可读别名（`GET/PATCH /api/v1/host/identity`，`center:token reset-host-identity`），以及目标机管理员维护的 `remote_policy`（`allowedProjectRoots` 与 `permissionModeCap`）。
+  - 双主体、双作用域令牌：`aos_*`（`admin`）与每设备独立 `aos_dev_*`（`mobile_cockpit` → `mobile:<deviceId>`、`remote_desktop` → `desktop:<deviceId>`），经 `device-route-policy.ts` 正向白名单 + 对象级模板校验 + SSE 事件投影严格隔离（`403 DESKTOP_ONLY` / `403 HOST_ADMIN_ONLY`）。
+  - 2 分钟一次性配对：按 `scope` 独立轮换，手机端保留 4 字段最小二维码负载，远端 Mac 提供 `armil-pair:v1:` 配对串与 `GET /api/v1/auth/pair/challenge/:id` 精确状态轮询。
+  - 热缓存轻量摘要 `GET /api/v1/host/summary`（1.5s TTL + 事件/身份失效，无同步 `pmset` 阻塞）、家机防休眠（`caffeinate -i -s -w <pid>`）与多主机 Push Relay（默认 `includeHostName: false`，支持 `&host=<hostId>` 深链接与 ntfy UTF-8 JSON 发布）。
 - **明确不管（Non-goals）**：
   - 不做公网暴露或自建中转服务器（远端访问依赖用户本机 Tailscale Serve TLS）。
   - 不在 Core 耦合 Apple Developer 私有推送证书。
-  - 移动端绝不操作工厂门禁、引擎/密钥写入与核心重启。
+  - 任何设备令牌绝不越权读取工厂实体（含全局 SSE）、修改宿主机凭据/Hook/账号策略或跨出管理员预授权项目根目录。
 
 ## 2. 架构不变量与防漂移红线（Architecture Invariants）
 
-1. **HTTP 层机械权限隔离**：`src/task-center/http.ts` 经 `isDeviceAllowedRoute` 白名单控制 `auth.kind === 'device'`，所有未放行端点（工厂门禁、核心重启、接入/密钥配置、引擎增删改、配对出码、他机吊销）一律返回 `403 DESKTOP_ONLY`，不得仅靠前端隐藏按钮。
-2. **令牌轮换不连坐手机**：默认 `pnpm center:token rotate` 只轮换 `admin_tokens`，绝不吊销 `device_tokens`；仅 `--all` 才全量吊销。
-3. **机主接管身份兼容**：本机驾驶舱写操作审计记真实 `auth.actor`（`admin` 或 `mobile:<deviceId>`），但接管所有权校验必须认可两者同属机主集合，防止手机审批/打断触发误报 `409`。
-4. **零孤儿防休眠进程**：`HostKeepAwakeService` 必须绑定 `-w <pid>`，确保核心异常退出后系统自动回收 `caffeinate`。
-5. **推送脱敏与 SSRF 防护**：Push Relay 默认脱敏，关闭脱敏须桌面端行内二次确认；目标 URL 必须经 `validatePushRelayUrl` 拦截非法/内网地址。
-6. **iOS `/api/v1/*` 向后兼容**：所有驾驶舱与多引擎接口变更只能做增量字段扩展，不得破坏既有路径、状态码与必填字段语义。
+1. **HTTP 层正向白名单 + 对象级与 SSE 投影隔离**：`src/task-center/device-route-policy.ts` 按 `scope` 精确枚举放行端点（`mobile_cockpit` 拒绝 `403 DESKTOP_ONLY`，`remote_desktop` 拒绝 `403 HOST_ADMIN_ONLY`）；通用工作项/技能/介入/委派路由额外校验 `template === 'session'`；`GET /api/v1/events` 对设备令牌经 `projectTaskEventForDevice` 过滤并下发 `event: sync` 续传水位，绝不泄漏工厂实体。
+2. **令牌轮换不连坐设备**：默认 `pnpm center:token rotate` 只轮换 `admin_tokens`，绝不吊销 `device_tokens`；仅 `--all` 或 `reset-host-identity --revoke-devices` 才全量吊销。
+3. **机主接管身份兼容**：本机驾驶舱写操作审计记真实 `auth.actor`（`admin` / `mobile:<deviceId>` / `desktop:<deviceId>`），接管所有权与打断归属校验统一认可机主集合，并经 `actorLabels` 下发最小设备显示名。
+4. **宿主机信任边界**：`remote_desktop` 仅可操作已有项目或在 `remote_policy.allowedProjectRoots` 内新增/检查/重定位无 Hook 项目，绝不改 `worktree` 生命周期钩子、账号安全策略、Push 目标/密钥/脱敏，亦受 `permissionModeCap` 约束；设备读取引擎目录必须经 `engine-view-projector.ts` 脱敏。
+5. **零孤儿防休眠进程**：`HostKeepAwakeService` 必须绑定 `-w <pid>`，摘要路径使用异步缓存 `cachedSummaryStatus()` 不阻塞事件循环。
+6. **推送隐私与向后兼容**：Push Relay 默认脱敏且 `includeHostName` 默认 `false`；中文标题走 ntfy UTF-8 JSON 投递避开 Node Header `ERR_INVALID_CHAR`；`/api/v1/*` 与手机 4 字段二维码保持严格向后兼容。
 
 ## 3. 端到端代码导航（Code Map）
 
 - **桌面 UI**：
-  - `desktop/src/ui/mobile-settings.ts`（驾驶舱「配对手机…」与设置 → 「移动端」共用视图：扫码出码、Tailscale 探测、已配对设备盘点与单台行内确认吊销、防休眠开关、Push Relay 配置与测试）。
-  - `desktop/src/qr.ts`（纯本地内联 SVG 二维码生成，零外网依赖）、`desktop/src/desktop-activity.ts`（窗口聚焦 15s 活跃心跳）。
-  - `desktop/src/ui/cockpit.ts`（`data-mobile-actor` 展示手机端发言来源）。
+  - `desktop/src/ui/mobile-settings.ts`（扫码出码、Tailscale 探测、已配对设备盘点与吊销、防休眠开关、Push Relay 配置与测试）。
+  - `desktop/src/qr.ts`（纯本地内联 SVG 二维码，Version 1–10 上限 213 字节）、`desktop/src/desktop-activity.ts`（15s 活跃心跳）。
+  - `desktop/src/ui/cockpit.ts`（`data-mobile-actor` 展示远端设备发言来源）。
 - **API 契约与 HTTP 路由**：
-  - `src/task-center/http.ts`：`isDeviceAllowedRoute`、`/api/v1/auth/{whoami,pair,pair/challenge,devices,devices/me,rotate}`、`/api/v1/host/keep-awake`、`/api/v1/notifications/push`、`/notifications/push/test`、`/api/v1/desktop/activity`。
+  - `src/task-center/device-route-policy.ts`（双作用域正向白名单、`checkDeviceRouteAccess`、`projectTaskEventForDevice`）。
+  - `src/task-center/http.ts`：`/api/v1/auth/{whoami,pair,pair/challenge,pair/challenge/:id,devices,devices/me,rotate}`、`/api/v1/host/{identity,remote-policy,summary,keep-awake}`、`/api/v1/notifications/push*`、`/api/v1/desktop/activity`。
 - **核心服务**：
-  - `src/task-center/auth.ts`（`AdminTokenStore` 双主体鉴权、60s 节流 `touchDeviceLastSeen`、`DEVICE_TOKEN_REVOKED` 错误码）。
-  - `src/task-center/host-keep-awake.ts`（`HostKeepAwakeService` + `pmset` 电源解析）、`src/task-center/tailscale-probe.ts`（`probeTailscaleServe`）、`src/task-center/push-relay.ts`（`PushRelayService`、`extractCockpitPushCandidate`、`armilDeepLink`）。
+  - `src/task-center/host-identity.ts`（`HostIdentityService`、`RemoteHostPolicy`、敏感路径与权限上限守卫）。
+  - `src/task-center/auth.ts`（`AdminTokenStore` 双作用域鉴权、配对挑战隔离与状态查询、`DEVICE_TOKEN_REVOKED` / `INVALID_TOKEN` / `PAIRING_SCOPE_MISMATCH`）。
+  - `src/task-center/host-keep-awake.ts`、`src/task-center/tailscale-probe.ts`、`src/task-center/push-relay.ts`。
 - **持久化**：
-  - SQLite `device_tokens`、`pairing_challenges`、`mobile_host_settings`（见 `src/task-center/db.ts`）。
+  - SQLite `device_tokens`（v72 含 `scope` 与 `(scope, platform)` 联合约束）、`pairing_challenges`（含 `scope`）、`mobile_host_settings`（含 `host_identity` / `remote_policy`，见 `src/task-center/db.ts`）。
 
 ## 4. 运行时如何到达（How to Reach It）
 

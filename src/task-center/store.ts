@@ -1546,6 +1546,12 @@ export class TaskStore {
     return (this.stmt(`SELECT * FROM interventions WHERE ${clauses.join(' AND ')} ORDER BY created_at, id`).all(...values) as Row[]).map(toIntervention);
   }
 
+  /** 按 ID 查询单条介入记录（用于对象级归属鉴权） */
+  getIntervention(id: number): Intervention | undefined {
+    const row = this.stmt('SELECT * FROM interventions WHERE id = ?').get(id) as Row | undefined;
+    return row ? toIntervention(row) : undefined;
+  }
+
   /** 更正一条当前有效的介入分类；原记录不变，统计切换到新记录。 */
   correctIntervention(id: number, category: InterventionCategory, subtype: string, actor: string, reason?: string): Intervention {
     let result!: Intervention;

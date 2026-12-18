@@ -35,9 +35,11 @@ touches:
       - stageCollabMatch
       - stageDelegationsMatch
       - delegationMatch
-      - /api/v1/cockpit/collaboration-presets
       - /api/v1/collaboration/routes
       - /api/v1/collaboration/defaults
+  - file: src/task-center/cockpit-engines-routes.ts
+    anchors:
+      - /api/v1/cockpit/collaboration-presets
   - file: src/task-center/local-executor.ts
     anchors:
       - requestSwitch
@@ -114,8 +116,8 @@ specs:
 ## 3. 端到端代码导航（Code Map）
 
 - **桌面 UI**：`desktop/src/session-switch.ts`、`desktop/src/ui/delegation-ui.ts`、`collaboration-inspector.ts`、`collaboration-settings.ts`、`collaboration-defaults-sync.ts`；在 `desktop/src/ui/cockpit.ts` 经 `data-collab-control` / `openDelegationTab` / `openCollabTimelineTab` 接线；样式 `.wb-dlg`。
-- **API 路由**：`src/task-center/http.ts`（`/stages/:id/{handoff,switch}`、`handoffPreflightMatch`、`stageCollabMatch`、`stageDelegationsMatch`、`delegationMatch`、`/api/v1/cockpit/collaboration-presets`、`/api/v1/collaboration/routes`、`/api/v1/collaboration/defaults`）。
-- **核心编排与 IPC**：`handoff-briefing.ts`、`handoff-preflight.ts`、`delegation*.ts`、`collaboration-{defaults,delivery,presets,v3}.ts`、`collab-mcp-server.ts`、`native-subagents.ts`、`scripts/cockpit/yanshi-collab*.cjs`；联动 `local-executor.ts`（`requestSwitch / prepareSessionHandoff / setDelegationHooks / delegationDiff / ensureCollabBinDir`）。
+- **API 路由**：`http.ts`（`handoffPreflightMatch`、`stageCollabMatch`、`stageDelegationsMatch`、`delegationMatch`、`/collaboration/{routes,defaults}`）与 `cockpit-engines-routes.ts`（`/cockpit/collaboration-presets`）。
+- **核心编排与 IPC**：`handoff-{briefing,preflight}.ts`、`delegation*.ts`、`collaboration-{defaults,delivery,presets,v3}.ts`、`collab-mcp-server.ts`、`native-subagents.ts`、`yanshi-collab*.cjs`；联动 `local-executor.ts`。
 - **持久化**：SQLite `work_items`（`collaboration_json / parent_work_item_id / session_source`）、`session_delegations`、`session_collaboration_chains`、`collaboration_presets`、`collaboration_defaults`。
 
 ## 4. 运行时如何到达（How to Reach It）

@@ -9,15 +9,16 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { hostname as osHostname } from 'node:os';
 import { gzip, gzipSync } from 'node:zlib';
-import { buildOpenApiDocument, CoreRestartRequestSchema, DesktopActivityRequestSchema, HostKeepAwakePatchSchema, PairChallengeRequestSchema, PairRedeemRequestSchema, PushRelayPatchSchema, CockpitProjectsAddSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, WorktreeFileWriteSchema, PolicySetSchema, StageInputSchema, StageQueueUpdateSchema, StageQueueSteerSchema, StageCommandSchema, StageRetryInputSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, SessionServiceTierChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionSwitchSchema, SessionForkSummarySchema, SessionHistoryPageSchema, StageCollaborationPatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, StageDelegationDispatchSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema } from './api-contract.js';
+import { buildOpenApiDocument, CoreRestartRequestSchema, DesktopActivityRequestSchema, HostIdentityPatchSchema, HostKeepAwakePatchSchema, HostSummaryResponseSchema, PairChallengeRequestSchema, PairRedeemRequestSchema, PushRelayPatchSchema, RemoteHostPolicyPatchSchema, CockpitProjectsAddSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, RepositoryCheckSchema, ProjectInspectionSchema, ProjectSuggestionsDecisionSchema, ProjectPlanDecisionSchema, DiscussionPostSchema, WorkItemControlSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemInstructionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, CandidateDecisionSchema, ClarificationAnswerSchema, EscalationDecisionSchema, GateDecisionSchema, NewWorkItemSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, WorktreeFileWriteSchema, PolicySetSchema, StageInputSchema, StageQueueUpdateSchema, StageQueueSteerSchema, StageCommandSchema, StageRetryInputSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageApprovalDecisionSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, SessionServiceTierChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, SessionHandoffSchema, SessionSwitchSchema, SessionForkSummarySchema, SessionHistoryPageSchema, StageCollaborationPatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, StageDelegationDispatchSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema } from './api-contract.js';
 import { isBlockedStage, WorkItemControlError } from './work-item-control.js';
 import { diffStreamRound, roundBaseline, type StreamRoundBaseline } from './session-stream.js';
 import type { TaskScheduler } from './scheduler.js';
-import { bearerToken, isOwnerActor, PairingError, type AdminTokenStore } from './auth.js';
+import { bearerToken, isOwnerActor, PairingError, type AdminTokenStore, type AuthIdentity } from './auth.js';
+import { checkDeviceRouteAccess, forbiddenDetailsForAuth, isDeviceAllowedRoute, projectTaskEventForDevice } from './device-route-policy.js';
+import { HostIdentityError, HostIdentityService } from './host-identity.js';
 import { HostKeepAwakeService } from './host-keep-awake.js';
-import { PushRelayError, PushRelayService } from './push-relay.js';
+import { extractCockpitPushCandidate, PushRelayError, PushRelayService } from './push-relay.js';
 import { probeTailscaleServe, type TailscaleProbeResult } from './tailscale-probe.js';
 import type { UsageLedger } from './usage-ledger.js';
 import { progressSnapshot } from './progress.js';
@@ -130,39 +131,8 @@ const MOBILE_PROTOCOL_VERSION = 1;
 /** 配对接口单来源每分钟最大失败次数 */
 const MAX_PAIR_FAILURES_PER_MINUTE = 5;
 
-/**
- * 移动设备令牌（`mobile:<deviceId>`）允许访问的接口白名单（M-CORE-01 机械权限隔离）。
- * 工厂门禁、密钥/接入配置、引擎账号增删改、配对出码与他机管理一律拒绝（403 DESKTOP_ONLY）。
- */
-function isDeviceAllowedRoute(method: string, path: string): boolean {
-  if (path === '/api/v1/auth/whoami' && method === 'GET') return true;
-  if (path === '/api/v1/auth/devices/me' && method === 'DELETE') return true;
-  if (path === '/api/v1/host/keep-awake' && (method === 'GET' || method === 'PATCH')) return true;
-  if (path === '/api/v1/notifications/push' && (method === 'GET' || method === 'PATCH')) return true;
-  if (path === '/api/v1/notifications/push/test' && method === 'POST') return true;
-  if (path === '/api/v1/events' && method === 'GET') return true;
-  if (path === '/api/v1/attachments' && method === 'POST') return true;
-  if (/^\/api\/v1\/attachments\/[^/]+$/.test(path) && method === 'GET') return true;
-  if (path === '/api/v1/cockpit' && method === 'GET') return true;
-  if (path === '/api/v1/cockpit/engines' && method === 'GET') return true;
-  if (path === '/api/v1/cockpit/collaboration-presets' && method === 'GET') return true;
-  if (path === '/api/v1/collaboration/routes' && method === 'GET') return true;
-  if (path === '/api/v1/collaboration/defaults' && (method === 'GET' || method === 'PUT')) return true;
-  if (path === '/api/v1/cockpit/skills' && method === 'GET') return true;
-  if (path === '/api/v1/cockpit/slash-catalog' && method === 'GET') return true;
-  if (/^\/api\/v1\/cockpit\/sessions\/[^/]+$/.test(path) && method === 'GET') return true;
-  if (/^\/api\/v1\/cockpit\/sessions\/[^/]+\/stream$/.test(path) && method === 'GET') return true;
-  if (/^\/api\/v1\/cockpit\/sessions\/[^/]+\/(worktree\/apply|archive|switch-account|confirm-rotation)$/.test(path) && method === 'POST') return true;
-  if (path === '/api/v1/work-items' && method === 'POST') return true;
-  if (/^\/api\/v1\/stages\/[^/]+\/(diffs|session-history|activity|files(?:\/(raw|tree))?|delegations|handoff-preflight)$/.test(path) && method === 'GET') return true;
-  if (/^\/api\/v1\/stages\/[^/]+\/(input|command|interrupt|model|effort|service-tier|switch|fork-summary|permission-mode|accept|goal(?:\/(pause|resume))?|collaboration\/(pause|extend-limit)|delegations\/dispatch|queue\/resume|queue\/[^/]+\/steer)$/.test(path) && method === 'POST') return true;
-  if (/^\/api\/v1\/stages\/[^/]+\/(switch|goal|queue\/[^/]+)$/.test(path) && method === 'DELETE') return true;
-  if (/^\/api\/v1\/stages\/[^/]+\/(collaboration|queue\/[^/]+)$/.test(path) && method === 'PATCH') return true;
-  if (/^\/api\/v1\/stages\/[^/]+\/approvals\/[^/]+$/.test(path) && method === 'POST') return true;
-  if (/^\/api\/v1\/delegations\/[^/]+(?:\/diff)?$/.test(path) && method === 'GET') return true;
-  if (/^\/api\/v1\/delegations\/[^/]+\/(cancel|reassign|start-approval|control)$/.test(path) && method === 'POST') return true;
-  return false;
-}
+/** 设备令牌路由策略现委托至 `device-route-policy.ts`（保留导出/锚点引用：isDeviceAllowedRoute、DESKTOP_ONLY / HOST_ADMIN_ONLY） */
+void isDeviceAllowedRoute;
 
 type LocalSession = ReturnType<LocalStageExecutor['session']>;
 /** 把当前有效的介入分类挂回对应轮次；旧尝试的补读轮次保留原记录但不覆盖当前尝试。 */
@@ -298,8 +268,9 @@ export interface TaskCenterApiDeps {
     /** 吊销后断开该机器的隧道 */
     onRevoke?: (machineId: string) => void;
   };
-  /** 移动端伴侣服务（M-CORE-01 ~ M-CORE-04）；未传入时由核心基于同一 SQLite 按默认参数装配 */
+  /** 移动端与多主机服务（M-CORE-01 ~ MH-CORE-04）；未传入时由核心基于同一 SQLite 按默认参数装配 */
   mobile?: {
+    hostIdentity?: HostIdentityService;
     keepAwake?: HostKeepAwakeService;
     pushRelay?: PushRelayService;
     probeTailscale?: (localPort: number) => TailscaleProbeResult;
@@ -586,11 +557,25 @@ function writeEvent(res: ServerResponse, event: TaskEvent): boolean {
   return res.write(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
 }
 
+/** 按 SSE 格式写出一条轻量游标推进事件（同时保留 TaskEvent 顶层四字段，兼容旧版客户端安全忽略并推进 Last-Event-ID） */
+function writeSyncEvent(res: ServerResponse, seq: number): boolean {
+  const frame = { seq, type: 'sync' as const, createdAt: new Date().toISOString(), payload: { seq } };
+  return res.write(`id: ${seq}\nevent: sync\ndata: ${JSON.stringify(frame)}\n\n`);
+}
+
 /**
  * SSE 事件流：先补发 requested 之后的历史事件，再推送实时事件。
  * 无法补发（所需事件已清理 gap，或序号超前 ahead）时发送 reset 并关闭，客户端应重新拉取快照。
+ * 当认证主体为 `device`（`mobile_cockpit` 或 `remote_desktop`）时，在服务端执行正向白名单投影，绝不推送工厂实体或未知事件。
  */
-function streamEvents(req: IncomingMessage, res: ServerResponse, url: URL, deps: TaskCenterApiDeps): void {
+function streamEvents(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  deps: TaskCenterApiDeps,
+  auth: AuthIdentity,
+  isCockpitProject: (projectId: string) => boolean,
+): void {
   const { store } = deps;
   const header = req.headers['last-event-id'];
   /** 客户端已收到的最后一个序号；重连时浏览器自动带 Last-Event-ID 头，首次连接用查询参数 */
@@ -622,44 +607,82 @@ function streamEvents(req: IncomingMessage, res: ServerResponse, url: URL, deps:
     }
   }
 
-  // 打开时已经过令牌认证；之后令牌是否仍有效由 SseStreams 核对（经接口轮换立即关闭，命令行轮换几秒内关闭），推送事件时不再查库
+  // 打开时已经过令牌认证；之后令牌是否仍有效由 SseStreams 核对（经接口轮换或单设备吊销立即关闭，命令行轮换几秒内关闭）
   const token = bearerToken(req.headers.authorization);
   const authorized = () => {
-    if (deps.tokens.verify(token)) return true;
+    if (deps.tokens.authenticate(token).ok) return true;
     res.end();
     return false;
   };
-  /** 已写给客户端的最后一个序号；未指定起点时只推送连接之后的新事件 */
+  /** 已扫描到的数据库事件序号；未指定起点时只推送连接之后的新事件 */
   let cursor = requested ?? latestSeq;
+  /** 最近一次真正写给客户端的事件/同步序号 */
+  let lastSentSeq = cursor;
+  let filteredSinceLastSend = 0;
+  const SYNC_WATERMARK_STRIDE = 20;
+  const deviceFilter = auth.kind === 'device'
+    ? (event: TaskEvent) => projectTaskEventForDevice(event, {
+        getWorkItem: (id, options) => store.getWorkItem(id, options),
+        isCockpitProject,
+      })
+    : undefined;
   /** 防止 flush 重入（写事件期间又触发通知） */
   let flushing = false;
   let waitingDrain = false;
   let drainTimer: ReturnType<typeof setTimeout> | undefined;
   const SSE_BACKPRESSURE_TIMEOUT_MS = 30_000;
+  const scheduleDrainBackpressure = () => {
+    waitingDrain = true;
+    res.once('drain', onDrain);
+    drainTimer = setTimeout(() => {
+      drainTimer = undefined;
+      if (!res.writableEnded) res.end();
+    }, SSE_BACKPRESSURE_TIMEOUT_MS);
+    drainTimer.unref?.();
+  };
   const onDrain = () => {
     waitingDrain = false;
     if (drainTimer) { clearTimeout(drainTimer); drainTimer = undefined; }
     flush();
   };
-  /** 从数据库读出 cursor 之后的全部事件并写出；遇背压暂停等待 drain 后按游标续传，超时未消费则断开防核心内存积压 */
+  /** 从数据库读出 cursor 之后的全部事件并按主体投影写出；遇背压暂停等待 drain 后按游标续传 */
   const flush = () => {
     if (flushing || waitingDrain || res.writableEnded) return;
     flushing = true;
     try {
+      let scannedAny = false;
       for (let batch = store.listEventsAfter(cursor); batch.length > 0; batch = store.listEventsAfter(cursor)) {
+        scannedAny = true;
         for (const event of batch) {
           if (res.writableEnded) return;
           cursor = event.seq;
-          if (!writeEvent(res, event)) {
-            waitingDrain = true;
-            res.once('drain', onDrain);
-            drainTimer = setTimeout(() => {
-              drainTimer = undefined;
-              if (!res.writableEnded) res.end();
-            }, SSE_BACKPRESSURE_TIMEOUT_MS);
-            drainTimer.unref?.();
+          const projected = deviceFilter ? deviceFilter(event) : event;
+          if (!projected) {
+            filteredSinceLastSend += 1;
+            if (filteredSinceLastSend >= SYNC_WATERMARK_STRIDE) {
+              filteredSinceLastSend = 0;
+              lastSentSeq = cursor;
+              if (!writeSyncEvent(res, cursor)) {
+                scheduleDrainBackpressure();
+                return;
+              }
+            }
+            continue;
+          }
+          filteredSinceLastSend = 0;
+          lastSentSeq = projected.seq;
+          if (!writeEvent(res, projected)) {
+            scheduleDrainBackpressure();
             return;
           }
+        }
+      }
+      if (scannedAny && deviceFilter && cursor > lastSentSeq && !res.writableEnded) {
+        filteredSinceLastSend = 0;
+        lastSentSeq = cursor;
+        if (!writeSyncEvent(res, cursor)) {
+          scheduleDrainBackpressure();
+          return;
         }
       }
     } finally {
@@ -713,6 +736,11 @@ class SseStreams {
   /** 关闭不是用 keep 打开的全部流（经接口轮换令牌后调用，新令牌刚签发，还没有流用它） */
   closeExcept(keep: string): void {
     for (const entry of [...this.streams]) if (entry.token !== keep) entry.close();
+  }
+
+  /** 立即复核全部在途流的令牌有效性（用于单设备吊销后零延迟断流） */
+  checkNow(): void {
+    this.check();
   }
 
   /** 核对每个令牌是否仍有效，关闭失效令牌的流；查库出错时按失效处理（宁可让客户端重连，也不放过已吊销的令牌） */
@@ -933,12 +961,144 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       onRoundSettled: sid => { void followUpCoordinator.onRoundSettled(sid).catch(() => {}); },
     });
   }
+  const hostIdentity = deps.mobile?.hostIdentity ?? new HostIdentityService({
+    db: tokens.db,
+    ...(deps.mobile?.hostName ? { osHostname: deps.mobile.hostName } : {}),
+  });
+  hostIdentity.ensure();
   const hostKeepAwake = deps.mobile?.keepAwake ?? new HostKeepAwakeService({ db: tokens.db });
   const ownedKeepAwake = !deps.mobile?.keepAwake;
-  const pushRelay = deps.mobile?.pushRelay ?? new PushRelayService({ db: tokens.db });
+  const pushRelay = deps.mobile?.pushRelay ?? new PushRelayService({ db: tokens.db, hostIdentity });
   const tailscaleProbe = deps.mobile?.probeTailscale ?? probeTailscaleServe;
   const listenPort = deps.mobile?.listenPort ?? 7420;
-  const mobileHostName = deps.mobile?.hostName ?? osHostname();
+  let hostSummaryEpoch = 0;
+  let hostSummaryCache: { key: string; atMs: number; value: ReturnType<typeof HostSummaryResponseSchema.parse> } | undefined;
+  const invalidateHostSummary = () => {
+    hostSummaryEpoch += 1;
+    hostSummaryCache = undefined;
+  };
+  const collectDeviceActorLabels = (
+    items: Array<{ session: { rounds: Array<{ inputs: Array<{ actor?: string }> }> } }>,
+  ): Record<string, string> => {
+    const labels: Record<string, string> = {};
+    if (typeof tokens.deviceNameForActor !== 'function') return labels;
+    for (const entry of items) {
+      for (const round of entry.session.rounds) {
+        for (const inp of round.inputs) {
+          if (inp.actor && (inp.actor.startsWith('mobile:') || inp.actor.startsWith('desktop:')) && !(inp.actor in labels)) {
+            const name = tokens.deviceNameForActor(inp.actor);
+            if (name) labels[inp.actor] = name;
+          }
+        }
+      }
+    }
+    return labels;
+  };
+  const stopHostIdentitySummarySub = hostIdentity.onChange(invalidateHostSummary);
+  const stopSessionSummarySub = deps.cockpit?.executor.subscribeAnySession?.(() => {
+    invalidateHostSummary();
+  });
+  const computeHostSummary = () => {
+    const identity = hostIdentity.getIdentity();
+    const asOfSeq = store.latestEventSeq();
+    const power = hostKeepAwake.cachedSummaryStatus();
+    const cacheKey = `${hostSummaryEpoch}:${asOfSeq}:${identity.hostId}:${identity.hostName}:${power.active ? 1 : 0}:${power.acPower === null ? 'n' : power.acPower ? '1' : '0'}`;
+    const nowMs = Date.now();
+    if (hostSummaryCache && hostSummaryCache.key === cacheKey && nowMs - hostSummaryCache.atMs < 1500) {
+      return hostSummaryCache.value;
+    }
+    const cockpit = deps.cockpit;
+    if (!cockpit) {
+      const empty = HostSummaryResponseSchema.parse({
+        hostId: identity.hostId,
+        hostName: identity.hostName,
+        protocolVersion: MOBILE_PROTOCOL_VERSION,
+        cockpitAvailable: false,
+        attentionCount: 0,
+        runningCount: 0,
+        activeSessionCount: 0,
+        keepAwakeActive: power.active,
+        acPower: power.acPower,
+        asOfSeq,
+      });
+      hostSummaryCache = { key: cacheKey, atMs: nowMs, value: empty };
+      return empty;
+    }
+    const cockpitIds = getCockpitProjectIds();
+    const activeItems = store.listSessionWorkItemsPaged(cockpitIds, { archived: false });
+    const stageByWorkItemId = store.listPrimaryStageTasksByWorkItemIds(activeItems.map(item => item.id));
+    const defaultProject = cockpitProjectConfig(getCockpitDefaultProjectId());
+    let attentionCount = 0;
+    let runningCount = 0;
+    let activeSessionCount = 0;
+    for (const workItem of activeItems) {
+      if (workItem.archivedAt || workItem.parentWorkItemId) continue;
+      const stage = stageByWorkItemId.get(workItem.id) ?? store.listStageTasks(workItem.id)[0];
+      if (!stage) continue;
+      const project = findAnyProject(workItem.projectId) ?? defaultProject;
+      const baseSummary = sessionSummaryForWorkItem(cockpit, workItem, stage, project);
+      const summary = attachCollaborationState(workItem, baseSummary, true);
+      activeSessionCount += 1;
+      const collab = summary.collaboration;
+      const waitingForDelegations = Boolean(collab?.waitingForDelegations && !collab.autoResumePaused);
+      const hasRunningDelegation = Boolean(collab?.delegations.some(d => d.status === 'running' || d.status === 'queued'));
+      if (summary.state === 'running' || hasRunningDelegation) {
+        runningCount += 1;
+      }
+      const pendingApp = summary.approvals.find(req => req.status === 'pending' && !req.questions?.length);
+      const pendingQ = summary.approvals.find(req => req.status === 'pending' && Boolean(req.questions?.length));
+      const childApp = collab?.pendingApprovals?.[0];
+      const hasCollabHold = Boolean(
+        collab?.blockedReason
+        || collab?.delegations.some(d => d.task && !d.task.waived && !d.task.stopping && Boolean(d.task.hold) && d.startApprovalStatus !== 'pending')
+        || collab?.delegations.some(d => d.readonlyBreachFiles && d.readonlyBreachFiles.length > 0 && !d.deliveredToParent),
+      );
+      const pushCandidate = extractCockpitPushCandidate({
+        workItemId: workItem.id,
+        stageId: stage.id,
+        archived: false,
+        attempt: stage.attempts,
+        sessionState: summary.state,
+        waitingForDelegations,
+        ...(pendingApp ? { pendingApproval: { id: pendingApp.id, tool: pendingApp.tool, detail: pendingApp.detail } } : {}),
+        ...(childApp ? {
+          pendingDelegationApproval: {
+            delegationId: childApp.delegationId,
+            approvalId: childApp.approvalId,
+            title: childApp.title,
+            tool: childApp.tool,
+            detail: childApp.detail,
+          },
+        } : {}),
+        ...(pendingQ ? { pendingQuestion: { id: pendingQ.id, prompt: pendingQ.questions?.[0]?.question ?? pendingQ.detail } } : {}),
+        ...(summary.goal ? {
+          goal: {
+            status: summary.goal.status,
+            objective: summary.goal.objective,
+            statusDetail: summary.goal.statusDetail,
+            updatedAt: summary.goal.updatedAt,
+          },
+        } : {}),
+      });
+      if (pushCandidate || hasCollabHold) {
+        attentionCount += 1;
+      }
+    }
+    const result = HostSummaryResponseSchema.parse({
+      hostId: identity.hostId,
+      hostName: identity.hostName,
+      protocolVersion: MOBILE_PROTOCOL_VERSION,
+      cockpitAvailable: true,
+      attentionCount,
+      runningCount,
+      activeSessionCount,
+      keepAwakeActive: power.active,
+      acPower: power.acPower,
+      asOfSeq,
+    });
+    hostSummaryCache = { key: cacheKey, atMs: nowMs, value: result };
+    return result;
+  };
   const coreRuntime = deps.coreRuntime ?? createCoreRuntimeInspector({
     isConfigRestartRequired: () => Boolean(deps.setup?.view().restartRequired),
   });
@@ -1153,6 +1313,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       return send(res, 200, {
         ok: true,
         protocolVersion: MOBILE_PROTOCOL_VERSION,
+        hostId: hostIdentity.getHostId(),
         capabilities: {
           mobilePairing: true,
           keepAwake: true,
@@ -1162,6 +1323,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           coreRestart: true,
           dynamicEngines: true,
           mcpCollaboration: true,
+          multiHost: true,
+          remoteDesktopPairing: true,
         },
         runtime,
       });
@@ -1179,13 +1342,17 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           throw new HttpError(400, parsed.error.issues[0]?.message ?? '配对请求参数无效');
         }
         const redeemed = tokens.redeemPairingChallenge(parsed.data);
+        const identity = hostIdentity.getIdentity();
         outcome = 'success';
         return send(res, 201, {
           deviceId: redeemed.deviceId,
           deviceName: redeemed.deviceName,
           platform: redeemed.platform,
+          scope: redeemed.scope,
           actor: redeemed.actor,
           token: redeemed.token,
+          hostId: identity.hostId,
+          hostName: identity.hostName,
           protocolVersion: MOBILE_PROTOCOL_VERSION,
         }, { noCompress: true, noStore: true });
       } finally {
@@ -1210,24 +1377,39 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     }
 
     const rawToken = bearerToken(req.headers.authorization);
-    const authResult = typeof tokens.authenticate === 'function'
-      ? tokens.authenticate(rawToken)
-      : (tokens.verify(rawToken)
-        ? { ok: true as const, identity: { kind: 'admin' as const, actor: ADMIN_ACTOR } }
-        : { ok: false as const, message: '缺少或无效的管理员令牌', code: 'INVALID_TOKEN' as const });
+    const authResult = tokens.authenticate(rawToken);
     if (!authResult.ok) {
-      throw new HttpError(401, authResult.message, authResult.code === 'DEVICE_TOKEN_REVOKED' ? { code: authResult.code } : undefined);
+      throw new HttpError(401, authResult.message, { code: authResult.code });
     }
     const auth = authResult.identity;
     const actor = auth.actor;
-    if (auth.kind === 'device' && !isDeviceAllowedRoute(method, path)) {
-      throw new HttpError(403, '该接口仅限 Mac 桌面端管理员操作', { code: 'DESKTOP_ONLY' });
+    const routeAccess = checkDeviceRouteAccess(auth, method, path);
+    if (!routeAccess.allowed) {
+      throw new HttpError(routeAccess.status, routeAccess.message, { code: routeAccess.code });
     }
+    const throwDeviceForbidden = (mobileMsg?: string, remoteDesktopMsg?: string): never => {
+      const { code, message } = forbiddenDetailsForAuth(auth, mobileMsg, remoteDesktopMsg);
+      throw new HttpError(403, message, { code });
+    };
+    const assertDevicePermissionCap = (item: WorkItem, stage: StageTask | undefined, actionLabel: string): void => {
+      if (auth.kind !== 'device') return;
+      const effectiveMode = deps.cockpit && stage
+        ? sessionForWorkItem(deps.cockpit, item, stage).permissionMode
+        : item.permissionMode;
+      if (!effectiveMode) return;
+      const capCheck = hostIdentity.exceedsRemotePermissionCap(effectiveMode);
+      if (capCheck.blocked) {
+        throwDeviceForbidden(
+          `目标 Mac 已将远端权限上限锁定为 ${capCheck.cap}，请先在目标 Mac 本机降级该会话权限后再${actionLabel}`,
+          `目标 Mac 已将远端权限上限锁定为 ${capCheck.cap}，请先在目标 Mac 本机降级该会话权限后再${actionLabel}`,
+        );
+      }
+    };
 
-    // ==================== 核心运行时控制接口（CR-01） ====================
+    // ==================== 核心运行时控制接口（CR-01 / MH-CORE-02） ====================
     if (path === '/api/v1/core/restart' && method === 'POST') {
-      if (auth.kind !== 'admin') {
-        throw new HttpError(403, '该接口仅限 Mac 桌面端管理员操作', { code: 'DESKTOP_ONLY' });
+      if (auth.kind === 'device' && auth.scope !== 'remote_desktop') {
+        throwDeviceForbidden('该接口仅限 Mac 桌面端管理员操作');
       }
       const parsed = CoreRestartRequestSchema.safeParse(await readOptionalJson(req));
       if (!parsed.success) {
@@ -1243,6 +1425,13 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       }
       const runningSessions = listRunningSessionsForRestart();
       if (runningSessions.length > 0 && !parsed.data.force) {
+        if (auth.kind === 'device' && !deps.cockpit) {
+          throw new HttpError(
+            409,
+            `当前有 ${runningSessions.length} 个运行中任务，确认要立即重启核心吗？`,
+            { code: 'ACTIVE_SESSIONS_RUNNING', runningSessions: [], runningCount: runningSessions.length },
+          );
+        }
         throw new HttpError(
           409,
           `当前有 ${runningSessions.length} 个会话正在执行中，确认要立即重启核心吗？`,
@@ -1276,13 +1465,17 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       });
     }
 
-    // ==================== 移动端伴侣接入、设备管理、保活与推送接口（M-CORE-01 ~ M-CORE-04） ====================
+    // ==================== 移动端伴侣与多主机配对、身份、摘要、保活与推送接口（M-CORE-01 ~ MH-CORE-04） ====================
     if (path === '/api/v1/auth/whoami' && method === 'GET') {
+      const identity = hostIdentity.getIdentity();
       return send(res, 200, {
         kind: auth.kind,
+        ...(auth.kind === 'device' ? { scope: auth.scope, deviceId: auth.deviceId, deviceName: auth.deviceName, platform: auth.platform } : {}),
         actor: auth.actor,
-        ...(auth.kind === 'device' ? { deviceId: auth.deviceId, deviceName: auth.deviceName, platform: auth.platform } : {}),
-        hostName: mobileHostName,
+        hostId: identity.hostId,
+        hostName: identity.hostName,
+        remoteProjectAddAllowed: auth.kind === 'admin'
+          || (auth.kind === 'device' && auth.scope === 'remote_desktop' && hostIdentity.getRemotePolicy().allowedProjectRoots.length > 0),
         protocolVersion: MOBILE_PROTOCOL_VERSION,
       });
     }
@@ -1291,32 +1484,60 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '配对挑战参数无效');
       const tailscale = tailscaleProbe(listenPort);
       const endpoint = parsed.data.endpointHint || tailscale.serveUrl || `http://127.0.0.1:${listenPort}`;
+      const identity = hostIdentity.getIdentity();
       const challenge = tokens.createPairingChallenge({
         endpointHint: endpoint,
+        ...(parsed.data.scope !== undefined ? { scope: parsed.data.scope } : {}),
         ...(parsed.data.ttlSeconds !== undefined ? { ttlSeconds: parsed.data.ttlSeconds } : {}),
       });
-      const qrPayload = JSON.stringify({
-        v: MOBILE_PROTOCOL_VERSION,
-        endpoint,
-        code: challenge.code,
-        expiresAt: challenge.expiresAt,
-      });
+      // 手机二维码严格保持最小 4 字段，防止超过 qr.ts Version 10 ECC M 213 字节上限；远端 Mac 使用 pairingBundle 不输出手机二维码负载
+      const qrPayload = challenge.scope === 'remote_desktop'
+        ? ''
+        : JSON.stringify({
+            v: MOBILE_PROTOCOL_VERSION,
+            endpoint,
+            code: challenge.code,
+            expiresAt: challenge.expiresAt,
+          });
+      const pairingBundle = challenge.scope === 'remote_desktop'
+        ? `armil-pair:v1:${Buffer.from(JSON.stringify({
+            v: MOBILE_PROTOCOL_VERSION,
+            endpoint,
+            code: challenge.code,
+            expiresAt: challenge.expiresAt,
+            hostId: identity.hostId,
+            hostName: identity.hostName,
+            scope: challenge.scope,
+          }), 'utf8').toString('base64url')}`
+        : undefined;
       return send(res, 201, {
         challengeId: challenge.challengeId,
         code: challenge.code,
+        scope: challenge.scope,
+        hostId: identity.hostId,
+        hostName: identity.hostName,
         expiresAt: challenge.expiresAt,
         ttlSeconds: challenge.ttlSeconds,
         endpoint,
         qrPayload,
+        ...(pairingBundle ? { pairingBundle } : {}),
         tailscale,
       }, { noCompress: true, noStore: true });
+    }
+    const pairChallengeStatusMatch = /^\/api\/v1\/auth\/pair\/challenge\/([^/]+)$/.exec(path);
+    if (pairChallengeStatusMatch && method === 'GET') {
+      const challengeId = decodeURIComponent(pairChallengeStatusMatch[1]);
+      const status = tokens.getPairingChallengeStatus(challengeId);
+      if (!status) throw new HttpError(404, `配对挑战不存在: ${challengeId}`);
+      return send(res, 200, status, { noStore: true });
     }
     if (path === '/api/v1/auth/devices' && method === 'GET') {
       return send(res, 200, { devices: tokens.listDevices() });
     }
     if (path === '/api/v1/auth/devices/me' && method === 'DELETE') {
-      if (auth.kind !== 'device') throw new HttpError(403, '仅移动设备令牌支持自解绑', { code: 'DEVICE_ONLY' });
+      if (auth.kind !== 'device') throw new HttpError(403, '仅已配对设备令牌支持自解绑', { code: 'DEVICE_ONLY' });
       tokens.revokeDevice(auth.deviceId);
+      sseStreams(tokens).checkNow();
       return send(res, 200, { ok: true, deviceId: auth.deviceId });
     }
     const revokeDeviceMatch = /^\/api\/v1\/auth\/devices\/([^/]+)$/.exec(path);
@@ -1324,7 +1545,29 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const deviceId = decodeURIComponent(revokeDeviceMatch[1]);
       const outcome = tokens.revokeDevice(deviceId);
       if (!outcome.found) throw new HttpError(404, `设备不存在: ${deviceId}`);
+      sseStreams(tokens).checkNow();
       return send(res, 200, { ok: true, deviceId, alreadyRevoked: outcome.alreadyRevoked });
+    }
+    if (path === '/api/v1/host/identity') {
+      if (method === 'GET') return send(res, 200, hostIdentity.getIdentity());
+      if (method === 'PATCH') {
+        const parsed = HostIdentityPatchSchema.safeParse(await readJson(req));
+        if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '主机名称参数无效');
+        return send(res, 200, hostIdentity.updateCustomName(parsed.data.customName));
+      }
+      throw new HttpError(405, '不支持的请求方法');
+    }
+    if (path === '/api/v1/host/remote-policy') {
+      if (method === 'GET') return send(res, 200, hostIdentity.getRemotePolicy());
+      if (method === 'PATCH') {
+        const parsed = RemoteHostPolicyPatchSchema.safeParse(await readJson(req));
+        if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '远端策略参数无效');
+        return send(res, 200, hostIdentity.updateRemotePolicy(parsed.data));
+      }
+      throw new HttpError(405, '不支持的请求方法');
+    }
+    if (path === '/api/v1/host/summary' && method === 'GET') {
+      return send(res, 200, computeHostSummary(), { noStore: true });
     }
     if (path === '/api/v1/desktop/activity' && method === 'POST') {
       const parsed = DesktopActivityRequestSchema.safeParse(await readOptionalJson(req));
@@ -1337,15 +1580,34 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (method === 'PATCH') {
         const parsed = HostKeepAwakePatchSchema.safeParse(await readJson(req));
         if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '保活参数无效');
-        return send(res, 200, hostKeepAwake.setEnabled(parsed.data.enabled));
+        const updated = hostKeepAwake.setEnabled(parsed.data.enabled);
+        invalidateHostSummary();
+        return send(res, 200, updated);
       }
       throw new HttpError(405, '不支持的请求方法');
     }
     if (path === '/api/v1/notifications/push') {
-      if (method === 'GET') return send(res, 200, pushRelay.getPublicSettings());
+      if (method === 'GET') {
+        return send(
+          res,
+          200,
+          auth.kind === 'device' && auth.scope === 'remote_desktop'
+            ? pushRelay.getRemoteDesktopSettings()
+            : pushRelay.getPublicSettings(),
+        );
+      }
       if (method === 'PATCH') {
         const parsed = PushRelayPatchSchema.safeParse(await readJson(req));
         if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '推送配置参数无效');
+        if (auth.kind === 'device' && auth.scope === 'remote_desktop') {
+          const forbiddenKeys = (['provider', 'serverUrl', 'topic', 'secret', 'clearSecret', 'redacted', 'confirmFullPreview', 'includeHostName'] as const)
+            .filter(key => parsed.data[key] !== undefined);
+          if (forbiddenKeys.length > 0) {
+            throwDeviceForbidden(undefined, '远端桌面仅允许调整桌面静默秒数，修改推送目标、密钥或脱敏开关仅限目标 Mac 本机管理员执行');
+          }
+          pushRelay.updateSettings({ suppressWhenDesktopActiveSeconds: parsed.data.suppressWhenDesktopActiveSeconds });
+          return send(res, 200, pushRelay.getRemoteDesktopSettings());
+        }
         return send(res, 200, pushRelay.updateSettings(parsed.data));
       }
       throw new HttpError(405, '不支持的请求方法');
@@ -1882,6 +2144,10 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         })() : {}),
         items: sessionItems,
         ...(archivedPagination ? { archivedPagination } : {}),
+        ...(() => {
+          const labels = collectDeviceActorLabels(sessionItems);
+          return Object.keys(labels).length > 0 ? { actorLabels: labels } : {};
+        })(),
       });
     }
     if (path === '/api/v1/cockpit/archived' && method === 'GET') {
@@ -1970,7 +2236,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const stageId = initialStage.id;
       if (initialItem.template !== 'session' || !isCockpitProjectIncludingHidden(initialItem.projectId)) {
         if (auth.kind === 'device') {
-          throw new HttpError(403, '移动端仅允许访问本机驾驶舱会话', { code: 'DESKTOP_ONLY' });
+          throwDeviceForbidden('移动端仅允许访问本机驾驶舱会话', '远端桌面仅允许访问本机驾驶舱会话');
         }
         throw new HttpError(409, '仅本机驾驶舱会话支持实时增量流');
       }
@@ -2259,7 +2525,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const { stage, workItem } = resolved;
       if (workItem.template !== 'session' || !isCockpitProjectIncludingHidden(workItem.projectId)) {
         if (auth.kind === 'device') {
-          throw new HttpError(403, '移动端仅允许访问本机驾驶舱会话', { code: 'DESKTOP_ONLY' });
+          throwDeviceForbidden('移动端仅允许访问本机驾驶舱会话', '远端桌面仅允许访问本机驾驶舱会话');
         }
         throw new HttpError(409, '仅本机驾驶舱会话支持单会话读取');
       }
@@ -2268,7 +2534,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const limit = rawLimit === null ? 10 : Number(rawLimit);
       if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new HttpError(400, 'limit 必须是 1 到 50 之间的整数');
       const built = buildCockpitSessionItem(cockpit, workItem, stage, { summary, limit, includeChangeStatus: true });
-      return send(res, 200, built.item);
+      const labels = collectDeviceActorLabels([built.item]);
+      return send(res, 200, Object.keys(labels).length > 0 ? { ...built.item, actorLabels: labels } : built.item);
     }
     /** 构造轻量驾驶舱项目视图（供 /api/v1/cockpit/projects* 写操作后立即返回最新项目列表） */
     const snapshotCockpitProjectViews = (cockpit: NonNullable<TaskCenterApiDeps['cockpit']>) => {
@@ -2332,12 +2599,33 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     if (path === '/api/v1/cockpit/projects' && method === 'POST') {
       const cockpit = deps.cockpit;
       if (!cockpit || !projectRegistry) throw new HttpError(409, '当前核心未启用本机驾驶舱本地项目管理');
+      if (auth.kind === 'device' && hostIdentity.getRemotePolicy().allowedProjectRoots.length === 0) {
+        throwDeviceForbidden(undefined, '目标 Mac 未配置远端授权根目录，暂不允许远端添加新项目');
+      }
       const parsed = CockpitProjectsAddSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '请至少选择一个本地目录');
+      // 先完成全量预检与远端白名单守卫（零部分写入、零根目录外文件存在性探测/git 执行）
+      const prechecked: Array<{ rawPath: string; checked: ReturnType<typeof validateLocalProjectPath> }> = [];
+      for (const rawPath of parsed.data.paths) {
+        if (auth.kind === 'device' && !hostIdentity.isRawPathLexicallyAllowedForRemote(rawPath)) {
+          throwDeviceForbidden(undefined, '目录不在目标 Mac 管理员预授权的远端根目录范围内');
+        }
+        const checked = validateLocalProjectPath(rawPath, cockpit.executor.worktreeDir);
+        if (!checked.ok) {
+          if (auth.kind === 'device') {
+            const rawResolved = checked.resolvedPath ?? '';
+            if (!rawResolved || !hostIdentity.isPathAllowedForRemote(rawResolved)) {
+              throwDeviceForbidden(undefined, '目录不在目标 Mac 管理员预授权的远端根目录范围内');
+            }
+          }
+        } else if (auth.kind === 'device' && !hostIdentity.isPathAllowedForRemote(checked.canonicalDir!)) {
+          throwDeviceForbidden(undefined, '目录不在目标 Mac 管理员预授权的远端根目录范围内');
+        }
+        prechecked.push({ rawPath, checked });
+      }
       const seenCanonical = new Map<string, string>();
       const rawResults: Array<{ path: string; status: 'added' | 'restored' | 'existing' | 'rejected'; projectId?: string; error?: string }> = [];
-      for (const rawPath of parsed.data.paths) {
-        const checked = validateLocalProjectPath(rawPath, cockpit.executor.worktreeDir);
+      for (const { rawPath, checked } of prechecked) {
         if (!checked.ok) {
           rawResults.push({ path: rawPath, status: 'rejected', error: checked.error ?? '目录路径无效' });
           continue;
@@ -2363,6 +2651,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (parsed.data.paths.length === 1 && rawResults[0]?.status === 'rejected') {
         throw new HttpError(400, rawResults[0].error ?? '目录路径无效');
       }
+      invalidateHostSummary();
       const projects = snapshotCockpitProjectViews(cockpit);
       const byId = new Map(projects.map(project => [project.id, project]));
       const results = rawResults.map(entry => ({
@@ -2376,10 +2665,23 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     if (path === '/api/v1/cockpit/projects/inspect' && method === 'POST') {
       const cockpit = deps.cockpit;
       if (!cockpit || !projectRegistry) throw new HttpError(409, '当前核心未启用本机驾驶舱本地项目管理');
+      if (auth.kind === 'device' && hostIdentity.getRemotePolicy().allowedProjectRoots.length === 0) {
+        throwDeviceForbidden(undefined, '目标 Mac 未配置远端授权根目录，暂不允许远端预检宿主机目录');
+      }
       const parsed = CockpitProjectInspectSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '请填写目录路径');
+      if (auth.kind === 'device' && !hostIdentity.isRawPathLexicallyAllowedForRemote(parsed.data.path)) {
+        throwDeviceForbidden(undefined, '目录不在目标 Mac 管理员预授权的远端根目录范围内');
+      }
       const checked = validateLocalProjectPath(parsed.data.path, cockpit.executor.worktreeDir);
       if (!checked.ok) {
+        if (auth.kind === 'device') {
+          // 防止远端通过不存在/非目录探测枚举授权根目录外的文件系统结构
+          const rawResolved = checked.resolvedPath ?? '';
+          if (!rawResolved || !hostIdentity.isPathAllowedForRemote(rawResolved)) {
+            throwDeviceForbidden(undefined, '目录不在目标 Mac 管理员预授权的远端根目录范围内');
+          }
+        }
         return send(res, 200, CockpitProjectInspectResultSchema.parse({
           ...(checked.resolvedPath ? { resolvedPath: checked.resolvedPath } : {}),
           exists: checked.exists,
@@ -2389,6 +2691,9 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           hiddenProjectId: null,
           rejectedReason: checked.error ?? '目录路径无效',
         }));
+      }
+      if (auth.kind === 'device' && !hostIdentity.isPathAllowedForRemote(checked.canonicalDir!)) {
+        throwDeviceForbidden(undefined, '目录不在目标 Mac 管理员预授权的远端根目录范围内');
       }
       const existing = projectRegistry.findByCanonicalDir(checked.canonicalDir!);
       const git = cockpit.executor.inspectProjectGit(checked.resolvedPath!);
@@ -2416,6 +2721,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const parsed = CockpitProjectsOrderSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '排序参数无效');
       projectRegistry.reorderProjects(parsed.data.projectIds);
+      invalidateHostSummary();
       return send(res, 200, CockpitProjectsOrderResponseSchema.parse({ projects: snapshotCockpitProjectViews(cockpit) }));
     }
     const cockpitProjectPatch = /^\/api\/v1\/cockpit\/projects\/([^/]+)$/.exec(path);
@@ -2425,10 +2731,41 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const projectId = decodeURIComponent(cockpitProjectPatch[1]);
       const parsed = CockpitProjectPatchSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '更新参数无效');
+      if (auth.kind === 'device') {
+        if (parsed.data.worktree !== undefined) {
+          throwDeviceForbidden(undefined, '修改项目 Worktree 生命周期钩子仅限目标 Mac 本机管理员执行');
+        }
+        if (parsed.data.accountPolicies !== undefined) {
+          throwDeviceForbidden(undefined, '修改项目账号路由策略仅限目标 Mac 本机管理员执行');
+        }
+      }
       let nextWorkspaceDir: string | undefined;
       if (parsed.data.workspaceDir !== undefined) {
+        if (auth.kind === 'device') {
+          const existingProject = projectRegistry.getById(projectId);
+          if (existingProject?.worktree?.setupCommand || existingProject?.worktree?.cleanupCommand) {
+            throwDeviceForbidden(undefined, '已配置 Worktree 钩子的项目禁止远端重定位，请在目标 Mac 本机确认并操作');
+          }
+          if (hostIdentity.getRemotePolicy().allowedProjectRoots.length === 0) {
+            throwDeviceForbidden(undefined, '目标 Mac 未配置远端授权根目录，暂不允许远端重定位项目');
+          }
+          if (!hostIdentity.isRawPathLexicallyAllowedForRemote(parsed.data.workspaceDir)) {
+            throwDeviceForbidden(undefined, '目标目录不在目标 Mac 管理员预授权的远端根目录范围内');
+          }
+        }
         const checked = validateLocalProjectPath(parsed.data.workspaceDir, cockpit.executor.worktreeDir);
-        if (!checked.ok) throw new HttpError(400, checked.error ?? '目录路径无效');
+        if (!checked.ok) {
+          if (auth.kind === 'device') {
+            const rawResolved = checked.resolvedPath ?? '';
+            if (!rawResolved || !hostIdentity.isPathAllowedForRemote(rawResolved)) {
+              throwDeviceForbidden(undefined, '目标目录不在目标 Mac 管理员预授权的远端根目录范围内');
+            }
+          }
+          throw new HttpError(400, checked.error ?? '目录路径无效');
+        }
+        if (auth.kind === 'device' && !hostIdentity.isPathAllowedForRemote(checked.canonicalDir!)) {
+          throwDeviceForbidden(undefined, '目标目录不在目标 Mac 管理员预授权的远端根目录范围内');
+        }
         nextWorkspaceDir = checked.resolvedPath;
       }
       let updated: ProjectConfig;
@@ -2454,6 +2791,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         throw error;
       }
       cockpit.executor.invalidateProjectGitCache?.();
+      invalidateHostSummary();
       const projects = snapshotCockpitProjectViews(cockpit);
       const project = projects.find(entry => entry.id === updated.id)!;
       return send(res, 200, CockpitProjectPatchResponseSchema.parse({ project, projects }));
@@ -2589,6 +2927,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       }
       projectRegistry.hideProject(projectId);
       cockpit.executor.invalidateProjectGitCache?.(project.workspaceDir);
+      invalidateHostSummary();
       return send(res, 200, CockpitProjectRemoveResponseSchema.parse({
         removed: true,
         projectId,
@@ -2712,11 +3051,21 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       });
       return send(res, 200, { engines: enriched });
     }
+    const assertDeviceStageScope = (stageId: string | undefined): void => {
+      if (auth.kind !== 'device' || !stageId) return;
+      const stage = store.getStageTask(stageId);
+      if (!stage) return;
+      const item = store.getWorkItem(stage.workItemId, { includeDeleted: true });
+      if (!item || item.template !== 'session' || !isCockpitProjectIncludingHidden(item.projectId)) {
+        throwDeviceForbidden('移动端仅允许访问本机驾驶舱会话资源', '远端桌面仅允许访问本机驾驶舱会话资源');
+      }
+    };
     if (path === '/api/v1/cockpit/skills' && method === 'GET') {
       const cockpit = deps.cockpit;
       if (!cockpit?.skillCatalog) throw new HttpError(409, '当前核心未启用本机驾驶舱技能目录');
       const configuredEngines = [...new Set(cockpit.agents.map(agent => agent.engine).filter(isSessionModelEngine))];
       const stageId = url.searchParams.get('stageId') ?? undefined;
+      assertDeviceStageScope(stageId);
       const selectedProjectId = cockpitScopeProjectId(url.searchParams.get('projectId'), stageId);
       const worktree = stageId ? (() => {
         const stage = store.getStageTask(stageId);
@@ -2765,6 +3114,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!skillId.trim()) throw new HttpError(400, '缺少 skillId');
       const file = url.searchParams.get('file') ?? undefined;
       const stageId = url.searchParams.get('stageId') ?? undefined;
+      assertDeviceStageScope(stageId);
       const selectedProjectId = cockpitScopeProjectId(url.searchParams.get('projectId'), stageId);
       const worktree = stageId ? (() => {
         const stage = store.getStageTask(stageId);
@@ -2791,6 +3141,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const parsed = CockpitSkillToggleSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '请求无效');
       const configuredEngines = [...new Set(cockpit.agents.map(agent => agent.engine).filter(isSessionModelEngine))];
+      assertDeviceStageScope(parsed.data.stageId);
       const selectedProjectId = cockpitScopeProjectId(parsed.data.projectId, parsed.data.stageId);
       const worktree = parsed.data.stageId ? (() => {
         const stage = store.getStageTask(parsed.data.stageId!);
@@ -2820,6 +3171,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!agent || !isSessionModelEngine(agent.engine)) throw new HttpError(400, '请选择有效的本机驾驶舱 Agent');
       const scope = url.searchParams.get('scope') === 'session' ? 'session' : 'new';
       const stageId = url.searchParams.get('stageId') ?? undefined;
+      assertDeviceStageScope(stageId);
       const stage = stageId ? store.getStageTask(stageId) : undefined;
       const worktree = stage ? cockpit.executor.sessionWorktree?.(stage) : undefined;
       const sessionRuntimeCommands = stage ? cockpit.executor.sessionRuntimeCommands?.(stage) : undefined;
@@ -2853,10 +3205,20 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     const interventionCorrection = /^\/api\/v1\/cockpit\/interventions\/(\d+)\/correct$/.exec(path);
     if (interventionCorrection && method === 'POST') {
       if (!deps.cockpit) throw new HttpError(409, '当前核心未启用本机驾驶舱');
+      const interventionId = Number(interventionCorrection[1]);
+      if (auth.kind === 'device') {
+        const existingIntervention = store.getIntervention(interventionId);
+        if (existingIntervention) {
+          const item = store.getWorkItem(existingIntervention.workItemId, { includeDeleted: true });
+          if (!item || item.template !== 'session' || !isCockpitProjectIncludingHidden(item.projectId)) {
+            throwDeviceForbidden('移动端仅允许更正本机驾驶舱会话介入记录', '远端桌面仅允许更正本机驾驶舱会话介入记录');
+          }
+        }
+      }
       const parsed = InterventionCorrectionSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '请求无效');
       try {
-        return send(res, 200, store.correctIntervention(Number(interventionCorrection[1]), parsed.data.category, parsed.data.subtype, ADMIN_ACTOR, parsed.data.reason));
+        return send(res, 200, store.correctIntervention(interventionId, parsed.data.category, parsed.data.subtype, actor, parsed.data.reason));
       } catch (error) {
         if (error instanceof WorkItemControlError) throw error;
         throw new HttpError(409, (error as Error).message);
@@ -2964,6 +3326,9 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const item = store.getWorkItem(workItemId);
       if (!item) throw new HttpError(404, '会话不存在');
       if (item.template !== 'session' || !isCockpitProjectIncludingHidden(item.projectId)) {
+        if (auth.kind === 'device') {
+          throwDeviceForbidden('移动端仅允许操作本机驾驶舱会话', '远端桌面仅允许操作本机驾驶舱会话');
+        }
         throw new HttpError(409, '仅本机驾驶舱会话支持此操作');
       }
       if (item.parentWorkItemId) {
@@ -3019,6 +3384,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
               }
             }
             const archived = store.archiveSessionWorkItem(item.id, parsed.data.archived, actor);
+            invalidateHostSummary();
             return {
               ...archived,
               ...(unloadResult ? {
@@ -3119,7 +3485,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         if (mode === 'local') throw new HttpError(409, '本地模式会话不支持锁定 Worktree');
         try {
           const result = await exclusive(false, parsed.data.pinned ? '锁定工作区' : '取消锁定工作区', () => {
-            const updated = store.setWorktreePinned(item.id, parsed.data.pinned, ADMIN_ACTOR);
+            const updated = store.setWorktreePinned(item.id, parsed.data.pinned, actor);
             return SessionWorktreePinResultSchema.parse({
               workItem: updated.workItem,
               pinned: Boolean(updated.workItem.worktreePinned),
@@ -3281,7 +3647,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
             const cleanup = await cockpit.executor.cleanupSession(item, latestStage, project, { removeWorktree: parsed.data.removeWorktree });
             delegationCoordinator?.detachParentSession(latestStage.id);
             delegationCoordinator?.clearActiveChain(item.id);
-            store.deleteSessionWorkItem(item.id, ADMIN_ACTOR);
+            store.deleteSessionWorkItem(item.id, actor);
+            invalidateHostSummary();
             return { deleted: true, workItemId: item.id, ...cleanup };
           });
           return send(res, 200, result);
@@ -3297,7 +3664,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!stage) throw new HttpError(404, '阶段不存在');
       const item = store.getWorkItem(stage.workItemId);
       if (auth.kind === 'device' && (!deps.cockpit || item?.template !== 'session' || !isCockpitProjectIncludingHidden(item.projectId))) {
-        throw new HttpError(403, '移动端仅允许读取本机驾驶舱会话历史', { code: 'DESKTOP_ONLY' });
+        throwDeviceForbidden('移动端仅允许读取本机驾驶舱会话历史', '远端桌面仅允许读取本机驾驶舱会话历史');
       }
       if (!deps.cockpit || item?.template !== 'session' || !isCockpitProjectIncludingHidden(item.projectId)) throw new HttpError(409, '仅本机驾驶舱会话支持历史读取');
       const rawAttempt = url.searchParams.get('attempt');
@@ -3465,15 +3832,18 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
             title: `${titlePrefix} · ${item.title}`.slice(0, 200),
             goal: prepared.goal,
             requestedAgents: { develop: agentId },
-            permissionMode: normalizePermissionMode(agent.engine, agent.permissionMode ?? 'auto'),
+            permissionMode: (() => {
+              const resolved = normalizePermissionMode(agent.engine, agent.permissionMode ?? 'auto');
+              return auth.kind === 'device' ? hostIdentity.capRemotePermissionMode(resolved) : resolved;
+            })(),
             ...(validatedModel !== undefined ? { model: validatedModel } : {}),
             ...(validatedEffort !== undefined ? { effort: validatedEffort } : {}),
             workspaceMode: 'worktree',
             ...(prepared.attachments.length ? { attachments: prepared.attachments } : {}),
           },
           prepared.source,
-          prepared.permissionMode,
-          ADMIN_ACTOR,
+          auth.kind === 'device' ? hostIdentity.capRemotePermissionMode(prepared.permissionMode) : prepared.permissionMode,
+          actor,
           { allowSameAgent: canUseSameAgent, inheritCollaboration: Boolean(delegationCoordinator) },
         );
         const preflight = computeHandoffPreflight({
@@ -3586,6 +3956,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       await guardActiveDelegations(item.id, '切换 Agent', url.searchParams.get('stopActiveDelegations') === '1');
       if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
       if (item.archivedAt) throw new HttpError(409, '会话已归档，请先取消归档后再操作');
+      assertDevicePermissionCap(item, stage, '交接');
       const parkedSwitch = stage.status === 'needs_attention' && deps.cockpit.executor.isParked(stage);
       if (stage.status !== 'claimed' && !parkedSwitch) throw new HttpError(409, '会话已经停下，请先接着这次会话再交接');
       const parsed = SessionSwitchSchema.safeParse(await readJson(req));
@@ -3818,6 +4189,15 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       let mode: CockpitPermissionMode;
       try { mode = normalizePermissionMode(engine, parsed.data.mode); }
       catch (error) { throw new HttpError(400, (error as Error).message); }
+      if (auth.kind === 'device') {
+        const capCheck = hostIdentity.exceedsRemotePermissionCap(mode);
+        if (capCheck.blocked) {
+          throwDeviceForbidden(
+            `目标 Mac 已将远端权限上限锁定为 ${capCheck.cap}，不允许切换为 ${mode}`,
+            `目标 Mac 已将远端权限上限锁定为 ${capCheck.cap}，不允许切换为 ${mode}`,
+          );
+        }
+      }
       if (item.parentWorkItemId) {
         const parentItem = store.getWorkItem(item.parentWorkItemId);
         const parentStage = store.listStageTasks(item.parentWorkItemId)[0];
@@ -3953,7 +4333,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!stage) throw new HttpError(404, `阶段不存在: ${activity[1]}`);
       const activityItem = store.getWorkItem(stage.workItemId);
       if (auth.kind === 'device' && (!deps.cockpit || activityItem?.template !== 'session' || !isCockpitProjectIncludingHidden(activityItem.projectId))) {
-        throw new HttpError(403, '移动端仅允许查看本机驾驶舱会话活动', { code: 'DESKTOP_ONLY' });
+        throwDeviceForbidden('移动端仅允许查看本机驾驶舱会话活动', '远端桌面仅允许查看本机驾驶舱会话活动');
       }
       const log = await deps.readLog?.(stage, parseSeq(url.searchParams.get('attempt')));
       const engine = (stage.agentId && deps.engineOf?.(stage.agentId)) || 'claude-code';
@@ -4010,9 +4390,10 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         const stage = store.getStageTask(stageId);
         if (!stage) throw new HttpError(404, `阶段不存在: ${input[1]}`);
         const item = store.getWorkItem(stage.workItemId);
-        if (auth.kind === 'device' && item?.template !== 'session') {
-          throw new HttpError(403, '移动端仅允许操作本机驾驶舱会话', { code: 'DESKTOP_ONLY' });
+        if (auth.kind === 'device' && (item?.template !== 'session' || !isCockpitProjectIncludingHidden(item.projectId))) {
+          throwDeviceForbidden('移动端仅允许操作本机驾驶舱会话', '远端桌面仅允许操作本机驾驶舱会话');
         }
+        if (item) assertDevicePermissionCap(item, stage, '发送消息');
         // 幂等去重：客户端回包丢失重试同一 clientMessageId 时返回上次受理结果；
         // 若核心在落盘唤醒/重启文件后、调用 controlWorkItem 前崩溃，按原输入文件补完一次调度，绝不假返回 202 而停留在 needs_attention
         if (clientMessageId && deps.cockpit && typeof deps.cockpit.executor.lookupClientInput === 'function') {
@@ -4151,13 +4532,14 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const stage = store.getStageTask(stageId);
       if (!stage) throw new HttpError(404, `阶段不存在: ${stageQueueResumeMatch[1]}`);
       const item = store.getWorkItem(stage.workItemId);
-      if (auth.kind === 'device' && item?.template !== 'session') {
-        throw new HttpError(403, '移动端仅允许操作本机驾驶舱会话', { code: 'DESKTOP_ONLY' });
+      if (auth.kind === 'device' && (item?.template !== 'session' || !isCockpitProjectIncludingHidden(item.projectId))) {
+        throwDeviceForbidden('移动端仅允许操作本机驾驶舱会话', '远端桌面仅允许操作本机驾驶舱会话');
       }
       if (!followUpCoordinator || !item || item.template !== 'session') {
         throw new HttpError(409, '仅本机驾驶舱会话支持引导队列');
       }
       if (item.archivedAt) throw new HttpError(409, '会话已归档，请先取消归档后再操作');
+      assertDevicePermissionCap(item, stage, '恢复队列');
       const resumed = await followUpCoordinator.resumeQueue(stage.id);
       return send(res, 202, resumed);
     }
@@ -4168,13 +4550,14 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const stage = store.getStageTask(stageId);
       if (!stage) throw new HttpError(404, `阶段不存在: ${stageQueueSteerMatch[1]}`);
       const item = store.getWorkItem(stage.workItemId);
-      if (auth.kind === 'device' && item?.template !== 'session') {
-        throw new HttpError(403, '移动端仅允许操作本机驾驶舱会话', { code: 'DESKTOP_ONLY' });
+      if (auth.kind === 'device' && (item?.template !== 'session' || !isCockpitProjectIncludingHidden(item.projectId))) {
+        throwDeviceForbidden('移动端仅允许操作本机驾驶舱会话', '远端桌面仅允许操作本机驾驶舱会话');
       }
       if (!followUpCoordinator || !item || item.template !== 'session') {
         throw new HttpError(409, '仅本机驾驶舱会话支持运行中引导');
       }
       if (item.archivedAt) throw new HttpError(409, '会话已归档，请先取消归档后再操作');
+      assertDevicePermissionCap(item, stage, '立即引导');
       const rawBody = await readJson(req);
       if (rawBody !== undefined && rawBody !== null && typeof rawBody === 'object' && Object.keys(rawBody as Record<string, unknown>).length > 0) {
         const parsed = StageQueueSteerSchema.safeParse(rawBody);
@@ -4190,8 +4573,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const stage = store.getStageTask(stageId);
       if (!stage) throw new HttpError(404, `阶段不存在: ${stageQueueItemMatch[1]}`);
       const item = store.getWorkItem(stage.workItemId);
-      if (auth.kind === 'device' && item?.template !== 'session') {
-        throw new HttpError(403, '移动端仅允许操作本机驾驶舱会话', { code: 'DESKTOP_ONLY' });
+      if (auth.kind === 'device' && (item?.template !== 'session' || !isCockpitProjectIncludingHidden(item.projectId))) {
+        throwDeviceForbidden('移动端仅允许操作本机驾驶舱会话', '远端桌面仅允许操作本机驾驶舱会话');
       }
       if (!followUpCoordinator || !item || item.template !== 'session') {
         throw new HttpError(409, '仅本机驾驶舱会话支持引导队列');
@@ -4241,8 +4624,12 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         const stage = store.getStageTask(stageId);
         if (!stage) throw new HttpError(404, `阶段不存在: ${retryInputMatch[1]}`);
         const item = store.getWorkItem(stage.workItemId);
+        if (auth.kind === 'device' && (item?.template !== 'session' || !isCockpitProjectIncludingHidden(item.projectId))) {
+          throwDeviceForbidden('移动端仅允许操作本机驾驶舱会话', '远端桌面仅允许操作本机驾驶舱会话');
+        }
         if (!deps.cockpit || !item || item.template !== 'session') throw new HttpError(409, '仅本机驾驶舱会话支持失败消息重试');
         if (item.archivedAt) throw new HttpError(409, '会话已归档，请先取消归档后再重试');
+        assertDevicePermissionCap(item, stage, '重试失败消息');
         if (item.parentWorkItemId && store.getWorkItem(item.parentWorkItemId)?.collaboration?.version === 3)
           throw new HttpError(409, '协作子任务只能从任务控制入口重试或改派');
         if (item.collaboration?.version === 3) await guardActiveDelegations(item.id, '重试主会话', false);
@@ -4370,7 +4757,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
             const nextSeq = await deps.cockpit.executor.sendInput(
               latestStage,
               retryPayload.text,
-              ADMIN_ACTOR,
+              actor,
               retryPayload.attachments,
               resolvedSkills,
               undefined,
@@ -4385,13 +4772,15 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
               deps.cockpit!.executor.queueWakeupInput(
                 latestStage,
                 retryPayload.text,
-                ADMIN_ACTOR,
+                actor,
                 retryPayload.attachments,
                 resolvedSkills,
                 undefined,
                 retryPayload.goalAction,
                 undefined, true,
               ),
+              undefined,
+              actor,
             );
             if (mode === 'retry') deps.cockpit.executor.markInputRetried(latestStage, canonicalSource);
             return { ok: true as const, seq: 0, mode, delivery: 'resume' as const };
@@ -4404,7 +4793,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
                 wakeupId = deps.cockpit.executor.queueRestartInput(
                   latestStage,
                   retryPayload.text,
-                  ADMIN_ACTOR,
+                  actor,
                   engine,
                   retryPayload.attachments,
                   resolvedSkills,
@@ -4413,7 +4802,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
                   true,
                 );
               }
-              await deps.controls.controlWorkItem(latestItem.id, 'retry', { stageId: latestStage.id, attempt: latestStage.attempts }, ADMIN_ACTOR);
+              await deps.controls.controlWorkItem(latestItem.id, 'retry', { stageId: latestStage.id, attempt: latestStage.attempts }, actor);
             } catch (error) {
               if (wakeupId) deps.cockpit.executor.cancelWakeup(latestStage, wakeupId);
               if (error instanceof WorkItemControlError || error instanceof HttpError) throw error;
@@ -4591,6 +4980,12 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const action = delegationMatch[2];
       const delegation = store.getDelegation(delegationId);
       if (!delegation) throw new HttpError(404, `协作子任务不存在：${delegationId}`);
+      if (auth.kind === 'device') {
+        const parentItem = store.getWorkItem(delegation.parentWorkItemId, { includeDeleted: true });
+        if (!parentItem || parentItem.template !== 'session' || !isCockpitProjectIncludingHidden(parentItem.projectId)) {
+          throwDeviceForbidden('移动端仅允许访问本机驾驶舱协作子任务', '远端桌面仅允许访问本机驾驶舱协作子任务');
+        }
+      }
       if (!action && method === 'GET') {
         const childItem = store.getWorkItem(delegation.childWorkItemId, { includeDeleted: true });
         const childStage = store.getStageTask(delegation.childStageId);
@@ -4660,6 +5055,9 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (item.archivedAt) throw new HttpError(409, '会话已归档，请先取消归档后再操作');
       if (String(stage.attempts) !== url.searchParams.get('attempt')) throw new HttpError(409, '执行尝试已变化，请刷新后操作');
       const action = stageGoal[2];
+      if (method === 'POST' && action !== 'pause') {
+        assertDevicePermissionCap(item, stage, '启动或恢复目标模式');
+      }
       if (item.collaboration?.version === 3 && method === 'POST' && action !== 'pause') await guardActiveDelegations(item.id, '启动目标', false);
       const mapGoalError = (error: Error) => new HttpError(
         /不能为空|不支持设置 token 预算|不支持暂停目标|不支持恢复目标|不支持原生目标模式/.test(error.message) ? 400 : 409,
@@ -4780,8 +5178,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         return send(res, 200, { stageTask: held });
       }
       const controlItem = store.getWorkItem(stage.workItemId);
-      if (auth.kind === 'device' && controlItem?.template !== 'session') {
-        throw new HttpError(403, '移动端仅允许操作本机驾驶舱会话', { code: 'DESKTOP_ONLY' });
+      if (auth.kind === 'device' && (controlItem?.template !== 'session' || !isCockpitProjectIncludingHidden(controlItem.projectId))) {
+        throwDeviceForbidden('移动端仅允许操作本机驾驶舱会话', '远端桌面仅允许操作本机驾驶舱会话');
       }
       const ownerTakeoverAllowed = controlItem?.template === 'session'
         ? Boolean(stage.takeover?.by && isOwnerActor(stage.takeover.by) && isOwnerActor(actor))
@@ -4824,8 +5222,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const parsed = StageApprovalDecisionSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message ?? '请求无效');
       const item = store.getWorkItem(stage.workItemId);
-      if (auth.kind === 'device' && item?.template !== 'session') {
-        throw new HttpError(403, '移动端仅允许审批本机驾驶舱工具请求', { code: 'DESKTOP_ONLY' });
+      if (auth.kind === 'device' && (item?.template !== 'session' || !isCockpitProjectIncludingHidden(item.projectId))) {
+        throwDeviceForbidden('移动端仅允许审批本机驾驶舱工具请求', '远端桌面仅允许审批本机驾驶舱工具请求');
       }
       const ownerApprovalAllowed = item?.template === 'session'
         ? Boolean(stage.takeover?.by && isOwnerActor(stage.takeover.by) && isOwnerActor(actor))
@@ -4913,7 +5311,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (!activeProjectIds().has(projectId)) throw new HttpError(404, `项目未配置: ${projectId}`);
       return send(res, 200, ledger.summary(projectId));
     }
-    if (path === '/api/v1/events' && method === 'GET') return streamEvents(req, res, url, deps);
+    if (path === '/api/v1/events' && method === 'GET') return streamEvents(req, res, url, deps, auth, isCockpitProjectIncludingHidden);
     if (path === '/api/v1/work-items') {
       if (method === 'GET') {
         return send(res, 200, { workItems: store.listWorkItems(url.searchParams.get('projectId') ?? undefined) });
@@ -4926,7 +5324,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         if (!activeProjectIds().has(parsed.data.projectId)) throw new HttpError(400, `项目未配置: ${parsed.data.projectId}`);
         const { agents: requestedAgents, attachments: attachmentIds, skills: requestedSkills, ...input } = parsed.data;
         if (auth.kind === 'device' && input.template !== 'session') {
-          throw new HttpError(403, '移动端仅允许创建本机驾驶舱会话（template: session）', { code: 'DESKTOP_ONLY' });
+          throwDeviceForbidden('移动端仅允许创建本机驾驶舱会话（template: session）', '远端桌面仅允许创建本机驾驶舱会话（template: session）');
         }
         if (attachmentIds?.length && input.template !== 'session') throw new HttpError(400, '附件只适用于本机驾驶舱会话');
         if (requestedSkills?.length && input.template !== 'session') throw new HttpError(400, '显式 Skill 调用只适用于本机驾驶舱会话');
@@ -4953,7 +5351,10 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
             if (gitInfo && !gitInfo.isGitRepo) throw new HttpError(400, '当前项目目录不是 Git 仓库，仅支持本地模式');
             if (input.workspaceBaseRef) {
               try { deps.cockpit.executor.validateBaseRef?.(project.workspaceDir, input.workspaceBaseRef); }
-              catch (error) { throw new HttpError(400, (error as Error).message); }
+              catch (error) {
+            if (error instanceof HttpError) throw error;
+            throw new HttpError(400, (error as Error).message);
+          }
             } else if (gitInfo && !gitInfo.headSha) {
               throw new HttpError(400, '项目仓库还没有任何提交，请先提交一次或使用本地模式');
             }
@@ -4972,7 +5373,24 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
             }
           }
           try {
-            input.permissionMode = normalizePermissionMode(selectedAgent.engine, input.permissionMode ?? selectedAgent.permissionMode ?? 'auto');
+            const explicitPermission = input.permissionMode !== undefined;
+            const resolvedPerm = normalizePermissionMode(selectedAgent.engine, input.permissionMode ?? selectedAgent.permissionMode ?? 'auto');
+            if (auth.kind === 'device') {
+              const capCheck = hostIdentity.exceedsRemotePermissionCap(resolvedPerm);
+              if (capCheck.blocked) {
+                if (explicitPermission) {
+                  throwDeviceForbidden(
+                    `目标 Mac 已将远端权限上限锁定为 ${capCheck.cap}，不允许以 ${resolvedPerm} 创建会话`,
+                    `目标 Mac 已将远端权限上限锁定为 ${capCheck.cap}，不允许以 ${resolvedPerm} 创建会话`,
+                  );
+                }
+                input.permissionMode = hostIdentity.capRemotePermissionMode(resolvedPerm);
+              } else {
+                input.permissionMode = resolvedPerm;
+              }
+            } else {
+              input.permissionMode = resolvedPerm;
+            }
             if (input.model !== undefined) {
               input.model = validateSessionModel(selectedAgent.engine, input.model, deps.cockpit.modelCatalog?.knownAgyModelValues());
             }
@@ -4993,7 +5411,10 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
               });
             }
           }
-          catch (error) { throw new HttpError(400, (error as Error).message); }
+          catch (error) {
+            if (error instanceof HttpError) throw error;
+            throw new HttpError(400, (error as Error).message);
+          }
         } else {
           if (input.permissionMode) throw new HttpError(400, '权限模式仅适用于本机驾驶舱会话');
           if (input.model !== undefined) throw new HttpError(400, '启动模型仅适用于本机驾驶舱会话');
@@ -5106,11 +5527,20 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     const control = /^\/api\/v1\/work-items\/([^/]+)\/(retry|stop|resume)$/.exec(path);
     if (control) {
       if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
+      const id = decodeURIComponent(control[1]);
+      const target = store.getWorkItem(id);
+      if (auth.kind === 'device') {
+        if (!target || target.template !== 'session' || !isCockpitProjectIncludingHidden(target.projectId)) {
+          return throwDeviceForbidden('移动端仅允许控制本机驾驶舱会话', '远端桌面仅允许控制本机驾驶舱会话');
+        }
+        if (control[2] !== 'stop') {
+          const primaryStage = store.listStageTasks(target.id)[0];
+          assertDevicePermissionCap(target, primaryStage, '恢复或重试会话');
+        }
+      }
       if (!deps.controls) throw new HttpError(503, '该核心未启用任务控制');
       const parsed = WorkItemControlSchema.safeParse(await readJson(req));
       if (!parsed.success) throw new HttpError(400, parsed.error.issues.map(issue => issue.message).join('；'));
-      const id = decodeURIComponent(control[1]);
-      const target = store.getWorkItem(id);
       if (target?.parentWorkItemId && store.getWorkItem(target.parentWorkItemId)?.collaboration?.version === 3)
         throw new HttpError(409, '请从协作任务入口操作，避免重复执行');
       if (target?.collaboration?.version === 3 && control[2] !== 'stop') await guardActiveDelegations(id, '重启主会话', false);
@@ -5132,7 +5562,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           throw new HttpError(400, '重试本会话交接只能沿用原交接目标 Agent');
         }
       }
-      await deps.controls.controlWorkItem(id, control[2] as 'retry' | 'stop' | 'resume', parsed.data, ADMIN_ACTOR);
+      await deps.controls.controlWorkItem(id, control[2] as 'retry' | 'stop' | 'resume', parsed.data, actor);
+      invalidateHostSummary();
       return send(res, 200, workItemView(id));
     }
     if (path === '/api/v1/project-reviews' && method === 'GET') {
@@ -5237,7 +5668,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     }
     route(req, res).catch(error => {
       if (res.headersSent) return void res.destroy();
-      if (error instanceof PairingError || error instanceof PushRelayError) {
+      if (error instanceof PairingError || error instanceof PushRelayError || error instanceof HostIdentityError) {
         return send(res, error.status, { error: error.message, ...(error.code ? { code: error.code } : {}) });
       }
       if (error instanceof FollowUpQueueError) {
@@ -5251,7 +5682,11 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       else console.error('[task-center] 请求处理失败', error);
       send(res, 500, { error: '内部错误' });
     });
-  }) as ((req: IncomingMessage, res: ServerResponse) => void) & { __disposeDelegation?: () => void; __disposeKeepAwake?: () => void; __disposeCliInstaller?: () => void; __disposeFollowUp?: () => void };
+  }) as ((req: IncomingMessage, res: ServerResponse) => void) & { __disposeDelegation?: () => void; __disposeKeepAwake?: () => void; __disposeCliInstaller?: () => void; __disposeFollowUp?: () => void; __disposeSummary?: () => void };
+  handler.__disposeSummary = () => {
+    stopHostIdentitySummarySub();
+    stopSessionSummarySub?.();
+  };
   if (delegationCoordinator && !deps.cockpit?.delegationCoordinator) {
     handler.__disposeDelegation = () => delegationCoordinator.stop();
   }
@@ -5274,16 +5709,17 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
 
 /** 创建管理 API 服务器；配置了 TLS 时使用 HTTPS */
 export function createTaskCenterServer(deps: TaskCenterApiDeps, tls?: TaskCenterConfig['listen']['tls']): Server {
-  const handler = createTaskCenterHandler(deps) as ((req: IncomingMessage, res: ServerResponse) => void) & { __disposeDelegation?: () => void; __disposeKeepAwake?: () => void; __disposeCliInstaller?: () => void; __disposeFollowUp?: () => void };
+  const handler = createTaskCenterHandler(deps) as ((req: IncomingMessage, res: ServerResponse) => void) & { __disposeDelegation?: () => void; __disposeKeepAwake?: () => void; __disposeCliInstaller?: () => void; __disposeFollowUp?: () => void; __disposeSummary?: () => void };
   const server = tls
     ? createHttpsServer({ cert: readFileSync(tls.certPath), key: readFileSync(tls.keyPath) }, handler)
     : createServer(handler);
-  if (handler.__disposeDelegation || handler.__disposeKeepAwake || handler.__disposeCliInstaller || handler.__disposeFollowUp) {
+  if (handler.__disposeDelegation || handler.__disposeKeepAwake || handler.__disposeCliInstaller || handler.__disposeFollowUp || handler.__disposeSummary) {
     server.once('close', () => {
       handler.__disposeDelegation?.();
       handler.__disposeKeepAwake?.();
       handler.__disposeCliInstaller?.();
       handler.__disposeFollowUp?.();
+      handler.__disposeSummary?.();
     });
   }
   return server;

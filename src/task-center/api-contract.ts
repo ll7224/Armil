@@ -1756,6 +1756,7 @@ export const CockpitSessionItemSchema = z.object({
   workItem: WorkItemSchema,
   stage: StageTaskSchema,
   session: SessionSchema,
+  actorLabels: z.record(z.string(), z.string()).optional().describe('该会话轮次输入涉及的设备 actor 最小显示名映射（mobile:* / desktop:* -> deviceName）'),
 }).meta({ id: 'CockpitSessionItem' });
 
 export const DelegationDetailResponseSchema = z.object({
@@ -1791,6 +1792,8 @@ export const CockpitSchema = z.object({
   collaborationDefault: SessionCollaborationPolicySchema.optional(),
   collaborationProjectDefaults: z.record(z.string(), SessionCollaborationPolicySchema).optional(),
   items: z.array(CockpitSessionItemSchema),
+  latestEventSeq: z.number().int().nonnegative().optional().describe('快照生成时刻的核心全局事件序号，供远端桌面初始化 SSE 游标'),
+  actorLabels: z.record(z.string(), z.string()).optional().describe('各会话轮次输入涉及的设备 actor 最小显示名映射（mobile:* / desktop:* -> deviceName）'),
 }).meta({ id: 'Cockpit' });
 
 /** 审批规则的一条代办（大厅 L7）：命中的条件、证据快照，以及登记 / 执行 / 撤销 / 跳过 */
@@ -1898,6 +1901,14 @@ export const WorkItemEventsSchema = z.object({
   events: z.array(TaskEventSchema),
   truncated: z.boolean().describe('较早的事件已清理或超出最近 2000 条，时间线开头不完整'),
 }).meta({ id: 'WorkItemEvents' });
+
+/** SSE sync 水位事件：设备令牌过滤掉工厂事件后下发，用于安全推进 Last-Event-ID（同时兼容 TaskEvent 顶层字段形状） */
+export const SyncEventSchema = z.object({
+  seq: z.number().int().nonnegative(),
+  type: z.literal('sync'),
+  createdAt: z.string(),
+  payload: z.object({ seq: z.number().int().nonnegative() }),
+}).meta({ id: 'SyncEvent' });
 
 /** SSE reset 事件：无法补发时发送，客户端应重新拉取快照 */
 export const ResetEventSchema = z.object({
@@ -2318,9 +2329,13 @@ export const CoreRestartResponseSchema = z.object({
   managedBy: CoreManagedBySchema,
 }).meta({ id: 'CoreRestartResponse' });
 
+export const DevicePlatformSchema = z.enum(['ios', 'android', 'macos', 'other']).meta({ id: 'DevicePlatform' });
+export const DeviceScopeSchema = z.enum(['mobile_cockpit', 'remote_desktop']).meta({ id: 'DeviceScope' });
+
 export const HealthResponseSchema = z.object({
   ok: z.boolean(),
   protocolVersion: z.number().int().positive(),
+  hostId: z.string().optional(),
   capabilities: z.object({
     mobilePairing: z.boolean(),
     keepAwake: z.boolean(),
@@ -2329,32 +2344,44 @@ export const HealthResponseSchema = z.object({
     collaborationV3: z.boolean().optional(),
     collaborationDefaults: z.boolean().optional(),
     coreRestart: z.boolean().optional(),
+    dynamicEngines: z.boolean().optional(),
+    mcpCollaboration: z.boolean().optional(),
+    multiHost: z.boolean().optional(),
+    remoteDesktopPairing: z.boolean().optional(),
   }),
   runtime: CoreRuntimeMetaSchema.optional(),
 }).meta({ id: 'HealthResponse' });
 
 export const AuthWhoAmISchema = z.object({
   kind: z.enum(['admin', 'device']),
+  scope: DeviceScopeSchema.optional(),
   actor: z.string(),
   deviceId: z.string().optional(),
   deviceName: z.string().optional(),
-  platform: z.enum(['ios', 'android', 'other']).optional(),
+  platform: DevicePlatformSchema.optional(),
+  hostId: z.string(),
   hostName: z.string(),
+  remoteProjectAddAllowed: z.boolean().optional(),
   protocolVersion: z.number().int().positive(),
 }).meta({ id: 'AuthWhoAmI' });
 
 export const PairChallengeRequestSchema = z.object({
   endpointHint: z.string().trim().max(512).optional(),
   ttlSeconds: z.number().int().min(30).max(300).optional(),
+  scope: DeviceScopeSchema.optional(),
 }).strict().meta({ id: 'PairChallengeRequest' });
 
 export const PairChallengeResponseSchema = z.object({
   challengeId: z.string(),
   code: z.string(),
+  scope: DeviceScopeSchema,
+  hostId: z.string(),
+  hostName: z.string(),
   expiresAt: z.string(),
   ttlSeconds: z.number().int().positive(),
   endpoint: z.string(),
   qrPayload: z.string(),
+  pairingBundle: z.string().optional(),
   tailscale: z.object({
     installed: z.boolean(),
     serveUrl: z.string().optional(),
@@ -2366,23 +2393,28 @@ export const PairChallengeResponseSchema = z.object({
 export const PairRedeemRequestSchema = z.object({
   code: z.string().trim().min(6, '配对码长度不足').max(40, '配对码过长'),
   deviceName: z.string().trim().min(1, '设备名不能为空').max(80),
-  platform: z.enum(['ios', 'android', 'other']).default('ios'),
+  platform: DevicePlatformSchema.default('ios'),
+  scope: DeviceScopeSchema.optional(),
   appVersion: z.string().trim().max(40).optional(),
 }).strict().meta({ id: 'PairRedeemRequest' });
 
 export const PairRedeemResponseSchema = z.object({
   deviceId: z.string(),
   deviceName: z.string(),
-  platform: z.enum(['ios', 'android', 'other']),
+  platform: DevicePlatformSchema,
+  scope: DeviceScopeSchema,
   actor: z.string(),
   token: z.string(),
+  hostId: z.string(),
+  hostName: z.string(),
   protocolVersion: z.number().int().positive(),
 }).meta({ id: 'PairRedeemResponse' });
 
 export const DeviceTokenViewSchema = z.object({
   deviceId: z.string(),
   deviceName: z.string(),
-  platform: z.enum(['ios', 'android', 'other']),
+  platform: DevicePlatformSchema,
+  scope: DeviceScopeSchema,
   appVersion: z.string(),
   actor: z.string(),
   createdAt: z.string(),
@@ -2390,9 +2422,51 @@ export const DeviceTokenViewSchema = z.object({
   revokedAt: z.string().optional(),
 }).meta({ id: 'DeviceTokenView' });
 
+export const PairChallengeStatusResponseSchema = z.object({
+  challengeId: z.string(),
+  scope: DeviceScopeSchema,
+  status: z.enum(['pending', 'consumed', 'expired']),
+  expiresAt: z.string(),
+  consumedDevice: DeviceTokenViewSchema.optional(),
+}).meta({ id: 'PairChallengeStatusResponse' });
+
 export const DeviceListResponseSchema = z.object({
   devices: z.array(DeviceTokenViewSchema),
 }).meta({ id: 'DeviceListResponse' });
+
+export const HostIdentitySchema = z.object({
+  hostId: z.string(),
+  hostName: z.string(),
+  customName: z.string(),
+  osHostname: z.string(),
+}).meta({ id: 'HostIdentity' });
+
+export const HostIdentityPatchSchema = z.object({
+  customName: z.string().max(40),
+}).strict().meta({ id: 'HostIdentityPatch' });
+
+export const RemoteHostPolicySchema = z.object({
+  allowedProjectRoots: z.array(z.string()),
+  permissionModeCap: z.enum(['default', 'auto']).nullable(),
+}).meta({ id: 'RemoteHostPolicy' });
+
+export const RemoteHostPolicyPatchSchema = z.object({
+  allowedProjectRoots: z.array(z.string().max(2048)).max(32).optional(),
+  permissionModeCap: z.enum(['default', 'auto']).nullable().optional(),
+}).strict().meta({ id: 'RemoteHostPolicyPatch' });
+
+export const HostSummaryResponseSchema = z.object({
+  hostId: z.string(),
+  hostName: z.string(),
+  protocolVersion: z.number().int().positive(),
+  cockpitAvailable: z.boolean(),
+  attentionCount: z.number().int().nonnegative(),
+  runningCount: z.number().int().nonnegative(),
+  activeSessionCount: z.number().int().nonnegative(),
+  keepAwakeActive: z.boolean(),
+  acPower: z.boolean().nullable(),
+  asOfSeq: z.number().int().nonnegative(),
+}).meta({ id: 'HostSummaryResponse' });
 
 export const HostKeepAwakeStatusSchema = z.object({
   supported: z.boolean(),
@@ -2415,6 +2489,7 @@ export const PushRelaySettingsSchema = z.object({
   hasSecret: z.boolean(),
   secretPreview: z.string(),
   redacted: z.boolean(),
+  includeHostName: z.boolean(),
   suppressWhenDesktopActiveSeconds: z.number().int().min(0).max(600),
 }).meta({ id: 'PushRelaySettings' });
 
@@ -2426,6 +2501,7 @@ export const PushRelayPatchSchema = z.object({
   clearSecret: z.boolean().optional(),
   redacted: z.boolean().optional(),
   confirmFullPreview: z.boolean().optional(),
+  includeHostName: z.boolean().optional(),
   suppressWhenDesktopActiveSeconds: z.number().int().min(0).max(600).optional(),
 }).strict().meta({ id: 'PushRelayPatch' });
 
@@ -2445,7 +2521,8 @@ export const DesktopActivityRequestSchema = z.object({
 /** 写入 components.schemas 的全部结构，顺序即文档中的顺序 */
 const SCHEMAS = [
   CoreManagedBySchema, CoreRuntimeMetaSchema, CoreRestartRequestSchema, CoreRestartResponseSchema,
-  HealthResponseSchema, AuthWhoAmISchema, PairChallengeRequestSchema, PairChallengeResponseSchema, PairRedeemRequestSchema, PairRedeemResponseSchema, DeviceTokenViewSchema, DeviceListResponseSchema, HostKeepAwakeStatusSchema, HostKeepAwakePatchSchema, PushRelaySettingsSchema, PushRelayPatchSchema, PushRelayTestResultSchema, DesktopActivityRequestSchema,
+  DevicePlatformSchema, DeviceScopeSchema,
+  HealthResponseSchema, AuthWhoAmISchema, PairChallengeRequestSchema, PairChallengeResponseSchema, PairChallengeStatusResponseSchema, PairRedeemRequestSchema, PairRedeemResponseSchema, DeviceTokenViewSchema, DeviceListResponseSchema, HostIdentitySchema, HostIdentityPatchSchema, RemoteHostPolicySchema, RemoteHostPolicyPatchSchema, HostSummaryResponseSchema, HostKeepAwakeStatusSchema, HostKeepAwakePatchSchema, PushRelaySettingsSchema, PushRelayPatchSchema, PushRelayTestResultSchema, DesktopActivityRequestSchema,
   CoordinationIndexSchema, CoordinationSnapshotSchema, CoordinationProposalSchema, CoordinationAdviceSchema, CoordinationFollowupSchema, CoordinationStatusSchema, CoordinationConversationSchema, CoordinationCreateSchema, CoordinationPostSchema, CoordinationMessageSchema,
   ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
   DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
@@ -2454,7 +2531,7 @@ const SCHEMAS = [
   EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
   ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
   IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
-  TaskEventSchema, WorkItemEventsSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, SessionArchiveSchema, SessionArchiveResultSchema, SessionWorkspaceSchema, WorktreeChangeStatusSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryItemSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicySettingsSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryItemSchema, ProcessInventorySummarySchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionDeleteResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, SessionEffortStateSchema, SessionEffortChangeSchema, CockpitEngineStatusSchema, CockpitEngineRefreshSchema, CockpitEngineRefreshResponseSchema, SessionSystemEventSchema, StageCommandSchema, StageCommandResultSchema, StageRetryInputSchema, StageRetryInputResultSchema, FollowUpDeliveryModeSchema, StageQueueUpdateSchema, StageQueueSteerSchema, SessionQueuedInputSchema, WorkItemGoalModeSchema, SessionGoalCapabilitiesSchema, SessionGoalStateSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageGoalActionResultSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, DiscoveredSkillSchema, CockpitSkillsSnapshotSchema, SkillContentResultSchema, SkillToggleResultSchema, CockpitSlashCatalogSchema, CollaborationStrategySchema, CollaborationStrategyScopeSchema, CollaborationReturnTargetSchema, CollaborationTurnBindingSchema, CollaborationReviewerSpecSchema, SafetyRedlineCodeSchema, SafetyRedlineHitSchema, SessionCollaborationPolicyInputSchema, SessionCollaborationPolicySchema, CollaborationDefaultUpdateSchema, CollaborationDefaultResponseSchema, CollaborationRouteSchema, CollaborationRoutesResponseSchema, CollaborationUsageSummarySchema, ChainExecutionSummarySchema, DelegationRecordSchema, DelegationPendingApprovalSchema, SessionCollaborationStateSchema, StageCollaborationPatchSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, TaskCommandSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema, DelegationDetailResponseSchema, DelegationActionResponseSchema,
+  TaskEventSchema, WorkItemEventsSchema, SyncEventSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, SessionArchiveSchema, SessionArchiveResultSchema, SessionWorkspaceSchema, WorktreeChangeStatusSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryItemSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicySettingsSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryItemSchema, ProcessInventorySummarySchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionDeleteResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, SessionEffortStateSchema, SessionEffortChangeSchema, CockpitEngineStatusSchema, CockpitEngineRefreshSchema, CockpitEngineRefreshResponseSchema, SessionSystemEventSchema, StageCommandSchema, StageCommandResultSchema, StageRetryInputSchema, StageRetryInputResultSchema, FollowUpDeliveryModeSchema, StageQueueUpdateSchema, StageQueueSteerSchema, SessionQueuedInputSchema, WorkItemGoalModeSchema, SessionGoalCapabilitiesSchema, SessionGoalStateSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageGoalActionResultSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, DiscoveredSkillSchema, CockpitSkillsSnapshotSchema, SkillContentResultSchema, SkillToggleResultSchema, CockpitSlashCatalogSchema, CollaborationStrategySchema, CollaborationStrategyScopeSchema, CollaborationReturnTargetSchema, CollaborationTurnBindingSchema, CollaborationReviewerSpecSchema, SafetyRedlineCodeSchema, SafetyRedlineHitSchema, SessionCollaborationPolicyInputSchema, SessionCollaborationPolicySchema, CollaborationDefaultUpdateSchema, CollaborationDefaultResponseSchema, CollaborationRouteSchema, CollaborationRoutesResponseSchema, CollaborationUsageSummarySchema, ChainExecutionSummarySchema, DelegationRecordSchema, DelegationPendingApprovalSchema, SessionCollaborationStateSchema, StageCollaborationPatchSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, TaskCommandSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema, DelegationDetailResponseSchema, DelegationActionResponseSchema,
 ];
 
 /** OpenAPI 引用与常用响应片段的简写 */
@@ -2465,7 +2542,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([CoreRestartRequestSchema, PairChallengeRequestSchema, PairRedeemRequestSchema, HostKeepAwakePatchSchema, PushRelayPatchSchema, DesktopActivityRequestSchema, SessionForkSummarySchema, WorktreeFileWriteSchema, CockpitProjectsAddSchema, CockpitProjectInspectSchema, CockpitProjectPatchSchema, CockpitProjectsOrderSchema, CockpitProjectRemoveSchema, SessionHandoffSchema, StageInputSchema, StageQueueUpdateSchema, StageQueueSteerSchema, StageCommandSchema, StageRetryInputSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageCollaborationPatchSchema, CollaborationDefaultUpdateSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, TaskCommandSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, ProcessPolicyPatchSchema, SessionParkRequestSchema, SessionDeleteSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([CoreRestartRequestSchema, PairChallengeRequestSchema, PairRedeemRequestSchema, HostIdentityPatchSchema, RemoteHostPolicyPatchSchema, HostKeepAwakePatchSchema, PushRelayPatchSchema, DesktopActivityRequestSchema, SessionForkSummarySchema, WorktreeFileWriteSchema, CockpitProjectsAddSchema, CockpitProjectInspectSchema, CockpitProjectPatchSchema, CockpitProjectsOrderSchema, CockpitProjectRemoveSchema, SessionHandoffSchema, StageInputSchema, StageQueueUpdateSchema, StageQueueSteerSchema, StageCommandSchema, StageRetryInputSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageCollaborationPatchSchema, CollaborationDefaultUpdateSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, TaskCommandSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, ProcessPolicyPatchSchema, SessionParkRequestSchema, SessionDeleteSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -2496,14 +2573,26 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
     paths: {
       ...accountApiPaths(errors),
       '/api/v1/health': { get: { summary: '健康探活、核心运行时自省与协议能力协商（免鉴权）', security: [], responses: { 200: { description: '健康、能力清单与运行时元信息', ...json('HealthResponse') } } } },
-      '/api/v1/core/restart': { post: { summary: '请求核心优雅退出并由托管进程自动拉起新版本（仅桌面端管理员；运行中会话需 force 确认）', requestBody: { required: false, ...json('CoreRestartRequest') }, responses: { 202: { description: '已受理重启请求，响应完成后立即优雅停机', ...json('CoreRestartResponse') }, ...errors, 403: { description: '仅限桌面端管理员', ...json('Error') }, 409: { description: '存在运行中会话未确认（ACTIVE_SESSIONS_RUNNING）或非托管模式无法自重启（CORE_MANUAL_MANAGED）', ...json('Error') } } } },
-      '/api/v1/auth/pair/challenge': { post: { summary: '生成 2 分钟一次性配对码与二维码负载（仅桌面端管理员）', requestBody: { required: false, ...json('PairChallengeRequest') }, responses: { 201: { description: '一次性配对挑战', ...json('PairChallengeResponse') }, ...errors, 403: { description: '仅限桌面端管理员', ...json('Error') } } } },
-      '/api/v1/auth/pair': { post: { summary: '使用一次性配对码换取每设备独立令牌（免鉴权，按来源限流）', security: [], requestBody: { required: true, ...json('PairRedeemRequest') }, responses: { 201: { description: '已签发独立设备令牌（明文仅此一次）', ...json('PairRedeemResponse') }, 400: errors[400], 401: { description: '配对码无效', ...json('Error') }, 409: { description: '配对码已过期或已被使用', ...json('Error') }, 429: { description: '失败次数过多，暂时限流', ...json('Error') } } } },
-      '/api/v1/auth/whoami': { get: { summary: '轻量核验当前 Bearer 令牌身份与有效性（冷启动检测 401 吊销）', responses: { 200: { description: '当前认证主体', ...json('AuthWhoAmI') }, 401: errors[401] } } },
-      '/api/v1/auth/devices': { get: { summary: '列出已配对移动设备与最近 30 天吊销记录（仅桌面端管理员）', responses: { 200: { description: '设备列表', ...json('DeviceListResponse') }, 401: errors[401], 403: { description: '仅限桌面端管理员', ...json('Error') } } } },
-      '/api/v1/auth/devices/me': { delete: { summary: '移动设备主动解除自身配对并吊销当前令牌', responses: { 200: { description: '已吊销', content: { 'application/json': { schema: { type: 'object', properties: { ok: { type: 'boolean' }, deviceId: { type: 'string' } }, required: ['ok', 'deviceId'] } } } }, 401: errors[401], 403: { description: '仅移动设备令牌可自解绑', ...json('Error') } } } },
-      '/api/v1/auth/devices/{deviceId}': { delete: { summary: '吊销指定移动设备令牌（仅桌面端管理员，立即生效）', parameters: [{ name: 'deviceId', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '已吊销', content: { 'application/json': { schema: { type: 'object', properties: { ok: { type: 'boolean' }, deviceId: { type: 'string' }, alreadyRevoked: { type: 'boolean' } }, required: ['ok', 'deviceId', 'alreadyRevoked'] } } } }, 401: errors[401], 403: { description: '仅限桌面端管理员', ...json('Error') }, 404: { description: '设备不存在', ...json('Error') } } } },
-      '/api/v1/desktop/activity': { post: { summary: '桌面端聚焦活跃心跳（驱动 60 秒手机推送静默抑制，仅桌面端管理员）', requestBody: { required: false, ...json('DesktopActivityRequest') }, responses: { 200: { description: '已记录', content: { 'application/json': { schema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] } } } }, 401: errors[401], 403: { description: '仅限桌面端管理员', ...json('Error') } } } },
+      '/api/v1/core/restart': { post: { summary: '请求核心优雅退出并由托管进程自动拉起新版本（允许本机管理员与远端 Mac 桌面端 remote_desktop；运行中会话需 force 确认）', requestBody: { required: false, ...json('CoreRestartRequest') }, responses: { 202: { description: '已受理重启请求，响应完成后立即优雅停机', ...json('CoreRestartResponse') }, ...errors, 403: { description: '移动端返回 403 DESKTOP_ONLY', ...json('Error') }, 409: { description: '存在运行中会话未确认（ACTIVE_SESSIONS_RUNNING）或非托管模式无法自重启（CORE_MANUAL_MANAGED）', ...json('Error') } } } },
+      '/api/v1/auth/pair/challenge': { post: { summary: '生成 2 分钟一次性配对码与二维码/Mac配对串（仅目标 Mac 本机管理员）', requestBody: { required: false, ...json('PairChallengeRequest') }, responses: { 201: { description: '一次性配对挑战', ...json('PairChallengeResponse') }, ...errors, 403: { description: '仅限目标 Mac 本机管理员', ...json('Error') } } } },
+      '/api/v1/auth/pair/challenge/{challengeId}': { get: { summary: '按 challengeId 精准查询配对码当前状态（仅目标 Mac 本机管理员）', parameters: [{ name: 'challengeId', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '配对挑战状态', ...json('PairChallengeStatusResponse') }, ...errors, 403: { description: '仅限目标 Mac 本机管理员', ...json('Error') }, 404: { description: '配对挑战不存在', ...json('Error') } } } },
+      '/api/v1/auth/pair': { post: { summary: '使用一次性配对码换取每设备独立令牌（免鉴权，按来源限流，强校验 scope 与平台匹配）', security: [], requestBody: { required: true, ...json('PairRedeemRequest') }, responses: { 201: { description: '已签发独立设备令牌（明文仅此一次）', ...json('PairRedeemResponse') }, 400: errors[400], 401: { description: '配对码无效', ...json('Error') }, 409: { description: '配对码已过期、已使用或作用域不匹配（PAIRING_SCOPE_MISMATCH）', ...json('Error') }, 429: { description: '失败次数过多，暂时限流', ...json('Error') } } } },
+      '/api/v1/auth/whoami': { get: { summary: '轻量核验当前 Bearer 令牌身份、作用域与主机标识（冷启动检测 401 吊销）', responses: { 200: { description: '当前认证主体与主机标识', ...json('AuthWhoAmI') }, 401: errors[401] } } },
+      '/api/v1/auth/devices': { get: { summary: '列出已配对设备（手机与远端 Mac）及最近 30 天吊销记录（仅目标 Mac 本机管理员）', responses: { 200: { description: '设备列表', ...json('DeviceListResponse') }, 401: errors[401], 403: { description: '仅限目标 Mac 本机管理员', ...json('Error') } } } },
+      '/api/v1/auth/devices/me': { delete: { summary: '已配对设备（手机或远端 Mac）主动解除自身配对并吊销当前令牌', responses: { 200: { description: '已吊销', content: { 'application/json': { schema: { type: 'object', properties: { ok: { type: 'boolean' }, deviceId: { type: 'string' } }, required: ['ok', 'deviceId'] } } } }, 401: errors[401], 403: { description: '仅已配对设备令牌可自解绑', ...json('Error') } } } },
+      '/api/v1/auth/devices/{deviceId}': { delete: { summary: '吊销指定设备令牌（仅目标 Mac 本机管理员，立即生效）', parameters: [{ name: 'deviceId', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '已吊销', content: { 'application/json': { schema: { type: 'object', properties: { ok: { type: 'boolean' }, deviceId: { type: 'string' }, alreadyRevoked: { type: 'boolean' } }, required: ['ok', 'deviceId', 'alreadyRevoked'] } } } }, 401: errors[401], 403: { description: '仅限目标 Mac 本机管理员', ...json('Error') }, 404: { description: '设备不存在', ...json('Error') } } } },
+      '/api/v1/desktop/activity': { post: { summary: '桌面端聚焦活跃心跳（驱动 60 秒手机推送静默抑制，允许本机管理员与远端 Mac 桌面端）', requestBody: { required: false, ...json('DesktopActivityRequest') }, responses: { 200: { description: '已记录', content: { 'application/json': { schema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] } } } }, 401: errors[401], 403: { description: '仅限桌面端', ...json('Error') } } } },
+      '/api/v1/host/identity': {
+        get: { summary: '读取当前主机持久化 128-bit hostId 与有效显示名', responses: { 200: { description: '主机身份信息', ...json('HostIdentity') }, 401: errors[401] } },
+        patch: { summary: '更新当前主机自定义显示名（仅目标 Mac 本机管理员）', requestBody: { required: true, ...json('HostIdentityPatch') }, responses: { 200: { description: '更新后的主机身份', ...json('HostIdentity') }, ...errors, 403: { description: '仅限目标 Mac 本机管理员', ...json('Error') } } },
+      },
+      '/api/v1/host/remote-policy': {
+        get: { summary: '读取远端 Mac 根目录白名单与权限模式上限策略（仅目标 Mac 本机管理员）', responses: { 200: { description: '远端策略配置', ...json('RemoteHostPolicy') }, 401: errors[401], 403: { description: '仅限目标 Mac 本机管理员', ...json('Error') } } },
+        patch: { summary: '更新远端 Mac 根目录白名单与权限模式上限策略（仅目标 Mac 本机管理员）', requestBody: { required: true, ...json('RemoteHostPolicyPatch') }, responses: { 200: { description: '最新远端策略配置', ...json('RemoteHostPolicy') }, ...errors, 403: { description: '仅限目标 Mac 本机管理员', ...json('Error') } } },
+      },
+      '/api/v1/host/summary': {
+        get: { summary: '轻量主机运行摘要（hostId/hostName/待办与运行计数/异步电源状态，供多主机切换器并发轻探）', responses: { 200: { description: '主机摘要', ...json('HostSummaryResponse') }, 401: errors[401] } },
+      },
       '/api/v1/host/keep-awake': {
         get: { summary: '查询家机防休眠（caffeinate -i -s）与 AC 供电状态', responses: { 200: { description: '防休眠状态', ...json('HostKeepAwakeStatus') }, 401: errors[401] } },
         patch: { summary: '开启或关闭家机防休眠（caffeinate -i -s -w <pid>）', requestBody: { required: true, ...json('HostKeepAwakePatch') }, responses: { 200: { description: '最新防休眠状态', ...json('HostKeepAwakeStatus') }, ...errors } },
@@ -2916,18 +3005,19 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/snapshot': { get: { summary: '看板完整快照', responses: { 200: { description: '快照', ...json('Snapshot') }, 401: errors[401] } } },
       '/api/v1/events': {
         get: {
-          summary: 'SSE 事件流',
+          summary: 'SSE 事件流（设备令牌按驾驶舱会话做服务端投影过滤）',
           description: [
             '每条消息带 `id: <seq>`，`event:` 为 TaskEvent.type，`data:` 为 TaskEvent JSON。',
             '重连时用 `Last-Event-ID` 头（或首次连接时用 `lastEventId` 查询参数，取快照的 seq）补发其后的全部事件。',
             '都不提供时只推送连接之后的新事件。',
-            '无法补发时发送 `event: reset`（data 为 ResetEvent）并关闭连接，客户端应重新拉取 /snapshot。',
+            '当认证主体为已配对设备（`mobile_cockpit` / `remote_desktop`）时，服务端按正向白名单过滤掉所有工厂实体事件，并在跳过事件后下发 `event: sync`（data 为 SyncEvent，同时兼容 TaskEvent 字段形状）以推进 `Last-Event-ID` 续传水位。',
+            '无法补发时发送 `event: reset`（data 为 ResetEvent）并关闭连接：本机管理员应重新拉取 `/api/v1/snapshot`，设备令牌（手机与远端 Mac）应重新拉取 `/api/v1/cockpit` 并以 `latestEventSeq` 续传。',
           ].join('\n'),
           parameters: [
             { name: 'Last-Event-ID', in: 'header', required: false, schema: { type: 'integer' } },
             { name: 'lastEventId', in: 'query', required: false, schema: { type: 'integer' } },
           ],
-          responses: { 200: { description: 'text/event-stream', content: { 'text/event-stream': { schema: { oneOf: [ref('TaskEvent'), ref('ResetEvent')] } } } }, 401: errors[401] },
+          responses: { 200: { description: 'text/event-stream', content: { 'text/event-stream': { schema: { oneOf: [ref('TaskEvent'), ref('SyncEvent'), ref('ResetEvent')] } } } }, 401: errors[401] },
         },
       },
       '/api/v1/work-items/archive': { post: { summary: '归档或取消归档已结束的任务（只是从看板收起，不改变状态与清理）', requestBody: { required: true, ...json('WorkItemArchive') },

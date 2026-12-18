@@ -15,6 +15,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { isIP } from 'node:net';
 import type { SessionGoalStatus } from './session.js';
+import type { HostIdentityService } from './host-identity.js';
 
 const SETTINGS_KEY = 'push_relay';
 const MAX_SEEN_KEYS = 500;
@@ -52,6 +53,7 @@ export interface StoredPushRelaySettings {
   topic: string;
   secret: string; // ntfy bearer token / bark deviceKey / webhook bearer token
   redacted: boolean;
+  includeHostName: boolean;
   suppressWhenDesktopActiveSeconds: number;
 }
 
@@ -62,6 +64,7 @@ export interface PublicPushRelaySettings {
   hasSecret: boolean;
   secretPreview: string;
   redacted: boolean;
+  includeHostName: boolean;
   suppressWhenDesktopActiveSeconds: number;
 }
 
@@ -73,6 +76,7 @@ export interface PushRelayPatchInput {
   clearSecret?: boolean;
   redacted?: boolean;
   confirmFullPreview?: boolean;
+  includeHostName?: boolean;
   suppressWhenDesktopActiveSeconds?: number;
 }
 
@@ -98,6 +102,7 @@ export class PushRelayError extends Error {
 
 export interface PushRelayOptions {
   db: DatabaseSync;
+  hostIdentity?: Pick<HostIdentityService, 'getHostId' | 'getDisplayName'>;
   fetchImpl?: typeof fetch;
   resolveHost?: (hostname: string) => Promise<ResolvedHostAddress[]>;
   /** 静默窗口结束后复查事件是否仍待处理；返回 false 时静默丢弃不再补发 */
@@ -114,6 +119,7 @@ const DEFAULT_SETTINGS: StoredPushRelaySettings = {
   topic: '',
   secret: '',
   redacted: true,
+  includeHostName: false,
   suppressWhenDesktopActiveSeconds: 60,
 };
 
@@ -131,8 +137,14 @@ export function callsignOf(workItemId: string): string {
   return (clean.slice(-4) || workItemId.slice(0, 4) || 'task').toLowerCase();
 }
 
-export function armilDeepLink(workItemId: string, kind: MobilePushEventKind): string {
-  return `armil://session/${encodeURIComponent(workItemId)}?event=${encodeURIComponent(kind)}`;
+export function armilDeepLink(workItemId: string, kind: MobilePushEventKind, hostId?: string): string {
+  const base = `armil://session/${encodeURIComponent(workItemId)}?event=${encodeURIComponent(kind)}`;
+  return hostId ? `${base}&host=${encodeURIComponent(hostId)}` : base;
+}
+
+/** 仅纯 ASCII 可打印字符走 X-Title Header；含非 ASCII（如 `·`、重音字符、中文、Emoji）一律走 ntfy 原生 UTF-8 JSON 发布，防止 Go ntfy 解析 Latin-1 乱码或 Node 抛 ERR_INVALID_CHAR */
+function hasNonHeaderSafeChars(value: string): boolean {
+  return /[^\x20-\x7e]/.test(value);
 }
 
 function unbracketHost(hostname: string): string {
@@ -491,6 +503,7 @@ function postWithPinnedIp(
 
 export class PushRelayService {
   private readonly db: DatabaseSync;
+  private readonly hostIdentity?: Pick<HostIdentityService, 'getHostId' | 'getDisplayName'>;
   private readonly fetchImpl?: typeof fetch;
   private readonly resolveHost?: (hostname: string) => Promise<ResolvedHostAddress[]>;
   private readonly isStillActionable?: (event: MobilePushEvent) => boolean;
@@ -506,6 +519,7 @@ export class PushRelayService {
 
   constructor(options: PushRelayOptions) {
     this.db = options.db;
+    this.hostIdentity = options.hostIdentity;
     this.fetchImpl = options.fetchImpl;
     this.resolveHost = options.resolveHost;
     this.isStillActionable = options.isStillActionable;
@@ -549,6 +563,22 @@ export class PushRelayService {
       hasSecret: Boolean(s.secret),
       secretPreview: maskSecret(s.secret),
       redacted: s.redacted,
+      includeHostName: s.includeHostName,
+      suppressWhenDesktopActiveSeconds: s.suppressWhenDesktopActiveSeconds,
+    };
+  }
+
+  /** 远端桌面只读脱敏视图：不回显完整推送目标地址、Topic 与密钥掩码 */
+  getRemoteDesktopSettings(): PublicPushRelaySettings {
+    const s = this.readSettings();
+    return {
+      provider: s.provider,
+      serverUrl: '',
+      topic: '',
+      hasSecret: Boolean(s.secret),
+      secretPreview: '',
+      redacted: s.redacted,
+      includeHostName: s.includeHostName,
       suppressWhenDesktopActiveSeconds: s.suppressWhenDesktopActiveSeconds,
     };
   }
@@ -607,6 +637,7 @@ export class PushRelayService {
       topic: nextTopic,
       secret: nextSecret,
       redacted: nextRedacted,
+      includeHostName: patch.includeHostName !== undefined ? Boolean(patch.includeHostName) : current.includeHostName,
       suppressWhenDesktopActiveSeconds: nextSuppress,
     };
     this.writeSettings(saved);
@@ -631,7 +662,7 @@ export class PushRelayService {
     this.deferredEvents.delete(event.key);
     this.inFlightKeys.add(event.key);
     try {
-      const payload = this.buildPayload(event, settings.redacted);
+      const payload = this.buildPayload(event, settings);
       const result = await this.deliver(settings, payload);
       if (result.ok) {
         this.rememberKey(event.key);
@@ -664,17 +695,21 @@ export class PushRelayService {
     return results;
   }
 
-  /** 发送测试推送（主动触发，跳过 60 秒桌面静默，始终发送脱敏内容） */
+  /** 发送测试推送（主动触发，跳过 60 秒桌面静默，始终发送脱敏内容；关闭 includeHostName 时不外发主机名） */
   async sendTest(): Promise<PushRelaySendResult> {
     const settings = this.readSettings();
     if (settings.provider === 'none') {
       throw new PushRelayError(400, '请先配置并启用推送通道再发送测试推送', 'PUSH_PROVIDER_DISABLED');
     }
+    const hostId = this.hostIdentity?.getHostId();
+    const hostLabel = settings.includeHostName ? this.hostIdentity?.getDisplayName().trim().slice(0, 24) : '';
     return this.deliver(settings, {
-      title: 'Armil · Test',
+      title: hostLabel ? `Armil · ${hostLabel} · Test` : 'Armil · Test',
       body: 'Push Relay connected (redacted)',
-      deepLink: 'armil://host',
+      deepLink: hostId ? `armil://host?host=${encodeURIComponent(hostId)}` : 'armil://host',
       kind: 'review',
+      ...(hostId ? { hostId } : {}),
+      ...(hostLabel ? { hostName: hostLabel } : {}),
     });
   }
 
@@ -703,19 +738,23 @@ export class PushRelayService {
 
   private buildPayload(
     event: MobilePushEvent,
-    redacted: boolean,
-  ): { title: string; body: string; deepLink: string; kind: MobilePushEventKind } {
+    settings: Pick<StoredPushRelaySettings, 'redacted' | 'includeHostName'>,
+  ): { title: string; body: string; deepLink: string; kind: MobilePushEventKind; hostId?: string; hostName?: string } {
     const tag = callsignOf(event.workItemId);
-    const title = `Armil · #${tag}`;
+    const hostId = this.hostIdentity?.getHostId();
+    const hostLabel = settings.includeHostName ? this.hostIdentity?.getDisplayName().trim().slice(0, 24) : '';
+    const title = hostLabel ? `Armil · ${hostLabel} · #${tag}` : `Armil · #${tag}`;
     const baseText = REDACTED_KIND_TEXT[event.kind];
-    const body = redacted || !event.summary?.trim()
+    const body = settings.redacted || !event.summary?.trim()
       ? baseText
       : `${baseText} — ${event.summary.trim().replace(/\s+/g, ' ').slice(0, 180)}`;
     return {
       title,
       body,
-      deepLink: armilDeepLink(event.workItemId, event.kind),
+      deepLink: armilDeepLink(event.workItemId, event.kind, hostId),
       kind: event.kind,
+      ...(hostId ? { hostId } : {}),
+      ...(hostLabel ? { hostName: hostLabel } : {}),
     };
   }
 
@@ -767,7 +806,7 @@ export class PushRelayService {
 
   private async deliver(
     settings: StoredPushRelaySettings,
-    payload: { title: string; body: string; deepLink: string; kind: MobilePushEventKind },
+    payload: { title: string; body: string; deepLink: string; kind: MobilePushEventKind; hostId?: string; hostName?: string },
   ): Promise<PushRelaySendResult> {
     const started = this.now();
     const deadlineWallMs = Date.now() + this.requestTimeoutMs;
@@ -778,13 +817,26 @@ export class PushRelayService {
       let body: string;
 
       if (settings.provider === 'ntfy') {
-        url = `${settings.serverUrl}/${encodeURIComponent(settings.topic)}`;
-        headers['content-type'] = 'text/plain; charset=utf-8';
-        headers['x-title'] = payload.title;
-        headers['x-click'] = payload.deepLink;
-        headers['x-tags'] = payload.kind;
         if (settings.secret) headers.authorization = `Bearer ${settings.secret}`;
-        body = payload.body;
+        if (hasNonHeaderSafeChars(payload.title)) {
+          // 含中文/Emoji 等非 Latin-1 字符时走 ntfy 原生 UTF-8 JSON Publish，避免 Node HTTP Header 抛 ERR_INVALID_CHAR
+          url = settings.serverUrl;
+          headers['content-type'] = 'application/json; charset=utf-8';
+          body = JSON.stringify({
+            topic: settings.topic,
+            title: payload.title,
+            message: payload.body,
+            click: payload.deepLink,
+            tags: [payload.kind],
+          });
+        } else {
+          url = `${settings.serverUrl}/${encodeURIComponent(settings.topic)}`;
+          headers['content-type'] = 'text/plain; charset=utf-8';
+          headers['x-title'] = payload.title;
+          headers['x-click'] = payload.deepLink;
+          headers['x-tags'] = payload.kind;
+          body = payload.body;
+        }
       } else if (settings.provider === 'bark') {
         url = `${settings.serverUrl}/push`;
         headers['content-type'] = 'application/json; charset=utf-8';
@@ -806,6 +858,8 @@ export class PushRelayService {
           deepLink: payload.deepLink,
           kind: payload.kind,
           redacted: settings.redacted,
+          ...(payload.hostId ? { hostId: payload.hostId } : {}),
+          ...(payload.hostName ? { hostName: payload.hostName } : {}),
         });
       }
 
@@ -889,6 +943,7 @@ export class PushRelayService {
         topic: typeof parsed.topic === 'string' ? parsed.topic : '',
         secret: typeof parsed.secret === 'string' ? parsed.secret : '',
         redacted: parsed.redacted !== false,
+        includeHostName: parsed.includeHostName === true,
         suppressWhenDesktopActiveSeconds:
           typeof parsed.suppressWhenDesktopActiveSeconds === 'number'
             ? parsed.suppressWhenDesktopActiveSeconds

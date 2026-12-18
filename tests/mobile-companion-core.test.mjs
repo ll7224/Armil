@@ -143,6 +143,8 @@ test('M-CORE-02: pairing challenge, redeem, single-use replay, expiry, rate limi
     mobilePairing: true,
     keepAwake: true,
     pushRelay: true,
+    multiHost: true,
+    remoteDesktopPairing: true,
     collaborationV2: true,
     coreRestart: true,
     dynamicEngines: true,
@@ -512,11 +514,13 @@ test('M-CORE-04: PushRelayService URL guard, redaction, 60s desktop suppression,
   const sent1 = await pushRelay.dispatchEvent(ev1);
   assert.equal(sent1.outcome, 'sent');
   assert.equal(deliveries.length, 1);
-  assert.equal(deliveries[0].url, 'https://ntfy.sh/armil-home');
+  assert.equal(deliveries[0].url, 'https://ntfy.sh');
   assert.equal(deliveries[0].redirect, 'error');
-  assert.equal(deliveries[0].headers['x-title'], 'Armil · #e7b3');
-  assert.equal(deliveries[0].headers['x-click'], 'armil://session/wi-0000-e7b3?event=approval');
-  assert.equal(deliveries[0].body, 'Approval needed');
+  const ntfyPayload1 = JSON.parse(deliveries[0].body);
+  assert.equal(ntfyPayload1.topic, 'armil-home');
+  assert.equal(ntfyPayload1.title, 'Armil · #e7b3');
+  assert.equal(ntfyPayload1.click, 'armil://session/wi-0000-e7b3?event=approval');
+  assert.equal(ntfyPayload1.message, 'Approval needed');
   assert.equal(deliveries[0].body.includes('top-secret'), false);
 
   // Duplicate event is skipped

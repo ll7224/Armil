@@ -26,6 +26,7 @@ import { DockerStageExecutor, readStageLog } from './docker-executor.js';
 import { LocalStageExecutor } from './local-executor.js';
 import { LocalModelCatalog, isSessionModelEngine } from './session-model.js';
 import { HostKeepAwakeService } from './host-keep-awake.js';
+import { HostIdentityService } from './host-identity.js';
 import { extractCockpitPushCandidate, PushRelayService } from './push-relay.js';
 import { LocalSkillCatalog } from './session-skills.js';
 import { EngineAccountRegistry, extractLocalCommandsFromConfig } from './engine-account-registry.js';
@@ -360,6 +361,8 @@ const notifier = 'route' in channel ? new Notifier({
 }) : undefined;
 const setup = new SetupService(configPath, config, codeHost, process.env, configAtStart, projectId => projectHasHistory(store, projectId), projectRegistry);
 const connectionDiagnostics = new ConnectionDiagnostics({ setup, ledger, config });
+const hostIdentity = new HostIdentityService({ db });
+hostIdentity.ensure();
 const hostKeepAwake = new HostKeepAwakeService({ db });
 hostKeepAwake.restore();
 const buildLivePushCandidate = (stageId: string) => {
@@ -404,6 +407,7 @@ const buildLivePushCandidate = (stageId: string) => {
 };
 const pushRelay = new PushRelayService({
   db,
+  hostIdentity,
   isStillActionable: event => {
     const targetStageId = event.stageId ?? store.listStageTasks(event.workItemId)[0]?.id;
     if (!targetStageId) return false;
@@ -442,7 +446,7 @@ const server = createTaskCenterServer({
   controls: scheduler,
   releaseRecovery: coreSteps.release,
   discussion, coordination, policies,
-  mobile: { keepAwake: hostKeepAwake, pushRelay, listenPort: config.listen.port },
+  mobile: { hostIdentity, keepAwake: hostKeepAwake, pushRelay, listenPort: config.listen.port },
   syncIssues: projectId => intake.syncProject(projectId),
   corsOrigins: config.listen.corsOrigins,
   readLog: (stage, attempt) => readStageLog(config.dataDir, stage, attempt),
