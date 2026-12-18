@@ -26,7 +26,7 @@ export const FALLBACK_EXPECTED_SCHEMA_VERSION = 65;
 export function readExpectedCoreVersion(): ExpectedCoreVersion {
   const desktopVersion = typeof __ARMIL_DESKTOP_VERSION__ === 'string' && __ARMIL_DESKTOP_VERSION__
     ? __ARMIL_DESKTOP_VERSION__
-    : '0.1.0';
+    : '1.0.0';
   const schemaVersion = typeof __ARMIL_EXPECTED_SCHEMA_VERSION__ === 'number' && Number.isFinite(__ARMIL_EXPECTED_SCHEMA_VERSION__)
     ? __ARMIL_EXPECTED_SCHEMA_VERSION__
     : FALLBACK_EXPECTED_SCHEMA_VERSION;

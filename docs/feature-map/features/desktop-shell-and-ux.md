@@ -99,3 +99,4 @@ specs:
 - **点击确认类按钮毫无反应且核心未收请求** → 使用了 `window.confirm` 在 Tauri macOS WKWebView 中静默返回 `false` → 一律界面内行内确认（`tests/desktop-native-dialogs.test.mjs`）。
 - **自签名证书重新构建仍每次弹钥匙串授权** → 无 Apple Team ID 时钥匙串按构建 `cdhash` 登记 `partition_id` → 用免费 Apple ID 在 Xcode 生成带 Team ID 的 `Apple Development` 证书签名，可用 `security dump-keychain -a` 核对 `partition_id`。
 - **`tauri dev` 下无法触发自定义协议深链接** → macOS 仅对写入 `.app/Contents/Info.plist` 的打包应用路由 `agent-os://` 与 `armil://`，验证深链接与原生通知权限必须测打包 `.app`。
+- **公开发布的安装包带出开发者身份** → `pnpm desktop:build` 默认用 Apple Development 证书签名，`codesign -dvv` 能读出证书里的开发者邮箱与 Team ID → 对外 Release 用 `APPLE_SIGNING_IDENTITY=- pnpm desktop:build` 做 ad-hoc 构建，再 `hdiutil create -format UDZO` 打 DMG；产物未公证且仅 arm64，下载后需在「系统设置 → 隐私与安全性」允许打开或 `xattr -dr com.apple.quarantine`。
