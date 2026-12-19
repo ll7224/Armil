@@ -50,6 +50,7 @@ const SVG_ALERT = '<svg viewBox="0 0 18 18" width="14" height="14" fill="none" s
 const SVG_CHEV_RIGHT = '<svg viewBox="0 0 18 18" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 5 4 4-4 4"/></svg>';
 const SVG_CHEV_DOWN = '<svg viewBox="0 0 18 18" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 7 4 4 4-4"/></svg>';
 const SVG_CLOSE_SM = '<svg viewBox="0 0 18 18" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M5 5l8 8M13 5l-8 8"/></svg>';
+const SVG_CLOSE_18 = '<svg viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M5.25 5.25l7.5 7.5M12.75 5.25l-7.5 7.5"/></svg>';
 const SVG_RETURN = '<svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 4.5v5a2 2 0 0 1-2 2h-7m0 0 2.8-2.8M4.5 11.5l2.8 2.8"/></svg>';
 const SVG_BACK_SM = '<svg viewBox="0 0 18 18" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.8 4.8 6.5 9l4.3 4.2"/></svg>';
 const SVG_SHIELD = '<svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2.5 14.2 4.5v4.3c0 3.4-2.2 5.5-5.2 6.5-3-1-5.2-3.1-5.2-6.5V4.5L9 2.5Z"/><path d="m6.6 9.1 1.7 1.7 3.2-3.5"/></svg>';
@@ -559,18 +560,107 @@ export function delegationWorkbenchHtml(opts: DelegationWorkbenchRenderOptions):
   </div>`;
 }
 
+/** 收集当前导致停靠条阻塞的具体子任务 ID（优先使用核心返回的 blockedDelegationIds，旧核心按状态推导）。 */
+function resolveBlockedDelegationIds(collab: SessionCollaborationState): string[] {
+  if (collab.blockedDelegationIds?.length) return collab.blockedDelegationIds;
+  const active = collab.delegations.filter(d => isActiveDelegationStatus(d.status));
+  const undelivered = collab.delegations.filter(d => !d.deliveredToParent && !isActiveDelegationStatus(d.status) && !d.task?.waived);
+  if (collab.blockedReason === 'stop_unconfirmed') return active.filter(d => d.status === 'stop_unconfirmed').map(d => d.id);
+  if (collab.blockedReason === 'rate_limited') {
+    return collab.delegations
+      .filter(d => d.status === 'rate_limited' || (d.status === 'failed' && d.faultKind === 'quota' && !d.deliveredToParent && !d.task?.waived && Boolean(d.task?.hold)))
+      .map(d => d.id);
+  }
+  if (collab.blockedReason === 'consecutive_failures') {
+    return undelivered.filter(d => d.status === 'failed' && d.consecutiveFailures >= 2).map(d => d.id);
+  }
+  return [];
+}
+
+/** 收集交付缺口下可一键放弃结案的已终态失败/挂起子任务 ID（排除安全红线与正常进行中项）。 */
+function resolveDismissableFailedGapIds(collab: SessionCollaborationState): string[] {
+  return collab.delegations
+    .filter(d =>
+      !d.task?.waived
+      && d.startApprovalStatus !== 'pending'
+      && (d.status === 'rate_limited' || (d.status === 'failed' && (!d.deliveredToParent || Boolean(d.task?.hold)))),
+    )
+    .map(d => d.id);
+}
+
+/** 计算停靠条的暂先收起指纹；不可收起的安全红线或活跃运行态返回空字符串。 */
+export function collaborationDockFingerprint(collab: SessionCollaborationState | undefined): string {
+  if (!collab) return '';
+  const active = collab.delegations.filter(d => isActiveDelegationStatus(d.status));
+  const hasRunning = active.some(d => d.status === 'running' || d.status === 'queued' || d.status === 'waiting_approval');
+  if (collab.blockedReason === 'stop_unconfirmed') return '';
+  const chainId = collab.activeChainId ?? '';
+  if (collab.blockedReason === 'consecutive_failures' || collab.blockedReason === 'rate_limited') {
+    const ids = resolveBlockedDelegationIds(collab);
+    const sig = ids.map(id => {
+      const d = collab.delegations.find(item => item.id === id);
+      return d ? `${d.id}@${d.task?.revision ?? 0}:${d.status}:${d.consecutiveFailures}` : id;
+    }).join(',');
+    return `dock:${collab.blockedReason}:${chainId}:${sig || collab.blockedDetail || ''}`;
+  }
+  if (collab.blockedReason === 'limit_reached') {
+    return `dock:limit_reached:${chainId}:${collab.activeChainUsed}/${collab.activeChainLimit}`;
+  }
+  if (collab.blockedReason === 'loop_detected') {
+    return `dock:loop_detected:${chainId}:${collab.blockedDetail ?? ''}`;
+  }
+  if (collab.autoResumePaused && !hasRunning) {
+    const undeliveredSig = collab.delegations
+      .filter(d => !d.deliveredToParent && !isActiveDelegationStatus(d.status) && !d.task?.waived)
+      .map(d => `${d.id}@${d.task?.revision ?? 0}`)
+      .join(',');
+    return `dock:paused:${chainId}:${undeliveredSig}`;
+  }
+  if (!hasRunning && collab.pendingRestartNotice) {
+    return `dock:restart:${collab.pendingRestartNotice}`;
+  }
+  return '';
+}
+
+/** 计算交付缺口条的暂先收起指纹。 */
+export function deliveryGapFingerprint(collab: SessionCollaborationState | undefined): string {
+  if (!collab?.deliveryGap || collab.delegations.some(d => isActiveDelegationStatus(d.status))) return '';
+  const chainId = collab.activeChainId ?? '';
+  const namedIds = (collab.deliveryGapDelegationIds ?? []).join(',');
+  const failedSig = resolveDismissableFailedGapIds(collab)
+    .map(id => {
+      const d = collab.delegations.find(item => item.id === id);
+      return d ? `${d.id}@${d.task?.revision ?? 0}:${d.status}` : id;
+    })
+    .join(',');
+  return `gap:${chainId}:${collab.deliveryGap}:${namedIds}:${failedSig}`;
+}
+
 /**
  * 会话主区上方的交付缺口提示条（子任务都结束后才显示）。
  * 缺口来自未处理完的发现时，按核心给出的 deliveryGapDelegationIds 点名是哪个协作任务；
- * 否则用户在时间线里只看到一排「已完成」，找不到卡在哪。
+ * 支持一键放弃失败项与暂先收起至顶栏，避免长期悬停分散注意力。
  */
-export function deliveryGapBarHtml(collab: SessionCollaborationState | undefined): string {
+export function deliveryGapBarHtml(
+  collab: SessionCollaborationState | undefined,
+  opts: { busy?: boolean; dismissedFingerprints?: ReadonlySet<string> } = {},
+): string {
   if (!collab?.deliveryGap || collab.delegations.some(d => isActiveDelegationStatus(d.status))) return '';
+  const fp = deliveryGapFingerprint(collab);
+  if (fp && opts.dismissedFingerprints?.has(fp)) return '';
+  const busy = Boolean(opts.busy);
   const titles = (collab.deliveryGapDelegationIds ?? [])
     .map(id => collab.delegations.find(d => d.id === id)?.title)
     .filter((title): title is string => !!title);
   const named = titles.length === 0 ? '' : titles.length === 1 ? `：${titles[0]}` : `：${titles[0]} 等 ${titles.length} 项`;
-  return `<div class="cv-gap" role="status">${esc(collab.deliveryGap + named)} <button type="button" data-collab-timeline-open>查看协作</button></div>`;
+  const failedIds = resolveDismissableFailedGapIds(collab);
+  const abandonBtn = failedIds.length > 0
+    ? `<button type="button" class="cv-gap-abandon" data-collab-dismiss="held_tasks" data-collab-dismiss-ids="${esc(failedIds.join(','))}"${busy ? ' disabled' : ''}>放弃失败项</button>`
+    : '';
+  const hideBtn = fp
+    ? `<button type="button" class="collab-dock-close" data-collab-bar-hide="${esc(fp)}" aria-label="暂先收起至顶栏协作入口" title="暂先收起至顶栏协作入口">${SVG_CLOSE_18}</button>`
+    : '';
+  return `<div class="cv-gap" role="status">${esc(collab.deliveryGap + named)} <button type="button" data-collab-timeline-open>查看协作</button>${abandonBtn}${hideBtn}</div>`;
 }
 
 /**
@@ -1417,16 +1507,17 @@ export function delegationFeedCardsHtml(
 
 /**
  * CD-05：输入框上方轻量化协作停靠条（Collaboration Dock Bar）。
- * 仅在活跃运行 / 暂停续跑 / 阻塞 / 待生效提醒时显示，静止零占位。
+ * 仅在活跃运行 / 暂停续跑 / 阻塞 / 待生效提醒时显示，静止零占位；
+ * 异常终止态提供真实闭环的「查看/改派」「放弃并继续 / 不再委派 / 停止复检」与「× 暂先收起至顶栏」，杜绝死按钮与注意力劫持。
  */
 export function collaborationDockBarHtml(
   collab: SessionCollaborationState | undefined,
   agents: readonly CockpitAgent[],
-  opts: { busy?: boolean; nowMs?: number } = {},
+  opts: { busy?: boolean; nowMs?: number; dismissedFingerprints?: ReadonlySet<string> } = {},
 ): string {
   if (!collab) return '';
   const active = collab.delegations.filter(d => isActiveDelegationStatus(d.status));
-  const undelivered = collab.delegations.filter(d => !d.deliveredToParent && !isActiveDelegationStatus(d.status));
+  const undelivered = collab.delegations.filter(d => !d.deliveredToParent && !isActiveDelegationStatus(d.status) && !d.task?.waived);
   if (collab.policy.version === 3 && !collab.blockedReason && !collab.autoResumePaused && !collab.pendingRestartNotice) return '';
   const show = Boolean(
     active.length > 0
@@ -1437,10 +1528,19 @@ export function collaborationDockBarHtml(
   );
   if (!show) return '';
 
+  const fp = collaborationDockFingerprint(collab);
+  if (fp && opts.dismissedFingerprints?.has(fp)) return '';
+
   const busy = Boolean(opts.busy);
   const nowMs = opts.nowMs ?? Date.now();
+  const blockedIds = resolveBlockedDelegationIds(collab);
+  const primaryBlockedId = blockedIds[0];
   const toneClass = collab.blockedReason
-    ? (collab.blockedReason === 'consecutive_failures' ? 'is-failed' : 'is-needs-me')
+    ? (collab.blockedReason === 'stop_unconfirmed' || collab.blockedReason === 'loop_detected'
+      ? 'is-needs-me'
+      : collab.blockedReason === 'limit_reached'
+        ? 'is-ended'
+        : 'is-failed')
     : active.length > 0
       ? 'is-running'
       : 'is-ended';
@@ -1468,31 +1568,80 @@ export function collaborationDockBarHtml(
   }
 
   const quotaChip = `<span class="collab-dock-quota n" title="本次协作链已委派次数 / 上限">${collab.activeChainUsed}/${collab.activeChainLimit}</span>`;
+  const dismissIdsAttr = blockedIds.length ? ` data-collab-dismiss-ids="${esc(blockedIds.join(','))}"` : '';
+  const inspectAttr = primaryBlockedId ? `data-collab-dock-inspect="${esc(primaryBlockedId)}"` : 'data-collab-timeline-open';
 
   const actions: string[] = [];
-  if (collab.blockedReason === 'limit_reached') {
-    actions.push(`<button type="button" class="collab-dock-btn is-primary" data-collab-extend="6"${busy ? ' disabled' : ''}>追加 6 次并继续</button>`);
-  }
-  if (collab.blockedReason === 'loop_detected' && !collab.autoResumePaused) {
-    actions.push(`<button type="button" class="collab-dock-btn is-primary" data-collab-pause="false"${busy ? ' disabled' : ''}>解除循环熔断</button>`);
-  }
-  if (collab.autoResumePaused) {
+  if (collab.blockedReason === 'stop_unconfirmed') {
+    if (primaryBlockedId) {
+      actions.push(`<button type="button" class="collab-dock-btn" data-dlg-open="${esc(primaryBlockedId)}"${busy ? ' disabled' : ''}>查看子任务</button>`);
+      actions.push(`<button type="button" class="collab-dock-btn is-danger" data-dlg-cancel="${esc(primaryBlockedId)}"${busy ? ' disabled' : ''}>重试停止</button>`);
+    } else if (active.length > 0) {
+      actions.push(`<button type="button" class="collab-dock-btn is-danger" data-collab-cancel-all${busy ? ' disabled' : ''}>重试停止</button>`);
+    }
+  } else if (collab.blockedReason === 'rate_limited') {
+    actions.push(`<button type="button" class="collab-dock-btn" ${inspectAttr}${busy ? ' disabled' : ''}>改派其他引擎</button>`);
+    actions.push(`<button type="button" class="collab-dock-btn" data-collab-dismiss="rate_limited"${dismissIdsAttr}${busy ? ' disabled' : ''}>放弃并继续</button>`);
+  } else if (collab.blockedReason === 'consecutive_failures') {
+    actions.push(`<button type="button" class="collab-dock-btn" ${inspectAttr}${busy ? ' disabled' : ''}>查看 / 改派</button>`);
+    actions.push(`<button type="button" class="collab-dock-btn" data-collab-dismiss="consecutive_failures"${dismissIdsAttr}${busy ? ' disabled' : ''}>放弃并继续</button>`);
+  } else if (collab.blockedReason === 'limit_reached') {
+    actions.push(`<button type="button" class="collab-dock-btn" data-collab-extend="6"${busy ? ' disabled' : ''}>追加 6 次并继续</button>`);
+    actions.push(`<button type="button" class="collab-dock-btn" data-collab-dismiss="limit_reached"${busy ? ' disabled' : ''}>不再委派</button>`);
+  } else if (collab.blockedReason === 'loop_detected') {
+    actions.push(`<button type="button" class="collab-dock-btn" data-collab-pause="false"${busy ? ' disabled' : ''}>解除循环熔断</button>`);
+    actions.push(`<button type="button" class="collab-dock-btn" data-collab-dismiss="loop_detected"${busy ? ' disabled' : ''}>停止复检</button>`);
+  } else if (collab.autoResumePaused) {
     actions.push(`<button type="button" class="collab-dock-btn is-primary" data-collab-pause="false"${busy ? ' disabled' : ''}>${undelivered.length > 0 ? '交回主 Agent 继续' : '恢复自动续跑'}</button>`);
-  } else if (active.length > 0 || collab.waitingForDelegations) {
-    actions.push(`<button type="button" class="collab-dock-btn" data-collab-pause="true"${busy ? ' disabled' : ''}>暂停自动续跑</button>`);
-  }
-  if (active.length > 0) {
-    actions.push(`<button type="button" class="collab-dock-btn is-danger" data-collab-cancel-all${busy ? ' disabled' : ''}>取消全部</button>`);
+    if (active.length > 0) {
+      actions.push(`<button type="button" class="collab-dock-btn is-danger" data-collab-cancel-all${busy ? ' disabled' : ''}>取消全部</button>`);
+    }
+  } else {
+    if (active.length > 0 || collab.waitingForDelegations) {
+      actions.push(`<button type="button" class="collab-dock-btn" data-collab-pause="true"${busy ? ' disabled' : ''}>暂停自动续跑</button>`);
+    }
+    if (active.length > 0) {
+      actions.push(`<button type="button" class="collab-dock-btn is-danger" data-collab-cancel-all${busy ? ' disabled' : ''}>取消全部</button>`);
+    }
   }
 
-  return `<div class="collab-dock-bar ${toneClass}" data-collab-dock-bar role="status">
+  if (fp) {
+    actions.push(`<button type="button" class="collab-dock-close" data-collab-bar-hide="${esc(fp)}" aria-label="暂先收起至顶栏协作入口" title="暂先收起至顶栏协作入口">${SVG_CLOSE_18}</button>`);
+  }
+
+  return `<div class="collab-dock-bar ${toneClass}" data-collab-dock-bar${collab.blockedReason ? ` data-collab-blocked="${esc(collab.blockedReason)}"` : ''} role="status">
     <div class="collab-dock-main">
       <span class="collab-dock-icon" aria-hidden="true">${ICONS.collab}</span>
-      <span class="collab-dock-text">${summaryHtml}</span>
+      <span class="collab-dock-text" title="${esc(collab.blockedDetail ?? '')}">${summaryHtml}</span>
       ${quotaChip}
     </div>
     ${actions.length ? `<div class="collab-dock-actions">${actions.join('')}</div>` : ''}
   </div>`;
+}
+
+/**
+ * 输入框上方单槽协作状态条（P1 停靠条与 P2 交付缺口严格互斥）：
+ * - 任一时刻最多显示 1 条，杜绝 `.cv-gap` 与 `.collab-dock-bar` 双层叠罗汉；
+ * - 主 Agent 运行中自动隐藏静态交付缺口条，不与流式输出争夺注意力；
+ * - 点 `×` 暂先收起 P1 停靠条后立即归零占位，不回退弹出冗余的 P2 缺口条；新异常指纹会自动重新浮现。
+ */
+export function collaborationComposerBarHtml(
+  collab: SessionCollaborationState | undefined,
+  agents: readonly CockpitAgent[],
+  opts: {
+    busy?: boolean;
+    nowMs?: number;
+    sessionRunning?: boolean;
+    dismissedFingerprints?: ReadonlySet<string>;
+  } = {},
+): string {
+  if (!collab) return '';
+  const hasDockCandidate = Boolean(collaborationDockBarHtml(collab, agents, { busy: opts.busy, nowMs: opts.nowMs }));
+  if (hasDockCandidate) {
+    return collaborationDockBarHtml(collab, agents, opts);
+  }
+  if (opts.sessionRunning) return '';
+  return deliveryGapBarHtml(collab, { busy: opts.busy, dismissedFingerprints: opts.dismissedFingerprints });
 }
 
 /**

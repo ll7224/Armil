@@ -983,6 +983,7 @@ export interface SessionCollaborationState {
   autoResumePaused: boolean;
   blockedReason?: DelegationBlockedReason;
   blockedDetail?: string;
+  blockedDelegationIds?: string[];
   pendingApprovals?: DelegationPendingApproval[];
   delegations: DelegationRecord[];
   envReady?: boolean;
@@ -2500,6 +2501,7 @@ export function sessionLabel(item: CockpitItem): string {
   if (collab?.blockedReason === 'stop_unconfirmed') return '子任务停止未确认';
   if (collab?.blockedReason === 'rate_limited') return '子任务限流，待改派';
   if (collab?.blockedReason === 'consecutive_failures') return '子任务连续失败';
+  if (collab?.blockedReason === 'loop_detected') return '协作循环熔断';
   if (collab?.blockedReason === 'limit_reached') return '协作已达上限';
   if (collab?.waitingForDelegations && item.session.state !== 'running') {
     const activeCount = collab.delegations.filter(d => isActiveDelegationStatus(d.status)).length;

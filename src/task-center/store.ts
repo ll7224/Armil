@@ -5173,6 +5173,10 @@ export class TaskStore {
             pending ? 'waiting_approval' : 'queued', pending ? 'pending' : null, replacement.beforeTree ?? null, id);
       }
       this.writeTask(id, next);
+      // 显式撤销已终态任务时同步结案未送达标记，避免继续阻塞唤醒或滞留停靠条（不伪装通过，审计日志与 waived 完整留痕）。
+      if (cmd.action === 'waive' && !d.deliveredToParent) {
+        this.stmt('UPDATE session_delegations SET delivered_to_parent = 1, delivered_at = COALESCE(delivered_at, ?) WHERE id = ?').run(at, id);
+      }
       result = this.getDelegation(id)!;
       this.stmt('INSERT INTO collaboration_controls VALUES(?, ?, ?, ?, ?, ?)').run(id, cmd.requestId, actor, at, JSON.stringify(cmd), JSON.stringify(result));
       this.appendEvent('work_item.updated', { workItem: this.getWorkItem(parent.id)!, collaborationOnly: true, actor }, at);
@@ -5375,6 +5379,62 @@ export class TaskStore {
       updated = this.getDelegationChain(chainId)!;
     });
     return updated;
+  }
+
+  /** 记录用户确认本链不再追加额度（仅当 chain.maxLimit <= acknowledgedLimit 时压制 limit_reached 阻塞） */
+  acknowledgeDelegationChainLimit(chainId: string, limit?: number, actor = 'admin'): DelegationChainState {
+    const at = new Date(this.now()).toISOString();
+    let updated!: DelegationChainState;
+    this.transaction(() => {
+      const existing = this.getDelegationChain(chainId);
+      if (!existing) throw new WorkItemControlError(404, '协作链不存在');
+      const ackLimit = Math.max(existing.maxLimit, existing.directive?.acknowledgedLimit ?? 0, limit ?? 0);
+      const nextDirective = { ...(existing.directive ?? {}), acknowledgedLimit: ackLimit };
+      this.stmt('UPDATE session_collaboration_chains SET directive_json = ?, updated_at = ? WHERE chain_id = ?')
+        .run(JSON.stringify(nextDirective), at, chainId);
+      updated = this.getDelegationChain(chainId)!;
+      const parent = this.getWorkItem(existing.parentWorkItemId);
+      if (parent) this.appendEvent('work_item.updated', { workItem: parent, collaborationOnly: true, actor }, at);
+    });
+    return updated;
+  }
+
+  /**
+   * 开启新协作链时，归档结案旧链中已终态失败且未送达的非强制/自主子任务，避免历史失败跨链长期悬停在新链上方。
+   * 仅更新 delivered_to_parent，不删除历史记录或审计日志；强制复核/点名或仍待人工审批的任务不受影响。
+   */
+  archiveStaleFailedDelegationsForNewChain(parentWorkItemId: string, newChainId: string): number {
+    const at = new Date(this.now()).toISOString();
+    let count = 0;
+    this.transaction(() => {
+      const rows = this.stmt(`
+        SELECT d.*, cw.effort AS target_effort
+        FROM session_delegations d
+        LEFT JOIN work_items cw ON cw.id = d.child_work_item_id
+        WHERE d.parent_work_item_id = ?
+          AND d.chain_id != ?
+          AND d.delivered_to_parent = 0
+          AND d.status = 'failed'
+      `).all(parentWorkItemId, newChainId) as Row[];
+      for (const row of rows) {
+        const d = this.toDelegationRecord(row);
+        if (d.task) {
+          // 仅自动归档已撤销或无副作用疑点的自主辅助失败；强制复核/用户点名/人工接管/有副作用风险保留显式记录
+          const canAutoArchive = Boolean(d.task.waived)
+            || (d.task.origin === 'auto' && d.task.owner === 'agent' && d.mode === 'readonly' && Boolean(d.task.safeToRepeat) && !(d.readonlyBreachFiles?.length));
+          if (!canAutoArchive) continue;
+          const nextTask: CollaborationTask = { ...d.task, hold: undefined, stopping: false };
+          this.writeTask(d.id, nextTask);
+        }
+        this.stmt('UPDATE session_delegations SET delivered_to_parent = 1, delivered_at = COALESCE(delivered_at, ?) WHERE id = ?').run(at, d.id);
+        count += 1;
+      }
+      if (count > 0) {
+        const parent = this.getWorkItem(parentWorkItemId);
+        if (parent) this.appendEvent('work_item.updated', { workItem: parent, collaborationOnly: true, actor: 'core' }, at);
+      }
+    });
+    return count;
   }
 
   setDelegationChainPaused(chainId: string, paused: boolean): DelegationChainState {

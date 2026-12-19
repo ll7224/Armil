@@ -418,7 +418,9 @@ test('AC-02: V3 one-turn policy patches honor the process switch and restore the
   assert.ok(reverted.policy.revision > armed.revision);
 });
 
-test('AC-04: retry backoff ignores late success and the second consecutive failure trips the circuit', async t => {
+test('AC-04: retry backoff ignores late success; 2nd consecutive failure trips circuit, auto-readonly hands back while named/required holds', async t => {
+  // 1) Autonomous readonly auxiliary task without side effects: 2nd failure stops auto-retry (circuit trips)
+  //    AND automatically delivers the failure back to parent (3.0 Spec §5.1) instead of hovering forever.
   const h = fixture(t);
   const d = await h.start();
   const settlement = h.settle(d, failure('network'));
@@ -428,9 +430,24 @@ test('AC-04: retry backoff ignores late success and the second consecutive failu
   assert.equal(h.get(d).task.attemptNo, 2);
   assert.equal(h.deliveries.length, 0);
   await h.settle(h.get(d), failure('network'));
-  assert.match(h.get(d).task.hold, /连续失败/);
-  assert.equal(h.started.length, 2);
-  assert.equal(h.deliveries.length, 0);
+  assert.equal(h.started.length, 2, 'circuit breaker must stop launching a 3rd attempt');
+  assert.equal(h.get(d).task.hold, undefined, 'safe readonly autonomous failure should hand back without holding user');
+  assert.equal(h.deliveries.length, 1, 'safe readonly autonomous failure should wake parent to continue independently');
+  assert.match(h.deliveries[0].text, /请勿重复派发同一目标/);
+  assert.equal(h.c.buildCollaborationState(h.parent.id).blockedReason, undefined);
+
+  // 2) Named / required task: 2nd consecutive failure still holds for explicit user decision
+  const named = fixture(t, { maxRecoveries: 2 }, [relay], '请让 Codex 复核改动');
+  const nd = await named.start();
+  await named.settle(nd, failure('network'));
+  assert.equal(named.get(nd).task.attemptNo, 2);
+  await named.settle(named.get(nd), failure('network'));
+  assert.match(named.get(nd).task.hold, /连续失败/);
+  assert.equal(named.started.length, 2);
+  assert.equal(named.deliveries.length, 0);
+  const blocked = named.c.buildCollaborationState(named.parent.id);
+  assert.equal(blocked.blockedReason, 'consecutive_failures');
+  assert.deepEqual(blocked.blockedDelegationIds, [nd.id]);
 });
 
 test('AC-04: a replacement writer needs fresh approval; denial is final and never replayed automatically', async t => {
@@ -1257,4 +1274,103 @@ test('Perf: sessionSnapshotForRuntime reuses sessionCache without eviction, coll
   unlinkSync(codexConfig);
   assert.equal(readClaudeConfiguredDefault({ CLAUDE_CONFIG_DIR: claudeDir }), undefined);
   assert.equal(readCodexConfiguredDefault({ CODEX_HOME: codexDir, HOME: dir }), undefined);
+});
+
+test('Attention & dismissal: waive/dismiss clears consecutive_failures, quota exhaustion, limit_reached, loop_detected, and cross-chain zombies while preserving safety redlines', async t => {
+  // 1) Explicit waive on a 2x-failed required review clears BOTH deliveryGap AND consecutive_failures (state + summary + future wakeups)
+  const h1 = fixture(t, { ...verify, reviewers: [{ agentId: 'codex' }], maxRecoveries: 2 }, [relay]);
+  const rev = await h1.start({ task: '终检回归', expected: '边界检查' });
+  await h1.settle(rev, failure('network'));
+  await h1.settle(h1.get(rev), failure('network'));
+  assert.equal(h1.c.buildCollaborationState(h1.parent.id).blockedReason, 'consecutive_failures');
+  assert.equal(h1.c.buildCollaborationSummary(h1.parent.id).blockedReason, 'consecutive_failures');
+
+  await h1.c.control(rev.id, approval(h1.get(rev), 'waive', { reason: '连续失败两次，本次跳过复核' }));
+  assert.equal(h1.get(rev).deliveredToParent, true, 'waive must close undelivered state on terminal failures');
+  assert.equal(h1.c.buildCollaborationState(h1.parent.id).blockedReason, undefined);
+  assert.equal(h1.c.buildCollaborationSummary(h1.parent.id).blockedReason, undefined);
+  assert.equal(h1.gap(), undefined);
+  // Subsequent new subtask in same session must wake parent normally (not blocked by waived historical failure)
+  const fresh = await h1.start({ intent: '探索', task: '后续排查' });
+  await h1.settle(fresh, success);
+  assert.equal(h1.deliveries.length, 1);
+
+  // 2) Quota exhaustion on required review surfaces as blockedReason='rate_limited' and one-click dismiss audits waive + wakes parent
+  const h2 = fixture(t, { ...verify, reviewers: [{ agentId: 'codex' }], maxRecoveries: 2 }, [relay]);
+  const qd = await h2.start({ task: '额度耗尽复核', expected: '复核' });
+  await h2.settle(qd, failure('quota'));
+  const qState = h2.c.buildCollaborationState(h2.parent.id);
+  assert.equal(qState.blockedReason, 'rate_limited');
+  assert.deepEqual(qState.blockedDelegationIds, [qd.id]);
+  const afterQuotaDismiss = await h2.c.dismissCollaborationBlock(h2.parent.id, { kind: 'rate_limited', resumeParent: true }, 'admin');
+  assert.equal(afterQuotaDismiss.blockedReason, undefined);
+  assert.equal(afterQuotaDismiss.deliveryGap, undefined);
+  assert.equal(h2.get(qd).task.waived, true);
+  assert.equal(h2.store.controlLog(qd.id).some(e => e.command.action === 'waive' && /额度不足/.test(e.command.reason ?? '')), true);
+  assert.equal(h2.deliveries.length, 1, 'dismiss with resumeParent=true wakes idle parent with honest notice');
+  assert.match(h2.deliveries[0].text, /协作已放弃/);
+  await h2.restart();
+  assert.equal(h2.c.buildCollaborationState(h2.parent.id).blockedReason, undefined);
+
+  // 3) limit_reached dismiss persists across restart; extending limit re-arms future limit_reached
+  const h3 = fixture(t, { maxDelegationsPerChain: 1 }, [relay]);
+  const ld = await h3.start({ task: '单次任务' });
+  await h3.settle(ld, success);
+  await h3.receipt(h3.get(ld));
+  assert.equal(h3.c.buildCollaborationState(h3.parent.id).blockedReason, 'limit_reached');
+  const afterLimitDismiss = await h3.c.dismissCollaborationBlock(h3.parent.id, { kind: 'limit_reached' }, 'admin');
+  assert.equal(afterLimitDismiss.blockedReason, undefined);
+  await h3.restart();
+  assert.equal(h3.c.buildCollaborationState(h3.parent.id).blockedReason, undefined, 'acknowledgedLimit must survive core restart');
+  await h3.c.extendChainLimit(h3.parent.id, 1, false);
+  const ld2 = await h3.start({ task: '追加后的任务' });
+  await h3.settle(ld2, success);
+  await h3.receipt(h3.get(ld2));
+  assert.equal(h3.c.buildCollaborationState(h3.parent.id).blockedReason, 'limit_reached', 'hitting newly extended limit alerts again');
+
+  // 4) loop_detected dismiss clears dock block WITHOUT releasing the loop guard key
+  const h4 = fixture(t, { maxDelegationsPerChain: 10 }, [relay]);
+  const rd = await h4.start({ task: '循环复检目标' });
+  await h4.settle(rd, success);
+  await h4.receipt(h4.get(rd));
+  for (let i = 1; i <= 3; i++) {
+    const r = await h4.delegate({ continueDelegationId: rd.id, task: `复检 ${i}`, evidence: `ev-${i}` });
+    assert.equal(r.ok, true, r.error);
+    await h4.settle(h4.get(rd), { ...success, execution: { ...execution, inputSeq: i + 1 } });
+    await h4.receipt(h4.get(rd));
+  }
+  const tripped = await h4.delegate({ continueDelegationId: rd.id, task: '复检 4', evidence: 'ev-4' });
+  assert.equal(tripped.ok, false);
+  assert.equal(tripped.code, 'LOOP_DETECTED');
+  assert.equal(h4.c.buildCollaborationState(h4.parent.id).blockedReason, 'loop_detected');
+  const afterLoopDismiss = await h4.c.dismissCollaborationBlock(h4.parent.id, { kind: 'loop_detected' }, 'admin');
+  assert.equal(afterLoopDismiss.blockedReason, undefined);
+  const stillBlocked = await h4.delegate({ continueDelegationId: rd.id, task: '复检 4 重试', evidence: 'ev-4b' });
+  assert.equal(stillBlocked.ok, false, 'stopping loop must NOT release the loop key');
+  assert.equal(stillBlocked.code, 'LOOP_DETECTED');
+
+  // 5) Cross-chain isolation: starting a new user chain (0/6) must NOT carry over old-chain consecutive_failures
+  const h5 = fixture(t, { maxRecoveries: 2 }, [relay], '请让 Codex 检查');
+  const oldFail = await h5.start({ task: '旧链失败项' });
+  await h5.settle(oldFail, failure('network'));
+  await h5.settle(h5.get(oldFail), failure('network'));
+  assert.equal(h5.c.buildCollaborationState(h5.parent.id).blockedReason, 'consecutive_failures');
+  h5.c.beginUserChain(h5.parent.id, '请让 Claude 实现全新模块');
+  const newChainState = h5.c.buildCollaborationState(h5.parent.id);
+  assert.equal(newChainState.activeChainUsed, 0);
+  assert.equal(newChainState.blockedReason, undefined, 'new chain (0/6) must not inherit old-chain consecutive_failures dock block');
+
+  // 6) Safety redline: dismiss must reject pending write approval and stop_unconfirmed
+  const h6 = fixture(t, {}, [relay]);
+  const wd = await h6.start({ mode: 'write', task: '需要批准的写入' });
+  assert.equal(wd.startApprovalStatus, 'pending');
+  await assert.rejects(
+    h6.c.dismissCollaborationBlock(h6.parent.id, { delegationIds: [wd.id] }, 'admin'),
+    /批准或拒绝/,
+  );
+  h6.store.updateDelegation(wd.id, { status: 'stop_unconfirmed', startApprovalStatus: null, error: '残留进程' });
+  await assert.rejects(
+    h6.c.dismissCollaborationBlock(h6.parent.id, { delegationIds: [wd.id] }, 'admin'),
+    /停止未确认/,
+  );
 });

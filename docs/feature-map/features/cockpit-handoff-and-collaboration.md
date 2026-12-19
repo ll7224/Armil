@@ -136,9 +136,10 @@ specs:
 
 ## 6. 活坑记录（Gotchas）
 
-- **`git rebase` 游离 HEAD 原地交接断链** → 登记与轮末停进程前校验 rebase/merge/cherry-pick/revert/bisect（登记 409、轮末写 `pendingSwitch.blocked`）；无 `local.json` 的失败尝试回退上一有效尝试（`cockpit-inplace-switch.test.mjs`）。
-- **只读子任务 `HTTP 403` 误伤健康账号** → 由结构化故障事实驱动健康态与接力，确认无副作用且旧尝试已停再换候选，失败尝试留原卡（`cockpit-collaboration-v3.test.mjs`）。
-- **Codex `workspace-write` 下 Loopback/UDS 均 `EPERM`** → 保持零网络 File-Box IPC + `writableRoots` 放行，切勿改为本机监听端口回调（`codex-delegation.mjs`）。
-- **多档推理强度乱序与非 Codex `reportedEffort` 死锁** → `collaborationRoutes` 按 `normalizeEffortLevels` 排序、标 `defaultEffort` 并过滤 `hiddenModels`；UI 经 `groupRoutes()` 收口展开卡尺；`reviewEvidence` 对非 Codex 缺省 `reportedEffort` 回退核验 `requestedEffort`。
-- **默认策略并发、迟到 GET 与能力降级** → `collaboration-defaults-sync.ts` 串行队列保存并维护 `gen`/`resetEpoch`：迟到 GET 仅更新项目覆盖、不污染已确认全局默认；默认保存失败或能力降级中止未编辑提交；单轮复核与嵌套 `returnAfterTurn` 永不升级为 `session`（`cockpit-collaboration-defaults.test.mjs`、`desktop-delegation-ui.test.mjs`）。
-- **回执改 `evidence` 措辞后旧 `pending` 卡交付、解除熔断无效、新空链头部 0 次** → 回执返回 `unresolved` 原文，状态用 `deliveryGapDelegationIds` 点名；熔断按操作键只放行一次并唤醒主会话；头部汇总回退卡片所在链（`cockpit-collaboration-v3.test.mjs`、`cockpit-delegation-write-gate.test.mjs`）。
+- **`git rebase` 游离 HEAD 原地交接断链** → 登记与停进程前校验 rebase/merge/cherry-pick/revert/bisect（登记 409、轮末写 `pendingSwitch.blocked`）；无 `local.json` 的失败尝试回退上一有效尝试（`cockpit-inplace-switch.test.mjs`）。
+- **只读 `HTTP 403` 误伤健康账号** → 结构化故障事实驱动健康态与接力，确认无副作用且旧尝试已停再换候选，失败尝试留原卡（`cockpit-collaboration-v3.test.mjs`）。
+- **Codex `workspace-write` 下 Loopback/UDS 均 `EPERM`** → 保持零网络 File-Box IPC + `writableRoots`，禁改本机端口回调（`codex-delegation.mjs`）。
+- **推理强度乱序与非 Codex `reportedEffort` 死锁** → `collaborationRoutes` 经 `normalizeEffortLevels` 排序过滤 `hiddenModels`，UI 经 `groupRoutes()` 展开卡尺，`reviewEvidence` 缺省回退 `requestedEffort`。
+- **默认策略并发与降级** → `collaboration-defaults-sync.ts` 串行队列维护 `gen`/`resetEpoch`，迟到 GET 仅更项目覆盖，单轮复核与 `returnAfterTurn` 永不升级为 `session`。
+- **回执改措辞卡交付、熔断放行失效、新链头部 0 次** → 回执返 `unresolved` 原文、`deliveryGapDelegationIds` 点名；熔断按操作键放行一次并唤醒；头部汇总回退卡片链。
+- **连败 / 额度耗尽 / 上限永久悬停与 `waive` 漏过滤** → `computeCollaborationBlockState` 仅按当前链算阻塞并跳 `waived`，`waive` 同事务置 `delivered_to_parent=1`，自主只读无副作用连败熔断后直接回传继续；`POST /collaboration/dismiss` 一键结案（留 `waive` 审计、禁跳安全红线）；前端 `collaborationComposerBarHtml` 单槽互斥 + 指纹 `×` 收起至顶栏。

@@ -32,8 +32,8 @@ import {
   collabAgentsListSig,
   collabAllowedAgentListHtml,
   collabCallbackInputHtml,
+  collaborationComposerBarHtml,
   collaborationComposerControlHtml,
-  collaborationDockBarHtml,
   collaborationReviewersHtml,
   collaborationScopeNoteText,
   collaborationTimelineWorkbenchHtml,
@@ -41,7 +41,6 @@ import {
   delegationApprovalCardsHtml,
   delegationFeedCardsHtml,
   delegationWorkbenchHtml,
-  deliveryGapBarHtml,
   nativeSubagentWorkbenchHtml,
   reviewerAgentOptionsHtml,
   reviewerEffortButtonsHtml,
@@ -2136,6 +2135,8 @@ export class CockpitApp {
   private coreRestartNoticeTimer?: ReturnType<typeof setTimeout>;
   /** 已手动忽略的最新轮次「未触发兜底校验/双引擎复核」单行提示（key: workItemId:attempt:roundNumber） */
   private readonly dismissedMissedReviewRounds = new Set<string>();
+  /** 输入框上方已暂先收起至顶栏的协作停靠条 / 交付缺口指纹（按 workItemId 隔离，新异常指纹会自动重新浮现） */
+  private readonly dismissedCollabBars = new Map<string, Set<string>>();
   private readonly expandedSidebarChildren = new Set<string>();
   private readonly expandedDelegationConclusions = new Set<string>();
   private readonly childOpenSteps = new Set<string>();
@@ -3737,6 +3738,9 @@ export class CockpitApp {
       for (const key of this.dismissedMissedReviewRounds) {
         const wid = key.slice(0, key.indexOf(':'));
         if (wid && !validWorkItemIds.has(wid)) this.dismissedMissedReviewRounds.delete(key);
+      }
+      for (const wid of this.dismissedCollabBars.keys()) {
+        if (!validWorkItemIds.has(wid)) this.dismissedCollabBars.delete(wid);
       }
       for (const map of [this.collabStageVersion, this.collabLatestSeq] as const) {
         for (const sid of map.keys()) {
@@ -7694,11 +7698,14 @@ export class CockpitApp {
     const draft = this.drafts.get(item.workItem.id) ?? '';
     const showSkillNudge = !this.supportsCollaborationV3() && /\/collab-(?:verify|dual-review)\b/i.test(draft) && !collab?.policy.enabled && !item.workItem.archivedAt && item.session.state !== 'accepted';
     const busy = !this.online || this.busy;
+    const sessionRunning = item.session.state === 'running';
+    const dismissedSet = this.dismissedCollabBars.get(item.workItem.id);
     const collabKey = collab
       ? [
         collab.policy.enabled,
         collab.policy.strategy ?? 'auto',
         collab.policy.maxDelegationsPerChain,
+        collab.activeChainId ?? '',
         collab.activeChainUsed,
         collab.activeChainLimit,
         collab.waitingForDelegations,
@@ -7707,22 +7714,28 @@ export class CockpitApp {
         collab.deliveryGapDelegationIds ?? [],
         collab.blockedReason ?? '',
         collab.blockedDetail ?? '',
+        collab.blockedDelegationIds ?? [],
         collab.pendingRestartNotice ?? '',
         collab.pendingApprovals?.map(a => [a.delegationId, a.approvalId, a.tool, contentSignature(a.detail), a.kind ?? '', a.questions?.length ?? 0]) ?? [],
-        collab.delegations.map(d => [d.id, d.task?.revision, d.deliveredToParent, d.status, d.title, d.targetAgentId, d.mode, d.changedFilesCount, d.readonlyBreachFiles?.length ?? 0, contentSignature(d.livePreview), contentSignature(d.error), d.finishedAt ?? '']),
+        collab.delegations.map(d => [d.id, d.task?.revision, d.task?.waived ?? false, d.task?.hold ?? '', d.deliveredToParent, d.status, d.title, d.targetAgentId, d.mode, d.changedFilesCount, d.readonlyBreachFiles?.length ?? 0, contentSignature(d.livePreview), contentSignature(d.error), d.finishedAt ?? '']),
       ]
       : null;
-    const key = JSON.stringify([collabKey, guard?.actionLabel ?? '', guard?.activeDelegations.length ?? 0, showSkillNudge, busy]);
+    const dismissedSig = dismissedSet ? [...dismissedSet].sort() : [];
+    const key = JSON.stringify([collabKey, guard?.actionLabel ?? '', guard?.activeDelegations.length ?? 0, showSkillNudge, busy, sessionRunning, dismissedSig]);
     slot.dataset.collabNudge = showSkillNudge ? '1' : '';
     if (slot.dataset.collabBarKey === key) return;
     slot.dataset.collabBarKey = key;
-    const dockHtml = collaborationDockBarHtml(collab, this.data?.agents ?? [], { busy });
     const guardHtml = activeDelegationsConfirmHtml(guard, busy);
     const nudgeHtml = showSkillNudge
       ? `<div class="collab-skill-nudge" data-collab-skill-nudge="session" role="status"><span>检测到协作技能模板，但本会话未开启自主协作。</span><button type="button" class="btn-line" data-collab-nudge-enable="session"${busy ? ' disabled' : ''}>一键开启 ⇄ 协作</button></div>`
       : '';
-    const gap = deliveryGapBarHtml(collab);
-    const html = `${guardHtml}${nudgeHtml}${gap}${dockHtml}`;
+    // 单槽互斥：有停靠条或主 Agent 正在运行时不叠显示静态交付缺口条，点 × 收起停靠条后也不会回退露出缺口条
+    const collabBarHtml = collaborationComposerBarHtml(collab, this.data?.agents ?? [], {
+      busy,
+      sessionRunning,
+      dismissedFingerprints: dismissedSet,
+    });
+    const html = `${guardHtml}${nudgeHtml}${collabBarHtml}`;
     slot.hidden = !html;
     slot.innerHTML = html;
   }
@@ -11904,6 +11917,7 @@ export class CockpitApp {
         autoResumePaused: incoming.autoResumePaused ?? false,
         ...(incoming.blockedReason !== undefined ? { blockedReason: incoming.blockedReason } : {}),
         ...(incoming.blockedDetail !== undefined ? { blockedDetail: incoming.blockedDetail } : {}),
+        ...(incoming.blockedDelegationIds !== undefined ? { blockedDelegationIds: incoming.blockedDelegationIds } : {}),
         ...(incoming.envReady !== undefined ? { envReady: incoming.envReady } : {}),
         ...(incoming.pendingRestartNotice !== undefined ? { pendingRestartNotice: incoming.pendingRestartNotice } : {}),
         delegations: incoming.delegations ?? [],
@@ -14452,6 +14466,46 @@ export class CockpitApp {
         const item = this.current;
         const delta = Math.max(1, Number(target.dataset.collabExtend) || 6);
         void this.action(async () => { await this.client.extendStageCollaborationLimit(item.stage.id, delta, true); });
+        return;
+      }
+      if (target.dataset.collabBarHide && this.current) {
+        const fp = target.dataset.collabBarHide;
+        const set = this.dismissedCollabBars.get(this.current.workItem.id) ?? new Set<string>();
+        set.add(fp);
+        this.dismissedCollabBars.set(this.current.workItem.id, set);
+        const slot = this.root.querySelector<HTMLElement>('[data-session-collab-bar]');
+        if (slot) this.renderCollaborationBar(this.current, slot);
+        return;
+      }
+      if (target.dataset.collabDockInspect && this.current) {
+        const id = target.dataset.collabDockInspect;
+        this.collabIntervention = { id };
+        void this.openDelegationTab(id, target);
+        void this.loadCollabRoutes(this.panelFor('session'));
+        return;
+      }
+      if (target.dataset.collabDismiss && this.current) {
+        const item = this.current;
+        const kind = target.dataset.collabDismiss as 'consecutive_failures' | 'rate_limited' | 'limit_reached' | 'loop_detected' | 'held_tasks';
+        const rawIds = target.dataset.collabDismissIds?.split(',').map(s => s.trim()).filter(Boolean);
+        const resumeParent = (kind === 'consecutive_failures' || kind === 'rate_limited') && item.session.state !== 'running';
+        void this.action(async () => {
+          const res = await this.client.dismissStageCollaboration(item.stage.id, {
+            kind,
+            ...(rawIds?.length ? { delegationIds: rawIds } : {}),
+            resumeParent,
+          });
+          if (res.collaboration && this.current?.workItem.id === item.workItem.id) {
+            this.replaceSessionItem({
+              ...this.current,
+              session: {
+                ...this.current.session,
+                collaboration: res.collaboration,
+                ...(res.collaboration.deliveryGap ? { canAccept: false } : {}),
+              },
+            });
+          }
+        });
         return;
       }
       if (target.hasAttribute('data-collab-cancel-all') && this.current) {
