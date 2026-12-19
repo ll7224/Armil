@@ -4,14 +4,17 @@ import { JSDOM } from 'jsdom';
 import {
   activeDelegationsConfirmHtml,
   collabCallbackInputHtml,
+  collaborationComposerBarHtml,
   collaborationComposerControlHtml,
   collaborationDockBarHtml,
+  collaborationDockFingerprint,
   collaborationTimelineWorkbenchHtml,
   collaborationToggleMeta,
   delegationApprovalCardsHtml,
   delegationFeedCardsHtml,
   delegationWorkbenchHtml,
   deliveryGapBarHtml,
+  deliveryGapFingerprint,
   extractDelegationVerdict,
   extractSubtaskTouchedFiles,
   roundCollaborationStepperHtml,
@@ -3416,4 +3419,156 @@ test('V3 settings 0ms optimistic caliper/prefer + serial revision queue + SWR ro
   await flush();
   assert.match(root.querySelector('[data-cv-settings] [role="alert"]')?.textContent ?? '', /策略冲突/);
   assert.equal(root.querySelector('[data-cv-caliper-val]')?.textContent, 'max');
+});
+
+test('Composer collaboration slot: single-slot mutual exclusion, zero dead button, fingerprint hide & one-click dismiss', async t => {
+  const failedSub = makeDelegation({
+    id: 'd_fail2',
+    targetAgentId: 'claude',
+    targetEngine: 'claude-code',
+    title: 'CR-05 终检 B（Claude）',
+    status: 'failed',
+    deliveredToParent: false,
+    consecutiveFailures: 2,
+    error: 'API Error: 400 vm2api',
+  });
+  const blockedCollab = {
+    policy: { enabled: true, version: 3, strategy: 'verify', maxDelegationsPerChain: 6, maxParallelReadonly: 3, maxDepth: 1, longRunRemindMinutes: 30 },
+    activeChainId: 'ch_cur',
+    activeChainUsed: 0,
+    activeChainLimit: 6,
+    waitingForDelegations: false,
+    autoResumePaused: true,
+    blockedReason: 'consecutive_failures',
+    blockedDetail: '子任务「CR-05 终检 B（Claude）」连续失败 2 次：API Error: 400 vm2api',
+    blockedDelegationIds: ['d_fail2'],
+    deliveryGap: '协作结果尚未送达',
+    delegations: [failedSub],
+  };
+
+  // 1) Pure render: single slot shows ONLY dock bar (no stacked .cv-gap) and never shows dead "交回主 Agent 继续" button
+  const combined = collaborationComposerBarHtml(blockedCollab, AGENTS, { sessionRunning: true });
+  assert.match(combined, /data-collab-dock-bar/);
+  assert.doesNotMatch(combined, /class="cv-gap"/, 'must not stack .cv-gap on top of dock bar');
+  assert.doesNotMatch(combined, /交回主 Agent 继续/, 'consecutive_failures must not render dead pause(false) button');
+  assert.match(combined, /data-collab-dock-inspect="d_fail2"/);
+  assert.match(combined, /data-collab-dismiss="consecutive_failures"/);
+  assert.match(combined, /data-collab-dismiss-ids="d_fail2"/);
+  assert.match(combined, /data-collab-bar-hide=/);
+
+  // 2) Hiding P1 dock bar by fingerprint clears slot completely and does NOT fall back to revealing .cv-gap
+  const fp = collaborationDockFingerprint(blockedCollab);
+  assert.ok(fp);
+  assert.equal(
+    collaborationComposerBarHtml(blockedCollab, AGENTS, { sessionRunning: false, dismissedFingerprints: new Set([fp]) }),
+    '',
+    'hiding P1 dock bar must not fall back to revealing redundant P2 .cv-gap',
+  );
+  // New failure revision produces a different fingerprint and re-surfaces the alert
+  const newFailCollab = {
+    ...blockedCollab,
+    delegations: [{ ...failedSub, consecutiveFailures: 3 }],
+  };
+  assert.notEqual(collaborationDockFingerprint(newFailCollab), fp);
+  assert.match(
+    collaborationComposerBarHtml(newFailCollab, AGENTS, { sessionRunning: false, dismissedFingerprints: new Set([fp]) }),
+    /data-collab-dock-bar/,
+  );
+
+  // 3) Static deliveryGap hides while parent agent is running, shows with hide button when idle
+  const gapOnlyCollab = {
+    ...blockedCollab,
+    autoResumePaused: false,
+    blockedReason: undefined,
+    blockedDetail: undefined,
+    blockedDelegationIds: undefined,
+    deliveryGap: '还有待处理的发现',
+    delegations: [makeDelegation({ id: 'd_done', status: 'completed', deliveredToParent: true })],
+  };
+  assert.equal(collaborationComposerBarHtml(gapOnlyCollab, AGENTS, { sessionRunning: true }), '', 'running parent hides static .cv-gap');
+  const idleGap = collaborationComposerBarHtml(gapOnlyCollab, AGENTS, { sessionRunning: false });
+  assert.match(idleGap, /class="cv-gap"/);
+  const gapFp = deliveryGapFingerprint(gapOnlyCollab);
+  assert.ok(gapFp);
+  assert.equal(
+    collaborationComposerBarHtml(gapOnlyCollab, AGENTS, { sessionRunning: false, dismissedFingerprints: new Set([gapFp]) }),
+    '',
+  );
+
+  // 4) rate_limited, limit_reached, loop_detected each expose an honest close/abandon button; stop_unconfirmed cannot be hidden with ×
+  const rateHtml = collaborationDockBarHtml({ ...blockedCollab, blockedReason: 'rate_limited', blockedDetail: '429 额度受限' }, AGENTS);
+  assert.match(rateHtml, /改派其他引擎/);
+  assert.match(rateHtml, /data-collab-dismiss="rate_limited"/);
+  assert.match(rateHtml, /data-collab-bar-hide=/);
+
+  const limitHtml = collaborationDockBarHtml({ ...blockedCollab, blockedReason: 'limit_reached', activeChainUsed: 6, activeChainLimit: 6, blockedDetail: '已达 6/6' }, AGENTS);
+  assert.match(limitHtml, /追加 6 次并继续/);
+  assert.match(limitHtml, /data-collab-dismiss="limit_reached"/);
+  assert.match(limitHtml, /不再委派/);
+
+  const loopHtml = collaborationDockBarHtml({ ...blockedCollab, blockedReason: 'loop_detected', blockedDetail: '循环熔断' }, AGENTS);
+  assert.match(loopHtml, /解除循环熔断/);
+  assert.match(loopHtml, /data-collab-dismiss="loop_detected"/);
+  assert.match(loopHtml, /停止复检/);
+
+  const stopUnconfirmedHtml = collaborationDockBarHtml({
+    ...blockedCollab,
+    blockedReason: 'stop_unconfirmed',
+    blockedDetail: '停止未确认',
+    delegations: [makeDelegation({ id: 'd_stop', status: 'stop_unconfirmed' })],
+    blockedDelegationIds: ['d_stop'],
+  }, AGENTS);
+  assert.doesNotMatch(stopUnconfirmedHtml, /data-collab-bar-hide/, 'stop_unconfirmed safety redline cannot be hidden');
+  assert.match(stopUnconfirmedHtml, /重试停止/);
+
+  // 5) Real DOM integration via mountDelegationApp: × hides bar immediately (top-bar retains 等你处理); 放弃并继续 POSTs /collaboration/dismiss
+  const { app: app2, root: root2, calls: calls2, flush: flush2, collab: collab2 } = await mountDelegationApp(t, true);
+  Object.assign(collab2, {
+    blockedReason: 'consecutive_failures',
+    blockedDetail: '子任务「CR-05 终检 B（Claude）」连续失败 2 次：API Error: 400',
+    blockedDelegationIds: ['d_fail2'],
+    deliveryGap: '协作结果尚未送达',
+    autoResumePaused: true,
+    delegations: [failedSub],
+  });
+  const origFetch2 = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = new URL(String(url));
+    if (u.pathname === '/api/v1/stages/st-p1/collaboration/dismiss' && init.method === 'POST') {
+      const body = JSON.parse(init.body || '{}');
+      calls2.push({ method: 'POST', path: u.pathname, body });
+      collab2.blockedReason = undefined;
+      collab2.blockedDetail = undefined;
+      collab2.blockedDelegationIds = undefined;
+      collab2.deliveryGap = undefined;
+      collab2.autoResumePaused = false;
+      collab2.delegations = [{ ...failedSub, deliveredToParent: true }];
+      return Response.json({ collaboration: structuredClone(collab2) });
+    }
+    return origFetch2(url, init);
+  };
+  await app2.refresh();
+  await flush2();
+
+  const barSlot = root2.querySelector('[data-session-collab-bar]');
+  assert.ok(barSlot && !barSlot.hidden, 'blocked dock bar should be visible initially');
+  assert.equal(barSlot.querySelectorAll('.cv-gap').length, 0, 'must not stack .cv-gap above dock bar');
+  assert.ok(barSlot.querySelector('[data-collab-bar-hide]'), 'close button should exist');
+
+  // Click × -> bar hides at 0ms, while top-bar overview still keeps 等你处理
+  barSlot.querySelector('[data-collab-bar-hide]').click();
+  assert.equal(barSlot.hidden, true, 'clicking × must hide the composer slot immediately');
+  assert.match(root2.querySelector('[data-session-overview-toggle]')?.textContent ?? '', /等你处理/);
+
+  // Clear local hide and click 放弃并继续 -> POST /collaboration/dismiss clears block completely
+  app2.dismissedCollabBars.clear();
+  app2.render();
+  assert.equal(barSlot.hidden, false);
+  barSlot.querySelector('[data-collab-dismiss="consecutive_failures"]').click();
+  await flush2();
+  const dismissCall = calls2.find(c => c.path === '/api/v1/stages/st-p1/collaboration/dismiss');
+  assert.ok(dismissCall, 'clicking 放弃并继续 must POST /collaboration/dismiss');
+  assert.equal(dismissCall.body.kind, 'consecutive_failures');
+  assert.deepEqual(dismissCall.body.delegationIds, ['d_fail2']);
+  assert.equal(barSlot.hidden, true, 'after dismiss completes, composer slot must remain empty');
 });

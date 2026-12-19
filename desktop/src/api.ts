@@ -832,6 +832,17 @@ export class CoreClient {
   extendStageCollaborationLimit(stageId: string, delta = 6, resumeNow = true): Promise<{ collaboration: import('./cockpit.js').SessionCollaborationState }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/collaboration/extend-limit`, { method: 'POST', body: JSON.stringify({ delta, resumeNow }) });
   }
+  dismissStageCollaboration(
+    stageId: string,
+    body: {
+      kind?: 'consecutive_failures' | 'rate_limited' | 'limit_reached' | 'loop_detected' | 'held_tasks';
+      delegationIds?: string[];
+      reason?: string;
+      resumeParent?: boolean;
+    } = {},
+  ): Promise<{ collaboration: import('./cockpit.js').SessionCollaborationState }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/collaboration/dismiss`, { method: 'POST', body: JSON.stringify(body) });
+  }
   stageDelegations(stageId: string): Promise<{ collaboration: import('./cockpit.js').SessionCollaborationState }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/delegations`);
   }

@@ -151,7 +151,12 @@ export function buildParentCallbackMessage(items: readonly CallbackDelegationIte
       lines.push(`- 第 ${t.runNo} 轮 · 第 ${t.attemptNo} 次尝试，已自动恢复 ${t.recoveries} 次。${t.lastAction ?? ''}`);
       for (const s of t.supplements ?? []) lines.push(`- 用户在子会话补充：${s.text}`);
       if (d.status === 'completed') lines.push(`- 处理后请记录依据：yanshi-collab receipt --id ${d.id} --revision ${t.revision} --run ${t.runNo} --attempt ${t.attemptNo} --decision adopted|rejected|pending --evidence "证据位置" --reason "处理决定或未决事项及负责人" --verification "验证结果"。复核未处理或未验证不可交付；改写已记录的条目时 evidence 必须与原记录逐字相同，否则会新增一条、旧条目仍卡住交付。`);
-      else if (d.status === 'failed') lines.push('- 该项未完成，请说明尚缺的验证，不能计为通过。');
+      else if (d.status === 'failed') {
+        const stopHint = d.consecutiveFailures >= 2 || d.faultKind === 'quota'
+          ? '该目标已连续失败或额度受限并停止自动接力，请勿重复派发同一目标，直接独立继续并在最终答复中说明未完成该项校验。'
+          : '该项未完成，请说明尚缺的验证，不能计为通过。';
+        lines.push(`- ${stopHint}`);
+      }
     }
     if (d.readonlyBreachFiles && d.readonlyBreachFiles.length > 0) {
       const caveat = d.readonlyVerification === 'shared_dirty'

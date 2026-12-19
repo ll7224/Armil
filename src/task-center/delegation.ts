@@ -343,6 +343,8 @@ export interface DelegationChainState {
     reviewedTree?: string;
     reviewers?: CollaborationReviewerSpec[];
     reviewCount?: number;
+    /** 用户已确认本链不再追加额度（仅当 chain.maxLimit <= acknowledgedLimit 时不再报 limit_reached） */
+    acknowledgedLimit?: number;
   };
   chainId: string;
   parentWorkItemId: string;
@@ -384,6 +386,8 @@ export interface SessionCollaborationState {
   autoResumePaused: boolean;
   blockedReason?: DelegationBlockedReason;
   blockedDetail?: string;
+  /** 造成当前阻塞的具体协作子任务 ID（供停靠条直达透视改派、一键放弃或指纹收起） */
+  blockedDelegationIds?: string[];
   pendingApprovals?: DelegationPendingApproval[];
   delegations: DelegationRecord[];
   /** 当前存活父进程是否已注入协作环境（true=本轮已就绪，false=需等当前轮结束下轮生效） */

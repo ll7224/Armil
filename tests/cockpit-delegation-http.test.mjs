@@ -65,6 +65,7 @@ test('OpenAPI spec includes Collaboration & Delegation schemas and all 8 endpoin
   assert.ok(doc.components.schemas.StageDelegationDispatch);
   assert.ok(doc.components.schemas.StageCollaborationPause);
   assert.ok(doc.components.schemas.StageCollaborationExtend);
+  assert.ok(doc.components.schemas.StageCollaborationDismiss);
   assert.ok(doc.components.schemas.DelegationCancel);
   assert.ok(doc.components.schemas.DelegationStartApproval);
   assert.ok(doc.components.schemas.DelegationReassign);
@@ -82,6 +83,7 @@ test('OpenAPI spec includes Collaboration & Delegation schemas and all 8 endpoin
   assert.ok(doc.paths['/api/v1/stages/{id}/collaboration']?.patch);
   assert.ok(doc.paths['/api/v1/stages/{id}/collaboration/pause']?.post.responses[409]);
   assert.ok(doc.paths['/api/v1/stages/{id}/collaboration/extend-limit']?.post.responses[409]);
+  assert.ok(doc.paths['/api/v1/stages/{id}/collaboration/dismiss']?.post.responses[409]);
   assert.ok(doc.paths['/api/v1/stages/{id}/delegations']?.get.responses[409]);
   assert.ok(doc.paths['/api/v1/stages/{id}/delegations/dispatch']?.post.responses[201]);
   assert.ok(doc.paths['/api/v1/delegations/{id}']?.get.responses[200].content);
@@ -647,6 +649,10 @@ test('HTTP E2E: collaboration session, real yanshi-collab File-Box delegation, c
   const extendRes = await api('POST', `/api/v1/stages/${parentStageId}/collaboration/extend-limit`, { delta: 4, resumeNow: false });
   assert.equal(extendRes.status, 200);
   assert.equal(extendRes.json.collaboration.activeChainLimit, 10);
+
+  const dismissRes = await api('POST', `/api/v1/stages/${parentStageId}/collaboration/dismiss`, { kind: 'limit_reached' });
+  assert.equal(dismissRes.status, 200);
+  assert.equal(dismissRes.json.collaboration.blockedReason, undefined);
 
   // 6. Launch a long-running child (DELEGATE_HOLD) to test 409 ACTIVE_DELEGATIONS guards, reassign, and cancel
   const sendHold = await api('POST', `/api/v1/stages/${parentStageId}/input`, {

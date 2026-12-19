@@ -445,7 +445,7 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
       try {
         if (store.listActiveDelegations(parentWorkItemId).length > 0) return true;
         const undelivered = store.listUndeliveredDelegations(parentWorkItemId)
-          .filter(d => isTerminalDelegationStatus(d.status) && d.status !== 'cancelled');
+          .filter(d => isTerminalDelegationStatus(d.status) && d.status !== 'cancelled' && !d.task?.waived);
         if (undelivered.length === 0) return false;
         const paused = undelivered.some(d => store.getDelegationChain(d.chainId)?.autoResumePaused);
         return !paused;
