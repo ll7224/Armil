@@ -19,10 +19,12 @@ import {
   probeEndpointHealth,
   redeemRemoteDesktopPairing,
   shortenEndpointLabel,
+  validateEndpointIdentityBeforeAuth,
   type HostConflictKind,
   type HostProbeResult,
   type SavedHostProfile,
 } from '../hosts.js';
+import { getSidecarCoreStatus } from '../sidecar-core.js';
 import { AuthError } from '../sse.js';
 import { esc } from './dom.js';
 
@@ -30,8 +32,10 @@ export interface HostSwitcherOptions {
   container: HTMLElement;
   registry: HostRegistry;
   activeProfileId?: string;
+  sidecarAvailable?: boolean;
   onSelectHost: (profile: SavedHostProfile) => void;
   onOpenAddRemote: () => void;
+  onUseSidecar?: () => void;
   onProfileRemoved?: (profileId: string, wasActive: boolean) => void;
   onProfileRenamed?: (profile: SavedHostProfile) => void;
 }
@@ -40,8 +44,10 @@ export class HostSwitcherController {
   private readonly container: HTMLElement;
   private readonly registry: HostRegistry;
   private activeProfileId: string | undefined;
+  private readonly sidecarAvailable: boolean;
   private readonly onSelectHost: (profile: SavedHostProfile) => void;
   private readonly onOpenAddRemote: () => void;
+  private readonly onUseSidecar?: () => void;
   private readonly onProfileRemoved?: (profileId: string, wasActive: boolean) => void;
   private readonly onProfileRenamed?: (profile: SavedHostProfile) => void;
 
@@ -62,6 +68,10 @@ export class HostSwitcherController {
     const id = btn.dataset.hostId ?? '';
     if (act === 'add-remote') {
       this.onOpenAddRemote();
+      return;
+    }
+    if (act === 'use-sidecar') {
+      this.onUseSidecar?.();
       return;
     }
     if (act === 'select' && id) {
@@ -132,8 +142,10 @@ export class HostSwitcherController {
     this.container = options.container;
     this.registry = options.registry;
     this.activeProfileId = options.activeProfileId;
+    this.sidecarAvailable = Boolean(options.sidecarAvailable);
     this.onSelectHost = options.onSelectHost;
     this.onOpenAddRemote = options.onOpenAddRemote;
+    this.onUseSidecar = options.onUseSidecar;
     this.onProfileRemoved = options.onProfileRemoved;
     this.onProfileRenamed = options.onProfileRenamed;
     this.container.addEventListener('click', this.handleClick);
@@ -159,7 +171,10 @@ export class HostSwitcherController {
     if (others.length === 0) return;
     this.probing = true;
     this.render();
-    void this.registry.probeOtherHosts(this.activeProfileId, { timeoutMs: 2000 }).then(results => {
+    void this.registry.probeOtherHosts(this.activeProfileId, {
+      timeoutMs: 2000,
+      getSidecarStatus: getSidecarCoreStatus,
+    }).then(results => {
       if (this.destroyed || seq !== this.probeSeq) return;
       this.probes = results;
       this.probing = false;
@@ -221,7 +236,9 @@ export class HostSwitcherController {
       if (isRevoked) {
         metaParts.push('已吊销');
       } else if (isActive) {
-        metaParts.push(profile.authKind === 'device' ? '远端' : '当前');
+        metaParts.push(profile.authKind === 'device' ? '远端' : profile.managedSidecar ? '内置' : '当前');
+      } else if (profile.managedSidecar) {
+        metaParts.push(probe?.status === 'online' ? '内置' : '内置 · 点击启动');
       } else if (probe?.status === 'online') {
         if (probe.latencyMs !== undefined) metaParts.push(`${probe.latencyMs}ms`);
       } else if (probe?.status === 'offline') {
@@ -278,8 +295,13 @@ export class HostSwitcherController {
       </div>`;
     }).join('');
 
+    const hasSidecarProfile = profiles.some(p => p.managedSidecar);
+    const sidecarActionHtml = this.sidecarAvailable && this.onUseSidecar && !hasSidecarProfile
+      ? '<button type="button" class="cockpit-menu-row hs-add-btn" data-hs-act="use-sidecar" data-open-use-sidecar>启用内置本机核心</button>'
+      : '';
     this.container.innerHTML = `<div class="hs-list" data-host-list role="group" aria-label="已保存的主机">
       ${rowsHtml}
+      ${sidecarActionHtml}
       <button type="button" class="cockpit-menu-row hs-add-btn" data-hs-act="add-remote" data-open-add-remote-host>添加远端 Mac…</button>
     </div>`;
   }
@@ -513,7 +535,8 @@ export function openAddRemoteHostDialog(options: AddRemoteHostDialogOptions): { 
     render();
     try {
       const endpoint = normalizeEndpoint(tokenEndpoint);
-      const existingSame = options.registry.findByBaseUrl(endpoint, 'admin');
+      // P0-01 / P1-01：手动添加外部核心绝不复用内置 Sidecar 的 `sidecar:default` 保留槽位
+      const existingSame = options.registry.findExternalByBaseUrl(endpoint, 'admin');
       let token = tokenValue.trim();
       const reusedSavedToken = !token && Boolean(existingSame);
       if (reusedSavedToken && existingSame) {
@@ -526,14 +549,15 @@ export function openAddRemoteHostDialog(options: AddRemoteHostDialogOptions): { 
       if (!healthProbe.ok) {
         throw new Error(`无法连接 ${shortenEndpointLabel(endpoint)}（HTTP ${healthProbe.status}）`);
       }
-      if (
-        reusedSavedToken
-        && existingSame?.hostId
-        && healthProbe.health?.hostId
-        && existingSame.hostId !== healthProbe.health.hostId
-      ) {
-        throw new Error('该地址的主机身份已变更，已中止复用旧令牌，请重新输入新管理员令牌');
-      }
+      // P0-01 Path B：无论复用旧令牌还是手填令牌，均统一执行端口冲突核验（禁止向运行中的内置 Sidecar 端口发送外部令牌）
+      const check = validateEndpointIdentityBeforeAuth({
+        baseUrl: endpoint,
+        ...(reusedSavedToken ? { expectedHostId: existingSame?.hostId } : {}),
+        isManagedSidecar: false,
+        requireBoundHostId: reusedSavedToken,
+        health: healthProbe.health,
+      });
+      if (!check.ok) throw new Error(check.reason);
       const client = new CoreClient(endpoint, token);
       let who: AuthWhoAmIResponse | null = null;
       try {

@@ -124,12 +124,19 @@ iOS 客户端独立开源在 **[`ll7224/armil-ios`](https://github.com/ll7224/ar
 
 ## 快速上手
 
-### 1. 环境要求
-- **基础运行**：Node.js `22.13+`、pnpm `10+`
-- **本机驾驶舱**：已安装并登录至少一个受支持的 Agent CLI（如 `claude` / `codex` / `agy`）；也可以启动后在「Agent 接入中心」扫描与安装
-- **macOS 桌面端构建**：macOS + Xcode Command Line Tools + Rust 工具链
+### 1. 直接安装 macOS `.dmg`（推荐 · 开箱即用）
+1. 下载 [GitHub Releases](https://github.com/ll7224/Armil/releases) 发布的 Apple Silicon（`arm64`，要求 macOS `13.5+`）`.dmg`，将 `Armil.app` 拖入「应用程序」。
+   - 安装包已**内置自包含 Armil Core 与可移植 Node 运行时**，**无需安装 Node / pnpm，无需克隆代码，也无需打开终端复制令牌**即可启动驾驶舱并接入本机项目；
+   - 未公证的 ad-hoc 安装包首次打开请在「系统设置 → 隐私与安全性」中点击允许，或执行：
+     ```bash
+     xattr -dr com.apple.quarantine /Applications/Armil.app
+     ```
+2. 直接打开 **Armil**：首次启动会自动初始化 `~/Library/Application Support/Armil/core/`，拉起内置核心并将管理员令牌自动存入 macOS 钥匙串（独立槽位 `sidecar:default`），直接进入驾驶舱（端口 `7420` 若被占用会自动避让空闲回环端口）。
+3. 在左侧「Agent 接入中心」扫描已安装的本机 CLI（如 `claude` / `codex` / `agy`），再点侧栏 `+`（`⇧⌘O`）添加任意本机项目文件夹，即可随时开始新项目。
+   > 说明：内置运行时仅用于自包含运行 Armil Core（不含全局 `npm`）。若要在新 Mac 上安装第三方 Agent CLI，建议直接按各厂商官方独立安装脚本 / Homebrew 安装，或本机具备 `npm` 后在「Agent 接入中心」一键安装。
 
-### 2. 安装与启动本机驾驶舱（Core + macOS）
+### 2. 从源码开发或连接外部核心（开发者模式）
+- **环境要求**：Node.js `22.13+`、pnpm `10+`；构建 macOS 桌面端另需 Xcode Command Line Tools + Rust 工具链。
 
 ```bash
 git clone https://github.com/ll7224/Armil.git
@@ -140,30 +147,27 @@ pnpm install
 cp config/task-center.local.example.json config/task-center.json
 ```
 
-1. **启动 Core**：
+1. **启动外部 Core**：
    ```bash
    pnpm start:center
    ```
    复制首次启动时终端打印的管理员令牌（`aos_...`）。
-2. **启动或安装 macOS 桌面端**：
-   - 可直接下载 [GitHub Releases](https://github.com/ll7224/Armil/releases) 发布的 Apple Silicon（`arm64`）`.dmg`，将 `Armil.app` 拖入「应用程序」（未公证的 ad-hoc 安装包首次打开需在「系统设置 → 隐私与安全性」中允许，或执行 `xattr -dr com.apple.quarantine /Applications/Armil.app`）；
-   - 或从源码运行 / 打包：
-     ```bash
-     # 开发模式运行
-     pnpm desktop:dev
+2. **启动开发模式或自行打包（含内置核心）**：
+   ```bash
+   # 开发模式运行（连接外部 pnpm start:center 核心）
+   pnpm desktop:dev
 
-     # 构建打包 Armil.app（产物在 desktop/src-tauri/target/release/bundle/macos/）
-     pnpm desktop:build
+   # 构建内嵌自包含 Core 的 Armil.app（产物在 desktop/src-tauri/target/release/bundle/macos/）
+   pnpm desktop:build
 
-     # 对外分发构建（ad-hoc 签名，不带个人 Apple Development 证书身份）
-     APPLE_SIGNING_IDENTITY=- pnpm desktop:build
-     ```
-3. 打开 **Armil**，连接 `http://127.0.0.1:7420` 并粘贴管理员令牌（仅保存在 macOS 钥匙串）。
-4. 首次进入驾驶舱点击「扫描 / 添加本机 CLI」发现本机 Agent，再点侧栏 `+`（`⇧⌘O`）添加任意本机项目文件夹，即可派发第一个任务。
+   # 一键构建对外分发版 ad-hoc DMG（含内置 Core，产物在 desktop/src-tauri/target/release/bundle/dmg/）
+   pnpm desktop:dmg
+   ```
+3. 已有外部 / `launchd` 核心的老用户升级新版 `Armil.app` 后会继续连接原有外部核心，不自动抢占端口；也可随时在左下角「核心连接」菜单中切换本机内置核心、外部核心或远端 Mac。
 
 ### 3. 连接其他 Mac 与 iOS 伴侣端
 
-1. 在运行 Armil Core 的主机 Mac 上启用 Tailscale Serve，将本机 Core 暴露为私有 Tailnet HTTPS：
+1. 在运行 Armil Core 的主机 Mac 上启用 Tailscale Serve，将本机 Core 的**实际监听端口**暴露为私有 Tailnet HTTPS（默认为 `7420`；若内置核心因端口占用自动避让到了其他端口，请以「核心连接」或「配对与设备管理…」面板里展示的实际端口/命令为准）：
    ```bash
    tailscale serve --bg http://127.0.0.1:7420
    ```
@@ -201,7 +205,7 @@ pnpm map:check
 ## 版本与发布
 
 - 首个正式版本为 **1.0.0**，各版本说明与 DMG 安装包见 [GitHub Releases](https://github.com/ll7224/Armil/releases)。Core（根目录 `package.json`）与 macOS 桌面端（`desktop/`）使用同一版本号。
-- 面向其他 Mac 分发的 `.dmg` 使用 Apple Silicon（`arm64`）ad-hoc 签名构建（不嵌入开发者身份、未公证）；首次运行请在「系统设置 → 隐私与安全性」允许打开，或执行 `xattr -dr com.apple.quarantine /Applications/Armil.app`。
+- 面向其他 Mac 分发的 `.dmg` 内置自包含 Armil Core 与可移植 Apple Silicon（`arm64`）Node 运行时，拖入「应用程序」即开即用（ad-hoc 签名、不嵌入开发者身份、未公证；首次运行请在「系统设置 → 隐私与安全性」允许打开，或执行 `xattr -dr com.apple.quarantine /Applications/Armil.app`）。
 - 数据库迁移只追加、不回退：旧版本代码打不开新版本的数据库，升级前建议先 `pnpm center:backup`。
 - 移动端与远端桌面协议 `/api/v1/*` 只做向后兼容的增量扩展，已安装的旧版客户端可继续使用。
 
@@ -261,6 +265,9 @@ The former factory pipeline (Docker / remote workers, PR / CI gates), the coordi
 
 ### Quick Start (macOS Local Cockpit)
 
+- **Zero-setup DMG (recommended)**: Download the Apple Silicon (`arm64`, macOS `13.5+`) `.dmg` from [GitHub Releases](https://github.com/ll7224/Armil/releases), drag `Armil.app` to Applications, and open it (first launch on an unnotarized ad-hoc build requires System Settings → Privacy & Security or `xattr -dr com.apple.quarantine /Applications/Armil.app`). `Armil.app` bundles a self-contained Armil Core and portable Node runtime — no Node/pnpm install, git clone, or manual token setup required to launch the cockpit and add local folders (third-party Agent CLIs such as Claude Code / Codex / `agy` are still installed via each vendor's standalone installer, Homebrew, or local `npm`).
+- **From source (development / external Core)**:
+
 ```bash
 git clone https://github.com/ll7224/Armil.git
 cd Armil
@@ -270,11 +277,11 @@ cp config/task-center.local.example.json config/task-center.json
 # Terminal 1 — start Armil Core and copy the printed admin token
 pnpm start:center
 
-# Terminal 2 — launch the macOS desktop app
+# Terminal 2 — launch the macOS desktop app (or run `pnpm desktop:dmg` to package a self-contained DMG)
 pnpm desktop:dev
 ```
 
-Connect to `http://127.0.0.1:7420`, paste the admin token (stored in macOS Keychain), scan for local agent CLIs, add any local folder as a project, and start your first session. To connect another Mac or pair your iPhone, expose Core over your Tailnet with `tailscale serve --bg http://127.0.0.1:7420`, open **Core connection → Pair & manage devices…** on the host Mac, and generate either a 2-minute QR code for [`Armil for iOS`](https://github.com/ll7224/armil-ios) or a remote Mac pairing bundle (`armil-pair:v1:...`) to paste under **Core connection → Add remote Mac…**.
+To connect another Mac or pair your iPhone, open **Core connection → Pair & manage devices…** on the host Mac, copy the `tailscale serve --bg http://127.0.0.1:<actual-port>` command generated for the running Core (default port `7420`, or the fallback port shown in the Core connection menu if `7420` was already in use), and then generate either a 2-minute QR code for [`Armil for iOS`](https://github.com/ll7224/armil-ios) or a remote Mac pairing bundle (`armil-pair:v1:...`) to paste under **Core connection → Add remote Mac…**.
 
 ---
 

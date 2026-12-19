@@ -66,12 +66,21 @@ import { RetentionService } from './retention.js';
 import { ProductFlowExecutor } from './product.js';
 import { TaskScheduler } from './scheduler.js';
 import { TaskStore } from './store.js';
-import { printTokenOnce } from './token-cli.js';
+import { printTokenOnce, writeSecretFileAtomic, writeTokenFileAtomic } from './token-cli.js';
 import { ConnectionDiagnostics } from './connection-diagnostics.js';
 import { SetupService, projectHasHistory } from './setup.js';
 import { readSetupOverlay, setupRevision } from './setup-overrides.js';
 
 /** 配置文件路径，可用环境变量 TASK_CENTER_CONFIG 覆盖 */
+const sidecarManaged = process.env.ARMIL_MANAGED_BY?.trim().toLowerCase() === 'sidecar';
+const sidecarReadyFile = sidecarManaged ? process.env.ARMIL_SIDECAR_READY_FILE?.trim() || undefined : undefined;
+const sidecarInstanceNonce = sidecarManaged ? process.env.ARMIL_SIDECAR_INSTANCE_NONCE?.trim() || undefined : undefined;
+const sidecarBootstrapFile = sidecarManaged ? process.env.ARMIL_BOOTSTRAP_TOKEN_FILE?.trim() || undefined : undefined;
+// 启动入口立即从进程环境清除一次性引导变量，防止后续 CLI 扫描或第三方子进程继承敏感交接路径或实例 nonce（P1-09）
+delete process.env.ARMIL_BOOTSTRAP_TOKEN_FILE;
+delete process.env.ARMIL_SIDECAR_READY_FILE;
+delete process.env.ARMIL_SIDECAR_INSTANCE_NONCE;
+
 const configPath = process.env.TASK_CENTER_CONFIG ?? 'config/task-center.json';
 const config = await loadTaskCenterConfig(configPath);
 const nativeLocal = config.executor === 'local';
@@ -89,7 +98,28 @@ if (previousOwner) console.log(`[task-center] 接管上一个核心实例 ${prev
 
 const store = new TaskStore(db);
 const tokens = new AdminTokenStore(db);
-if (!tokens.hasActiveToken()) printTokenOnce(tokens.issue(), '首次启动，已生成管理员令牌');
+let pendingSidecarBootstrapToken: string | undefined;
+if (!tokens.hasActiveToken()) {
+  if (sidecarManaged) {
+    // Sidecar 模式严禁在任何分支向 stdout/日志打印明文令牌（P1-09）
+    if (sidecarReadyFile && sidecarInstanceNonce) {
+      pendingSidecarBootstrapToken = tokens.issue();
+      console.log('[task-center] 首次启动，将在监听就绪后通过 0600 握手文件向内置桌面宿主移交管理员令牌');
+    } else if (sidecarBootstrapFile) {
+      tokens.issue({
+        onBeforeCommit: issued => {
+          writeTokenFileAtomic(sidecarBootstrapFile, issued);
+        },
+      });
+      console.log('[task-center] 首次启动，已通过 0600 引导文件向内置桌面宿主移交管理员令牌');
+    } else {
+      tokens.issue();
+      console.log('[task-center] 内置核心已静默初始化管理员令牌（未向日志输出明文）');
+    }
+  } else {
+    printTokenOnce(tokens.issue(), '首次启动，已生成管理员令牌');
+  }
+}
 
 /** 清理超出保留数的旧事件：启动时一次，之后每小时一次 */
 const pruneEvents = () => store.pruneEvents(config.eventRetention);
@@ -522,6 +552,27 @@ if (workerEntry && config.workerEntry) {
 server.listen(config.listen.port, config.listen.host, () => {
   const scheme = config.listen.tls ? 'https' : 'http';
   console.log(`[task-center] 已启动 ${scheme}://${config.listen.host}:${config.listen.port}（项目 ${config.projects.length} 个，Agent ${config.agents.length} 个，全局并发 ${config.concurrency.global}，执行器 ${config.executor}）`);
+  if (sidecarManaged && sidecarReadyFile && sidecarInstanceNonce) {
+    const rt = coreRuntime.inspect();
+    const id = hostIdentity.getIdentity();
+    const handshake = {
+      nonce: sidecarInstanceNonce,
+      pid: process.pid,
+      port: config.listen.port,
+      dataDir: config.dataDir,
+      hostId: id.hostId,
+      hostName: id.hostName,
+      coreVersion: rt.coreVersion,
+      schemaVersion: rt.schemaVersion,
+      ...(pendingSidecarBootstrapToken ? { bootstrapToken: pendingSidecarBootstrapToken } : {}),
+    };
+    try {
+      // 新握手协议与旧引导文件严格互斥：绝不同时写入两份包含明文凭据的交接文件（P1-09）
+      writeSecretFileAtomic(sidecarReadyFile, `${JSON.stringify(handshake)}\n`);
+    } finally {
+      pendingSidecarBootstrapToken = undefined;
+    }
+  }
 });
 if (!nativeLocal) coordination.start();
 if (!nativeLocal) policies.start();

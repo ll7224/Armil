@@ -31,6 +31,8 @@ owns:
   - scripts/ops/health.ts
   - scripts/ops/migrate.ts
   - scripts/ops/deploy-app.sh
+  - scripts/ops/bundle-sidecar-core.mjs
+  - scripts/ops/package-dmg.sh
   - scripts/ops/check-feature-map.ts
 touches:
   - file: desktop/src-tauri/src/lib.rs
@@ -43,6 +45,7 @@ tests:
   - tests/setup.test.mjs
   - tests/retention.test.mjs
   - tests/ops-backup.test.mjs
+  - tests/sidecar-core-bootstrap.test.mjs
   - tests/system-proxy.test.mjs
   - tests/feature-map.test.mjs
 specs:

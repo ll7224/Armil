@@ -17,6 +17,7 @@ import {
   parsePairingBundle,
   redeemRemoteDesktopPairing,
   shortenEndpointLabel,
+  validateEndpointIdentityBeforeAuth,
   type HostConflictKind,
   type SavedHostProfile,
 } from '../hosts.js';
@@ -29,6 +30,8 @@ export interface ConnectViewOptions {
   onProfileConnected?: (profile: SavedHostProfile, token: string) => void;
   onSelectSavedHost?: (profile: SavedHostProfile) => void;
   initialMode?: 'token' | 'pair';
+  sidecarAvailable?: boolean;
+  onUseSidecar?: () => void;
 }
 
 interface PendingConnectSave {
@@ -220,7 +223,7 @@ export function renderConnect(
           ${fieldsHtml}
           <p class="plate-error" role="alert"${errorText ? '' : ' hidden'}>${esc(errorText)}</p>
           ${conflictHtml}
-          ${!pendingConflict ? `<div class="compose-actions"><button class="btn-ink" type="submit"${dis}>${busy ? '连接中…' : (mode === 'pair' ? '配对并连接' : '连接')}</button></div>` : ''}
+          ${!pendingConflict ? `<div class="compose-actions"><button class="btn-ink" type="submit"${dis}>${busy ? '连接中…' : (mode === 'pair' ? '配对并连接' : '连接')}</button>${options.sidecarAvailable && options.onUseSidecar ? `<button class="btn-line" type="button" data-connect-use-sidecar${dis}>使用内置本机核心</button>` : ''}</div>` : ''}
         </div>
       </form>
     </main>`;
@@ -263,6 +266,11 @@ export function renderConnect(
         else if (act === 'create') void commitRegistrySave(pendingConflict, 'create');
         else if (act === 'update') void commitRegistrySave(pendingConflict, 'update-existing');
         else if (act === 'replace') void commitRegistrySave(pendingConflict, 'replace-endpoint');
+        return;
+      }
+      const sidecarBtn = target?.closest<HTMLElement>('[data-connect-use-sidecar]');
+      if (sidecarBtn && options.onUseSidecar) {
+        options.onUseSidecar();
         return;
       }
       const savedBtn = target?.closest<HTMLElement>('[data-connect-saved-id]');
@@ -382,7 +390,8 @@ export function renderConnect(
       pendingConflict = null;
       render();
       try {
-        const existingProfile = options.registry?.findByBaseUrl(url, 'admin');
+        // P0-01 / P1-01：手动连接绝不读取或复用内置 Sidecar 的 `sidecar:default` 保留槽位
+        const existingProfile = options.registry?.findExternalByBaseUrl(url, 'admin');
         const reusedSavedToken = !token;
         if (reusedSavedToken) {
           token = existingProfile
@@ -393,14 +402,15 @@ export function renderConnect(
         const client = new CoreClient(url, token);
         const health = await client.healthInfo();
         if (!health?.ok) throw new Error(`连不上 ${url}，请确认核心已启动（pnpm start:center）`);
-        if (
-          reusedSavedToken
-          && existingProfile?.hostId
-          && health.hostId
-          && existingProfile.hostId !== health.hostId
-        ) {
-          throw new Error('该地址的主机身份已变更，已中止复用旧令牌，请重新填写新管理员令牌。');
-        }
+        // P0-01 Path B：无论复用旧令牌还是手填令牌，均统一执行端口冲突核验（禁止向运行中的内置 Sidecar 端口发送外部令牌）
+        const check = validateEndpointIdentityBeforeAuth({
+          baseUrl: url,
+          ...(reusedSavedToken ? { expectedHostId: existingProfile?.hostId } : {}),
+          isManagedSidecar: false,
+          requireBoundHostId: reusedSavedToken,
+          health,
+        });
+        if (!check.ok) throw new Error(check.reason);
         let who: AuthWhoAmIResponse | null = null;
         try {
           who = await client.whoami();

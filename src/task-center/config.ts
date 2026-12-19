@@ -791,6 +791,31 @@ export function parseTaskCenterConfig(input: unknown, baseDir: string): TaskCent
   };
 }
 
+const SIDECAR_LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+
+/** 内置 Sidecar 模式允许宿主经 ARMIL_LISTEN_PORT 在本机回环地址上规避端口占用，并强制归一至 IPv4 127.0.0.1（P0-02） */
+export function applySidecarListenPortOverride(
+  config: TaskCenterConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): TaskCenterConfig {
+  if (env.ARMIL_MANAGED_BY?.trim().toLowerCase() !== 'sidecar') return config;
+  const normalizedHost = config.listen.host.trim().toLowerCase();
+  if (!SIDECAR_LOOPBACK_HOSTS.has(normalizedHost)) return config;
+  const raw = env.ARMIL_LISTEN_PORT?.trim();
+  let port = config.listen.port;
+  if (raw) {
+    if (!/^\d{1,5}$/.test(raw)) {
+      throw new Error(`ARMIL_LISTEN_PORT 无效：${raw}（须为 1–65535 整数）`);
+    }
+    port = Number(raw);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`ARMIL_LISTEN_PORT 超出范围：${raw}（须为 1–65535）`);
+    }
+  }
+  if (config.listen.host === '127.0.0.1' && config.listen.port === port) return config;
+  return { ...config, listen: { ...config.listen, host: '127.0.0.1', port } };
+}
+
 /** 读取并解析配置文件；文件不存在时提示从示例复制 */
 export async function loadTaskCenterConfig(path: string): Promise<TaskCenterConfig> {
   let raw: string;
@@ -804,7 +829,7 @@ export async function loadTaskCenterConfig(path: string): Promise<TaskCenterConf
   const initial = parseTaskCenterConfig(base, process.cwd());
   const overlay = readSetupOverlay(initial.dataDir);
   const config = parseTaskCenterConfig(mergeSetupOverlay(base, overlay), process.cwd());
-  return config;
+  return applySidecarListenPortOverride(config);
 }
 
 /** 桌面托管的 GitLab 项目令牌只交给代码平台适配器使用，不注入进程环境或传给子进程（D23）。 */

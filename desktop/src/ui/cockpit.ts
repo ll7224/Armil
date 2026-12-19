@@ -1741,10 +1741,22 @@ export interface CockpitHostContext {
   capabilities?: HealthCapabilitiesResponse['capabilities'];
   onSwitchHost?: (profile: SavedHostProfile) => void;
   onOpenAddRemote?: () => void;
+  sidecarAvailable?: boolean;
+  onUseSidecar?: () => void;
   onAuthRevoked?: (code: string | undefined, reason: string) => void;
   onProfileRemoved?: (profileId: string, wasActive: boolean) => void;
   onHostRenamed?: (profile: SavedHostProfile) => void;
   onSelfUnpaired?: () => void;
+  /** P0-01 Path C：Sidecar 重连/重启前经可信 Rust Supervisor 核验实例归属 */
+  verifySidecarBeforeConnect?: (isReconnect: boolean) => Promise<boolean>;
+  onSidecarDisconnected?: (reason?: string) => void;
+  onSidecarRestarting?: (previousPid?: number) => void;
+  onSidecarRestartEnded?: () => void;
+  verifySidecarOwner?: () => Promise<{ running: boolean; baseUrl?: string; pid?: number } | null>;
+  onSidecarRebound?: (baseUrl: string) => void;
+  /** P1-07：本次内置核心凭据未能写入钥匙串时提示并提供重试入口 */
+  sidecarKeychainUnsaved?: boolean;
+  onRetrySaveSidecarToken?: () => Promise<void>;
 }
 
 export class CockpitApp {
@@ -2117,7 +2129,10 @@ export class CockpitApp {
     message: string;
     command?: string;
     canRetry?: boolean;
+    canRetryKeychain?: boolean;
+    retrySeq?: number;
   };
+  private sidecarKeychainRetrySeq = 0;
   private coreRestartNoticeTimer?: ReturnType<typeof setTimeout>;
   /** 已手动忽略的最新轮次「未触发兜底校验/双引擎复核」单行提示（key: workItemId:attempt:roundNumber） */
   private readonly dismissedMissedReviewRounds = new Set<string>();
@@ -2491,6 +2506,7 @@ export class CockpitApp {
         container: switcherSlot,
         registry: this.hostContext.registry,
         activeProfileId: this.hostContext.profile?.id,
+        sidecarAvailable: this.hostContext.sidecarAvailable,
         onSelectHost: profile => {
           this.railPopover = null;
           this.renderRailState();
@@ -2503,6 +2519,15 @@ export class CockpitApp {
           this.renderRailState();
           this.hostContext?.onOpenAddRemote?.();
         },
+        onUseSidecar: this.hostContext.onUseSidecar
+          ? () => {
+            this.railPopover = null;
+            this.renderRailState();
+            this.guardUnsavedBeforeHostSwitch(() => {
+              this.hostContext?.onUseSidecar?.();
+            });
+          }
+          : undefined,
         onProfileRemoved: (profileId, wasActive) => {
           this.hostContext?.onProfileRemoved?.(profileId, wasActive);
         },
@@ -2515,6 +2540,13 @@ export class CockpitApp {
           this.hostContext?.onHostRenamed?.(profile);
         },
       });
+    }
+    if (this.hostContext?.sidecarKeychainUnsaved) {
+      this.coreRestartBannerNotice = {
+        tone: 'warn',
+        message: '内置核心凭据未能写入 macOS 钥匙串（本次仅保存在内存），请允许钥匙串访问后重试保存。',
+        canRetryKeychain: true,
+      };
     }
     this.bind(); this.render();
     let lastLiveEvent: TaskEvent | undefined;
@@ -2530,6 +2562,8 @@ export class CockpitApp {
       bootstrapMode: useCockpitBootstrap ? 'cockpit' : 'snapshot',
       initialSeq: this.data?.latestEventSeq,
       allowLegacySnapshotFallback: !this.isRemoteDevice,
+      ...(this.hostContext?.verifySidecarBeforeConnect ? { verifyBeforeConnect: this.hostContext.verifySidecarBeforeConnect } : {}),
+      ...(this.hostContext?.onSidecarDisconnected ? { onDisconnected: this.hostContext.onSidecarDisconnected } : {}),
       onCockpitRefresh: snap => {
         this.mergeActorLabels(snap.actorLabels);
         if (!this.data) {
@@ -3245,12 +3279,26 @@ export class CockpitApp {
     const max = this.timing.maxRetryMs ?? 10_000;
     void (async () => {
       let delay = min;
+      let sessionStreamConnectedOnce = false;
       try {
         while (!abort.signal.aborted && !this.lifetime.signal.aborted) {
+          if (this.hostContext?.verifySidecarBeforeConnect) {
+            const verified = await this.hostContext.verifySidecarBeforeConnect(sessionStreamConnectedOnce).catch(() => false);
+            if (abort.signal.aborted || this.lifetime.signal.aborted) return;
+            if (!verified) {
+              await new Promise<void>(resolve => {
+                const timer = setTimeout(resolve, delay);
+                abort.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+              });
+              delay = Math.min(delay * 2, max);
+              continue;
+            }
+          }
           try {
             await streamSessionEvents(this.client.baseUrl, this.client.token, targetStageId, {
               onOpen: () => {
                 delay = min;
+                sessionStreamConnectedOnce = true;
                 if (!abort.signal.aborted && !this.sessionStreamLive) {
                   this.sessionStreamLive = true;
                   this.schedulePoll();
@@ -3292,6 +3340,7 @@ export class CockpitApp {
             throw new Error('会话增量流已断开');
           } catch (error) {
             if (abort.signal.aborted || this.lifetime.signal.aborted) return;
+            sessionStreamConnectedOnce = true;
             if (this.sessionStreamLive) {
               this.sessionStreamLive = false;
               this.schedulePoll();
@@ -3310,6 +3359,7 @@ export class CockpitApp {
               void this.refresh();
               return;
             }
+            this.hostContext?.onSidecarDisconnected?.((error as Error).message);
             await new Promise<void>(resolve => {
               const timer = setTimeout(resolve, delay);
               abort.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
@@ -4292,14 +4342,16 @@ export class CockpitApp {
     }
 
     if (mode === 'notice' && this.coreRestartBannerNotice) {
-      const { tone, message, command, canRetry } = this.coreRestartBannerNotice;
+      const { tone, message, command, canRetry, canRetryKeychain } = this.coreRestartBannerNotice;
       banner.className = `cockpit-core-banner is-${tone}`;
       const cmdHtml = command
         ? `<code class="cockpit-core-banner-cmd">${esc(command)}</code><button type="button" class="cockpit-core-banner-btn" data-copy-restart-cmd="${esc(command)}">复制命令</button>`
         : '';
       const retryHtml = canRetry
         ? '<button type="button" class="cockpit-core-banner-btn is-primary" data-restart-core>重试重启</button>'
-        : '';
+        : canRetryKeychain
+          ? '<button type="button" class="cockpit-core-banner-btn is-primary" data-retry-sidecar-keychain>重试保存至钥匙串</button>'
+          : '';
       banner.innerHTML = `<div class="cockpit-core-banner-main">
         <span class="cockpit-core-banner-dot is-${tone}" aria-hidden="true"></span>
         <span class="cockpit-core-banner-text">${esc(message)}</span>
@@ -4360,9 +4412,13 @@ export class CockpitApp {
       ...(this.timing.coreRestartTimeoutMs !== undefined ? { timeoutMs: this.timing.coreRestartTimeoutMs } : {}),
       ...(this.timing.isTauriRuntime ? { isTauri: this.timing.isTauriRuntime } : {}),
       ...(this.timing.invokeLaunchdRestart ? { invokeLaunchdFallback: this.timing.invokeLaunchdRestart } : {}),
-      onPhase: phase => {
+      ...(this.hostContext?.verifySidecarOwner ? { verifySidecarOwner: this.hostContext.verifySidecarOwner } : {}),
+      onPhase: (phase, meta) => {
         if (this.lifetime.signal.aborted) return;
         this.coreRestartPhase = phase;
+        if (phase === 'polling') {
+          this.hostContext?.onSidecarRestarting?.(meta?.previousPid ?? this.coreHealth?.runtime?.pid);
+        }
         this.renderCoreSyncBanner();
       },
     });
@@ -4371,7 +4427,16 @@ export class CockpitApp {
     this.coreRestarting = false;
     this.coreRestartPhase = 'idle';
 
+    if (result.outcome === 'rebound') {
+      this.hostContext?.onSidecarRebound?.(result.baseUrl);
+      return;
+    }
+
     if (result.outcome === 'restarted') {
+      if (this.hostContext?.verifySidecarBeforeConnect) {
+        const verified = await this.hostContext.verifySidecarBeforeConnect(true).catch(() => false);
+        if (!verified || this.lifetime.signal.aborted) return;
+      }
       this.coreHealth = result.health;
       this.lastCoreHealthAt = Date.now();
       this.legacyCollabFallbackHit = false;
@@ -4408,11 +4473,14 @@ export class CockpitApp {
         message: result.message,
       };
     } else if (result.outcome === 'timeout' || result.outcome === 'error') {
+      this.hostContext?.onSidecarRestartEnded?.();
       this.coreRestartBannerNotice = {
         tone: 'error',
         message: result.message,
         canRetry: true,
       };
+    } else if (result.outcome === 'aborted') {
+      this.hostContext?.onSidecarRestartEnded?.();
     }
     this.renderRailState();
     this.renderCoreSyncBanner();
@@ -11481,11 +11549,28 @@ export class CockpitApp {
     const max = this.timing.maxRetryMs ?? 10_000;
     void (async () => {
       let delay = min;
+      let childStreamConnectedOnce = false;
       try {
         while (!abort.signal.aborted && !this.lifetime.signal.aborted) {
+          // P0-01 Path C-2：子委派会话 SSE 与主会话流共用同一归属核验守卫，禁止断线后盲目向旧端口重发 Bearer
+          if (this.hostContext?.verifySidecarBeforeConnect) {
+            const verified = await this.hostContext.verifySidecarBeforeConnect(childStreamConnectedOnce).catch(() => false);
+            if (abort.signal.aborted || this.lifetime.signal.aborted) return;
+            if (!verified) {
+              await new Promise<void>(resolve => {
+                const timer = setTimeout(resolve, delay);
+                abort.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+              });
+              delay = Math.min(max, delay * 2);
+              continue;
+            }
+          }
           try {
             await streamSessionEvents(this.client.baseUrl, this.client.token, childStageId, {
-              onOpen: () => { delay = min; },
+              onOpen: () => {
+                delay = min;
+                childStreamConnectedOnce = true;
+              },
               onSnapshot: ({ item: incoming }) => {
                 if (abort.signal.aborted) return;
                 this.updateDelegationTab(delegationId, tab => {
@@ -11542,9 +11627,11 @@ export class CockpitApp {
             throw new Error('子会话增量流已断开');
           } catch (error) {
             if (abort.signal.aborted || this.lifetime.signal.aborted) return;
+            childStreamConnectedOnce = true;
             if (error instanceof AuthError) { this.handleAuthFailure(error.code, error.message); return; }
             if (error instanceof StreamUnsupportedError) { this.sessionStreamUnsupported = true; return; }
             if (error instanceof StreamGoneError) { this.goneStreamStages.add(childStageId); return; }
+            this.hostContext?.onSidecarDisconnected?.((error as Error).message);
             await new Promise<void>(resolve => {
               const timer = setTimeout(resolve, delay);
               abort.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
@@ -13826,6 +13913,38 @@ export class CockpitApp {
         const sync = this.currentCoreSyncState();
         if (sync.dismissKey) this.coreSyncDismissedKey = sync.dismissKey;
         this.renderCoreSyncBanner();
+        return;
+      }
+      if (target.hasAttribute('data-retry-sidecar-keychain')) {
+        if (!this.hostContext?.onRetrySaveSidecarToken) return;
+        const btn = target as HTMLButtonElement;
+        if (btn.disabled) return;
+        btn.disabled = true;
+        btn.textContent = '保存中…';
+        void this.hostContext.onRetrySaveSidecarToken().then(() => {
+          if (this.lifetime.signal.aborted) return;
+          this.coreRestartBannerNotice = { tone: 'ok', message: '内置核心凭据已保存至 macOS 钥匙串' };
+          this.renderCoreSyncBanner();
+          this.coreRestartNoticeTimer = setTimeout(() => {
+            if (this.coreRestartBannerNotice?.tone === 'ok') {
+              this.coreRestartBannerNotice = undefined;
+              this.renderCoreSyncBanner();
+            }
+          }, 4_000);
+        }).catch(err => {
+          if (this.lifetime.signal.aborted) return;
+          btn.disabled = false;
+          btn.textContent = '重试保存至钥匙串';
+          const msg = err instanceof Error ? err.message : String(err);
+          this.sidecarKeychainRetrySeq += 1;
+          this.coreRestartBannerNotice = {
+            tone: 'warn',
+            message: `仍未能写入 macOS 钥匙串（${msg}），请确认系统授权后重试。`,
+            canRetryKeychain: true,
+            retrySeq: this.sidecarKeychainRetrySeq,
+          };
+          this.renderCoreSyncBanner();
+        });
         return;
       }
       if (target.hasAttribute('data-core-notice-dismiss')) {

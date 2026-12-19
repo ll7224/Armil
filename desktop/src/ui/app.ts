@@ -219,6 +219,13 @@ export class App {
       isLocalCore?: () => boolean;
       onAuthRevoked?: (code: string | undefined, reason: string) => void;
       onDisconnect?: () => Promise<void> | void;
+      /** P0-01 Path C-3：工厂大厅与驾驶舱共享同一套 Sidecar 归属守卫与重启轮询 */
+      verifySidecarBeforeConnect?: (isReconnect: boolean) => Promise<boolean>;
+      onSidecarDisconnected?: (reason?: string) => void;
+      onSidecarRestarting?: (previousPid?: number) => void;
+      onSidecarRestartEnded?: () => void;
+      verifySidecarOwner?: () => Promise<{ running: boolean; baseUrl?: string; pid?: number } | null>;
+      onSidecarRebound?: (baseUrl: string) => void;
     },
   ) {
     this.root = mount;
@@ -244,6 +251,8 @@ export class App {
       onBoard: board => this.onBoard(board),
       onState: state => this.onConnection(state),
       onEvent: event => this.onEvent(event),
+      ...(this.hostOptions?.verifySidecarBeforeConnect ? { verifyBeforeConnect: this.hostOptions.verifySidecarBeforeConnect } : {}),
+      ...(this.hostOptions?.onSidecarDisconnected ? { onDisconnected: this.hostOptions.onSidecarDisconnected } : {}),
     });
     void this.live.start();
     const head = this.root.querySelector<HTMLElement>('.side-head');
@@ -1815,9 +1824,28 @@ export class App {
       previousHealth,
       isLocalCore: () => this.isLocalCore(),
       signal: this.lifetime.signal,
+      ...(this.hostOptions?.verifySidecarOwner ? { verifySidecarOwner: this.hostOptions.verifySidecarOwner } : {}),
+      onPhase: (phase, meta) => {
+        if (phase === 'polling') {
+          this.hostOptions?.onSidecarRestarting?.(meta?.previousPid ?? previousHealth?.runtime?.pid);
+        }
+      },
     });
     if (this.lifetime.signal.aborted) return;
+    if (result.outcome === 'rebound') {
+      this.coreRestartUi = undefined;
+      this.hostOptions?.onSidecarRebound?.(result.baseUrl);
+      return;
+    }
     if (result.outcome === 'restarted') {
+      if (this.hostOptions?.verifySidecarBeforeConnect) {
+        const verified = await this.hostOptions.verifySidecarBeforeConnect(true).catch(() => false);
+        if (!verified || this.lifetime.signal.aborted) {
+          this.coreRestartUi = { notice: { tone: 'error', message: '内置核心重启后未能核验归属，已暂停刷新。' } };
+          this.renderDesk();
+          return;
+        }
+      }
       this.coreRestartUi = { notice: { tone: 'ok', message: '核心已重启并就绪' } };
       this.renderDesk();
       await this.loadSetup().catch(() => undefined);
@@ -1831,8 +1859,10 @@ export class App {
     } else if (result.outcome === 'remote_legacy') {
       this.coreRestartUi = { notice: { tone: 'warn', message: result.message } };
     } else if (result.outcome === 'timeout' || result.outcome === 'error') {
+      this.hostOptions?.onSidecarRestartEnded?.();
       this.coreRestartUi = { notice: { tone: 'error', message: result.message } };
     } else {
+      if (result.outcome === 'aborted') this.hostOptions?.onSidecarRestartEnded?.();
       this.coreRestartUi = undefined;
     }
     this.renderDesk();

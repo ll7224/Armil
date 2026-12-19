@@ -122,6 +122,23 @@ export function inTauri(): boolean {
 /** 浏览器调试时的内存令牌 */
 const memory = new Map<string, string>();
 
+export function hasPersistedSavedHosts(): boolean {
+  try {
+    return localStorage.getItem('agent-os.savedHosts.v1') !== null;
+  } catch {
+    return false;
+  }
+}
+
+export function hasPersistedCoreUrl(): boolean {
+  try {
+    const raw = localStorage.getItem(URL_KEY);
+    return typeof raw === 'string' && raw.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
 export function savedCoreUrl(): string {
   try {
     return localStorage.getItem(URL_KEY) ?? 'http://127.0.0.1:7420';

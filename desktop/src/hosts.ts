@@ -23,10 +23,111 @@ import {
   saveToken as defaultSaveToken,
   savedCoreUrl,
 } from './credentials.js';
+import { BUILTIN_SIDECAR_PROFILE_ID, clearSidecarKeychainToken } from './sidecar-core.js';
 
 export const SAVED_HOSTS_KEY = 'agent-os.savedHosts.v1';
 export const ACTIVE_HOST_KEY = 'agent-os.activeHostId.v1';
 export const DEFAULT_LOCAL_CORE_PORT = 7420;
+
+export function isReservedSidecarAccount(account: string): boolean {
+  return account.trim().startsWith('sidecar:');
+}
+
+export function isReservedSidecarProfile(
+  profile: Pick<SavedHostProfile, 'id' | 'managedSidecar' | 'keychainAccount'>,
+): boolean {
+  return Boolean(profile.managedSidecar)
+    || profile.id === BUILTIN_SIDECAR_PROFILE_ID
+    || isReservedSidecarAccount(profile.keychainAccount);
+}
+
+export type EndpointIdentityCheckResult =
+  | { ok: true }
+  | { ok: false; kind: 'offline' | 'sidecar_collision' | 'host_mismatch' | 'missing_host_id' | 'unbound_host'; reason: string };
+
+/**
+ * 统一发送已保存 Bearer 凭据前的目标身份核验策略（收敛 connect / host-switcher / switchHost / probeOtherHosts，P0-01 Path B）：
+ * - 对非 Sidecar 的本机回环端点：
+ *   1. `/health` 失败（如 503/超时/离线）绝不放行继续发送 Bearer；
+ *   2. 若端口正由内置 Sidecar 运行（`managedBy === 'sidecar'`），绝不发送外部凭据；
+ *   3. 若已绑定 `expectedHostId`，要求 `/health.hostId` 存在且完全一致；
+ *   4. 若 `requireBoundHostId === true`（手动留空复连或后台 `/host/summary` 探测）且本地尚未绑定 `expectedHostId`，
+ *      由于本机回环端口无 TLS 域名锚定，拒绝无身份依据自动复用旧令牌。
+ * - 对远端 HTTPS 端点：若本地已绑定 `expectedHostId`，要求 `/health.hostId`（若有）与之匹配；留空复连时亦要求 `/health.hostId` 不得缺失或变更。
+ */
+export function validateEndpointIdentityBeforeAuth(input: {
+  baseUrl: string;
+  expectedHostId?: string;
+  isManagedSidecar?: boolean;
+  requireBoundHostId?: boolean;
+  health: HealthCapabilitiesResponse | null | undefined;
+}): EndpointIdentityCheckResult {
+  const { baseUrl, expectedHostId, isManagedSidecar, requireBoundHostId, health } = input;
+  const isLoopback = isLoopbackEndpoint(baseUrl).loopback;
+  if (isManagedSidecar) {
+    return { ok: true };
+  }
+  if (isLoopback) {
+    if (!health?.ok) {
+      return {
+        ok: false,
+        kind: 'offline',
+        reason: `无法核验本机核心 ${shortenEndpointLabel(baseUrl)} 的健康状态，已中止发送已保存凭据。`,
+      };
+    }
+    if (health.runtime?.managedBy === 'sidecar') {
+      return {
+        ok: false,
+        kind: 'sidecar_collision',
+        reason: '当前端口正由内置核心运行，已中止发送外部核心凭据；如需切换内置核心请使用「内置本机核心」入口。',
+      };
+    }
+    if (expectedHostId) {
+      if (!health.hostId) {
+        return {
+          ok: false,
+          kind: 'missing_host_id',
+          reason: '该地址未返回主机身份（hostId 缺失），已中止复用旧令牌，请重新填写新管理员令牌。',
+        };
+      }
+      if (health.hostId !== expectedHostId) {
+        return {
+          ok: false,
+          kind: 'host_mismatch',
+          reason: '该地址的主机身份已变更，已中止复用旧令牌，请重新填写新管理员令牌。',
+        };
+      }
+      return { ok: true };
+    }
+    if (requireBoundHostId) {
+      return {
+        ok: false,
+        kind: 'unbound_host',
+        reason: '该本机地址尚未绑定主机身份（hostId），已中止自动复用旧令牌，请手动填写管理员令牌重新认证。',
+      };
+    }
+    return { ok: true };
+  }
+
+  // 非回环（HTTPS 远端）：有期望 hostId 时校验匹配（留空复连同时拒绝缺失 hostId）
+  if (expectedHostId && health?.ok) {
+    if (health.hostId && health.hostId !== expectedHostId) {
+      return {
+        ok: false,
+        kind: 'host_mismatch',
+        reason: '该地址的主机身份已变更，已中止复用旧令牌，请重新填写新管理员令牌。',
+      };
+    }
+    if (requireBoundHostId && !health.hostId) {
+      return {
+        ok: false,
+        kind: 'missing_host_id',
+        reason: '该地址未返回主机身份（hostId 缺失），已中止复用旧令牌，请重新填写新管理员令牌。',
+      };
+    }
+  }
+  return { ok: true };
+}
 
 export interface HostCapabilitiesCache {
   mobilePairing?: boolean;
@@ -56,6 +157,8 @@ export interface SavedHostProfile {
   forceRemote?: boolean;
   /** 非默认端口回环是否经用户显式确认为本机多实例（默认 false） */
   localHostConfirmed?: boolean;
+  /** 是否为随 Armil.app 内嵌托管的本机 Sidecar 核心（CR-05） */
+  managedSidecar?: boolean;
   /** 钥匙串账户名（存量升级首条沿用原 baseUrl；新增条按 admin:/device: 隔离） */
   keychainAccount: string;
   /** 每次写入新令牌单调 +1，防止旧异步 401 误删新令牌 */
@@ -103,6 +206,7 @@ export interface HostRegistryDeps {
   loadToken?: (account: string) => Promise<string | undefined>;
   saveToken?: (account: string, token: string) => Promise<void>;
   deleteToken?: (account: string) => Promise<void>;
+  clearSidecarCredential?: () => Promise<void>;
   fetchImpl?: typeof fetch;
   now?: () => number;
 }
@@ -191,7 +295,7 @@ export function isLoopbackCoreUrl(baseUrl: string): boolean {
  * - 非默认端口（!= 7420）回环连接（如 SSH 端口转发 `127.0.0.1:17420`）默认按远端处理，仅用户显式确认 `localHostConfirmed === true` 后才开放本机壳。
  */
 export function isLocalHostContext(
-  profileOrBaseUrl: Pick<SavedHostProfile, 'baseUrl' | 'authKind' | 'forceRemote' | 'localHostConfirmed'> | string,
+  profileOrBaseUrl: Pick<SavedHostProfile, 'baseUrl' | 'authKind' | 'forceRemote' | 'localHostConfirmed' | 'managedSidecar'> | string,
   auth?: { kind?: 'admin' | 'device' },
 ): boolean {
   if (typeof profileOrBaseUrl === 'string') {
@@ -204,7 +308,7 @@ export function isLocalHostContext(
   if (auth?.kind && auth.kind !== 'admin') return false;
   const info = isLoopbackEndpoint(profileOrBaseUrl.baseUrl);
   if (!info.loopback) return false;
-  return info.isDefaultLocalPort || profileOrBaseUrl.localHostConfirmed === true;
+  return info.isDefaultLocalPort || profileOrBaseUrl.localHostConfirmed === true || profileOrBaseUrl.managedSidecar === true;
 }
 
 export function shortenEndpointLabel(baseUrl: string): string {
@@ -217,11 +321,12 @@ export function shortenEndpointLabel(baseUrl: string): string {
   }
 }
 
-export function displayHostLabel(profile: Pick<SavedHostProfile, 'alias' | 'hostName' | 'baseUrl'>): string {
+export function displayHostLabel(profile: Pick<SavedHostProfile, 'alias' | 'hostName' | 'baseUrl' | 'managedSidecar'>): string {
   const alias = profile.alias?.trim();
   if (alias) return alias;
   const hostName = profile.hostName?.trim();
   if (hostName) return hostName;
+  if (profile.managedSidecar) return '本机 Mac';
   const info = isLoopbackEndpoint(profile.baseUrl);
   if (info.loopback && info.isDefaultLocalPort) return '本机 Mac';
   return shortenEndpointLabel(profile.baseUrl);
@@ -376,6 +481,7 @@ export class HostRegistry {
   private readonly loadTokenFn: (account: string) => Promise<string | undefined>;
   private readonly saveTokenFn: (account: string, token: string) => Promise<void>;
   private readonly deleteTokenFn: (account: string) => Promise<void>;
+  private readonly clearSidecarCredentialFn: () => Promise<void>;
   private readonly fetchFn: typeof fetch;
   private readonly now: () => number;
 
@@ -384,6 +490,7 @@ export class HostRegistry {
     this.loadTokenFn = deps.loadToken ?? defaultLoadToken;
     this.saveTokenFn = deps.saveToken ?? defaultSaveToken;
     this.deleteTokenFn = deps.deleteToken ?? defaultDeleteToken;
+    this.clearSidecarCredentialFn = deps.clearSidecarCredential ?? clearSidecarKeychainToken;
     this.fetchFn = deps.fetchImpl ?? fetch;
     this.now = deps.now ?? Date.now;
   }
@@ -452,6 +559,18 @@ export class HostRegistry {
     return [migrated];
   }
 
+  /** 仅读取当前已落盘主机列表，不触发存量迁移占位写入 */
+  listExisting(): SavedHostProfile[] {
+    return this.readAllRaw() ?? [];
+  }
+
+  /** 全新空白安装确认走内置核心时显式落盘空列表，避免后续 list() 自动创建 legacy-primary（P0-03） */
+  ensureInitializedEmpty(): void {
+    if (this.readAllRaw() === null) {
+      this.writeAll([]);
+    }
+  }
+
   list(): SavedHostProfile[] {
     return this.ensureMigrated();
   }
@@ -492,6 +611,14 @@ export class HostRegistry {
     return this.list().find(p => p.baseUrl === clean && (!authKind || p.authKind === authKind));
   }
 
+  /** 按规范化地址查找非内置托管的外部/远端主机（排除 `builtin-sidecar` / `sidecar:*` 保留命名空间，P0-01/P1-01） */
+  findExternalByBaseUrl(baseUrl: string, authKind?: 'admin' | 'device'): SavedHostProfile | undefined {
+    const clean = baseUrl.trim().replace(/\/+$/, '');
+    return this.list().find(
+      p => !isReservedSidecarProfile(p) && p.baseUrl === clean && (!authKind || p.authKind === authKind),
+    );
+  }
+
   findByHostId(hostId: string): SavedHostProfile | undefined {
     if (!hostId) return undefined;
     return this.list().find(p => p.hostId === hostId);
@@ -499,6 +626,7 @@ export class HostRegistry {
 
   /**
    * 显式检测新增/接入主机时的身份与地址冲突（绝不静默跨地址复用旧令牌，亦不静默覆盖 admin 与 device 凭证）。
+   * 默认跳过内置托管核心保留命名空间（`builtin-sidecar` / `sidecar:*`），确保同地址外部核心与内置核心严格隔离（P1-01）。
    * 按严格优先级四步扫描，避免同地址并存 admin/device 时被排在前面的条目截断：
    * 1. 同地址任意条目出现不同 hostId → same_endpoint_different_host
    * 2. 同地址存在相同 authKind → existing
@@ -506,7 +634,7 @@ export class HostRegistry {
    * 4. 同地址存在不同 authKind → same_host_different_auth_kind
    */
   detectConflict(input: { baseUrl: string; hostId?: string; authKind: 'admin' | 'device'; deviceId?: string }): HostConflictKind {
-    const profiles = this.list();
+    const profiles = this.list().filter(p => !isReservedSidecarProfile(p));
     const sameEndpoint = profiles.filter(p => p.baseUrl === input.baseUrl);
     if (input.hostId) {
       const diffHost = sameEndpoint.find(p => Boolean(p.hostId) && p.hostId !== input.hostId);
@@ -545,11 +673,20 @@ export class HostRegistry {
     },
   ): SavedHostProfile {
     const { replaceFields, ...fields } = input;
+    const isSidecarWrite = fields.managedSidecar === true;
+    if (!isSidecarWrite) {
+      if (fields.id === BUILTIN_SIDECAR_PROFILE_ID || isReservedSidecarAccount(fields.keychainAccount)) {
+        throw new Error('RESERVED_SIDECAR_NAMESPACE: 内置核心标识与钥匙串槽位为保留命名空间，禁止外部主机复用');
+      }
+    }
     const profiles = this.list();
     const nowIso = new Date(this.now()).toISOString();
     const idx = fields.id ? profiles.findIndex(p => p.id === fields.id) : -1;
     if (idx >= 0) {
       const prev = profiles[idx]!;
+      if (!isSidecarWrite && isReservedSidecarProfile(prev)) {
+        throw new Error('RESERVED_SIDECAR_NAMESPACE: 禁止将外部主机配置覆盖写入内置核心槽位');
+      }
       const updated: SavedHostProfile = replaceFields
         ? {
           ...(prev.alias && fields.alias === undefined ? { alias: prev.alias } : {}),
@@ -572,6 +709,7 @@ export class HostRegistry {
         delete updated.deviceName;
       } else {
         delete updated.localHostConfirmed;
+        delete updated.managedSidecar;
       }
       profiles[idx] = updated;
       this.writeAll(profiles);
@@ -589,15 +727,16 @@ export class HostRegistry {
       delete created.deviceName;
     } else {
       delete created.localHostConfirmed;
+      delete created.managedSidecar;
     }
     profiles.push(created);
     this.writeAll(profiles);
     return created;
   }
 
-  /** 安全清理已被替代的旧钥匙串槽（先确保新槽写入成功后再调用，防止留下孤儿凭据） */
+  /** 安全清理已被替代的旧钥匙串槽（绝不允许删除 `sidecar:*` 保留槽位，P1-01/P1-07） */
   async deleteKeychainAccount(account: string): Promise<void> {
-    if (!account) return;
+    if (!account || isReservedSidecarAccount(account)) return;
     try {
       await this.deleteTokenFn(account);
     } catch { /* best effort keychain cleanup */ }
@@ -616,12 +755,15 @@ export class HostRegistry {
     return next;
   }
 
-  /** 将令牌写入该主机专属 keychainAccount，并单调递增 credentialRevision */
+  /** 将令牌写入该主机专属 keychainAccount，并单调递增 credentialRevision（禁止外部写入 `sidecar:*` 保留槽，P1-01） */
   async saveProfileCredential(profileId: string, token: string): Promise<SavedHostProfile> {
     const profiles = this.list();
     const idx = profiles.findIndex(p => p.id === profileId);
     if (idx < 0) throw new Error(`主机配置不存在：${profileId}`);
     const prev = profiles[idx]!;
+    if (isReservedSidecarProfile(prev) || isReservedSidecarAccount(prev.keychainAccount)) {
+      throw new Error('RESERVED_KEYCHAIN_NAMESPACE: 内置核心凭据仅由原生托管核心写入，禁止外部覆盖');
+    }
     await this.saveTokenFn(prev.keychainAccount, token);
     const next: SavedHostProfile = {
       ...prev,
@@ -634,10 +776,13 @@ export class HostRegistry {
     return next;
   }
 
-  /** 仅从该主机绑定的 keychainAccount 读取令牌（绝不读取其他地址的凭证） */
+  /** 仅从该主机绑定的 keychainAccount 读取令牌（绝不读取其他地址或内置 `sidecar:*` 保留槽，P0-01/P1-01） */
   async loadProfileCredential(profileId: string): Promise<string | undefined> {
     const profile = this.get(profileId);
     if (!profile) return undefined;
+    if (isReservedSidecarProfile(profile) || isReservedSidecarAccount(profile.keychainAccount)) {
+      return undefined;
+    }
     return this.loadTokenFn(profile.keychainAccount);
   }
 
@@ -650,9 +795,18 @@ export class HostRegistry {
     if (idx < 0) return false;
     const current = profiles[idx]!;
     if (current.credentialRevision !== expectedRevision) return false;
-    try {
-      await this.deleteTokenFn(current.keychainAccount);
-    } catch { /* best effort keychain cleanup */ }
+    const sharedByOther = profiles.some(
+      (p, i) => i !== idx && p.keychainAccount === current.keychainAccount,
+    );
+    if (!sharedByOther) {
+      try {
+        if (isReservedSidecarProfile(current) || isReservedSidecarAccount(current.keychainAccount)) {
+          await this.clearSidecarCredentialFn();
+        } else {
+          await this.deleteTokenFn(current.keychainAccount);
+        }
+      } catch { /* best effort keychain cleanup */ }
+    }
     profiles[idx] = { ...current, revoked: true };
     this.writeAll(profiles);
     return true;
@@ -668,7 +822,7 @@ export class HostRegistry {
     if (idx < 0) return { removed: false, remoteUnpaired: false };
     const target = profiles[idx]!;
     let remoteUnpaired = false;
-    if (target.authKind === 'device' && options.tryRemoteUnpair !== false && !target.revoked) {
+    if (target.authKind === 'device' && !isReservedSidecarProfile(target) && options.tryRemoteUnpair !== false && !target.revoked) {
       try {
         const token = await this.loadTokenFn(target.keychainAccount);
         if (token) {
@@ -690,9 +844,18 @@ export class HostRegistry {
         // 目标机离线/超时仍允许本地移除
       }
     }
-    try {
-      await this.deleteTokenFn(target.keychainAccount);
-    } catch { /* ignore */ }
+    const sharedByOther = profiles.some(
+      (p, i) => i !== idx && p.keychainAccount === target.keychainAccount,
+    );
+    if (!sharedByOther) {
+      try {
+        if (isReservedSidecarProfile(target) || isReservedSidecarAccount(target.keychainAccount)) {
+          await this.clearSidecarCredentialFn();
+        } else {
+          await this.deleteTokenFn(target.keychainAccount);
+        }
+      } catch { /* ignore */ }
+    }
     profiles.splice(idx, 1);
     this.writeAll(profiles);
     if (this.getActiveId() === profileId) {
@@ -773,7 +936,10 @@ export class HostRegistry {
    */
   async probeOtherHosts(
     activeProfileId: string | undefined,
-    options: { timeoutMs?: number } = {},
+    options: {
+      timeoutMs?: number;
+      getSidecarStatus?: () => Promise<{ running: boolean; baseUrl?: string }>;
+    } = {},
   ): Promise<Map<string, HostProbeResult>> {
     const timeoutMs = options.timeoutMs ?? 2000;
     const targets = this.list().filter(p => p.id !== activeProfileId);
@@ -783,21 +949,42 @@ export class HostRegistry {
         out.set(profile.id, { profileId: profile.id, status: 'revoked' });
         return;
       }
+      // P0-01：非活跃的内置 Sidecar 绝不向旧回环端口发带 Bearer 令牌的 HTTP 探测，仅经可信 Rust Supervisor 查询存活态
+      if (isReservedSidecarProfile(profile)) {
+        try {
+          const st = options.getSidecarStatus ? await options.getSidecarStatus() : null;
+          const online = Boolean(st?.running && (!st.baseUrl || st.baseUrl === profile.baseUrl));
+          out.set(profile.id, { profileId: profile.id, status: online ? 'online' : 'offline' });
+        } catch {
+          out.set(profile.id, { profileId: profile.id, status: 'offline' });
+        }
+        return;
+      }
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(), timeoutMs);
       const started = this.now();
       try {
+        const isLoopback = isLoopbackEndpoint(profile.baseUrl).loopback;
         let multiHost = profile.capabilities?.multiHost;
         let healthData: HealthCapabilitiesResponse | undefined;
-        if (multiHost === undefined) {
+        // P0-01：回环外部主机（即使缓存 multiHost=true）也必须先查无鉴权 /health 并经统一身份核验策略校验，
+        // 防止外部核心离线、未绑定 hostId 或同端口被内置 Sidecar 占用时泄露外部 Bearer 令牌
+        if (multiHost === undefined || isLoopback) {
           const h = await probeEndpointHealth(profile.baseUrl, { fetchImpl: this.fetchFn, signal: ac.signal });
           if (!h.ok || !h.health) {
             out.set(profile.id, { profileId: profile.id, status: 'offline', error: `HTTP ${h.status}` });
             return;
           }
           healthData = h.health;
-          if (profile.hostId && h.health.hostId && h.health.hostId !== profile.hostId) {
-            out.set(profile.id, { profileId: profile.id, status: 'offline', error: '主机身份不一致' });
+          const idCheck = validateEndpointIdentityBeforeAuth({
+            baseUrl: profile.baseUrl,
+            expectedHostId: profile.hostId,
+            isManagedSidecar: false,
+            requireBoundHostId: isLoopback,
+            health: h.health,
+          });
+          if (!idCheck.ok) {
+            out.set(profile.id, { profileId: profile.id, status: 'offline', error: idCheck.reason });
             return;
           }
           multiHost = h.health.capabilities?.multiHost === true;
@@ -885,18 +1072,22 @@ export class HostRegistry {
 }
 
 /**
- * 严格判定 401 是否应删除钥匙串凭据（安全不变量 #9）：
- * - 明确返回 `DEVICE_TOKEN_REVOKED` 或 `INVALID_TOKEN`：吊销；
+ * 严格判定 401 是否应删除钥匙串凭据（安全不变量 #9 / P1-07）：
+ * - `INVALID_TOKEN`：对 admin 与 device 均确认凭据已失效；
+ * - `DEVICE_TOKEN_REVOKED`：仅对 `device` 令牌生效，绝不用于吊销管理员或内置 Sidecar 凭据（P1-07）；
  * - 若为 `device` 令牌，或核心（本次或历史缓存）支持 `multiHost`：无上述明确错误码一律视为代理/网关 401，绝不删令牌；
  * - 仅当确认是旧版 `admin` Core（本次 `/health` 返回 `ok: true` 且 `capabilities.multiHost !== true`）返回无 `code` 401 时才吊销。
  */
 export function shouldRevokeCredentialFor401(
   code: string | undefined,
   capabilities: HealthCapabilitiesResponse['capabilities'] | undefined,
-  profile: Pick<SavedHostProfile, 'authKind' | 'capabilities'>,
+  profile: Pick<SavedHostProfile, 'authKind' | 'capabilities' | 'managedSidecar'>,
   healthReachedLegacyCore: boolean,
 ): boolean {
-  if (code === 'DEVICE_TOKEN_REVOKED' || code === 'INVALID_TOKEN') return true;
+  // P1-07：托管 Sidecar 优先收敛为严格 INVALID_TOKEN，即使记录异常标记为 device 也绝不受 DEVICE_TOKEN_REVOKED 影响
+  if (profile.managedSidecar) return code === 'INVALID_TOKEN';
+  if (code === 'INVALID_TOKEN') return true;
+  if (code === 'DEVICE_TOKEN_REVOKED') return profile.authKind === 'device';
   if (profile.authKind === 'device') return false;
   if (capabilities?.multiHost === true || profile.capabilities?.multiHost === true) return false;
   return !code && healthReachedLegacyCore;

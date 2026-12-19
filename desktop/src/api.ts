@@ -175,18 +175,73 @@ export interface PendingDecisions {
   relations?: WorkItemRelation[];
 }
 
+export interface CoreClientOptions {
+  /** 同步代次/失效判定：在守卫前后确认连接未被废弃（P0-01 Path C-4） */
+  isDisposed?: () => boolean;
+  /** 同步发送就绪判定：在 await 守卫恢复后、真正调用 fetch/SSE 前确认连接仍处于 ready 且未进入 restarting/disposed */
+  isReadyToSend?: () => boolean;
+  /** 发出任何携带 Authorization Bearer 的请求前执行的守卫（例如 Sidecar 断线后暂停发令，直到 Supervisor 重新核验归属） */
+  beforeAuthenticatedRequest?: () => Promise<void> | void;
+  /** 底层传输异常（连接被拒/进程崩溃/端口断开）时回调，用于立刻挂起 Sidecar 鉴权通道 */
+  onTransportError?: (error: unknown) => void;
+}
+
 export class CoreClient {
   /**
    * @param baseUrl 核心地址，例如 http://127.0.0.1:7420（末尾不带斜杠）
    * @param token 管理员令牌（从钥匙串读取）
    */
-  constructor(readonly baseUrl: string, readonly token: string) {}
+  constructor(
+    readonly baseUrl: string,
+    readonly token: string,
+    private readonly options?: CoreClientOptions,
+  ) {}
+
+  /** 供 LiveBoard / SSE 等协同模块同步检查当前连接是否允许发出带 Bearer 的请求（未失效且未处于重启/待核验态） */
+  isReadyToSend(): boolean {
+    if (this.options?.isDisposed?.()) return false;
+    if (this.options?.isReadyToSend && !this.options.isReadyToSend()) return false;
+    return true;
+  }
+
+  /** 统一受保护的鉴权 fetch 入口（所有 JSON / Blob / 409 冲突接口共用，杜绝旁路发送 Bearer，P0-01 Path C-1/C-4） */
+  private async authenticatedFetch(path: string, init: RequestInit = {}, defaultContentType?: string): Promise<Response> {
+    if (this.options?.isDisposed?.()) {
+      throw new Error('当前连接已失效，已阻止发送凭据');
+    }
+    if (this.options?.beforeAuthenticatedRequest) {
+      await this.options.beforeAuthenticatedRequest();
+    }
+    // P0-01 Path C-4：await 守卫恢复后立即同步复核代次与就绪态，杜绝同一 tick 内返回连接页或进入重启后的在途请求继续发令
+    if (this.options?.isDisposed?.()) {
+      throw new Error('当前连接已失效，已阻止发送凭据');
+    }
+    if (this.options?.isReadyToSend && !this.options.isReadyToSend()) {
+      throw new Error('内置核心正在重启或重新核验归属，已暂停发送凭据');
+    }
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${this.token}`,
+      ...(defaultContentType ? { 'content-type': defaultContentType } : {}),
+    };
+    if (init.headers) {
+      const incoming = new Headers(init.headers);
+      incoming.forEach((value, key) => { headers[key] = value; });
+    }
+    try {
+      return await fetch(`${this.baseUrl}${path}`, {
+        ...init,
+        headers,
+      });
+    } catch (error) {
+      if ((error as { name?: string })?.name !== 'AbortError') {
+        this.options?.onTransportError?.(error);
+      }
+      throw error;
+    }
+  }
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const res = await fetch(`${this.baseUrl}${path}`, {
-      ...init,
-      headers: { authorization: `Bearer ${this.token}`, 'content-type': 'application/json', ...init.headers },
-    });
+    const res = await this.authenticatedFetch(path, init, 'application/json');
     if (res.status === 401) {
       const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
       throw new AuthError(body.error ?? '令牌无效或已被吊销', body.code);
@@ -369,11 +424,14 @@ export class CoreClient {
     attempt: number,
     payload: { path: string; content: string; expectedEtag: string },
   ): Promise<import('./cockpit.js').WorktreeFileWriteOutcome> {
-    const res = await fetch(`${this.baseUrl}/api/v1/stages/${encodeURIComponent(stageId)}/files?attempt=${attempt}`, {
-      method: 'PUT',
-      headers: { authorization: `Bearer ${this.token}`, 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
+    const res = await this.authenticatedFetch(
+      `/api/v1/stages/${encodeURIComponent(stageId)}/files?attempt=${attempt}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+      'application/json',
+    );
     if (res.status === 401) {
       const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
       throw new AuthError(body.error ?? '令牌无效或已被吊销', body.code);
@@ -385,7 +443,7 @@ export class CoreClient {
   }
   /** 会话 worktree 里一张图片的原始字节，用来生成 blob: 预览 */
   async sessionFileBlob(stageId: string, attempt: number, path: string): Promise<Blob> {
-    const res = await fetch(`${this.baseUrl}/api/v1/stages/${encodeURIComponent(stageId)}/files/raw?attempt=${attempt}&path=${encodeURIComponent(path)}`, { headers: { authorization: `Bearer ${this.token}` } });
+    const res = await this.authenticatedFetch(`/api/v1/stages/${encodeURIComponent(stageId)}/files/raw?attempt=${attempt}&path=${encodeURIComponent(path)}`);
     if (res.status === 401) {
       const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
       throw new AuthError(body.error ?? '令牌无效或已被吊销', body.code);
@@ -394,7 +452,7 @@ export class CoreClient {
     return res.blob();
   }
   async attachmentBlob(id: string): Promise<Blob> {
-    const res = await fetch(`${this.baseUrl}/api/v1/attachments/${encodeURIComponent(id)}`, { headers: { authorization: `Bearer ${this.token}` } });
+    const res = await this.authenticatedFetch(`/api/v1/attachments/${encodeURIComponent(id)}`);
     if (res.status === 401) {
       const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
       throw new AuthError(body.error ?? '令牌无效或已被吊销', body.code);
@@ -813,11 +871,14 @@ export class CoreClient {
     return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/worktree/pin`, { method: 'POST', body: JSON.stringify({ pinned }) });
   }
   async applySessionWorktree(workItemId: string): Promise<import('./cockpit.js').SessionWorktreeApplyResult> {
-    const res = await fetch(`${this.baseUrl}/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/worktree/apply`, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${this.token}`, 'content-type': 'application/json' },
-      body: '{}',
-    });
+    const res = await this.authenticatedFetch(
+      `/api/v1/cockpit/sessions/${encodeURIComponent(workItemId)}/worktree/apply`,
+      {
+        method: 'POST',
+        body: '{}',
+      },
+      'application/json',
+    );
     if (res.status === 401) {
       const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
       throw new AuthError(body.error ?? '令牌无效或已被吊销', body.code);

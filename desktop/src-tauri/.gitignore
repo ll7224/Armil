@@ -1,2 +1,4 @@
 target/
 gen/
+resources/core/*
+!resources/core/.gitkeep

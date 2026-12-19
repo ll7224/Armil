@@ -6,13 +6,15 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
 
 /// 钥匙串条目的服务名；账户名为核心地址，连接不同核心各存各的令牌
-const KEYCHAIN_SERVICE: &str = "agent-os.task-center";
+pub(crate) const KEYCHAIN_SERVICE: &str = "agent-os.task-center";
 /// 本机 macOS LaunchAgent 固定服务标签（CR-03 窄白名单兜底重启，绝不接受前端参数）
 const LAUNCHD_CORE_LABEL: &str = "local.agent-os.core";
 
+mod core_supervisor;
 mod local_cli;
 mod notifications;
 mod open_external;
@@ -154,15 +156,25 @@ fn entry(account: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new(KEYCHAIN_SERVICE, account).map_err(|e| format!("打开钥匙串失败：{e}"))
 }
 
-/// 保存（或覆盖）某个核心地址对应的管理员令牌
+fn is_reserved_sidecar_keychain_account(account: &str) -> bool {
+    account.trim().starts_with("sidecar:")
+}
+
+/// 保存（或覆盖）某个核心地址对应的管理员令牌（拒绝覆盖内置核心保留命名空间 `sidecar:*`，P1-01）
 #[tauri::command]
 async fn save_token(account: String, token: String) -> Result<(), String> {
+    if is_reserved_sidecar_keychain_account(&account) {
+        return Err("RESERVED_KEYCHAIN_NAMESPACE: 内置核心钥匙串槽位仅由原生托管核心管理，禁止外部写入".to_string());
+    }
     keychain_task(move || entry(&account)?.set_password(&token).map_err(|e| format!("写入钥匙串失败：{e}"))).await
 }
 
-/// 读取令牌；没有保存过时返回 None
+/// 读取令牌；没有保存过时返回 None（拒绝直接读取内置核心保留命名空间 `sidecar:*`，P0-01/P1-01）
 #[tauri::command]
 async fn load_token(account: String) -> Result<Option<String>, String> {
+    if is_reserved_sidecar_keychain_account(&account) {
+        return Err("RESERVED_KEYCHAIN_NAMESPACE: 内置核心凭据须经 ensure_sidecar_core 核验后获取".to_string());
+    }
     keychain_task(move || match entry(&account)?.get_password() {
         Ok(token) => Ok(Some(token)),
         Err(keyring::Error::NoEntry) => Ok(None),
@@ -170,9 +182,12 @@ async fn load_token(account: String) -> Result<Option<String>, String> {
     }).await
 }
 
-/// 删除令牌（断开连接或令牌失效时）；本来就没有时也视为成功
+/// 删除令牌（断开连接或令牌失效时）；本来就没有时也视为成功（拒绝通过通用命令删除 `sidecar:*` 保留命名空间，P1-01/P1-07）
 #[tauri::command]
 async fn delete_token(account: String) -> Result<(), String> {
+    if is_reserved_sidecar_keychain_account(&account) {
+        return Err("RESERVED_KEYCHAIN_NAMESPACE: 内置核心凭据须经专用 clear_sidecar_keychain_token 清理".to_string());
+    }
     keychain_task(move || match entry(&account)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(e) => Err(format!("删除钥匙串条目失败：{e}")),
@@ -248,18 +263,80 @@ async fn restart_local_launchd_core() -> Result<String, String> {
     .map_err(|_| "LAUNCHD_RESTART_FAILED: 重启任务已中断".to_string())?
 }
 
+/// 查询内嵌 Sidecar Core 可用性与运行状态（CR-05）
+#[tauri::command]
+async fn sidecar_core_status(
+    supervisor: tauri::State<'_, core_supervisor::CoreSupervisor>,
+) -> Result<core_supervisor::SidecarStatus, String> {
+    let sup = supervisor.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || sup.status())
+        .await
+        .map_err(|_| "查询内置核心状态已中断".to_string())
+}
+
+/// 启动并确保内嵌 Sidecar Core 就绪，自动完成配置初始化与专属 `sidecar:default` 钥匙串交接（CR-05）
+#[tauri::command]
+async fn ensure_sidecar_core(
+    supervisor: tauri::State<'_, core_supervisor::CoreSupervisor>,
+) -> Result<core_supervisor::SidecarReady, String> {
+    let sup = supervisor.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || sup.ensure_running())
+        .await
+        .map_err(|_| "启动内置核心任务已中断".to_string())?
+}
+
+/// 优雅停止内嵌 Sidecar Core（保留 detached relay.cjs）
+#[tauri::command]
+async fn stop_sidecar_core(
+    supervisor: tauri::State<'_, core_supervisor::CoreSupervisor>,
+) -> Result<(), String> {
+    let sup = supervisor.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || sup.shutdown())
+        .await
+        .map_err(|_| "停止内置核心任务已中断".to_string())
+}
+
+/// 重试将当前运行中内置核心的内存令牌写入专属 `sidecar:default` 钥匙串槽（P1-07）
+#[tauri::command]
+async fn retry_save_sidecar_token(
+    supervisor: tauri::State<'_, core_supervisor::CoreSupervisor>,
+) -> Result<(), String> {
+    let sup = supervisor.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || sup.retry_save_keychain_token())
+        .await
+        .map_err(|_| "重试保存内置核心凭据已中断".to_string())?
+}
+
+/// 显式停机并清除内置核心专属 `sidecar:default` 钥匙串凭据（仅用于用户主动断开或移除内置主机，P1-01/P1-07）
+#[tauri::command]
+async fn clear_sidecar_keychain_token(
+    supervisor: tauri::State<'_, core_supervisor::CoreSupervisor>,
+) -> Result<(), String> {
+    let sup = supervisor.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || sup.clear_keychain_token())
+        .await
+        .map_err(|_| "清理内置核心凭据已中断".to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let supervisor = core_supervisor::CoreSupervisor::new(None);
+    let supervisor_for_setup = supervisor.clone();
+    let supervisor_for_exit = supervisor.clone();
+
     let builder = tauri::Builder::default()
+        .manage(supervisor)
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
+            let res_dir = app.path().resource_dir().ok();
+            supervisor_for_setup.set_resource_dir(res_dir);
             notifications::init(app.handle());
             Ok(())
         });
     #[cfg(not(target_os = "macos"))]
     let builder = builder.plugin(tauri_plugin_notification::init());
-    builder
+    let app = builder
         .invoke_handler(tauri::generate_handler![
             save_token,
             load_token,
@@ -275,13 +352,24 @@ pub fn run() {
             available_external_apps,
             reveal_skill_path,
             restart_local_launchd_core,
+            sidecar_core_status,
+            ensure_sidecar_core,
+            stop_sidecar_core,
+            retry_save_sidecar_token,
+            clear_sidecar_keychain_token,
             notifications::notification_permission_state,
             notifications::request_notification_permission,
             notifications::send_native_notification,
             notifications::take_pending_notification_task,
         ])
-        .run(tauri::generate_context!())
-        .expect("启动 Agent OS 指挥台失败");
+        .build(tauri::generate_context!())
+        .expect("构建 Agent OS 指挥台失败");
+
+    app.run(move |_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            supervisor_for_exit.shutdown_permanently();
+        }
+    });
 }
 
 #[cfg(test)]
@@ -391,5 +479,23 @@ mod tests {
         assert!(err.contains("UNSUPPORTED_PLATFORM"), "unexpected err: {err}");
 
         std::fs::remove_dir_all(fake_home).unwrap();
+    }
+
+    #[test]
+    fn sidecar_keychain_namespace_is_reserved_from_generic_commands() {
+        tauri::async_runtime::block_on(async {
+            let save_err = save_token("sidecar:default".into(), "aos_forged".into())
+                .await
+                .unwrap_err();
+            assert!(save_err.contains("RESERVED_KEYCHAIN_NAMESPACE"));
+            let load_err = load_token("sidecar:default".into())
+                .await
+                .unwrap_err();
+            assert!(load_err.contains("RESERVED_KEYCHAIN_NAMESPACE"));
+            let delete_err = delete_token("sidecar:default".into())
+                .await
+                .unwrap_err();
+            assert!(delete_err.contains("RESERVED_KEYCHAIN_NAMESPACE"));
+        });
     }
 }

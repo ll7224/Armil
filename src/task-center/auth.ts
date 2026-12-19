@@ -195,7 +195,7 @@ export class AdminTokenStore {
    * 吊销现有管理员令牌并签发新令牌，返回明文（调用方负责只显示一次）。
    * 默认仅轮换管理员令牌，不影响已配对设备（手机与远端 Mac）；传 `{ revokeDevices: true }` 时一并吊销全部设备。
    */
-  issue(options: { revokeDevices?: boolean } = {}): string {
+  issue(options: { revokeDevices?: boolean; onBeforeCommit?: (token: string) => void } = {}): string {
     const token = ADMIN_TOKEN_PREFIX + randomBytes(32).toString('base64url');
     const at = new Date().toISOString();
     this.db.exec('BEGIN IMMEDIATE');
@@ -205,6 +205,7 @@ export class AdminTokenStore {
       if (options.revokeDevices) {
         this.db.prepare('UPDATE device_tokens SET revoked_at = ? WHERE revoked_at IS NULL').run(at);
       }
+      options.onBeforeCommit?.(token);
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');

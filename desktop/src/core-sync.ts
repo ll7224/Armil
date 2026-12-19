@@ -191,6 +191,7 @@ export interface CoreRestartClientLike {
 
 export type CoreRestartOutcome =
   | { outcome: 'restarted'; health: HealthCapabilitiesResponse; usedLaunchdFallback: boolean }
+  | { outcome: 'rebound'; baseUrl: string }
   | { outcome: 'active_sessions'; runningSessions: CoreRestartRunningSession[]; message: string }
   | { outcome: 'manual_managed'; message: string; command: string }
   | { outcome: 'remote_legacy'; message: string }
@@ -214,7 +215,9 @@ export interface RestartAndWaitOptions {
   isLocalCore?: () => boolean;
   /** CR-03 macOS launchd 窄兜底命令（仅同机回环 404 时触发） */
   invokeLaunchdFallback?: () => Promise<string>;
-  onPhase?: (phase: 'requesting' | 'fallback_launchd' | 'polling') => void;
+  /** 托管 Sidecar 重启轮询：须先经可信 Rust Supervisor 核验新实例归属与端口，不单独信任公开 /health（P0-01/P0-02） */
+  verifySidecarOwner?: () => Promise<{ running: boolean; baseUrl?: string; pid?: number } | null>;
+  onPhase?: (phase: 'requesting' | 'fallback_launchd' | 'polling', meta?: { previousPid?: number }) => void;
 }
 
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -246,6 +249,7 @@ export async function restartAndWaitForCore(options: RestartAndWaitOptions): Pro
     isTauri = isTauriRuntime,
     isLocalCore,
     invokeLaunchdFallback = defaultInvokeLaunchdCoreRestart,
+    verifySidecarOwner,
     onPhase,
   } = options;
 
@@ -285,6 +289,13 @@ export async function restartAndWaitForCore(options: RestartAndWaitOptions): Pro
       };
     }
     if (err.status === 404) {
+      // 托管 Sidecar 绝不误触发外部 LaunchAgent（launchctl kickstart）兜底重启
+      if (verifySidecarOwner) {
+        return {
+          outcome: 'error',
+          message: '内置核心当前不支持该重启接口，请重新启动 Armil 应用或通过主机菜单重新启用内置核心。',
+        };
+      }
       const localCore = isLocalCore ? isLocalCore() : isLoopbackCoreUrl(client.baseUrl);
       if (localCore && isTauri()) {
         onPhase?.('fallback_launchd');
@@ -316,19 +327,36 @@ export async function restartAndWaitForCore(options: RestartAndWaitOptions): Pro
   }
 
   if (signal?.aborted) return { outcome: 'aborted' };
-  onPhase?.('polling');
+  onPhase?.('polling', { previousPid: prevMeta.pid });
 
   const startedWaitAt = now();
   let sawDisconnect = false;
   await sleep(Math.min(pollIntervalMs, 250), signal);
 
   while (!signal?.aborted) {
-    const next = await client.healthInfo();
-    if (signal?.aborted) return { outcome: 'aborted' };
-    if (!next || !next.ok) {
-      sawDisconnect = true;
-    } else if (hasCoreProcessChanged(prevMeta, next) || (!prevMeta.pid && !prevMeta.startedAt && sawDisconnect)) {
-      return { outcome: 'restarted', health: next, usedLaunchdFallback };
+    if (verifySidecarOwner) {
+      const st = await verifySidecarOwner().catch(() => null);
+      if (signal?.aborted) return { outcome: 'aborted' };
+      if (!st?.running || !st.pid) {
+        sawDisconnect = true;
+      } else if (prevMeta.pid === undefined || st.pid !== prevMeta.pid) {
+        if (st.baseUrl && st.baseUrl !== client.baseUrl) {
+          return { outcome: 'rebound', baseUrl: st.baseUrl };
+        }
+        const next = await client.healthInfo();
+        if (signal?.aborted) return { outcome: 'aborted' };
+        if (next?.ok && next.runtime?.pid === st.pid) {
+          return { outcome: 'restarted', health: next, usedLaunchdFallback };
+        }
+      }
+    } else {
+      const next = await client.healthInfo();
+      if (signal?.aborted) return { outcome: 'aborted' };
+      if (!next || !next.ok) {
+        sawDisconnect = true;
+      } else if (hasCoreProcessChanged(prevMeta, next) || (!prevMeta.pid && !prevMeta.startedAt && sawDisconnect)) {
+        return { outcome: 'restarted', health: next, usedLaunchdFallback };
+      }
     }
     if (now() - startedWaitAt >= timeoutMs) {
       return {

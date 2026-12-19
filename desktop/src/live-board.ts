@@ -36,6 +36,10 @@ export interface LiveBoardOptions {
   onCockpitRefresh?(snapshot: CockpitSnapshot): void;
   /** 兼容极旧 Core（`/cockpit` 未返回 `latestEventSeq` 且当前为 admin 时可回退 `/snapshot`） */
   allowLegacySnapshotFallback?: boolean;
+  /** 每次建立/重连认证连接前核验目标实例归属；返回 false 时跳过本次发令并等待下次退避（P0-01） */
+  verifyBeforeConnect?: (isReconnect: boolean) => Promise<boolean>;
+  /** 流断开或传输失败时通知上层（例如立刻暂停 Sidecar 并发 Bearer 请求） */
+  onDisconnected?: (reason: string) => void;
   /** 重连退避的上下限（毫秒） */
   minRetryMs?: number;
   maxRetryMs?: number;
@@ -64,8 +68,24 @@ export class LiveBoard {
     const min = this.options.minRetryMs ?? 500;
     const max = this.options.maxRetryMs ?? 10_000;
     let delay = min;
+    let hasConnectedOnce = false;
     const mode = this.options.bootstrapMode ?? 'snapshot';
     while (!this.stopped) {
+      if (this.options.verifyBeforeConnect) {
+        let verified = false;
+        try {
+          verified = await this.options.verifyBeforeConnect(hasConnectedOnce);
+        } catch {
+          verified = false;
+        }
+        if (this.stopped) return;
+        if (!verified) {
+          this.options.onState({ kind: 'reconnecting', reason: '等待内置核心重新就绪并核验归属…', retryInMs: delay });
+          await new Promise(resolve => setTimeout(resolve, delay));
+          delay = Math.min(delay * 2, max);
+          continue;
+        }
+      }
       this.options.onState({ kind: 'connecting' });
       this.abort = new AbortController();
       try {
@@ -95,10 +115,14 @@ export class LiveBoard {
             this.needSnapshot = false;
           }
         }
+        if (typeof this.client.isReadyToSend === 'function' && !this.client.isReadyToSend()) {
+          throw new Error('内置核心正在重新验证归属，已暂停连接事件流');
+        }
         await streamEvents(this.client.baseUrl, this.client.token, this.board.seq, {
           onOpen: () => {
             if (this.stopped) return;
             delay = min;
+            hasConnectedOnce = true;
             this.options.onState({ kind: 'live' });
           },
           onSync: seq => {
@@ -122,6 +146,7 @@ export class LiveBoard {
         throw new Error('连接已断开');
       } catch (error) {
         if (this.stopped) return;
+        hasConnectedOnce = true;
         if (error instanceof AuthError) {
           this.options.onState({
             kind: 'unauthorized',
@@ -130,7 +155,9 @@ export class LiveBoard {
           });
           return;
         }
-        this.options.onState({ kind: 'reconnecting', reason: (error as Error).message, retryInMs: delay });
+        const reason = (error as Error).message;
+        this.options.onDisconnected?.(reason);
+        this.options.onState({ kind: 'reconnecting', reason, retryInMs: delay });
         await new Promise(resolve => setTimeout(resolve, delay));
         delay = Math.min(delay * 2, max);
       }
