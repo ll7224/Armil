@@ -133,6 +133,7 @@ specs:
 - **Magpie 改 Codex 模型列表不生效 / 双算进程 / 残留子进程** → `codexConfigWatchFiles` 同时跟踪 `config.toml`、`model_catalog_json` 与 `magpie-desktop-models.json` 触发 `reconcileCodexConfigDrift`；本机 `relay` 改经 `relay-command.json` 传参；休眠/EOF/探测统一按独立 PGID 清理后代进程（`tests/cockpit-process-governance.test.mjs`）。
 - **Magpie 自定义模型与 ACP 选模不一致** → 界面模型只认 ACP `configOptions` 上报，不拿 Magpie 顶层配置充数（`scripts/probes/cockpit/agy-magpie-session.mjs`）。
 - **Pi / OMP 权限诚实降级** → 内置工具默认不发宿主确认，`safetyTier` 标 `L3-snapshot`，仅扩展发 `extension_ui_request` 时走宿主拦截。
-- **内置预设安装防 404 与跨渠道升级冲突** → 改预设必跑 `verify-preset-installs.mjs`；升级按 `realPath` 识别同源，禁止覆盖 App Bundle / 自定义命令；远端版本仅存 `RemoteVersionCache`，本机方案读取时现算。
-- **防检查更新 SSE 死循环** → 探测统一经 `probe-env.ts` 补齐 PATH（含 `~/.bun/bin`）并按二进制指纹缓存+失败退避；`syncScanResults` 语义脏检查+同事务合并事件；切勿在读路径触发写库（`tests/cockpit-engine-architecture-invariants.test.mjs`）。
-- **测试漏本机 relay 与假 Agent（曾积 600+ 进程、3 GB）** → relay 在核心停止、临时目录删除后仍空转；起真实会话的测试收尾须调 `tests/helpers/session-processes.mjs` 的 `stopLocalSessions`（含委派子任务），有残留即判失败。
+- **内置预设安装与升级防冲突** → 改预设必跑 `verify-preset-installs.mjs`；升级按 `realPath` 同源识别，拦截 App Bundle/自定义命令/shim；`brew` 注 `HOMEBREW_DOWNLOAD_CONCURRENCY=1` 透出 `curl` stderr 并折叠 `\r`；远端仅存 `RemoteVersionCache`。
+- **版本管理器扫描与运行断链** → `probe-env.ts` 统一扫描 `fnm`/`nvm`/`mise`/`asdf`/`nodenv`/`pnpm`/`~/.npmrc`、归一化 `fnm_multishells` 并后移打包 Node，供扫描/运行/同版本 `npm` 升级共用；`core_supervisor.rs` 定界抓 PATH 并补静态目录。
+- **防检查更新 SSE 死循环** → 经 `probe-env.ts` 补 PATH 并按指纹缓存+退避；`syncScanResults` 语义脏检查+合并事件；读路径禁写库（`tests/cockpit-engine-architecture-invariants.test.mjs`）。
+- **测试漏本机 relay 与假 Agent** → 起真实会话测试收尾须调 `tests/helpers/session-processes.mjs` 的 `stopLocalSessions`（含子任务），有残留即判失败。

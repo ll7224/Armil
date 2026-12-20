@@ -14,6 +14,7 @@ pub(crate) const KEYCHAIN_SERVICE: &str = "agent-os.task-center";
 /// 本机 macOS LaunchAgent 固定服务标签（CR-03 窄白名单兜底重启，绝不接受前端参数）
 const LAUNCHD_CORE_LABEL: &str = "local.agent-os.core";
 
+mod app_updater;
 mod core_supervisor;
 mod local_cli;
 mod notifications;
@@ -318,14 +319,90 @@ async fn clear_sidecar_keychain_token(
         .map_err(|_| "清理内置核心凭据已中断".to_string())?
 }
 
+/// 读取当前应用内自更新状态与实时下载进度
+#[tauri::command]
+async fn app_update_status(
+    updater: tauri::State<'_, app_updater::AppUpdater>,
+) -> Result<app_updater::AppUpdateStatus, String> {
+    let up = updater.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || up.status())
+        .await
+        .map_err(|_| "读取应用更新状态已中断".to_string())
+}
+
+/// 检查 GitHub Release 最新版本并校验当前应用是否满足原地自更新条件
+#[tauri::command]
+async fn check_app_update(
+    updater: tauri::State<'_, app_updater::AppUpdater>,
+    force: Option<bool>,
+) -> Result<app_updater::AppUpdateStatus, String> {
+    let up = updater.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || up.check_for_update(force.unwrap_or(false)))
+        .await
+        .map_err(|_| "检查应用更新已中断".to_string())?
+}
+
+/// 启动后台流式下载、SHA-256 校验、解压暂存与签名核验
+#[tauri::command]
+async fn start_app_update(
+    updater: tauri::State<'_, app_updater::AppUpdater>,
+) -> Result<app_updater::AppUpdateStatus, String> {
+    let up = updater.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || up.start_download_and_stage())
+        .await
+        .map_err(|_| "启动应用更新已中断".to_string())?
+}
+
+/// 取消进行中的应用更新下载（保留 .part 分片供下次断点续传）
+#[tauri::command]
+async fn cancel_app_update(
+    updater: tauri::State<'_, app_updater::AppUpdater>,
+) -> Result<app_updater::AppUpdateStatus, String> {
+    let up = updater.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || up.cancel_download())
+        .await
+        .map_err(|_| "取消应用更新已中断".to_string())
+}
+
+/// 原子替换当前 Armil.app、拉起退避重启守护、优雅停掉内嵌 Core 并退出旧进程
+#[tauri::command]
+async fn apply_app_update_and_relaunch(
+    app: tauri::AppHandle,
+    updater: tauri::State<'_, app_updater::AppUpdater>,
+    supervisor: tauri::State<'_, core_supervisor::CoreSupervisor>,
+) -> Result<(), String> {
+    let up = updater.inner().clone();
+    let sup = supervisor.inner().clone();
+    let bundle = tauri::async_runtime::spawn_blocking(move || up.apply_staged_and_prepare_relaunch())
+        .await
+        .map_err(|_| "应用更新替换已中断".to_string())??;
+
+    // 先派生独立重启守护（此时旧运行副本仍在 retired/<pid>/bundle 磁盘存活，满足 macOS 13+ 约束），再优雅停核并退出
+    app_updater::spawn_detached_relauncher(&bundle)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        sup.shutdown_permanently();
+    })
+    .await
+    .ok();
+
+    let app_for_exit = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        app_for_exit.exit(0);
+    });
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let supervisor = core_supervisor::CoreSupervisor::new(None);
     let supervisor_for_setup = supervisor.clone();
     let supervisor_for_exit = supervisor.clone();
+    let updater = app_updater::AppUpdater::new();
 
     let builder = tauri::Builder::default()
         .manage(supervisor)
+        .manage(updater)
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
@@ -357,6 +434,11 @@ pub fn run() {
             stop_sidecar_core,
             retry_save_sidecar_token,
             clear_sidecar_keychain_token,
+            app_update_status,
+            check_app_update,
+            start_app_update,
+            cancel_app_update,
+            apply_app_update_and_relaunch,
             notifications::notification_permission_state,
             notifications::request_notification_permission,
             notifications::send_native_notification,

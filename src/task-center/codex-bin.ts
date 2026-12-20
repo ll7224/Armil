@@ -10,7 +10,11 @@ import { accessSync, constants, readFileSync, realpathSync, statSync } from 'nod
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
-import { buildProbeEnv } from './probe-env.js';
+import {
+  buildHostSearchDirs,
+  buildRuntimeEnvForBinary,
+  normalizeStableBinaryPath,
+} from './probe-env.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -37,7 +41,7 @@ const DEFAULT_MAC_APP_CANDIDATES = [
   '/Applications/Codex.app/Contents/Resources/codex',
 ] as const;
 
-const spawnVersionCache = new Map<string, string | null>();
+const spawnVersionCache = new Map<string, string>();
 
 function safeRealpath(target: string): string | undefined {
   try { return realpathSync(target); } catch { return undefined; }
@@ -122,10 +126,10 @@ function readStaticCodexVersion(candidatePath: string, realPath: string): string
   return undefined;
 }
 
-/** 读取某个 codex 可执行文件的版本号：优先静态包清单（零子进程），必要时回落 `--version` 并按 mtime 缓存。 */
+/** 读取某个 codex 可执行文件的版本号：优先静态包清单（零子进程），必要时回落 `--version` 并仅缓存成功版本指纹。 */
 export function readCodexBinaryVersion(
   candidatePath: string,
-  opts: { allowSpawn?: boolean } = {},
+  opts: { allowSpawn?: boolean; env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; includeExecDir?: boolean } = {},
 ): string | undefined {
   const realPath = safeRealpath(candidatePath) ?? candidatePath;
   let st;
@@ -135,21 +139,28 @@ export function readCodexBinaryVersion(
   if (staticVersion) return staticVersion;
   if (opts.allowSpawn === false) return undefined;
 
-  const cacheKey = `${realPath}:${st.mtimeMs}:${st.size}`;
-  if (spawnVersionCache.has(cacheKey)) return spawnVersionCache.get(cacheKey) ?? undefined;
+  const cacheKey = `${candidatePath}\0${realPath}:${st.mtimeMs}:${st.size}`;
+  const cached = spawnVersionCache.get(cacheKey);
+  if (cached) return cached;
 
   let version: string | undefined;
   try {
     const out = execFileSync(candidatePath, ['--version'], {
+      env: buildRuntimeEnvForBinary(candidatePath, opts.env ?? process.env, {
+        platform: opts.platform,
+        includeExecDir: opts.includeExecDir,
+      }),
       timeout: 1_500,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     });
     const match = /\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/.exec(out);
     if (match?.[1]) version = match[1];
-  } catch { /* ignore failing or non-codex binary */ }
+  } catch { /* ignore failing or non-codex binary; never cache transient failures */ }
 
-  spawnVersionCache.set(cacheKey, version ?? null);
+  if (version) {
+    spawnVersionCache.set(cacheKey, version);
+  }
   return version;
 }
 
@@ -166,7 +177,7 @@ export async function readCodexBinaryVersionAsync(
   if (staticVersion) return { version: staticVersion, status: 'ok' };
   if (opts.allowSpawn === false) return { status: 'skipped' };
 
-  const cacheKey = `${realPath}:${st.mtimeMs}:${st.size}`;
+  const cacheKey = `${candidatePath}\0${realPath}:${st.mtimeMs}:${st.size}`;
   if (!opts.force) {
     const cached = spawnVersionCache.get(cacheKey);
     if (cached) return { version: cached, status: 'ok' };
@@ -174,7 +185,7 @@ export async function readCodexBinaryVersionAsync(
 
   try {
     const { stdout, stderr } = await execFileAsync(candidatePath, ['--version'], {
-      env: buildProbeEnv(opts.env ?? process.env, { platform: opts.platform, includeExecDir: opts.includeExecDir }),
+      env: buildRuntimeEnvForBinary(candidatePath, opts.env ?? process.env, { platform: opts.platform, includeExecDir: opts.includeExecDir }),
       timeout: opts.timeoutMs ?? 1_500,
       encoding: 'utf8',
       maxBuffer: 64 * 1024,
@@ -236,11 +247,14 @@ export function resolveCodexBinary(
     push(join(codexHome, 'packages', 'standalone', 'current', 'bin', 'codex.exe'), 0);
   }
 
-  // Tier 1：当前环境变量 PATH 中的全部 codex 入口
-  const pathEnv = effectiveEnv.PATH ?? '';
+  // Tier 1：当前环境变量 PATH + 版本/包管理器统一搜索目录（fnm / nvm / mise / asdf / volta / pnpm / Homebrew 等）
   const binNames = platform === 'win32' ? ['codex.exe', 'codex.cmd', 'codex'] : ['codex'];
-  for (const dir of pathEnv.split(delimiter)) {
-    const cleanDir = dir.trim();
+  const searchDirs = buildHostSearchDirs(effectiveEnv, {
+    platform,
+    includeExecDir: false,
+    includeSystemFallback: false,
+  });
+  for (const cleanDir of searchDirs) {
     if (!cleanDir) continue;
     for (const name of binNames) push(join(cleanDir, name), 1);
   }
@@ -257,10 +271,12 @@ export function resolveCodexBinary(
   const unique: Array<{ path: string; realPath: string; tier: number; order: number }> = [];
   for (const item of rawCandidates) {
     if (!isExecutableFile(item.path, platform)) continue;
-    const realPath = safeRealpath(item.path) ?? item.path;
+    const stablePath = normalizeStableBinaryPath(item.path);
+    const effectivePath = isExecutableFile(stablePath, platform) ? stablePath : item.path;
+    const realPath = safeRealpath(effectivePath) ?? effectivePath;
     if (seenReal.has(realPath)) continue;
     seenReal.add(realPath);
-    unique.push({ ...item, realPath });
+    unique.push({ ...item, path: effectivePath, realPath });
   }
 
   if (unique.length === 0) return 'codex';
@@ -268,7 +284,11 @@ export function resolveCodexBinary(
 
   const scored = unique.map(item => ({
     ...item,
-    version: readCodexBinaryVersion(item.path, { allowSpawn: opts.allowSpawn }),
+    version: readCodexBinaryVersion(item.path, {
+      allowSpawn: opts.allowSpawn,
+      env: effectiveEnv,
+      platform,
+    }),
   }));
 
   scored.sort((a, b) => {

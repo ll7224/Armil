@@ -1,0 +1,169 @@
+name: Release
+
+# 推送 v* 标签（如 `pnpm release patch --push`）或手动触发时：
+# 在 GitHub macOS Apple Silicon (arm64) 运行器自动执行防漂移/编译/单测门禁，
+# 产出：
+#   - Armil-<version>-arm64.dmg        （供新用户首次下载安装）
+#   - Armil-darwin-arm64.zip           （供已安装用户应用内一键原地热更，免下 DMG / 免拖拽）
+#   - latest.json + SHA256SUMS (+.sig) （供应用内更新器检查版本与校验完整性/签名）
+# 并自动创建或更新对应的 GitHub Release。
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '已存在的版本标签（如 v1.0.1）'
+        required: true
+        type: string
+      prerelease:
+        description: '是否标记为预发布版本（Pre-release）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish-macos:
+    name: Build & Publish macOS Release (arm64)
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Resolve release tag & version
+        id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${INPUT_TAG}"
+          fi
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "::error::非法标签格式：$TAG（期望如 v1.0.1）"
+            exit 1
+          fi
+          VERSION="${BASH_REMATCH[1]}"
+          IS_PRE="false"
+          if [[ "$VERSION" == *-* || "${{ github.event.inputs.prerelease }}" == "true" ]]; then
+            IS_PRE="true"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify manifest versions match tag
+        env:
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const want = process.env.EXPECTED_VERSION;
+            for (const f of ["package.json", "desktop/package.json", "desktop/src-tauri/tauri.conf.json"]) {
+              const got = JSON.parse(fs.readFileSync(f, "utf8")).version;
+              if (got !== want) {
+                console.error(`版本不一致：${f} 为 ${got}，但标签要求 ${want}（请使用 pnpm release <version> 发版）`);
+                process.exit(1);
+              }
+            }
+          '
+
+      - name: Run architecture, build & Rust unit gates
+        run: |
+          pnpm map:check
+          pnpm build
+          pnpm --filter agent-os-desktop build
+          cargo test --manifest-path desktop/src-tauri/Cargo.toml --lib
+
+      - name: Generate release notes from git commits
+        id: notes
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          PREV_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          if [[ -n "$PREV_TAG" ]]; then
+            git log --no-merges --pretty=format:"- %s (%h)" "${PREV_TAG}..${TAG}" > "$NOTES_FILE"
+          else
+            git log -n 20 --no-merges --pretty=format:"- %s (%h)" "${TAG}" > "$NOTES_FILE"
+          fi
+          if [[ ! -s "$NOTES_FILE" ]]; then
+            echo "Armil ${TAG}" > "$NOTES_FILE"
+          fi
+          echo "notes_file=$NOTES_FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Build signed-adhoc DMG, self-update ZIP, SHA256SUMS & latest.json
+        env:
+          APPLE_SIGNING_IDENTITY: '-'
+          ARMIL_RELEASE_REPO: ${{ github.repository }}
+          ARMIL_UPDATE_SIGNING_PRIVATE_KEY: ${{ secrets.ARMIL_UPDATE_SIGNING_PRIVATE_KEY }}
+          NOTES_FILE: ${{ steps.notes.outputs.notes_file }}
+        run: |
+          export ARMIL_RELEASE_NOTES="$(cat "$NOTES_FILE")"
+          pnpm desktop:dmg
+
+      - name: Publish assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          IS_PRE: ${{ steps.meta.outputs.prerelease }}
+          NOTES_FILE: ${{ steps.notes.outputs.notes_file }}
+        run: |
+          set -euo pipefail
+          REL_DIR="desktop/src-tauri/target/release/bundle/release"
+          ls -lh "$REL_DIR"
+
+          PRE_FLAG=()
+          if [[ "$IS_PRE" == "true" ]]; then
+            PRE_FLAG=(--prerelease)
+          else
+            PRE_FLAG=(--latest)
+          fi
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$REL_DIR"/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "$REL_DIR"/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Armil ${TAG}" \
+              --notes-file "$NOTES_FILE" \
+              "${PRE_FLAG[@]}"
+          fi

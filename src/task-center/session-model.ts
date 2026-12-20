@@ -23,6 +23,7 @@ import {
   type AgyAuthSource,
 } from './agy-auth.js';
 import { withSystemProxyEnv } from './system-proxy.js';
+import { buildRuntimeEnvForBinary } from './probe-env.js';
 import {
   applyModelPreferences,
   DEFAULT_AGENT_CATALOG,
@@ -1348,7 +1349,7 @@ async function probeClaudeInitialize(command: string[], env: NodeJS.ProcessEnv, 
   return new Promise(resolve => {
     const [bin, ...baseArgs] = command;
     if (!bin) { resolve(undefined); return; }
-    const childEnv = withSystemProxyEnv({ ...process.env, ...env });
+    const childEnv = withSystemProxyEnv(buildRuntimeEnvForBinary(bin, { ...process.env, ...env }));
     delete childEnv.CLAUDECODE;
     delete childEnv.CLAUDE_CODE_ENTRYPOINT;
     let settled = false;
@@ -1429,7 +1430,7 @@ async function probeCodexStatusAndModels(command: string[], env: NodeJS.ProcessE
   return new Promise(resolve => {
     const [bin, ...baseArgs] = command;
     if (!bin) { resolve(undefined); return; }
-    const childEnv = withSystemProxyEnv({ ...process.env, ...env });
+    const childEnv = withSystemProxyEnv(buildRuntimeEnvForBinary(bin, { ...process.env, ...env }));
     const codexHome = childEnv.CODEX_HOME || join(childEnv.HOME || homedir(), '.codex');
     try { if (!existsSync(codexHome)) mkdirSync(codexHome, { recursive: true, mode: 0o700 }); } catch {}
     let settled = false;
@@ -1530,12 +1531,12 @@ function agyBaseBinary(command: string[]): { bin: string; prefixArgs: string[] }
   return { bin, prefixArgs: acpIndex >= 0 ? rest.slice(0, acpIndex) : rest };
 }
 
-function agyProbeChildEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return withSystemProxyEnv({
+function agyProbeChildEnv(env: NodeJS.ProcessEnv, binaryPath?: string): NodeJS.ProcessEnv {
+  return withSystemProxyEnv(buildRuntimeEnvForBinary(binaryPath, {
     ...process.env,
     ...env,
     AGY_CLI_DISABLE_AUTO_UPDATE: env.AGY_CLI_DISABLE_AUTO_UPDATE ?? '1',
-  });
+  }));
 }
 
 async function probeAgyModelsCli(command: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<ReturnType<typeof parseAgyModelsOutput> | undefined> {
@@ -1553,7 +1554,7 @@ async function probeAgyModelsCli(command: string[], env: NodeJS.ProcessEnv, time
     };
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(base.bin, [...base.prefixArgs, 'models'], { env: agyProbeChildEnv(env), detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'ignore'] });
+      child = spawn(base.bin, [...base.prefixArgs, 'models'], { env: agyProbeChildEnv(env, base.bin), detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'ignore'] });
       trackProbeChild(child);
     } catch { resolve(undefined); return; }
     const timer = setTimeout(() => finish(undefined), timeoutMs);
@@ -1592,7 +1593,7 @@ async function probeAgyAcpAuth(
     };
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(bin, args, { env: agyProbeChildEnv(env), detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'ignore'] });
+      child = spawn(bin, args, { env: agyProbeChildEnv(env, bin), detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'ignore'] });
       trackProbeChild(child);
     } catch { resolve(undefined); return; }
     child.stdin?.on('error', () => {});
@@ -1655,7 +1656,7 @@ async function probeAgyPrintCommand(
     let child: ReturnType<typeof spawn>;
     try {
       child = spawn(base.bin, [...base.prefixArgs, '-p', slashCmd, '--output-format', 'json'], {
-        env: agyProbeChildEnv(env),
+        env: agyProbeChildEnv(env, base.bin),
         detached: process.platform !== 'win32',
         stdio: ['ignore', 'pipe', 'pipe'],
       });

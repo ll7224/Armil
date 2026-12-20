@@ -13,7 +13,7 @@
 import { execFile } from 'node:child_process';
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { compareCodexSemver, readCodexBinaryVersionAsync } from './codex-bin.js';
 import {
@@ -23,7 +23,13 @@ import {
 } from './agy-auth.js';
 import { readClaudeBaseUrlHost, type SessionModelEngine } from './session-model.js';
 import { BUILTIN_COCKPIT_ENGINES } from './engine-account-registry.js';
-import { buildProbeEnv } from './probe-env.js';
+import {
+  buildHostSearchDirEntries,
+  buildProbeEnv,
+  buildRuntimeEnvForBinary,
+  clearHostSearchDirsCache,
+  normalizeStableBinaryPath,
+} from './probe-env.js';
 import {
   ALL_BUILTIN_AGENT_SPECS,
   DEFAULT_AGENT_CATALOG,
@@ -121,18 +127,45 @@ const DEFAULT_NEGATIVE_BACKOFF_BASE_MS = 60_000;
 const MAX_NEGATIVE_BACKOFF_MS = 30 * 60_000;
 const MAGPIE_DEFAULT_PATH = '/Applications/magpie.app/Contents/MacOS/magpie';
 
+const SHIM_DISPATCHER_REALPATH_RE = /\/(mise|asdf|nodenv|proto|pyenv|rbenv|jenv|vfox|volta(?:-shim)?)(?:\.exe|\.cmd)?$/i;
+
 function safeRealpath(target: string): string | undefined {
   try { return realpathSync(target); } catch { return undefined; }
 }
 
-function binaryFingerprintKey(realPath: string, args: readonly string[]): string | undefined {
+function binaryFingerprintKey(binPath: string, realPath: string, args: readonly string[]): string | undefined {
   try {
     const st = statSync(realPath);
     if (!st.isFile()) return undefined;
-    return `${realPath}:${st.mtimeMs}:${st.size}:${args.join('\0')}`;
+    return `${binPath}\0${realPath}:${st.mtimeMs}:${st.size}:${args.join('\0')}`;
   } catch {
     return undefined;
   }
+}
+
+function candidateProbeRank(candidate: CliBinaryCandidate, preferNonWrapper = false): number {
+  const wrapperPenalty = preferNonWrapper && candidate.wrapper ? 1 : 0;
+  if (candidate.versionProbe === 'ok') return wrapperPenalty;
+  if (candidate.versionProbe === 'unparseable' || candidate.versionProbe === 'skipped') return 2 + wrapperPenalty;
+  return 4 + wrapperPenalty;
+}
+
+function selectBestCandidate(
+  candidates: readonly CliBinaryCandidate[],
+  options: { preferNonWrapper?: boolean } = {},
+): CliBinaryCandidate | undefined {
+  if (candidates.length <= 1) return candidates[0];
+  let best = candidates[0];
+  let bestRank = candidateProbeRank(best!, options.preferNonWrapper);
+  for (let i = 1; i < candidates.length; i++) {
+    const cur = candidates[i]!;
+    const rank = candidateProbeRank(cur, options.preferNonWrapper);
+    if (rank < bestRank) {
+      best = cur;
+      bestRank = rank;
+    }
+  }
+  return best;
 }
 
 function isExecutableFile(target: string, platform: NodeJS.Platform): boolean {
@@ -178,12 +211,16 @@ function collectCandidates(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
   extras: Array<{ path: string; source: CliBinaryCandidate['source']; wrapper?: 'magpie' }> = [],
-  options: { includeExecDir?: boolean } = {},
+  options: { includeExecDir?: boolean; bypassCache?: boolean } = {},
 ): Array<{ path: string; realPath: string; source: CliBinaryCandidate['source']; wrapper?: 'magpie' }> {
-  const home = env.HOME || homedir();
   const list = typeof binNames === 'string' ? [binNames] : binNames;
   const raw: Array<{ path: string; source: CliBinaryCandidate['source']; wrapper?: 'magpie' }> = [];
-  const execDir = options.includeExecDir && process.execPath ? dirname(process.execPath) : '';
+  const dirEntries = buildHostSearchDirEntries(env, {
+    platform,
+    includeExecDir: options.includeExecDir,
+    preferLocalBin: true,
+    bypassCache: options.bypassCache,
+  });
 
   for (const binName of list) {
     if (!binName) continue;
@@ -192,29 +229,13 @@ function collectCandidates(
       continue;
     }
     const names = platform === 'win32' ? [`${binName}.exe`, `${binName}.cmd`, binName] : [binName];
-    if (platform !== 'win32') {
-      for (const name of names) raw.push({ path: join(home, '.local', 'bin', name), source: 'local-bin' });
-    }
-    const pathEnv = env.PATH ?? '';
-    for (const dir of pathEnv.split(delimiter)) {
-      const clean = dir.trim();
-      if (!clean) continue;
-      for (const name of names) raw.push({ path: join(clean, name), source: 'path' });
-    }
-    if (platform !== 'win32') {
-      const extraUserDirs = [
-        ...(execDir ? [execDir] : []),
-        join(home, '.npm-global', 'bin'),
-        join(home, '.volta', 'bin'),
-        join(home, '.bun', 'bin'),
-        join(home, '.cargo', 'bin'),
-      ];
-      for (const dir of extraUserDirs) {
-        for (const name of names) raw.push({ path: join(dir, name), source: 'local-bin' });
-      }
-      for (const dir of ['/opt/homebrew/bin', '/usr/local/bin']) {
-        for (const name of names) raw.push({ path: join(dir, name), source: 'homebrew' });
-      }
+    for (const entry of dirEntries) {
+      const source: CliBinaryCandidate['source'] = entry.kind === 'path'
+        ? 'path'
+        : entry.kind === 'homebrew'
+          ? 'homebrew'
+          : 'local-bin';
+      for (const name of names) raw.push({ path: join(entry.dir, name), source });
     }
   }
   raw.push(...extras);
@@ -223,10 +244,16 @@ function collectCandidates(
   const out: Array<{ path: string; realPath: string; source: CliBinaryCandidate['source']; wrapper?: 'magpie' }> = [];
   for (const item of raw) {
     if (!item.path || !isExecutableFile(item.path, platform)) continue;
-    const realPath = safeRealpath(item.path) ?? item.path;
-    if (seenReal.has(realPath)) continue;
-    seenReal.add(realPath);
-    out.push({ ...item, realPath });
+    const stablePath = normalizeStableBinaryPath(item.path);
+    const effectivePath = isExecutableFile(stablePath, platform) ? stablePath : item.path;
+    const realPath = safeRealpath(effectivePath) ?? effectivePath;
+    const normReal = realPath.replace(/\\/g, '/');
+    const dedupKey = SHIM_DISPATCHER_REALPATH_RE.test(normReal)
+      ? `${basename(effectivePath).toLowerCase()}\0${realPath}`
+      : realPath;
+    if (seenReal.has(dedupKey)) continue;
+    seenReal.add(dedupKey);
+    out.push({ ...item, path: effectivePath, realPath });
   }
   return out;
 }
@@ -327,6 +354,7 @@ export class CliScanner {
   }
 
   invalidate(engine?: SessionModelEngine): void {
+    clearHostSearchDirsCache();
     if (engine) {
       this.cache.delete(engine);
     } else {
@@ -335,11 +363,16 @@ export class CliScanner {
     }
   }
 
-  private probeEnv(baseEnv: NodeJS.ProcessEnv = this.env): NodeJS.ProcessEnv {
-    return buildProbeEnv(baseEnv, {
-      platform: this.platform,
-      includeExecDir: this.includeExecDir,
-    });
+  private probeEnv(baseEnv: NodeJS.ProcessEnv = this.env, binaryPath?: string): NodeJS.ProcessEnv {
+    return binaryPath
+      ? buildRuntimeEnvForBinary(binaryPath, baseEnv, {
+        platform: this.platform,
+        includeExecDir: this.includeExecDir,
+      })
+      : buildProbeEnv(baseEnv, {
+        platform: this.platform,
+        includeExecDir: this.includeExecDir,
+      });
   }
 
   private negativeBackoffMs(failCount: number): number {
@@ -354,7 +387,7 @@ export class CliScanner {
     options: { force?: boolean; env?: NodeJS.ProcessEnv } = {},
   ): Promise<{ version?: string; status: CliVersionProbeStatus }> {
     const nowMs = this.now();
-    const fpKey = binaryFingerprintKey(realPath, args);
+    const fpKey = binaryFingerprintKey(binPath, realPath, args);
     const cached = fpKey ? this.versionCache.get(fpKey) : undefined;
     if (!options.force && cached) {
       if (cached.status === 'ok') {
@@ -365,11 +398,11 @@ export class CliScanner {
       }
     }
 
-    const result = await execVersionProbe(binPath, args, this.probeEnv(options.env ?? this.env), this.timeoutMs);
+    const result = await execVersionProbe(binPath, args, this.probeEnv(options.env ?? this.env, binPath), this.timeoutMs);
     if (fpKey) {
       const failCount = result.status === 'ok' ? 0 : (cached?.failCount ?? 0) + 1;
       const argsSuffix = `:${args.join('\0')}`;
-      const pathPrefix = `${realPath}:`;
+      const pathPrefix = `${binPath}\0${realPath}:`;
       for (const existingKey of this.versionCache.keys()) {
         if (existingKey !== fpKey && existingKey.startsWith(pathPrefix) && existingKey.endsWith(argsSuffix)) {
           this.versionCache.delete(existingKey);
@@ -480,7 +513,7 @@ export class CliScanner {
     const spec = this.catalog.get(engine);
 
     if (engine === 'claude-code') {
-      const found = collectCandidates('claude', this.env, this.platform, [], { includeExecDir: this.includeExecDir });
+      const found = collectCandidates('claude', this.env, this.platform, [], { includeExecDir: this.includeExecDir, bypassCache: options.force });
       candidates = await Promise.all(found.map(async item => {
         const probe = await this.probeBinaryVersionCached(item.path, item.realPath, ['--version'], { force: options.force });
         return {
@@ -489,7 +522,7 @@ export class CliScanner {
           versionProbe: probe.status,
         };
       }));
-      selected = candidates[0];
+      selected = selectBestCandidate(candidates);
       hostAuthDetected = detectHostClaudeAuth(this.env);
     } else if (engine === 'codex') {
       const home = this.env.HOME || homedir();
@@ -504,7 +537,7 @@ export class CliScanner {
           { path: '/Applications/Codex.app/Contents/Resources/codex', source: 'app-bundle' as const },
         ]
         : [];
-      const found = collectCandidates('codex', this.env, this.platform, [...standaloneExtra, ...macApps], { includeExecDir: this.includeExecDir });
+      const found = collectCandidates('codex', this.env, this.platform, [...standaloneExtra, ...macApps], { includeExecDir: this.includeExecDir, bypassCache: options.force });
       candidates = await Promise.all(found.map(async item => {
         const staticProbe = await readCodexBinaryVersionAsync(item.path, { allowSpawn: false });
         const probe = staticProbe.status === 'ok'
@@ -522,7 +555,7 @@ export class CliScanner {
           if (cmp !== 0) return cmp;
         } else if (a.version) return -1;
         else if (b.version) return 1;
-        return 0;
+        return candidateProbeRank(a) - candidateProbeRank(b);
       });
       selected = candidates[0];
       hostAuthDetected = detectHostCodexAuth(this.env);
@@ -530,7 +563,7 @@ export class CliScanner {
       const magpieExtras = this.platform === 'darwin' && this.includeMacAppBundles !== false && this.macAgyMagpiePath
         ? [{ path: this.macAgyMagpiePath, source: 'app-bundle' as const, wrapper: 'magpie' as const }]
         : [];
-      const found = collectCandidates('agy', this.env, this.platform, magpieExtras, { includeExecDir: this.includeExecDir });
+      const found = collectCandidates('agy', this.env, this.platform, magpieExtras, { includeExecDir: this.includeExecDir, bypassCache: options.force });
       candidates = await Promise.all(found.map(async item => {
         const versionArgs = item.wrapper === 'magpie' ? ['agy', 'run', '--version'] : ['--version'];
         const probe = await this.probeBinaryVersionCached(item.path, item.realPath, versionArgs, { force: options.force });
@@ -540,15 +573,15 @@ export class CliScanner {
           versionProbe: probe.status,
         };
       }));
-      // 优先选择原生 agy 二进制，找不到原生时再回落 Magpie 包装
-      selected = candidates.find(c => !c.wrapper) ?? candidates[0];
+      // 优先选择探测成功的原生 agy 二进制，找不到可用原生时再回落可用的 Magpie 包装
+      selected = selectBestCandidate(candidates, { preferNonWrapper: true });
       hostAuthDetected = await detectHostAgyAuth(this.env, this.agyAuth);
     } else {
       const binaries = spec?.detect.binaries ?? [engine];
       const extras = this.platform === 'darwin' && this.includeMacAppBundles !== false
         ? (spec?.detect.extraPaths ?? []).map(path => ({ path, source: 'app-bundle' as const }))
         : [];
-      const found = collectCandidates(binaries, this.env, this.platform, extras, { includeExecDir: this.includeExecDir });
+      const found = collectCandidates(binaries, this.env, this.platform, extras, { includeExecDir: this.includeExecDir, bypassCache: options.force });
       const versionArgs = spec?.detect.versionArgs ?? ['--version'];
       candidates = await Promise.all(found.map(async item => {
         const probe = await this.probeBinaryVersionCached(item.path, item.realPath, versionArgs, { force: options.force });
@@ -558,7 +591,7 @@ export class CliScanner {
           versionProbe: probe.status,
         };
       }));
-      selected = candidates[0];
+      selected = selectBestCandidate(candidates);
       hostAuthDetected = detectGenericHostAuth(spec, this.env);
     }
 
@@ -599,17 +632,19 @@ export class CliScanner {
       if (!isExecutableFile(bin, this.platform)) {
         return { ok: false, message: `找不到可执行文件：${bin}` };
       }
+      resolvedBin = normalizeStableBinaryPath(bin);
     } else {
       const found = collectCandidates(bin, mergedEnv, this.platform, [], { includeExecDir: this.includeExecDir })[0];
       if (!found) return { ok: false, message: `在 PATH 中找不到可执行文件：${bin}` };
       resolvedBin = found.path;
     }
+    const execEnv = this.probeEnv({ ...this.env, ...(customEnv ?? {}) }, resolvedBin);
     const spec = this.catalog.get(engine);
     const effectiveProtocol = options.protocol ?? spec?.protocol ?? 'acp';
     if (options.handshakeProbe && effectiveProtocol === 'pi-rpc') {
       const handshake = await probePiRpcHandshake({
         command: [resolvedBin, ...command.slice(1)],
-        env: mergedEnv,
+        env: execEnv,
         timeoutMs: this.timeoutMs,
       });
       return {
@@ -623,7 +658,7 @@ export class CliScanner {
     if (options.handshakeProbe && effectiveProtocol === 'acp') {
       const handshake = await probeAcpHandshake({
         command: [resolvedBin, ...command.slice(1)],
-        env: mergedEnv,
+        env: execEnv,
         timeoutMs: this.timeoutMs,
         preferredVersion: spec?.quirks?.acpProtocolVersion,
       });
@@ -638,7 +673,7 @@ export class CliScanner {
     const versionArgs = engine === 'agy' && /magpie/i.test(resolvedBin)
       ? ['agy', 'run', '--version']
       : (spec?.detect.versionArgs ?? ['--version']);
-    const probe = await execVersionProbe(resolvedBin, versionArgs, mergedEnv, this.timeoutMs);
+    const probe = await execVersionProbe(resolvedBin, versionArgs, execEnv, this.timeoutMs);
     if (!probe.version) {
       return {
         ok: true,

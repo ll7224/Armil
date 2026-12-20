@@ -21,6 +21,7 @@ import {
   parseStoredTokenIdentity,
 } from './agy-auth.js';
 import { withSystemProxyEnv } from './system-proxy.js';
+import { buildRuntimeEnvForBinary } from './probe-env.js';
 import {
   applyAccountEnvironment,
   cleanupAccountIsolationDir,
@@ -294,9 +295,11 @@ export class AccountAuthManager {
       mode: 'login',
       hostEnv: this.env,
     });
-    const mergedEnv = withSystemProxyEnv(applyAccountEnvironment(this.env, prepared, this.registry.runtimeEngineEnv(input.engine)));
     const baseCommand = this.commandFor(input.engine);
     const { bin, args } = buildLoginCommand(input, baseCommand);
+    const mergedEnv = withSystemProxyEnv(
+      buildRuntimeEnvForBinary(bin, applyAccountEnvironment(this.env, prepared, this.registry.runtimeEngineEnv(input.engine))),
+    );
 
     const loginId = `login-${randomUUID().slice(0, 12)}`;
     const view: LoginSessionView = {

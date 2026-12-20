@@ -20,6 +20,7 @@
 - **桌面端与发版**：
   - `pnpm desktop:dev` / `pnpm --filter agent-os-desktop build` / `pnpm desktop:build`
   - `pnpm app:deploy`（`scripts/ops/deploy-app.sh`：可选 `--pull`、签名构建、原子 `ditto` 部署、`codesign --verify`、平滑重启核心并验活 `/api/v1/health`）
+  - `pnpm release <patch|minor|major|X.Y.Z> [--push]`（见 `.agents/skills/release/SKILL.md`，Tag 驱动触发 GitHub Release 自动发版与应用内自更新，零切分支）
   - `pnpm desktop:fonts`（下载本地 `Geist` / `Geist Mono` 字体满足 CSP `self`） / `pnpm desktop:icon`（从 `icon.svg` 重新生成应用图标）
 - **构建、测试与防漂移**：
   - `pnpm build`（TypeScript 编译）

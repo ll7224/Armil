@@ -10,10 +10,10 @@
  */
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { accessSync, constants as fsConstants, realpathSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import type { IPty } from 'node-pty';
 import { AgentCatalog, DEFAULT_AGENT_CATALOG, type AgentLaunchSpec, type EngineId } from './engines/index.js';
 import { EngineAccountError } from './engine-account-registry.js';
@@ -170,9 +170,49 @@ function redactInstallOutput(raw: string): string {
     .replace(/((?:api[_-]?key|token|secret|password|authorization)\s*[:=]\s*)(["']?)[^\s"',;}{]+(\2)/gi, '$1$2***$3');
 }
 
-function formatInstallOutputTail(raw: string): string {
-  const safe = redactInstallOutput(stripAnsi(raw).replace(/\r\n?/g, '\n')).trim();
+function collapseCarriageReturns(raw: string): string {
+  return raw
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map(line => {
+      if (!line.includes('\r')) return line;
+      const frames = line.split('\r');
+      for (let i = frames.length - 1; i >= 0; i--) {
+        if (frames[i]!.length > 0) return frames[i]!;
+      }
+      return '';
+    })
+    .join('\n');
+}
+
+export function formatInstallOutputTail(raw: string): string {
+  const safe = redactInstallOutput(collapseCarriageReturns(stripAnsi(raw))).trim();
   return safe.length > MAX_OUTPUT_CHARS ? safe.slice(-MAX_OUTPUT_CHARS) : safe;
+}
+
+function diagnoseInstallFailureMessage(verb: string, code: number, outputTail: string, manager: InstallManagerKind): string {
+  const resumeHint = manager === 'brew' ? '（Homebrew 支持断点续传）' : '';
+  if (/returned error:\s*(?:404|410)\b|HTTP\/[0-9.]+\s+(?:404|410)\b/i.test(outputTail)) {
+    return `${verb}命令退出异常（exit ${code}）：上游安装包地址不存在（HTTP 404），可能该版本尚未同步或已下架，详情见下方日志`;
+  }
+  if (/returned error:\s*(?:403|451)\b|HTTP\/[0-9.]+\s+(?:403|451)\b/i.test(outputTail)) {
+    return `${verb}命令退出异常（exit ${code}）：上游拒绝访问（HTTP 403），请确认系统代理已开启且出口地区可用，详情见下方日志`;
+  }
+  const serverErrMatch = /returned error:\s*(429|5\d\d)\b|HTTP\/[0-9.]+\s+(429|5\d\d)\b/i.exec(outputTail);
+  if (serverErrMatch) {
+    const httpCode = serverErrMatch[1] ?? serverErrMatch[2];
+    return `${verb}命令退出异常（exit ${code}）：上游源服务暂时异常（HTTP ${httpCode}），请稍后重试，详情见下方日志`;
+  }
+  if (/SSL_ERROR_SYSCALL|SSL_connect|TLS handshake|curl:\s*\((?:35|56|52)\)|Connection reset by peer/i.test(outputTail)) {
+    return `${verb}命令退出异常（exit ${code}）：TLS 握手或连接被中断，建议检查或切换代理节点后重试${resumeHint}，详情见下方日志`;
+  }
+  if (/curl:\s*\((?:28|18|7)\)|Operation timed out|Connection timed out|Failed to connect/i.test(outputTail)) {
+    return `${verb}命令退出异常（exit ${code}）：网络连接或下载超时，建议检查网络或代理吞吐后重试${resumeHint}，详情见下方日志`;
+  }
+  if (/Download failed on Cask|Download failed:\s*https?:\/\//i.test(outputTail)) {
+    return `${verb}命令退出异常（exit ${code}）：安装包下载失败${resumeHint}，请查看下方日志确认网络、代理或上游源状态`;
+  }
+  return `${verb}命令退出异常（exit ${code}），请查看下方日志`;
 }
 
 function isExecutableFile(path: string): boolean {
@@ -184,8 +224,15 @@ function isExecutableFile(path: string): boolean {
   }
 }
 
-export function buildInstallSearchDirs(env: NodeJS.ProcessEnv = process.env): string[] {
-  return buildHostSearchDirs(env, { includeExecDir: true, includeSystemFallback: true });
+export function buildInstallSearchDirs(
+  env: NodeJS.ProcessEnv = process.env,
+  options: { prependDirs?: readonly string[] } = {},
+): string[] {
+  return buildHostSearchDirs(env, {
+    includeExecDir: true,
+    includeSystemFallback: true,
+    ...(options.prependDirs?.length ? { prependDirs: options.prependDirs } : {}),
+  });
 }
 
 export function resolveExecutableOnHost(binary: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
@@ -437,6 +484,8 @@ export class CliInstallManager {
       targetVersion?: string;
       verifiedBrewPackage?: string;
       verifiedStandaloneBinary?: string;
+      verifiedNpmBinary?: string;
+      preferredBinDir?: string;
       onSucceeded?: (engine: EngineId, ctx: { isCancelled: () => boolean }) => Promise<CliInstallVerifyResult>;
     },
   ): CliInstallSessionView {
@@ -454,6 +503,13 @@ export class CliInstallManager {
     if (!command || !isAllowedUpgradeCommand(command, spec, options.verifiedBrewPackage, options.verifiedStandaloneBinary)) {
       throw new EngineAccountError(400, `${spec.meta.displayName} 的升级命令未通过安全白名单校验`);
     }
+    if (options.verifiedNpmBinary !== undefined) {
+      const cleanNpm = options.verifiedNpmBinary.trim();
+      const base = basename(cleanNpm).toLowerCase();
+      if (!cleanNpm || !isAbsolute(cleanNpm) || SHELL_META_RE.test(cleanNpm) || (base !== 'npm' && base !== 'npm.cmd')) {
+        throw new EngineAccountError(400, `${spec.meta.displayName} 的目标 npm 路径未通过安全校验`);
+      }
+    }
 
     return this.launchSession({
       spec,
@@ -462,6 +518,8 @@ export class CliInstallManager {
       previousVersion: options.previousVersion,
       targetVersion: options.targetVersion,
       verifiedStandaloneBinary: options.verifiedStandaloneBinary,
+      verifiedNpmBinary: options.verifiedNpmBinary,
+      preferredBinDir: options.preferredBinDir,
       onSucceeded: options.onSucceeded,
     });
   }
@@ -473,16 +531,50 @@ export class CliInstallManager {
     previousVersion?: string;
     targetVersion?: string;
     verifiedStandaloneBinary?: string;
+    verifiedNpmBinary?: string;
+    preferredBinDir?: string;
     onSucceeded?: (engine: EngineId, ctx: { isCancelled: () => boolean }) => Promise<CliInstallVerifyResult>;
   }): CliInstallSessionView {
     const { spec, action, command } = input;
     const isUpgrade = action === 'upgrade';
     const verb = isUpgrade ? '升级' : '安装';
 
+    const verifiedNpmBin = isUpgrade ? input.verifiedNpmBinary?.trim() : undefined;
+    const preferredBinDir = input.preferredBinDir?.trim() || (verifiedNpmBin ? dirname(verifiedNpmBin) : undefined);
+    const effectiveBaseEnv = preferredBinDir
+      ? { ...this.baseEnv, PATH: [preferredBinDir, this.baseEnv.PATH ?? ''].filter(Boolean).join(delimiter) }
+      : this.baseEnv;
+
     const standaloneBin = isUpgrade && spec.id === 'codex' ? input.verifiedStandaloneBinary?.trim() : undefined;
+    const classified = classifyInstallCommand(command);
+
+    // 严格同源 npm 锁定：当升级目标绑定了特定 Node 版本目录时，绝不静默回退到宿主其他版本的 npm
+    let lockedNpmBin: string | undefined;
+    let lockedNpmPrefix: string | undefined;
+    if (isUpgrade && !standaloneBin && classified.manager === 'npm' && (verifiedNpmBin || preferredBinDir)) {
+      const npmName = preferredBinDir && /^[A-Za-z]:[\\/]/.test(preferredBinDir) ? 'npm.cmd' : 'npm';
+      lockedNpmBin = verifiedNpmBin || join(preferredBinDir!, npmName);
+      const lockedDir = dirname(lockedNpmBin);
+      const dirExists = existsSync(lockedDir);
+      if ((!this.spawnRunner || dirExists) && !isExecutableFile(lockedNpmBin)) {
+        throw new EngineAccountError(
+          409,
+          `当前 CLI 所属的 Node 环境缺少可执行 npm（${lockedNpmBin}），已阻止回退到其他版本 npm`,
+        );
+      }
+      if (basename(lockedDir) === 'bin') {
+        const candidatePrefix = dirname(lockedDir);
+        if (!dirExists || existsSync(join(candidatePrefix, 'lib', 'node_modules'))) {
+          lockedNpmPrefix = candidatePrefix;
+        }
+      }
+    }
+
     const prereq = standaloneBin
-      ? detectInstallPrereq(standaloneBin, this.baseEnv)
-      : detectInstallPrereq(command, this.baseEnv);
+      ? detectInstallPrereq(standaloneBin, effectiveBaseEnv)
+      : lockedNpmBin
+        ? { manager: 'npm' as const, binary: 'npm', available: true, binaryPath: lockedNpmBin, detail: 'npm 已就绪' }
+        : detectInstallPrereq(command, effectiveBaseEnv);
     if (!this.spawnRunner && !prereq.available) {
       throw new EngineAccountError(409, prereq.detail);
     }
@@ -491,22 +583,36 @@ export class CliInstallManager {
     const parts = useShell || standaloneBin ? [] : splitSimpleCommand(command);
     const resolvedBin = standaloneBin
       ? standaloneBin
-      : (useShell ? '/bin/sh' : (prereq.binaryPath ?? parts[0] ?? prereq.binary));
+      : lockedNpmBin
+        ? lockedNpmBin
+        : (useShell ? '/bin/sh' : (prereq.binaryPath ?? parts[0] ?? prereq.binary));
     const args = standaloneBin
       ? ['update']
       : (useShell ? ['-c', command] : parts.slice(1));
 
-    const searchPath = buildInstallSearchDirs(this.baseEnv).join(delimiter);
-    // 升级 Homebrew 包时不默认注入 HOMEBREW_NO_AUTO_UPDATE=1，避免 brew 命中本地旧索引空跑退出 0
-    const homebrewAutoUpdateEnv = isUpgrade && prereq.manager === 'brew'
-      ? (this.baseEnv.HOMEBREW_NO_AUTO_UPDATE !== undefined ? { HOMEBREW_NO_AUTO_UPDATE: this.baseEnv.HOMEBREW_NO_AUTO_UPDATE } : {})
-      : { HOMEBREW_NO_AUTO_UPDATE: this.baseEnv.HOMEBREW_NO_AUTO_UPDATE ?? '1' };
+    const searchPath = buildInstallSearchDirs(this.baseEnv, {
+      ...(preferredBinDir ? { prependDirs: [preferredBinDir] } : {}),
+    }).join(delimiter);
+    // 升级 Homebrew 包时不默认注入 HOMEBREW_NO_AUTO_UPDATE=1，避免 brew 命中本地旧索引空跑退出 0；
+    // 同时对 Homebrew 默认关闭并发静默下载队列（HOMEBREW_DOWNLOAD_CONCURRENCY=1），避免吞掉 curl 真实 stderr 与 20fps spinner 刷屏
+    const homebrewEnv: NodeJS.ProcessEnv = {
+      ...(isUpgrade && prereq.manager === 'brew'
+        ? (this.baseEnv.HOMEBREW_NO_AUTO_UPDATE !== undefined ? { HOMEBREW_NO_AUTO_UPDATE: this.baseEnv.HOMEBREW_NO_AUTO_UPDATE } : {})
+        : { HOMEBREW_NO_AUTO_UPDATE: this.baseEnv.HOMEBREW_NO_AUTO_UPDATE ?? '1' }),
+      ...(prereq.manager === 'brew'
+        ? { HOMEBREW_DOWNLOAD_CONCURRENCY: this.baseEnv.HOMEBREW_DOWNLOAD_CONCURRENCY ?? '1' }
+        : {}),
+    };
+    const npmPrefixEnv: NodeJS.ProcessEnv = lockedNpmPrefix
+      ? { npm_config_prefix: lockedNpmPrefix, NPM_CONFIG_PREFIX: lockedNpmPrefix }
+      : {};
     const mergedEnv = withSystemProxyEnv({
       ...this.baseEnv,
       PATH: searchPath,
       CI: '1',
       NO_COLOR: '1',
-      ...homebrewAutoUpdateEnv,
+      ...homebrewEnv,
+      ...npmPrefixEnv,
     });
 
     const installId = `${isUpgrade ? 'upg' : 'inst'}_${randomUUID().slice(0, 12)}`;
@@ -583,7 +689,10 @@ export class CliInstallManager {
         if (internal.view.status === 'cancelled') return;
         internal.view.exitCode = code;
         if (code !== 0) {
-          finishWithError(`${verb}命令退出异常（exit ${code}），请查看下方日志`, code);
+          finishWithError(
+            diagnoseInstallFailureMessage(verb, code, internal.view.outputTail, prereq.manager),
+            code,
+          );
           return;
         }
         internal.view.status = 'verifying';

@@ -33,6 +33,7 @@ owns:
   - scripts/ops/deploy-app.sh
   - scripts/ops/bundle-sidecar-core.mjs
   - scripts/ops/package-dmg.sh
+  - scripts/ops/release.ts
   - scripts/ops/check-feature-map.ts
 touches:
   - file: desktop/src-tauri/src/lib.rs
@@ -42,6 +43,7 @@ tests:
   - tests/task-center.test.mjs
   - tests/core-runtime-restart.test.mjs
   - tests/desktop-core-sync-and-restart.test.mjs
+  - tests/desktop-app-updater.test.mjs
   - tests/setup.test.mjs
   - tests/retention.test.mjs
   - tests/ops-backup.test.mjs
@@ -61,7 +63,7 @@ specs:
   - **控制核心常驻进程**（`pnpm start:center`）：加载配置与桌面覆盖、执行 SQLite 只追加迁移与备份、获取基于进程启动身份的单核心锁、启动调度器与 HTTP/SSE/OpenAPI 3.1 总线。
   - **运行时自省与一键平滑重启**：`GET /api/v1/health` 透出 `coreVersion / schemaVersion / buildCommit / pid / managedBy / codeUpdatePending / configRestartRequired`；`POST /api/v1/core/restart` 优雅退出由托管宿主（`launchd / systemd / docker / sidecar`）拉起新版本，桌面 `core-sync.ts` 驱动版本横幅、行内确认与旧核心降级重发。
   - **桌面端通讯客户端**：`desktop/src/api.ts`（`CoreClient` Bearer 请求）、`sse.ts`（fetch 读 SSE + `Last-Event-ID` 补发）、`live-board.ts`（断线退避重连）、`types.ts`（公共前端协议类型）。
-  - **标准部署、保留清理与防漂移校验**：`pnpm app:deploy` 一站签名部署并重启核心、`center:{health,backup,migrate}`、`RetentionService` 分级清理与 `pnpm map:check` 架构防漂移检查。
+  - **标准部署、自动发版、保留清理与防漂移校验**：`pnpm app:deploy` 本地签名部署、`pnpm release <patch|minor|major|X.Y.Z> [--push]` + `.github/workflows/release.yml` 自动构建发布 GitHub Release（`Armil-<ver>-arm64.dmg` + `Armil-darwin-arm64.zip` + `latest.json` + `SHA256SUMS`）、`center:{health,backup,migrate}`、`RetentionService` 分级清理与 `pnpm map:check` 架构防漂移检查。
 - **明确不管（Non-goals）**：
   - 工厂流水线/门禁/容器 Worker/总协调的专用业务实现虽仍在 `main.ts / http.ts / store.ts` 挂载接线，但其专属模块归 [deprecated-factory-and-coordination.md](./deprecated-factory-and-coordination.md) 并受依赖棘轮约束。
 
@@ -82,8 +84,8 @@ specs:
   - `http.ts`（`/api/v1/health`、`/api/v1/core/restart`、`/api/v1/events`、`/api/v1/openapi.json` 及全局鉴权路由）、`api-contract.ts`（Zod/OpenAPI 3.1 契约）。
 - **桌面通讯与版本同步（`desktop/src/`）**：
   - `api.ts`（`CoreClient`、`healthInfo`、`restartCore`、`cockpitSession`）、`sse.ts`、`live-board.ts`、`core-sync.ts`、`types.ts`；首次升级兜底调用 Tauri `restart_local_launchd_core`。
-- **运维与防漂移脚本（`scripts/ops/`）**：
-  - `deploy-app.sh`、`health.ts`、`backup.ts`、`migrate.ts`、`check-feature-map.ts`。
+- **运维、发版与防漂移脚本（`scripts/ops/`）**：
+  - `deploy-app.sh`、`package-dmg.sh`、`release.ts`、`bundle-sidecar-core.mjs`、`health.ts`、`backup.ts`、`migrate.ts`、`check-feature-map.ts`。
 
 ## 4. 运行时如何到达（How to Reach It）
 

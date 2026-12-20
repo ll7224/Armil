@@ -35,6 +35,7 @@ import {
 import { resolveMidTurnInputCapability, type FollowUpQueueSnapshot } from './session-followup-queue.js';
 import { codexBusy, codexClearGoal, codexCompact, CodexDriver, codexApprovalLine, codexEndedRequests, codexNeedsServiceTierSync, codexPauseGoal, codexResumeGoal, codexSetGoal, isCodexRolloutFile, readCodexPrompt, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexStartReview, codexTurnSettings, readCodexState, saveCodexPrompt, type CodexSkillInput, type CodexWakeupGoalAction } from './codex-live.js';
 import { readCodexBinaryVersion, resolveCodexBinary, resolveCodexCommand } from './codex-bin.js';
+import { buildRuntimeEnvForBinary } from './probe-env.js';
 import {
   DEFAULT_AUTO_RETIRE_OUTDATED_CODEX,
   DEFAULT_DELEGATION_LONG_RUN_REMIND_MINUTES,
@@ -3356,7 +3357,8 @@ export class LocalStageExecutor implements StageExecutor {
       mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 });
       stdout = openSync(logPath, 'a', 0o600);
       stderr = openSync(join(dirname(logPath), `attempt-${stage.attempts}.stderr.log`), 'a', 0o600);
-      const env: NodeJS.ProcessEnv = withSystemProxyEnv({ ...accountMergedEnv, ...(isolatedAgyEnv ?? {}) });
+      const runtimeBaseEnv = buildRuntimeEnvForBinary(command[0], { ...accountMergedEnv, ...(isolatedAgyEnv ?? {}) });
+      const env: NodeJS.ProcessEnv = withSystemProxyEnv(runtimeBaseEnv);
       delete env.CLAUDECODE; delete env.CLAUDE_CODE_ENTRYPOINT;
       // 机械级深度=1 守卫：子会话清除所有 YANSHI_COLLAB_* 环境变量并剥离 local-bin；仅开启协作的父会话注入轻 CLI、MCP 脚本路径与 File-Box 凭据
       delete env.YANSHI_COLLAB_DIR;

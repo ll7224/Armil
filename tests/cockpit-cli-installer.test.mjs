@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -8,6 +8,7 @@ import {
   CliInstallManager,
   classifyInstallCommand,
   detectInstallPrereq,
+  formatInstallOutputTail,
 } from '../src/task-center/cli-installer.ts';
 import { CliUpdateManager } from '../src/task-center/cli-updater.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
@@ -438,13 +439,14 @@ test('CliInstallManager enforces built-in whitelist, redacts output, supports ca
   assert.equal(noopFinal.install.retiredSessions, 0);
   assert.equal(retiredCalls.length, 1, 'unchanged version must not call reconcileEngineVersionChange again');
 
-  // M4: brew upgrade must NOT force HOMEBREW_NO_AUTO_UPDATE=1
+  // M4: brew upgrade must NOT force HOMEBREW_NO_AUTO_UPDATE=1 and sets HOMEBREW_DOWNLOAD_CONCURRENCY=1 by default
   const brewUpgrade = cliInstaller.startUpgrade('goose', {
     command: 'brew upgrade block-goose-cli',
     verifiedBrewPackage: 'block-goose-cli',
   });
   assert.equal(brewUpgrade.status, 'running');
   assert.equal(controlled.handles[5].input.env.HOMEBREW_NO_AUTO_UPDATE, undefined);
+  assert.equal(controlled.handles[5].input.env.HOMEBREW_DOWNLOAD_CONCURRENCY, '1');
   cliInstaller.cancelInstall(brewUpgrade.installId);
 
   // L7: brew upgrade targeting an unverified/mismatched formula is rejected with 400
@@ -502,4 +504,152 @@ test('CliInstallManager enforces built-in whitelist, redacts output, supports ca
   assert.equal(switchedCodex.version, '0.178.0');
   assert.equal(switchedCodex.updateInfo?.status, 'up-to-date');
   assert.equal(switchedCodex.updateInfo?.installOrigin, 'npm');
+});
+
+test('CliInstallManager collapses carriage-return spinner frames, surfaces proxy/TLS brew diagnostics, and binds preferredBinDir on npm upgrades', () => {
+  const collapsed = formatInstallOutputTail(
+    '$ brew upgrade --cask claude-code\r\n\x1b[34m⠋\x1b[0m Cask claude-code Downloading 10KB\r\x1b[34m⠙\x1b[0m Cask claude-code Downloading 192.8KB\r\x1b[31m✘\x1b[0m Cask claude-code Downloading 192.8KB\nError: Download failed on Cask \'claude-code\'\n',
+  );
+  const lines = collapsed.split('\n');
+  assert.equal(lines.length, 3, `spinner frames must collapse into one line, got:\n${collapsed}`);
+  assert.match(lines[1], /^✘ Cask claude-code Downloading 192\.8KB$/);
+
+  const controlled = createControlledSpawn();
+  const mgr = new CliInstallManager({
+    env: { PATH: '' },
+    spawnRunner: controlled.spawnRunner,
+  });
+
+  // 1. Brew TLS failure surfaces actionable proxy/resume diagnostic
+  const brewSess = mgr.startUpgrade('claude-code', {
+    command: 'brew upgrade --cask claude-code',
+    verifiedBrewPackage: 'claude-code',
+  });
+  assert.equal(controlled.handles[0].input.env.HOMEBREW_DOWNLOAD_CONCURRENCY, '1');
+  controlled.handles[0].emitData('curl: (35) LibreSSL SSL_connect: SSL_ERROR_SYSCALL in connection to downloads.claude.ai:443\nError: Download failed on Cask \'claude-code\'\n');
+  controlled.handles[0].emitExit(1);
+  const failedBrew = mgr.getSession(brewSess.installId);
+  assert.equal(failedBrew.status, 'failed');
+  assert.match(failedBrew.error, /代理节点/);
+  assert.match(failedBrew.error, /断点续传/);
+
+  // 2. preferredBinDir is prepended to PATH and locks resolved npm binary to that exact directory
+  const fnmBinDir = '/Users/dev/Library/Application Support/fnm/node-versions/v22.14.0/installation/bin';
+  const npmSess = mgr.startUpgrade('gemini-cli', {
+    command: 'npm install -g @google/gemini-cli@latest',
+    preferredBinDir: fnmBinDir,
+  });
+  const npmPath = controlled.handles[1].input.env.PATH;
+  assert.equal(npmPath.split(':')[0], fnmBinDir);
+  assert.equal(controlled.handles[1].input.binary, `${fnmBinDir}/npm`);
+  mgr.cancelInstall(npmSess.installId);
+
+  // 3. P2-2: Brew HTTP 404 / 503 / timeout / generic cask errors must not be misdiagnosed as TLS/proxy handshake errors
+  const brew404 = mgr.startUpgrade('claude-code', {
+    command: 'brew upgrade --cask claude-code',
+    verifiedBrewPackage: 'claude-code',
+  });
+  controlled.handles[2].emitData('curl: (22) The requested URL returned error: 404\nError: Download failed on Cask \'claude-code\' with message: Download failed: https://example.com/claude\n');
+  controlled.handles[2].emitExit(1);
+  const failed404 = mgr.getSession(brew404.installId);
+  assert.match(failed404.error, /HTTP 404/);
+  assert.doesNotMatch(failed404.error, /TLS|切换代理/);
+
+  const brew503 = mgr.startUpgrade('claude-code', {
+    command: 'brew upgrade --cask claude-code',
+    verifiedBrewPackage: 'claude-code',
+  });
+  controlled.handles[3].emitData('curl: (22) The requested URL returned error: 503\nError: Download failed on Cask \'claude-code\'\n');
+  controlled.handles[3].emitExit(1);
+  assert.match(mgr.getSession(brew503.installId).error, /HTTP 503/);
+
+  const brewGeneric = mgr.startUpgrade('claude-code', {
+    command: 'brew upgrade --cask claude-code',
+    verifiedBrewPackage: 'claude-code',
+  });
+  controlled.handles[4].emitData('Error: Download failed on Cask \'claude-code\' with message: Download failed: https://example.com/claude\n');
+  controlled.handles[4].emitExit(1);
+  const failedGeneric = mgr.getSession(brewGeneric.installId);
+  assert.match(failedGeneric.error, /安装包下载失败/);
+  assert.doesNotMatch(failedGeneric.error, /TLS/);
+});
+
+test('P1-2 regression: CliInstallManager strictly locks npm upgrade to owning Node installation and refuses cross-version fallback', t => {
+  const root = mkdtempSync(join(tmpdir(), 'cli-installer-strict-npm-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const hostNvmBin = join(root, '.nvm', 'versions', 'node', 'v24.14.0', 'bin');
+  const fnmV20Bin = join(root, 'fnm', 'node-versions', 'v20.0.0', 'installation', 'bin');
+  const fnmV22Install = join(root, 'fnm', 'node-versions', 'v22.0.0', 'installation');
+  const fnmV22Bin = join(fnmV22Install, 'bin');
+  const fnmV22Mod = join(fnmV22Install, 'lib', 'node_modules', '@google', 'gemini-cli', 'dist');
+  const localBin = join(root, '.local', 'bin');
+
+  mkdirSync(hostNvmBin, { recursive: true });
+  mkdirSync(fnmV20Bin, { recursive: true });
+  mkdirSync(fnmV22Bin, { recursive: true });
+  mkdirSync(fnmV22Mod, { recursive: true });
+  mkdirSync(localBin, { recursive: true });
+
+  // Host nvm has npm, localBin ALSO has an unrelated npm, fnm v22 has its own npm, fnm v20 is MISSING npm
+  for (const p of [join(hostNvmBin, 'npm'), join(localBin, 'npm'), join(fnmV22Bin, 'npm'), join(fnmV22Bin, 'node'), join(fnmV20Bin, 'node')]) {
+    writeFileSync(p, '#!/bin/sh\necho 10.9.0\n', { mode: 0o755 });
+    chmodSync(p, 0o755);
+  }
+  const realGeminiEntry = join(fnmV22Mod, 'index.js');
+  writeFileSync(realGeminiEntry, '#!/usr/bin/env node\n', { mode: 0o755 });
+  chmodSync(realGeminiEntry, 0o755);
+  const localGeminiSymlink = join(localBin, 'gemini');
+  symlinkSync(realGeminiEntry, localGeminiSymlink);
+
+  const updater = new CliUpdateManager({
+    env: { HOME: root, PATH: `${localBin}:${hostNvmBin}` },
+  });
+  const controlled = createControlledSpawn();
+  const installer = new CliInstallManager({
+    env: { HOME: root, PATH: `${localBin}:${hostNvmBin}` },
+    spawnRunner: controlled.spawnRunner,
+  });
+
+  // Scenario A: ~/.local/bin/gemini -> fnm v22 package, while ~/.local/bin/npm also exists -> must select fnm v22 npm, NOT ~/.local/bin/npm
+  const planA = updater.resolvePlanForTarget({
+    engine: 'gemini-cli',
+    installed: true,
+    selectedPath: localGeminiSymlink,
+    realPath: realGeminiEntry,
+  });
+  assert.equal(planA.canUpgradeInApp, true);
+  assert.equal(planA.preferredBinDir, fnmV22Bin);
+  assert.equal(planA.verifiedNpmBinary, join(fnmV22Bin, 'npm'));
+
+  const sessA = installer.startUpgrade('gemini-cli', {
+    command: planA.upgradeCommand,
+    preferredBinDir: planA.preferredBinDir,
+    verifiedNpmBinary: planA.verifiedNpmBinary,
+  });
+  assert.equal(controlled.handles[0].input.binary, join(fnmV22Bin, 'npm'));
+  assert.equal(controlled.handles[0].input.env.npm_config_prefix, fnmV22Install);
+  installer.cancelInstall(sessA.installId);
+
+  // Scenario B: CLI in fnm v20 where v20/bin/npm is missing -> plan refuses upgrade AND installer throws 409 instead of falling back to host nvm v24 npm
+  const v20Gemini = join(fnmV20Bin, 'gemini');
+  writeFileSync(v20Gemini, '#!/usr/bin/env node\n', { mode: 0o755 });
+  chmodSync(v20Gemini, 0o755);
+  const planB = updater.resolvePlanForTarget({
+    engine: 'gemini-cli',
+    installed: true,
+    selectedPath: v20Gemini,
+    realPath: v20Gemini,
+  });
+  assert.equal(planB.canUpgradeInApp, false);
+  assert.match(planB.reason, /缺少可执行 npm/);
+
+  assert.throws(
+    () => installer.startUpgrade('gemini-cli', {
+      command: 'npm install -g @google/gemini-cli@latest',
+      preferredBinDir: fnmV20Bin,
+    }),
+    err => err.status === 409 && /缺少可执行 npm/.test(err.message),
+  );
+  assert.equal(controlled.handles.length, 1, 'must never spawn fallback nvm v24 npm');
 });
