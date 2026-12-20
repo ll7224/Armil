@@ -133,14 +133,19 @@ cp "$DMG_PATH" "$RELEASE_DIR/$(basename "$DMG_PATH")"
 echo "[desktop:dmg] 打包应用内自更新归档：$ZIP_PATH"
 ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$ZIP_PATH"
 
-./node_modules/.bin/tsx "$root/scripts/ops/release.ts" manifest \
+set -- manifest \
   --version "$VERSION" \
   --out-dir "$RELEASE_DIR" \
   --dmg "$RELEASE_DIR/$(basename "$DMG_PATH")" \
-  --zip "$ZIP_PATH" \
-  ${ARMIL_RELEASE_REPO:+--repo "$ARMIL_RELEASE_REPO"} \
-  ${ARMIL_RELEASE_NOTES:+--notes "$ARMIL_RELEASE_NOTES"}
+  --zip "$ZIP_PATH"
+if [ -n "${ARMIL_RELEASE_REPO:-}" ]; then
+  set -- "$@" --repo "$ARMIL_RELEASE_REPO"
+fi
+if [ -n "${ARMIL_RELEASE_NOTES:-}" ]; then
+  set -- "$@" --notes "$ARMIL_RELEASE_NOTES"
+fi
+./node_modules/.bin/tsx "$root/scripts/ops/release.ts" "$@"
 
 shasum -a 256 "$DMG_PATH" "$ZIP_PATH"
-echo "[desktop:dmg] 完成：$DMG_PATH"
-echo "[desktop:dmg] 自更新发布目录已就绪：$RELEASE_DIR（含 $(basename "$ZIP_PATH") / latest.json / SHA256SUMS）"
+echo "[desktop:dmg] 完成：${DMG_PATH}"
+echo "[desktop:dmg] 自更新发布目录已就绪：${RELEASE_DIR}（含 $(basename "$ZIP_PATH") / latest.json / SHA256SUMS）"
