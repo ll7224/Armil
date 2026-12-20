@@ -102,6 +102,18 @@ jobs:
                 process.exit(1);
               }
             }
+            const cargoToml = fs.readFileSync("desktop/src-tauri/Cargo.toml", "utf8");
+            const tomlMatch = /\[package\][\s\S]*?\nversion\s*=\s*"([^"]+)"/.exec(cargoToml);
+            if (!tomlMatch || tomlMatch[1] !== want) {
+              console.error(`版本不一致：desktop/src-tauri/Cargo.toml 为 ${tomlMatch ? tomlMatch[1] : "未找到"}，但标签要求 ${want}`);
+              process.exit(1);
+            }
+            const cargoLock = fs.readFileSync("desktop/src-tauri/Cargo.lock", "utf8");
+            const lockMatch = /\[\[package\]\]\r?\nname = "agent-os-desktop"\r?\nversion = "([^"]+)"/.exec(cargoLock);
+            if (!lockMatch || lockMatch[1] !== want) {
+              console.error(`版本不一致：desktop/src-tauri/Cargo.lock (agent-os-desktop) 为 ${lockMatch ? lockMatch[1] : "未找到"}，但标签要求 ${want}`);
+              process.exit(1);
+            }
           '
 
       - name: Run architecture, build & Rust unit gates
