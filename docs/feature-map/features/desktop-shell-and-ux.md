@@ -3,11 +3,12 @@ id: desktop-shell-and-ux
 title: 桌面端原生外壳、连接、通知与视觉渲染规范
 status: active
 group: platform
-summary: Tauri 2 Rust 原生桥（钥匙串/深链接/macOS 通知/外部打开）、连接切换、会话滚动锚定及 DESIGN.md 视觉与 WKWebView 验收约束
-keywords: [desktop, tauri, rust, keychain, deep-link, notification, scroll, design, css, wkwebview, fonts, icon, connect]
+summary: Tauri 2 Rust 原生桥（钥匙串/原地自更新/深链接/macOS 通知/外部打开）、连接切换、会话滚动锚定及 DESIGN.md 视觉与 WKWebView 验收约束
+keywords: [desktop, tauri, rust, keychain, updater, release, deep-link, notification, scroll, design, css, wkwebview, fonts, icon, connect]
 owns:
   - desktop/src-tauri/src/**
   - desktop/src/main.ts
+  - desktop/src/app-updater.ts
   - desktop/src/sidecar-core.ts
   - desktop/src/hosts.ts
   - desktop/src/credentials.ts
@@ -33,6 +34,7 @@ touches:
     anchors:
       - Geist
 tests:
+  - tests/desktop-app-updater.test.mjs
   - tests/desktop-native-dialogs.test.mjs
   - tests/desktop-session-log-scroll.test.mjs
   - tests/desktop-core-switch-dom.test.mjs
@@ -52,7 +54,7 @@ specs:
 ## 1. 功能边界（What Exists & Non-goals）
 
 - **当前提供**：
-  - **Tauri 2 macOS 原生外壳**（`desktop/src-tauri/src/`）：macOS 钥匙串读写令牌（`agent-os.task-center`）、`CoreSupervisor` 内嵌 Sidecar Core 托管（`sidecar_core_status / ensure_sidecar_core / stop_sidecar_core`）、`armil://session/<id>` 与 `agent-os://task/<id>` 深链接、macOS 原生 `UNUserNotificationCenter` 通知桥与点击聚焦、白名单外部应用/终端拉起、本地 CLI 只读探测与首次升级 `restart_local_launchd_core` 窄命令。
+  - **Tauri 2 macOS 原生外壳**（`desktop/src-tauri/src/`）：macOS 钥匙串读写令牌（`agent-os.task-center`）、`CoreSupervisor` 内嵌 Sidecar Core 托管（`sidecar_core_status / ensure_sidecar_core / stop_sidecar_core`）、`AppUpdater` 应用内原地自更新（GitHub Release `latest.json` 检查、系统代理 + 60s 零字节失速保护断点续传、`SHA-256`/可选 Ed25519 校验、`codesign --verify --deep --strict` 与同签名者校验、APFS `renamex_np(RENAME_SWAP)` 原子换包 + 运行中旧包退役至 `.armil-update-retired/<pid>/bundle`、管理员提权兜底与独立退避重拉起）、`armil://session/<id>` 与 `agent-os://task/<id>` 深链接、macOS 原生 `UNUserNotificationCenter` 通知桥与点击聚焦、白名单外部应用/终端拉起、本地 CLI 只读探测与 `restart_local_launchd_core`。
   - **连接、多主机切换与凭证管理**：`HostRegistry` 管理多台 Mac 主机列表（每台绑定独立 `keychainAccount` + `credentialRevision` 防异步 401 误删），`switchHost()` 原子切换活跃 SSE、桌面心跳与偏好作用域；`scopedOpener` / `scopedSessionTerminal` 双层收口远端本机外壳能力；支持 `armil://session/<id>?host=`、`armil://host?host=` 与原生通知 `hostId` 跨机路由。
   - **会话日志滚动引擎**：`SessionLogScroll` 统一处理进入贴底、向上阅读即刻脱底、视口顶边元素锚点保持与点击重绘不跳动。
   - **全局视觉系统与资产**：严格遵守 [DESIGN.md](../../../desktop/DESIGN.md)（苹果极简、90/10 中性色、Geist 本地字体、4px 硬栅格、Reicon 18/1.5/24、Markdown 方案 C「对话」排版与代码块复制）。
@@ -72,9 +74,9 @@ specs:
 ## 3. 端到端代码导航（Code Map）
 
 - **Tauri 2 Rust 原生桥（`desktop/src-tauri/src/`）**：
-  - `lib.rs`（全部 `#[tauri::command]` 导出）、`core_supervisor.rs`（内置托管核心与钥匙串自愈）、`main.rs`、`notifications.rs`、`open_external.rs`、`session_terminal.rs`、`local_cli.rs`。
+  - `lib.rs`（全部 `#[tauri::command]` 导出）、`core_supervisor.rs`（内置托管核心与钥匙串自愈）、`app_updater.rs`（应用内原地自更新与原子换包重启）、`main.rs`、`notifications.rs`、`open_external.rs`、`session_terminal.rs`、`local_cli.rs`。
 - **桌面前端底座（`desktop/src/`）**：
-  - `main.ts`（启动迁移、首次即开即用拉起内置核心、原子 `switchHost` 与深链/通知 `hostId` 路由）、`sidecar-core.ts`、`hosts.ts`（`HostRegistry`、CSP 端点校验、远端配对兑换与轻探）、`credentials.ts`、`deep-link.ts`、`notifications.ts`。
+  - `main.ts`（启动迁移、首次即开即用拉起内置核心、原子 `switchHost` 与深链/通知 `hostId` 路由）、`app-updater.ts`（一键自更新控制器、运行中会话行内确认拦截与单横幅投影）、`sidecar-core.ts`、`hosts.ts`（`HostRegistry`、CSP 端点校验、远端配对兑换与轻探）、`credentials.ts`、`deep-link.ts`、`notifications.ts`。
   - `ui/connect.ts`（管理员令牌 / 远端 Mac 配对双模式）、`ui/host-switcher.ts`（主机切换器与添加远端 Mac 弹层）、`ui/dom.ts`、`ui/icons.ts`、`ui/session-log-scroll.ts`。
 - **样式与设计真源**：
   - `desktop/src/cockpit.css`（`.cockpit-composer` / `.session-workspace` / `.session-log`）、`desktop/src/styles.css`、`desktop/DESIGN.md`、`desktop/.impeccable/design.json`。

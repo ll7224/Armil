@@ -13,6 +13,12 @@ import {
   type CoreSyncState,
   type ExpectedCoreVersion,
 } from '../core-sync.js';
+import {
+  AppUpdaterController,
+  projectAppUpdaterBanner,
+  renderAppUpdaterMenuSlot,
+  type AppUpdaterBridge,
+} from '../app-updater.js';
 import { formatMobileActor } from '../timeline.js';
 import { deleteToken, loadPreference, rememberTheme, savePreference, savedTheme } from '../credentials.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
@@ -1608,6 +1614,7 @@ interface CockpitShellRefs {
   coreTip: HTMLElement | null;
   corePanel: HTMLElement | null;
   coreVersion: HTMLElement | null;
+  appUpdaterSlot: HTMLElement | null;
   restartCoreBtn: HTMLButtonElement | null;
   restartCoreMeta: HTMLElement | null;
   coreSyncBanner: HTMLElement | null;
@@ -2133,6 +2140,8 @@ export class CockpitApp {
   };
   private sidecarKeychainRetrySeq = 0;
   private coreRestartNoticeTimer?: ReturnType<typeof setTimeout>;
+  private readonly appUpdaterCtrl: AppUpdaterController;
+  private appUpdateDismissedKey = '';
   /** 已手动忽略的最新轮次「未触发兜底校验/双引擎复核」单行提示（key: workItemId:attempt:roundNumber） */
   private readonly dismissedMissedReviewRounds = new Set<string>();
   /** 输入框上方已暂先收起至顶栏的协作停靠条 / 交付缺口指纹（按 workItemId 隔离，新异常指纹会自动重新浮现） */
@@ -2173,6 +2182,10 @@ export class CockpitApp {
       invokeLaunchdRestart?: () => Promise<string>;
       isTauriRuntime?: () => boolean;
       expectedCoreVersion?: ExpectedCoreVersion;
+      appUpdaterBridge?: AppUpdaterBridge;
+      appUpdateInitialCheckDelayMs?: number;
+      appUpdatePeriodicCheckIntervalMs?: number;
+      appUpdateProgressPollIntervalMs?: number;
     } = {},
     opener?: NativeOpener,
     private readonly editorHostFactory: FileEditorHostFactory = defaultFileEditorHostFactory(),
@@ -2270,6 +2283,21 @@ export class CockpitApp {
       },
     });
     this.syncSkillCatalog(initial?.engines);
+    this.appUpdaterCtrl = new AppUpdaterController({
+      ...(this.timing.appUpdaterBridge ? { bridge: this.timing.appUpdaterBridge } : {}),
+      ...(this.timing.appUpdateInitialCheckDelayMs !== undefined ? { initialCheckDelayMs: this.timing.appUpdateInitialCheckDelayMs } : {}),
+      ...(this.timing.appUpdatePeriodicCheckIntervalMs !== undefined ? { periodicCheckIntervalMs: this.timing.appUpdatePeriodicCheckIntervalMs } : {}),
+      ...(this.timing.appUpdateProgressPollIntervalMs !== undefined ? { progressPollIntervalMs: this.timing.appUpdateProgressPollIntervalMs } : {}),
+      listRunningSessions: () => this.listLocalRunningSessionsForRestart(),
+      onChange: () => {
+        if (this.lifetime.signal.aborted) return;
+        if (this.appUpdaterCtrl.snapshot().pendingConfirmSessions?.length && this.railPopover === 'core') {
+          this.railPopover = null;
+        }
+        this.renderRailState();
+        this.renderCoreSyncBanner();
+      },
+    });
   }
 
   private ensureSkillsCtrl(): Promise<SkillsController> {
@@ -2482,6 +2510,7 @@ export class CockpitApp {
               </div>
               ${this.hostContext?.registry ? '<div class="cockpit-host-switcher-slot" data-host-switcher-slot></div>' : ''}
               <div class="cockpit-popover-actions">
+                <div data-app-updater-slot hidden></div>
                 <button type="button" class="cockpit-menu-row" data-open-mobile-pairing>${esc(pairBtnLabel)}</button>
                 <button type="button" class="cockpit-menu-row" data-open-process-governance>本机进程治理…</button>
                 <button type="button" class="cockpit-menu-row" data-restart-core><span>重启核心</span><span class="cockpit-menu-meta" data-restart-core-meta></span></button>
@@ -2675,6 +2704,7 @@ export class CockpitApp {
     });
     void this.live.start();
     void this.refreshCoreHealth(true);
+    this.appUpdaterCtrl.start();
     this.schedulePoll();
     if (this.data) {
       if (initialLiveSettled && this.state.kind === 'connecting') {
@@ -2723,6 +2753,7 @@ export class CockpitApp {
     this.stopSessionStream();
     this.stopChildDelegationStream();
     this.enginesCtrl?.destroy();
+    this.appUpdaterCtrl.destroy();
     this.hostSwitcherCtrl?.destroy();
     this.hostSwitcherCtrl = undefined;
     this.mobileSettingsLoadSeq++;
@@ -2817,6 +2848,7 @@ export class CockpitApp {
       coreTip: rail?.querySelector<HTMLElement>('[data-rail-core-tip]') ?? null,
       corePanel: rail?.querySelector<HTMLElement>('[data-rail-popover="core"]') ?? null,
       coreVersion: rail?.querySelector<HTMLElement>('[data-cockpit-core-version]') ?? null,
+      appUpdaterSlot: rail?.querySelector<HTMLElement>('[data-app-updater-slot]') ?? null,
       restartCoreBtn: rail?.querySelector<HTMLButtonElement>('[data-restart-core]') ?? null,
       restartCoreMeta: rail?.querySelector<HTMLElement>('[data-restart-core-meta]') ?? null,
       coreSyncBanner: findDirectChild(main, el => el.hasAttribute('data-core-sync-banner')) ?? null,
@@ -4154,6 +4186,8 @@ export class CockpitApp {
     if (themePanel) themePanel.hidden = this.railPopover !== 'theme';
 
     const syncState = this.currentCoreSyncState();
+    const appUpdateSnap = this.appUpdaterCtrl.snapshot();
+    const appUpdateAttention = this.appUpdaterCtrl.hasAttention();
     const coreToggle = shell ? shell.coreToggle : this.root.querySelector<HTMLButtonElement>('[data-rail-popover-toggle="core"]');
     if (coreToggle) {
       coreToggle.classList.toggle('is-open', this.railPopover === 'core');
@@ -4162,7 +4196,7 @@ export class CockpitApp {
     }
     const coreBadge = shell ? shell.coreBadge : this.root.querySelector<HTMLElement>('[data-rail-core-badge]');
     if (coreBadge) {
-      const hasSyncWarn = this.online && !this.coreRestarting && syncState.showBanner;
+      const hasSyncWarn = (this.online && !this.coreRestarting && syncState.showBanner) || appUpdateAttention;
       coreBadge.classList.toggle('is-run', this.online && !hasSyncWarn && !this.coreRestarting);
       coreBadge.classList.toggle('is-warn', hasSyncWarn || this.coreRestarting);
       coreBadge.classList.toggle('is-stop', !this.online && !this.coreRestarting && this.state.kind !== 'connecting');
@@ -4174,11 +4208,27 @@ export class CockpitApp {
       const hostPrefix = this.hostContext?.profile
         ? displayHostLabel(this.hostContext.profile)
         : this.isLocalCore() ? '本机核心' : '远端核心';
+      const appUpdateHint = (appUpdateSnap.status.phase === 'available' || appUpdateSnap.status.phase === 'ready_to_install') && appUpdateSnap.status.latestVersion
+        ? `可更新 v${appUpdateSnap.status.latestVersion}`
+        : '';
       coreTip.textContent = this.coreRestarting
         ? '核心重启中…'
         : this.online
-          ? (syncState.showBanner ? `${hostPrefix} · 建议重启生效 · 今日介入 ${totalInterventions}` : `${hostPrefix} · 已连接 · 今日介入 ${totalInterventions}`)
+          ? (syncState.showBanner
+              ? `${hostPrefix} · 建议重启生效 · 今日介入 ${totalInterventions}`
+              : appUpdateHint
+                ? `${hostPrefix} · ${appUpdateHint} · 今日介入 ${totalInterventions}`
+                : `${hostPrefix} · 已连接 · 今日介入 ${totalInterventions}`)
           : `${hostPrefix} · 重连中`;
+    }
+    const appUpdaterSlot = shell ? shell.appUpdaterSlot : this.root.querySelector<HTMLElement>('[data-app-updater-slot]');
+    if (appUpdaterSlot) {
+      const slotHtml = renderAppUpdaterMenuSlot(appUpdateSnap);
+      if (appUpdaterSlot.dataset.renderHtml !== slotHtml) {
+        appUpdaterSlot.dataset.renderHtml = slotHtml;
+        appUpdaterSlot.innerHTML = slotHtml;
+      }
+      appUpdaterSlot.hidden = !slotHtml;
     }
     const coreVersionEl = shell ? shell.coreVersion : this.root.querySelector<HTMLElement>('[data-cockpit-core-version]');
     if (coreVersionEl) {
@@ -4291,11 +4341,23 @@ export class CockpitApp {
     const banner = shell ? shell.coreSyncBanner : this.root.querySelector<HTMLElement>('[data-core-sync-banner]');
     if (!banner) return;
     const syncState = this.currentCoreSyncState();
-    let mode: 'hidden' | 'restarting' | 'confirm' | 'notice' | 'sync' = 'hidden';
+    const appSnap = this.appUpdaterCtrl.snapshot();
+    const appBanner = projectAppUpdaterBanner(appSnap, this.appUpdateDismissedKey);
+    const appBannerUrgent = Boolean(
+      appBanner && (
+        appSnap.status.phase === 'installing'
+        || appSnap.status.phase === 'downloading'
+        || appSnap.status.phase === 'verifying'
+        || Boolean(appSnap.pendingConfirmSessions?.length)
+      ),
+    );
+    let mode: 'hidden' | 'restarting' | 'confirm' | 'notice' | 'sync' | 'app_update' = 'hidden';
     if (this.coreRestarting) mode = 'restarting';
     else if (this.coreRestartInlineConfirm) mode = 'confirm';
+    else if (appBannerUrgent) mode = 'app_update';
     else if (this.coreRestartBannerNotice) mode = 'notice';
     else if (syncState.showBanner && syncState.dismissKey !== this.coreSyncDismissedKey) mode = 'sync';
+    else if (appBanner) mode = 'app_update';
 
     const renderKey = JSON.stringify([
       mode,
@@ -4305,6 +4367,7 @@ export class CockpitApp {
       syncState.reason,
       syncState.message,
       syncState.dismissKey,
+      appBanner?.key ?? '',
     ]);
     if (banner.dataset.renderKey === renderKey) return;
     banner.dataset.renderKey = renderKey;
@@ -4317,6 +4380,11 @@ export class CockpitApp {
     }
 
     banner.hidden = false;
+    if (mode === 'app_update' && appBanner) {
+      banner.className = appBanner.className;
+      banner.innerHTML = appBanner.html;
+      return;
+    }
     if (mode === 'restarting') {
       banner.className = 'cockpit-core-banner is-restarting';
       const label = this.coreRestartPhase === 'fallback_launchd'
@@ -13908,6 +13976,31 @@ export class CockpitApp {
         const id = target.dataset.procOpenSession;
         this.closeConfirmDialog();
         this.requestSelect(id);
+        return;
+      }
+      if (target.hasAttribute('data-app-update-primary')) {
+        void this.appUpdaterCtrl.triggerPrimaryAction();
+        return;
+      }
+      if (target.hasAttribute('data-app-update-cancel')) {
+        void this.appUpdaterCtrl.cancelDownload();
+        return;
+      }
+      if (target.hasAttribute('data-app-update-confirm-force')) {
+        void this.appUpdaterCtrl.confirmForceApply();
+        return;
+      }
+      if (target.hasAttribute('data-app-update-confirm-cancel')) {
+        this.appUpdaterCtrl.cancelConfirm();
+        return;
+      }
+      if (target.hasAttribute('data-app-update-open-release')) {
+        void this.appUpdaterCtrl.openReleasePage();
+        return;
+      }
+      if (target.dataset.appUpdateDismiss) {
+        this.appUpdateDismissedKey = target.dataset.appUpdateDismiss;
+        this.renderCoreSyncBanner();
         return;
       }
       if (target.hasAttribute('data-restart-core')) {

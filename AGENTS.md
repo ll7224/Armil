@@ -11,7 +11,7 @@
 ## 2. 高频命令
 
 - 核心与运维：`pnpm start:center`、`pnpm center:health`、`pnpm center:backup`、`pnpm center:migrate`、`pnpm center:token rotate`
-- 桌面与发版：`pnpm desktop:dev`、`pnpm desktop:build`、`pnpm --filter agent-os-desktop build`、`pnpm app:deploy`
+- 桌面与发版：`pnpm desktop:dev`、`pnpm desktop:build`、`pnpm --filter agent-os-desktop build`、`pnpm app:deploy`、`pnpm release <patch|minor|major|X.Y.Z> [--push]`（或 `/release` 技能，Tag 驱动零切分支）
 - 编译与测试：`pnpm build`、`pnpm test`、`pnpm map:check`（也可 `node --test tests/feature-map.test.mjs`）
 
 ## 3. 全局架构红线

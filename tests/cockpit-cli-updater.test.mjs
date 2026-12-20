@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { chmodSync, mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   CliUpdateManager,
   appendNpmLatestTag,
@@ -403,4 +406,84 @@ test('CliUpdateManager checks npm, Homebrew Cask, PyPI, curl scripts with TTL ca
   nowMs += 16 * 60_000;
   await updater.checkOne(targets[0]);
   assert.equal(fetchCount, 6);
+});
+
+test('detectInstallOrigin and resolveUpgradePlan support fnm (with preferredBinDir) and safely guard mise/asdf shims', t => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-os-updater-fnm-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const fnmBinDir = join(root, 'Library', 'Application Support', 'fnm', 'node-versions', 'v22.14.0', 'installation', 'bin');
+  const fnmPkgBin = join(root, 'Library', 'Application Support', 'fnm', 'node-versions', 'v22.14.0', 'installation', 'lib', 'node_modules', '@google', 'gemini-cli', 'dist', 'index.js');
+  mkdirSync(fnmBinDir, { recursive: true });
+  writeFileSync(join(fnmBinDir, 'npm'), '#!/bin/sh\necho 10.9.0\n', { mode: 0o755 });
+  chmodSync(join(fnmBinDir, 'npm'), 0o755);
+
+  const fnmSelected = join(fnmBinDir, 'gemini');
+  assert.deepEqual(
+    detectInstallOrigin({
+      selectedPath: fnmSelected,
+      realPath: fnmPkgBin,
+      spec: getBuiltinAgentSpec('gemini-cli'),
+    }),
+    { origin: 'npm', packageName: '@google/gemini-cli' },
+  );
+
+  // Even when PATH is empty, preferredBinDir lets detectInstallPrereq find sibling npm in the same fnm Node version
+  const fnmPlan = resolveUpgradePlan({
+    spec: getBuiltinAgentSpec('gemini-cli'),
+    selectedPath: fnmSelected,
+    realPath: fnmPkgBin,
+    env: { PATH: '', HOME: root },
+  });
+  assert.equal(fnmPlan.installOrigin, 'npm');
+  assert.equal(fnmPlan.originPackage, '@google/gemini-cli');
+  assert.equal(fnmPlan.preferredBinDir, fnmBinDir);
+  assert.equal(fnmPlan.canUpgradeInApp, true);
+  assert.equal(fnmPlan.upgradeCommand, 'npm install -g @google/gemini-cli@latest');
+
+  // mise shim not pointing to node_modules is safely blocked with an explicit shim reason
+  const miseShimPlan = resolveUpgradePlan({
+    spec: getBuiltinAgentSpec('claude-code'),
+    selectedPath: '/Users/dev/.local/share/mise/shims/claude',
+    realPath: '/Users/dev/.local/share/mise/shims/claude',
+    env: { PATH: '', HOME: root },
+  });
+  assert.equal(miseShimPlan.installOrigin, 'unknown');
+  assert.equal(miseShimPlan.canUpgradeInApp, false);
+  assert.match(miseShimPlan.reason, /mise shim/);
+});
+
+test('a shim pointing to the manager itself never authorizes upgrading the dispatcher', t => {
+  const home = mkdtempSync(join(tmpdir(), 'agent-os-mise-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const shims = join(home, '.local/share/mise/shims');
+  const cellar = join(home, 'opt/homebrew/Cellar/mise/2026.12.1/bin');
+  mkdirSync(shims, { recursive: true });
+  mkdirSync(cellar, { recursive: true });
+  writeFileSync(join(cellar, 'mise'), '#!/bin/sh\n', { mode: 0o755 });
+  const selectedPath = join(shims, 'claude');
+  symlinkSync(join(cellar, 'mise'), selectedPath);
+  const spec = getBuiltinAgentSpec('claude-code');
+  assert.deepEqual(detectInstallOrigin({ selectedPath, spec }), { origin: 'unknown', shimManager: 'mise' });
+  for (const [id, entry, realPath] of [
+    ['claude-code', selectedPath, realpathSync(selectedPath)],
+    ['claude-code', '/Users/dev/.volta/bin/claude', '/opt/homebrew/Cellar/volta/2.0.2/bin/volta-shim'],
+    ['gemini-cli', '/home/dev/.asdf/shims/gemini', '/usr/local/lib/node_modules/asdf/bin/asdf'],
+    ['agy', '/home/dev/.proto/shims/agy', '/usr/local/bin/proto'],
+  ]) {
+    const plan = resolveUpgradePlan({ spec: getBuiltinAgentSpec(id), selectedPath: entry, realPath });
+    assert.equal(plan.canUpgradeInApp, false);
+    assert.equal(plan.verifiedBrewPackage, undefined);
+    assert.equal(plan.upgradeCommand, undefined);
+    assert.match(plan.reason, /shim/);
+  }
+
+  // Counter-example: an npm package whose internal script lives under `node_modules/<pkg>/shims/cli.js` is NOT a version-manager shim
+  assert.deepEqual(
+    detectInstallOrigin({
+      selectedPath: '/Users/dev/.nvm/versions/node/v22.0.0/bin/gemini',
+      realPath: '/Users/dev/.nvm/versions/node/v22.0.0/lib/node_modules/@google/gemini-cli/shims/cli.js',
+      spec: getBuiltinAgentSpec('gemini-cli'),
+    }),
+    { origin: 'npm', packageName: '@google/gemini-cli' },
+  );
 });

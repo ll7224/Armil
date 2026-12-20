@@ -13,9 +13,12 @@ name = "agent-os-desktop"
 version = "1.0.0"
 dependencies = [
  "cc",
+ "hex",
  "keyring",
+ "libc",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-deep-link",

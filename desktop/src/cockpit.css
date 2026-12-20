@@ -543,8 +543,19 @@
 .cockpit-menu-row:hover { background: var(--sunk); }
 .cockpit-menu-row:disabled { opacity: 0.55; cursor: not-allowed; }
 .cockpit-menu-row.is-danger { color: var(--stop); }
+.cockpit-menu-row.is-accent { color: var(--accent); font-weight: 500; }
 .cockpit-menu-meta { color: var(--ink-3); font-size: 11px; white-space: nowrap; }
+.cockpit-menu-meta.is-accent { color: var(--accent); font-weight: 500; }
 .cockpit-menu-check { color: var(--run); font-weight: 700; }
+.cockpit-app-updater { display: grid; gap: 4px; }
+.cockpit-app-updater-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px; font-size: 12px; color: var(--ink); }
+.cockpit-app-updater-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cockpit-app-updater-bar { height: 4px; margin: 0 8px; border-radius: var(--radius-sm); background: var(--sunk); overflow: hidden; }
+.cockpit-app-updater-fill { display: block; height: 100%; border-radius: var(--radius-sm); background: var(--accent); transition: width 160ms var(--ease); }
+.cockpit-app-updater-note { padding: 4px 8px; font-size: 12px; line-height: 1.5; color: var(--ink-3); overflow-wrap: anywhere; }
+.cockpit-app-updater-note.is-error { color: var(--stop); }
+.cockpit-app-updater-link { justify-self: start; padding: 4px 8px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--ink-3); font-size: 12px; cursor: pointer; transition: background-color 120ms var(--ease), color 120ms var(--ease); }
+.cockpit-app-updater-link:hover { background: var(--sunk); color: var(--ink); }
 
 /* 新建会话下方的手动检测条 */
 .cockpit-engine-strip { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px 12px; margin-top: 6px; font-size: 11.5px; color: var(--ink-3); }

@@ -450,6 +450,8 @@ export class EngineLifecycleCoordinator {
       ...(targetVersion ? { targetVersion } : {}),
       ...(plan.verifiedBrewPackage ? { verifiedBrewPackage: plan.verifiedBrewPackage } : {}),
       ...(plan.verifiedStandaloneBinary ? { verifiedStandaloneBinary: plan.verifiedStandaloneBinary } : {}),
+      ...(plan.verifiedNpmBinary ? { verifiedNpmBinary: plan.verifiedNpmBinary } : {}),
+      ...(plan.preferredBinDir ? { preferredBinDir: plan.preferredBinDir } : {}),
       onSucceeded: (targetEngine, { isCancelled }) => this.reconcileAfterInstallOrUpgrade({
         engine: targetEngine,
         action: 'upgrade',

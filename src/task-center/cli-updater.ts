@@ -7,8 +7,8 @@
  * - 通过 selectedPath / realPath 识别本机真实安装来源（npm / pnpm / bun / brew formula / brew cask / uv / standalone / app-bundle / script / unknown），
  *   严禁跨渠道或来源不明时盲目覆盖安装（如 Homebrew / App Bundle / pnpm / bun / 旧迁移包绝不用 npm 装出双份阴影）。
  */
-import { readFileSync, realpathSync } from 'node:fs';
-import { join } from 'node:path';
+import { accessSync, constants as fsConstants, existsSync, readFileSync, realpathSync } from 'node:fs';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import {
   DEFAULT_AGENT_CATALOG,
   type AgentCatalog,
@@ -18,6 +18,7 @@ import {
   type EngineId,
 } from './engines/index.js';
 import { detectInstallPrereq, resolveExecutableOnHost } from './cli-installer.js';
+import { isVersionManagerPath, normalizeStableBinaryPath } from './probe-env.js';
 
 export type CliInstallOrigin =
   | 'npm'
@@ -45,6 +46,10 @@ export interface CliUpgradePlan {
   verifiedBrewPackage?: string;
   /** 仅当本机来自已校验的官方独立安装器（如 Codex ~/.codex/packages/standalone）时填充 */
   verifiedStandaloneBinary?: string;
+  /** 同源升级时严格绑定的目标 npm 可执行文件绝对路径（防止跨版本回退到其他 Node 的 npm） */
+  verifiedNpmBinary?: string;
+  /** 同源升级时应前置到 PATH 的 bin 目录（如 fnm/nvm 多版本 Node 场景下绑定到目标 CLI 同版本的 npm） */
+  preferredBinDir?: string;
   versionSource: AgentVersionSource;
   canUpgradeInApp: boolean;
   upgradeCommand?: string;
@@ -128,7 +133,7 @@ export function detectInstallOrigin(input: {
   hasCustomCommand?: boolean;
   spec?: AgentLaunchSpec;
   readBrewTap?: (cellarVersionDir: string) => string | undefined;
-}): { origin: CliInstallOrigin; packageName?: string; brewTap?: string } {
+}): { origin: CliInstallOrigin; packageName?: string; brewTap?: string; shimManager?: string } {
   if (input.hasCustomCommand) {
     return { origin: 'custom' };
   }
@@ -137,6 +142,25 @@ export function detectInstallOrigin(input: {
   const normalizedSelected = rawSelected.replace(/\\/g, '/');
   const normalizedReal = resolvedReal.replace(/\\/g, '/');
   const combined = `${normalizedReal}\n${normalizedSelected}`;
+
+  // 0. 版本管理器 Shim / 分发器必须最先拦截：
+  // 例如 ~/.local/share/mise/shims/claude -> /opt/homebrew/Cellar/mise/.../bin/mise，
+  // 若不先拦截会被误判为 Homebrew Formula `mise` 并生成 `brew upgrade mise`。
+  // 注意：仅在入口路径（或非 node_modules 的真实路径）上匹配 `/shims/`，避免误伤 npm 包内部的 `node_modules/.../shims/cli.js`。
+  const realInsideNodeModules = /\/node_modules\//.test(normalizedReal);
+  const shimTarget = realInsideNodeModules ? normalizedSelected : combined;
+  const shim = /\/(?:[^/\n]*(?:mise|asdf|nodenv|proto|pyenv|rbenv|jenv|vfox)[^/\n]*\/)?shims\/[^/\n]+$/im.exec(shimTarget);
+  const dispatcher = /\/(mise|asdf|nodenv|proto|pyenv|rbenv|jenv|vfox|volta(?:-shim)?)(?:\.exe|\.cmd)?$/i.exec(normalizedReal);
+  const voltaBin = /\/(?:\.volta|volta)\/bin\/[^/\n]+$/im.test(shimTarget);
+  if (shim || dispatcher || voltaBin) {
+    const rawMgr = (
+      dispatcher?.[1]
+      ?? /(mise|asdf|nodenv|proto|pyenv|rbenv|jenv|vfox)/i.exec(shim?.[0] ?? '')?.[1]
+      ?? (voltaBin ? 'volta' : undefined)
+    )?.toLowerCase();
+    const manager = rawMgr === 'volta-shim' ? 'volta' : (rawMgr ?? '版本管理器');
+    return { origin: 'unknown', shimManager: manager };
+  }
 
   // 1. macOS App Bundle 内置二进制（如 ChatGPT.app / Codex.app / magpie.app）
   if (/(?:^|\/)Applications\/[^/]+\.app\//i.test(combined) || /\.app\/Contents\//i.test(combined)) {
@@ -177,12 +201,12 @@ export function detectInstallOrigin(input: {
     };
   }
 
-  // 5. npm / Node 全局包（node_modules/@scope/pkg 或 node_modules/pkg，或 .nvm/.volta/.npm-global）
+  // 5. npm / Node 全局包（node_modules/@scope/pkg 或 node_modules/pkg，或 fnm/nvm/volta/mise/asdf/nodenv/npm-global）
   const nmMatch = /\/node_modules\/(@[^/]+\/[^/]+|[^/]+)\//.exec(normalizedReal);
   if (nmMatch?.[1] && SAFE_PKG_NAME_RE.test(nmMatch[1])) {
     return { origin: 'npm', packageName: nmMatch[1] };
   }
-  if (/\/(?:\.nvm|\.volta|\.npm-global|lib\/node_modules)\//.test(combined)) {
+  if (/\/(?:\.nvm|\.volta|\.npm-global|\.fnm|fnm\/(?:node-versions|aliases)|fnm_multishells|mise\/installs\/node|\.asdf\/installs\/nodejs|\.nodenv\/versions|lib\/node_modules)\//.test(combined)) {
     return { origin: 'npm' };
   }
 
@@ -306,7 +330,7 @@ export function resolveUpgradePlan(input: {
 }): CliUpgradePlan {
   const env = input.env ?? process.env;
   const spec = input.spec;
-  const { origin, packageName, brewTap } = detectInstallOrigin({
+  const { origin, packageName, brewTap, shimManager } = detectInstallOrigin({
     selectedPath: input.selectedPath,
     realPath: input.realPath,
     hasCustomCommand: input.hasCustomCommand,
@@ -334,6 +358,15 @@ export function resolveUpgradePlan(input: {
 
   const hint = spec.meta.installHint;
   const presetVersionSource = inferVersionSourceFromCommand(hint);
+
+  if (shimManager) {
+    return {
+      installOrigin: 'unknown',
+      versionSource: presetVersionSource,
+      canUpgradeInApp: false,
+      reason: `当前 CLI 通过 ${shimManager} shim 托管，请在终端使用对应版本环境更新以避免跨版本冲突`,
+    };
+  }
 
   if (hint.manualOnly) {
     return {
@@ -547,10 +580,79 @@ export function resolveUpgradePlan(input: {
     };
   }
 
-  const prereq = detectInstallPrereq(upgradeCommand, env);
+  let preferredBinDir: string | undefined;
+  let verifiedNpmBinary: string | undefined;
+  if (origin === 'npm') {
+    const rawSel = input.selectedPath?.trim() ?? '';
+    const stableSel = rawSel && isAbsolute(rawSel) ? normalizeStableBinaryPath(rawSel) : '';
+    const resolvedReal = input.realPath?.trim() || safeRealpath(stableSel || rawSel) || stableSel || rawSel;
+    const normReal = resolvedReal.replace(/\\/g, '/');
+
+    // 优先从真实包路径 `<prefix>/lib/node_modules/<pkg>/...` 反推所属 Node 安装目录 `<prefix>/bin`
+    // （解决 `~/.local/bin/gemini -> .../fnm/.../v22/installation/lib/node_modules/...` 且 `~/.local/bin` 另有 npm 的错绑问题）
+    const posixPrefixMatch = /^(.*)\/lib\/node_modules\/(?:@[^/]+\/[^/]+|[^/]+)(?:\/|$)/.exec(normReal);
+    const winPrefixMatch = !posixPrefixMatch && /^[A-Za-z]:\//.test(normReal)
+      ? /^(.*)\/node_modules\/(?:@[^/]+\/[^/]+|[^/]+)(?:\/|$)/.exec(normReal)
+      : null;
+    const owningPrefix = posixPrefixMatch?.[1] ?? winPrefixMatch?.[1];
+    const isWinPath = Boolean(winPrefixMatch) || /^[A-Za-z]:[\\/]/.test(resolvedReal);
+    const owningBinDir = owningPrefix
+      ? (winPrefixMatch ? owningPrefix : `${owningPrefix}/bin`)
+      : (stableSel ? dirname(stableSel) : undefined);
+
+    if (owningBinDir) {
+      const npmName = isWinPath ? 'npm.cmd' : 'npm';
+      const nodeName = isWinPath ? 'node.exe' : 'node';
+      const isExec = (p: string): boolean => {
+        try {
+          accessSync(p, fsConstants.X_OK);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      const expectedNpm = join(owningBinDir, npmName);
+      const hasSiblingNpm = isExec(expectedNpm);
+      const hasSiblingNode = isExec(join(owningBinDir, nodeName));
+      const normOwningBin = owningBinDir.replace(/\\/g, '/');
+      const isManagedNodeRuntime = isVersionManagerPath(normOwningBin)
+        || /\/node-versions\/[^/]+\/installation(?:\/bin)?$/i.test(normOwningBin)
+        || /\/versions\/node\/[^/]+(?:\/bin)?$/i.test(normOwningBin)
+        || /\/installs\/node(?:js)?\/[^/]+(?:\/bin)?$/i.test(normOwningBin)
+        || hasSiblingNode
+        || hasSiblingNpm;
+      const targetExistsOnDisk = existsSync(owningBinDir)
+        || Boolean(stableSel && existsSync(stableSel))
+        || Boolean(resolvedReal && existsSync(resolvedReal));
+
+      if (isManagedNodeRuntime) {
+        if (targetExistsOnDisk && !hasSiblingNpm) {
+          return {
+            installOrigin: origin,
+            ...(packageName ? { originPackage: packageName } : {}),
+            preferredBinDir: owningBinDir,
+            versionSource: presetVersionSource,
+            canUpgradeInApp: false,
+            upgradeCommand,
+            reason: `当前 CLI 所属的 Node 环境缺少可执行 npm（${expectedNpm}），已阻止跨版本回退到其他 npm，请在该环境中修复 npm 或手动更新`,
+          };
+        }
+        preferredBinDir = owningBinDir;
+        if (hasSiblingNpm || isVersionManagerPath(normOwningBin)) {
+          verifiedNpmBinary = expectedNpm;
+        }
+      }
+    }
+  }
+  const prereqEnv = preferredBinDir
+    ? { ...env, PATH: [preferredBinDir, env.PATH ?? ''].filter(Boolean).join(delimiter) }
+    : env;
+  const prereq = detectInstallPrereq(upgradeCommand, prereqEnv);
   return {
     installOrigin: origin,
     ...(packageName ? { originPackage: packageName } : {}),
+    ...(preferredBinDir ? { preferredBinDir } : {}),
+    ...(verifiedNpmBinary ? { verifiedNpmBinary } : {}),
     versionSource: presetVersionSource,
     canUpgradeInApp: prereq.available,
     upgradeCommand,

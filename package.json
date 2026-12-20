@@ -26,6 +26,7 @@
     "desktop:bundle-core": "node scripts/ops/bundle-sidecar-core.mjs",
     "desktop:build": "sh scripts/desktop-build.sh",
     "desktop:dmg": "sh scripts/ops/package-dmg.sh",
+    "release": "tsx scripts/ops/release.ts",
     "app:deploy": "sh scripts/ops/deploy-app.sh",
     "desktop:fonts": "tsx scripts/desktop-fonts.ts",
     "desktop:icon": "tsx scripts/desktop-icon.ts",

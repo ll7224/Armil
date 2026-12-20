@@ -2024,6 +2024,37 @@ pub fn resolve_enriched_path(bundled_node_dir: &Path) -> String {
     compose_enriched_path(base, bundled_node_dir, std::env::var_os("HOME").as_deref())
 }
 
+const SHELL_PATH_BEGIN: &str = "__ARMIL_PATH_BEGIN__";
+const SHELL_PATH_END: &str = "__ARMIL_PATH_END__";
+
+fn extract_delimited_path(raw: &str) -> Option<String> {
+    let start = raw.find(SHELL_PATH_BEGIN)? + SHELL_PATH_BEGIN.len();
+    let tail = &raw[start..];
+    let end = tail.find(SHELL_PATH_END)?;
+    let extracted = tail[..end].trim();
+    if extracted.is_empty() {
+        None
+    } else {
+        Some(extracted.to_string())
+    }
+}
+
+fn normalize_path_segment(seg: &str) -> Option<String> {
+    let trimmed = seg.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("fnm_multishells") {
+        let resolved = fs::canonicalize(trimmed).ok()?;
+        let resolved_str = resolved.to_string_lossy().into_owned();
+        if resolved_str.contains("fnm_multishells") {
+            return None;
+        }
+        return Some(resolved_str);
+    }
+    Some(trimmed.to_string())
+}
+
 fn capture_login_shell_path() -> String {
     let current = std::env::var("PATH").unwrap_or_default();
     let shell = std::env::var("SHELL")
@@ -2032,7 +2063,10 @@ fn capture_login_shell_path() -> String {
         .unwrap_or_else(|| "/bin/zsh".to_string());
 
     let mut child = match Command::new(shell)
-        .args(["-lc", "printf %s \"$PATH\""])
+        .args([
+            "-lc",
+            "printf '__ARMIL_PATH_BEGIN__%s__ARMIL_PATH_END__' \"$PATH\"",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -2051,8 +2085,8 @@ fn capture_login_shell_path() -> String {
                     if let Some(mut out) = child.stdout.take() {
                         let _ = out.read_to_string(&mut buf);
                     }
-                    if !buf.trim().is_empty() {
-                        return buf.trim().to_string();
+                    if let Some(extracted) = extract_delimited_path(&buf) {
+                        return extracted;
                     }
                 }
                 return current;
@@ -2087,10 +2121,42 @@ fn compose_enriched_path(
     };
 
     for seg in shell_path.split(':') {
-        push_unique(seg.to_string());
+        if let Some(norm) = normalize_path_segment(seg) {
+            push_unique(norm);
+        }
     }
     if let Some(h) = home.and_then(|v| v.to_str()).filter(|s| !s.is_empty()) {
         push_unique(format!("{h}/.local/bin"));
+        // 静态版本/包管理器默认目录（仅当真实存在时追加，避免污染 PATH；解决 -lc 跳过 ~/.zshrc 的盲区）
+        let optional_toolchain_dirs = [
+            format!("{h}/Library/Application Support/fnm/aliases/default/bin"),
+            format!("{h}/.local/share/fnm/aliases/default/bin"),
+            format!("{h}/.fnm/aliases/default/bin"),
+            format!("{h}/.volta/bin"),
+            format!("{h}/.local/share/mise/shims"),
+            format!("{h}/.asdf/shims"),
+            format!("{h}/.nodenv/shims"),
+            format!("{h}/.proto/shims"),
+            format!("{h}/.proto/bin"),
+            format!("{h}/.pyenv/shims"),
+            format!("{h}/.npm-global/bin"),
+            format!("{h}/Library/pnpm"),
+            format!("{h}/.local/share/pnpm"),
+            format!("{h}/.yarn/bin"),
+            format!("{h}/.bun/bin"),
+            format!("{h}/.deno/bin"),
+            format!("{h}/go/bin"),
+        ];
+        for candidate in optional_toolchain_dirs {
+            let p = Path::new(&candidate);
+            if p.is_dir() {
+                if let Ok(resolved) = fs::canonicalize(p) {
+                    push_unique(resolved.to_string_lossy().into_owned());
+                } else {
+                    push_unique(candidate);
+                }
+            }
+        }
         push_unique(format!("{h}/.cargo/bin"));
     }
     for std_dir in [
@@ -2435,6 +2501,89 @@ mod tests {
             items.last().copied(),
             Some("/Applications/Armil.app/Contents/Resources/core/bin")
         );
+    }
+
+    #[test]
+    fn extract_delimited_path_ignores_profile_banners() {
+        let raw = "Welcome to zsh!\n__ARMIL_PATH_BEGIN__/opt/homebrew/bin:/usr/bin__ARMIL_PATH_END__\nbye\n";
+        assert_eq!(
+            extract_delimited_path(raw).as_deref(),
+            Some("/opt/homebrew/bin:/usr/bin")
+        );
+        assert_eq!(extract_delimited_path("no markers here"), None);
+    }
+
+    #[test]
+    fn compose_enriched_path_discovers_fnm_mise_pnpm_and_normalizes_multishells() {
+        let root = std::env::temp_dir().join(format!(
+            "armil-enriched-path-{}-{}",
+            std::process::id(),
+            now_nanos()
+        ));
+        let fnm_v22_bin = root
+            .join("Library")
+            .join("Application Support")
+            .join("fnm")
+            .join("node-versions")
+            .join("v22.14.0")
+            .join("installation")
+            .join("bin");
+        let fnm_aliases = root
+            .join("Library")
+            .join("Application Support")
+            .join("fnm")
+            .join("aliases");
+        let mise_shims = root.join(".local").join("share").join("mise").join("shims");
+        let pnpm_dir = root.join("Library").join("pnpm");
+        let multishell_root = root.join("fnm_multishells");
+        fs::create_dir_all(&fnm_v22_bin).unwrap();
+        fs::create_dir_all(&fnm_aliases).unwrap();
+        fs::create_dir_all(&mise_shims).unwrap();
+        fs::create_dir_all(&pnpm_dir).unwrap();
+        fs::create_dir_all(&multishell_root).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let install_dir = fnm_v22_bin.parent().unwrap();
+            symlink(install_dir, fnm_aliases.join("default")).unwrap();
+            symlink(install_dir, multishell_root.join("999_1700000000")).unwrap();
+        }
+
+        let multishell_bin = multishell_root.join("999_1700000000").join("bin");
+        let bundled = Path::new("/Applications/Armil.app/Contents/Resources/core/bin");
+        let combined = compose_enriched_path(
+            &format!("{}:/usr/bin", multishell_bin.display()),
+            bundled,
+            Some(root.as_os_str()),
+        );
+        let items: Vec<&str> = combined.split(':').collect();
+        let canonical_fnm_bin = fs::canonicalize(&fnm_v22_bin)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let canonical_mise = fs::canonicalize(&mise_shims)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let canonical_pnpm = fs::canonicalize(&pnpm_dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        assert!(
+            !items.iter().any(|s| s.contains("fnm_multishells")),
+            "ephemeral fnm_multishells path must be resolved away: {combined}"
+        );
+        assert_eq!(items.first().copied(), Some(canonical_fnm_bin.as_str()));
+        assert!(items.contains(&canonical_mise.as_str()));
+        assert!(items.contains(&canonical_pnpm.as_str()));
+        assert_eq!(
+            items.last().copied(),
+            Some("/Applications/Armil.app/Contents/Resources/core/bin")
+        );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
