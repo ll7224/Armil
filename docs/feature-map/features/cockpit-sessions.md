@@ -9,6 +9,7 @@ owns:
   - src/task-center/local-executor.ts
   - src/task-center/session.ts
   - src/task-center/session-stream.ts
+  - src/task-center/session-stream-stall.ts
   - src/task-center/session-followup-queue.ts
   - src/task-center/session-model.ts
   - src/task-center/codex-session.ts
@@ -42,6 +43,7 @@ tests:
   - tests/cockpit.test.mjs
   - tests/cockpit-recovery.test.mjs
   - tests/cockpit-session-stream.test.mjs
+  - tests/cockpit-stream-stall-recovery.test.mjs
   - tests/cockpit-followup-queue.test.mjs
   - tests/cockpit-round-settlement.test.mjs
   - tests/cockpit-effort.test.mjs
@@ -119,3 +121,4 @@ specs:
 - **Codex 终端续接误判占用 / 补读截断** → 测试命令本身勿带 thread id；补读窗口以首个成功抢占 `acquiredAt` 为界，失败尝试不关窗口（`tests/codex-cockpit.test.mjs`）。
 - **agy 只读句柄拦续接 / 额度用尽停不下 / 交出覆盖字段** → `lsof -F pa` 只拦非 `r` 写入方（`-wal`/`-shm` 仍拦）；`session/cancel` 记 `logOffset` 且额度/401 告警即刻收尾；写 PID 前先合并磁盘最新记录（`tests/agy-cockpit.test.mjs`、`tests/cockpit-round-settlement.test.mjs`）。
 - **Claude 追加探针误测 auto 分类器** → 假模型无法充当分类器 → 追加探针固定 `default` + 临时 Bash allowlist，`auto` 留给 `claude-permissions.mjs`。
+- **上游流静默僵死与 `turn/steer` 误清零** → 网关热更新或上游 `custom_tool_call` 中途卡死时不关闭连接；`session-stream-stall.ts` 仅认实质进展事件、排除 `turn/steer` 回执与本机长命令/待审批，默认 6 分钟自动断开僵死连接并重连重试（子会话经 `network` 故障接力重试，主会话零副作用自动重连 1 次防死循环，`tests/cockpit-stream-stall-recovery.test.mjs`）。

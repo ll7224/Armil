@@ -109,6 +109,8 @@ export interface DelegationRuntimeAdapter {
   childLogPath?(delegation: DelegationRecord): string | undefined;
   /** 可选：获取活跃子会话最新 1-2 行步骤预览（供父对话内联卡片展示） */
   childLivePreview?(delegation: DelegationRecord): string | undefined;
+  /** 可选：抓取子会话当前最新一轮已产生的执行回执（含已累计 token 与耗时，供取消/断连前保留实证） */
+  captureChildExecution?(delegation: DelegationRecord): DelegationExecution | undefined;
   /** 可选：检查子会话在核心重启后当前最新状态 */
   inspectChildAfterRestart?(delegation: DelegationRecord): Promise<{ alive: boolean; settled?: ChildTurnSettlement }> | { alive: boolean; settled?: ChildTurnSettlement };
   /** 通知 SSE / 前端刷新父会话快照 */
@@ -565,7 +567,12 @@ export class DelegationCoordinator {
       if (!wait) await this.maybeWakeParent(d.parentWorkItemId);
     };
     if (!t.safeToRepeat || t.owner === 'user') {
-      return finish(t.owner === 'user' ? '由你接管，自动接力与回传已暂停' : '副作用或审批状态未确认，请先核对', true);
+      const reason = t.owner === 'user'
+        ? '由你接管，自动接力与回传已暂停'
+        : fault === 'network'
+          ? '上游连接中断或流无响应，因本轮可能已有副作用，请先核对后重试或改派'
+          : '副作用或审批状态未确认，请先核对';
+      return finish(reason, true);
     }
     if (d.consecutiveFailures >= 2) {
       return finish('同一对象已连续失败两次，已停止自动接力', !canAutoHandbackOnExhausted(t, d));
@@ -1572,10 +1579,14 @@ export class DelegationCoordinator {
         throw new WorkItemControlError(409, `STOP_UNCONFIRMED:${stopMsg}；已保留工作区占用，确认进程退出前不会放行新任务或归档/删除`);
       }
     }
+    const latestBeforeCancel = this.store.getDelegation(delegation.id) ?? delegation;
+    const capturedExecution = awaitingStartApproval ? undefined : this.runtime.captureChildExecution?.(latestBeforeCancel);
+    const mergedExecution = mergeDelegationExecution(latestBeforeCancel.execution, capturedExecution);
     const updated = this.store.updateDelegation(delegation.id, {
       status: 'cancelled',
       faultKind: 'user_cancelled',
       error: reason,
+      ...(mergedExecution ? { execution: mergedExecution } : {}),
       finishedAt: new Date(this.now()).toISOString(),
     })!;
     this.runtime.notifyParentChanged(delegation.parentWorkItemId, delegation.parentStageId);
@@ -1598,10 +1609,16 @@ export class DelegationCoordinator {
         } else {
           await this.stopChild(d, reason);
         }
+        const latestBeforeCancel = this.store.getDelegation(d.id) ?? d;
+        const capturedExecution = (d.status === 'waiting_approval' && d.startApprovalStatus === 'pending')
+          ? undefined
+          : this.runtime.captureChildExecution?.(latestBeforeCancel);
+        const mergedExecution = mergeDelegationExecution(latestBeforeCancel.execution, capturedExecution);
         const updated = this.store.updateDelegation(d.id, {
           status: 'cancelled',
           faultKind: 'user_cancelled',
           error: reason,
+          ...(mergedExecution ? { execution: mergedExecution } : {}),
           finishedAt: new Date(this.now()).toISOString(),
         });
         if (updated) stopped.push(updated);

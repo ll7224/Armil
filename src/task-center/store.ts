@@ -2723,11 +2723,11 @@ export class TaskStore {
         .run(JSON.stringify({ ...(item.requestedAgents ?? {}), develop: request.agentId }), item.id);
       this.appendEvent('stage_task.updated', { stageTask: stage }, at);
       this.setWorkItemStatus(stage.workItemId, 'running', at);
-      // 带摘要新开会话是整理上下文（同 /compact），不是把活交给别人，不计入人工介入
-      if (!request.fresh && !request.accountContinuation) this.insertIntervention({ sourceKey: `switch:${request.requestId}`, projectId: item.projectId, workItemId: item.id,
+      // 带摘要新开会话是整理上下文（同 /compact），自动账号接力/断连重连同理，均不计入人工介入
+      if (!request.fresh && !request.accountContinuation && !request.streamReconnect) this.insertIntervention({ sourceKey: `switch:${request.requestId}`, projectId: item.projectId, workItemId: item.id,
         stageId: stage.id, attempt: stage.attempts, ...(request.fromAgentId ? { agentId: request.fromAgentId } : {}), category: 'handoff', subtype: 'inplace_handoff',
         ...(permissionMode ? { permissionMode } : {}), actor: request.actor, ...(request.note ? { reason: request.note } : {}), createdAt: at });
-      this.appendEvent('work_item.controlled', { workItemId: item.id, stageId: stage.id, attempt: stage.attempts, action: request.accountContinuation ? 'resume' : 'switch', actor: request.actor,
+      this.appendEvent('work_item.controlled', { workItemId: item.id, stageId: stage.id, attempt: stage.attempts, action: (request.accountContinuation || request.streamReconnect) ? 'resume' : 'switch', actor: request.actor,
         ...(request.note ? { note: request.note } : {}), ...(request.fromAgentId ? { oldAgentId: request.fromAgentId } : {}), newAgentId: request.agentId }, at);
     });
     return switched;
