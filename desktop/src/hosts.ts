@@ -28,6 +28,8 @@ import { BUILTIN_SIDECAR_PROFILE_ID, clearSidecarKeychainToken } from './sidecar
 export const SAVED_HOSTS_KEY = 'agent-os.savedHosts.v1';
 export const ACTIVE_HOST_KEY = 'agent-os.activeHostId.v1';
 export const DEFAULT_LOCAL_CORE_PORT = 7420;
+export const DEFAULT_LOCAL_PROBE_TIMEOUT_MS = 2000;
+export const DEFAULT_REMOTE_PROBE_TIMEOUT_MS = 6000;
 
 export function isReservedSidecarAccount(account: string): boolean {
   return account.trim().startsWith('sidecar:');
@@ -179,12 +181,15 @@ export interface ParsedPairingBundle {
   hostName?: string;
 }
 
+export type HostProbeErrorKind = 'timeout' | 'keychain' | 'network' | 'http' | 'mismatch';
+
 export interface HostProbeResult {
   profileId: string;
   status: 'online' | 'offline' | 'revoked';
   latencyMs?: number;
   summary?: HostSummaryResponse;
   health?: HealthCapabilitiesResponse;
+  errorKind?: HostProbeErrorKind;
   error?: string;
 }
 
@@ -929,21 +934,32 @@ export class HostRegistry {
   }
 
   /**
-   * 展开切换器时对其他非激活、非吊销主机并发轻探（单台 2s 超时）：
-   * - 先按缓存/探测的 `capabilities.multiHost` 决定路径；
-   * - 新 Core 调 `GET /api/v1/host/summary`；旧 Core 仅调 `GET /api/v1/health`（避免旧白名单 403）；
+   * 展开切换器时对其他非激活、非吊销主机并发轻探：
+   * - 本机回环默认 2s 超时，远端 HTTPS（如 Tailscale DERP 中继）默认 6s 超时；
+   * - 钥匙串读取在 HTTP 超时计时之外执行，避免系统授权/IPC 耗时挤占网络超时或污染延迟读数；
+   * - 先按缓存/探测的 `capabilities.multiHost` 决定路径；新 Core 调 `GET /api/v1/host/summary`；旧 Core 仅调 `GET /api/v1/health`；
    * - 任何异常或 401 仅影响该行展示，绝不删除钥匙串或干扰当前激活驾驶舱。
    */
   async probeOtherHosts(
     activeProfileId: string | undefined,
     options: {
       timeoutMs?: number;
+      localTimeoutMs?: number;
+      remoteTimeoutMs?: number;
       getSidecarStatus?: () => Promise<{ running: boolean; baseUrl?: string }>;
     } = {},
   ): Promise<Map<string, HostProbeResult>> {
-    const timeoutMs = options.timeoutMs ?? 2000;
     const targets = this.list().filter(p => p.id !== activeProfileId);
     const out = new Map<string, HostProbeResult>();
+    const runWithTimeout = async <T>(ms: number, fn: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), ms);
+      try {
+        return await fn(ac.signal);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
     await Promise.all(targets.map(async profile => {
       if (profile.revoked) {
         out.set(profile.id, { profileId: profile.id, status: 'revoked' });
@@ -960,19 +976,23 @@ export class HostRegistry {
         }
         return;
       }
-      const ac = new AbortController();
-      const timer = setTimeout(() => ac.abort(), timeoutMs);
-      const started = this.now();
+      const isLoopback = isLoopbackEndpoint(profile.baseUrl).loopback;
+      const perHostTimeoutMs = options.timeoutMs
+        ?? (isLoopback
+          ? (options.localTimeoutMs ?? DEFAULT_LOCAL_PROBE_TIMEOUT_MS)
+          : (options.remoteTimeoutMs ?? DEFAULT_REMOTE_PROBE_TIMEOUT_MS));
       try {
-        const isLoopback = isLoopbackEndpoint(profile.baseUrl).loopback;
         let multiHost = profile.capabilities?.multiHost;
         let healthData: HealthCapabilitiesResponse | undefined;
         // P0-01：回环外部主机（即使缓存 multiHost=true）也必须先查无鉴权 /health 并经统一身份核验策略校验，
         // 防止外部核心离线、未绑定 hostId 或同端口被内置 Sidecar 占用时泄露外部 Bearer 令牌
         if (multiHost === undefined || isLoopback) {
-          const h = await probeEndpointHealth(profile.baseUrl, { fetchImpl: this.fetchFn, signal: ac.signal });
+          const h = await runWithTimeout(
+            perHostTimeoutMs,
+            signal => probeEndpointHealth(profile.baseUrl, { fetchImpl: this.fetchFn, signal }),
+          );
           if (!h.ok || !h.health) {
-            out.set(profile.id, { profileId: profile.id, status: 'offline', error: `HTTP ${h.status}` });
+            out.set(profile.id, { profileId: profile.id, status: 'offline', errorKind: 'http', error: `HTTP ${h.status}` });
             return;
           }
           healthData = h.health;
@@ -984,7 +1004,12 @@ export class HostRegistry {
             health: h.health,
           });
           if (!idCheck.ok) {
-            out.set(profile.id, { profileId: profile.id, status: 'offline', error: idCheck.reason });
+            out.set(profile.id, {
+              profileId: profile.id,
+              status: 'offline',
+              errorKind: idCheck.kind === 'offline' ? 'network' : 'mismatch',
+              error: idCheck.reason,
+            });
             return;
           }
           multiHost = h.health.capabilities?.multiHost === true;
@@ -1009,24 +1034,39 @@ export class HostRegistry {
           }
         }
         if (multiHost === false) {
-          const h = await probeEndpointHealth(profile.baseUrl, { fetchImpl: this.fetchFn, signal: ac.signal });
+          const h = await runWithTimeout(
+            perHostTimeoutMs,
+            signal => probeEndpointHealth(profile.baseUrl, { fetchImpl: this.fetchFn, signal }),
+          );
           out.set(profile.id, h.ok && h.health
             ? { profileId: profile.id, status: 'online', latencyMs: h.latencyMs, health: h.health }
-            : { profileId: profile.id, status: 'offline', error: `HTTP ${h.status}` });
+            : { profileId: profile.id, status: 'offline', errorKind: 'http', error: `HTTP ${h.status}` });
           return;
         }
-        const token = await this.loadTokenFn(profile.keychainAccount);
+        let token: string | undefined;
+        try {
+          token = await this.loadTokenFn(profile.keychainAccount);
+        } catch (err) {
+          out.set(profile.id, {
+            profileId: profile.id,
+            status: 'offline',
+            errorKind: 'keychain',
+            error: (err as Error)?.message || '无法读取钥匙串凭据',
+          });
+          return;
+        }
         if (!token) {
           out.set(profile.id, { profileId: profile.id, status: 'revoked', error: '缺少已保存令牌' });
           return;
         }
-        const res = await this.fetchFn(`${profile.baseUrl}/api/v1/host/summary`, {
+        const started = this.now();
+        const res = await runWithTimeout(perHostTimeoutMs, signal => this.fetchFn(`${profile.baseUrl}/api/v1/host/summary`, {
           method: 'GET',
           headers: { authorization: `Bearer ${token}` },
           cache: 'no-store',
           redirect: 'error',
-          signal: ac.signal,
-        });
+          signal,
+        }));
         const latencyMs = Math.max(0, this.now() - started);
         if (res.status === 401) {
           const errBody = await res.json().catch(() => ({})) as { code?: string; error?: string };
@@ -1034,17 +1074,18 @@ export class HostRegistry {
           out.set(profile.id, {
             profileId: profile.id,
             status: isRevoked ? 'revoked' : 'offline',
+            ...(!isRevoked ? { errorKind: 'http' as const } : {}),
             error: errBody.error ?? '鉴权失败',
           });
           return;
         }
         if (!res.ok) {
-          out.set(profile.id, { profileId: profile.id, status: 'offline', error: `HTTP ${res.status}` });
+          out.set(profile.id, { profileId: profile.id, status: 'offline', errorKind: 'http', error: `HTTP ${res.status}` });
           return;
         }
         const summary = await res.json() as HostSummaryResponse;
         if (profile.hostId && summary.hostId && summary.hostId !== profile.hostId) {
-          out.set(profile.id, { profileId: profile.id, status: 'offline', error: '主机身份不一致' });
+          out.set(profile.id, { profileId: profile.id, status: 'offline', errorKind: 'mismatch', error: '主机身份不一致' });
           return;
         }
         if (summary.hostName && summary.hostName !== profile.hostName) {
@@ -1058,13 +1099,13 @@ export class HostRegistry {
           ...(healthData ? { health: healthData } : {}),
         });
       } catch (error) {
+        const isAbort = (error as Error).name === 'AbortError';
         out.set(profile.id, {
           profileId: profile.id,
           status: 'offline',
-          error: (error as Error).name === 'AbortError' ? '连接超时' : (error as Error).message,
+          errorKind: isAbort ? 'timeout' : 'network',
+          error: isAbort ? '连接超时' : (error as Error).message,
         });
-      } finally {
-        clearTimeout(timer);
       }
     }));
     return out;

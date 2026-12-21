@@ -12,9 +12,13 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { JSDOM } from 'jsdom';
 
 import {
+  DEFAULT_LOCAL_PROBE_TIMEOUT_MS,
+  DEFAULT_REMOTE_PROBE_TIMEOUT_MS,
   HostRegistry,
   isLocalHostContext,
   newKeychainAccount,
@@ -23,6 +27,7 @@ import {
   redeemRemoteDesktopPairing,
   shouldRevokeCredentialFor401,
 } from '../desktop/src/hosts.ts';
+import { createDesktopRuntime } from '../desktop/src/main.ts';
 import { loadPreference, savePreference, setActiveHostPreferenceScope } from '../desktop/src/credentials.ts';
 import { CoreClient } from '../desktop/src/api.ts';
 import { LiveBoard } from '../desktop/src/live-board.ts';
@@ -1075,4 +1080,213 @@ test('Review regressions (P1-2, P2-6, Nit-4): remote CockpitApp skips engine ref
   procBtn.click();
   assert.equal(processesOpened, 1);
   eaCtrl.destroy();
+});
+
+test('Host switcher & switchHost UX regressions: popover overflow containment, non-blocking keychain probe timer, timeout/keychain labels, re-probe state & switchHost timeout', async t => {
+  const dom = makeDomEnv(t, 'https://desktop-test.invalid/');
+
+  // 1) CSS containment invariants: grid-template-columns: minmax(0, 1fr) + min-width: 0 prevents long .ts.net URLs overflowing popover
+  const css = readFileSync(resolve(process.cwd(), 'desktop/src/cockpit.css'), 'utf8');
+  assert.match(css, /\.cockpit-core-popover\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  assert.match(css, /\.cockpit-core-popover\s*\{[^}]*overflow-x:\s*hidden/);
+  assert.match(css, /\.cockpit-host-switcher-slot\s*\{[^}]*min-width:\s*0/);
+  assert.match(css, /\.hs-row\s*\{[^}]*min-width:\s*0[^}]*max-width:\s*100%/);
+  assert.match(css, /\.hs-row-url\s*\{[^}]*min-width:\s*0[^}]*text-overflow:\s*ellipsis/);
+  assert.match(css, /\.hs-row-state\s*\{[^}]*flex:\s*none[^}]*white-space:\s*nowrap/);
+
+  assert.equal(DEFAULT_LOCAL_PROBE_TIMEOUT_MS, 2000);
+  assert.equal(DEFAULT_REMOTE_PROBE_TIMEOUT_MS, 6000);
+
+  // 2) Slow keychain read does NOT eat into HTTP probe timeout or latencyMs; keychain error & AbortError produce distinct errorKinds
+  const storage = memoryStorage();
+  const baseTokens = new Map();
+  let keychainMode = 'slow-ok';
+  let fetchMode = 'ok';
+  const registry = new HostRegistry({
+    storage,
+    saveToken: async (account, tok) => { baseTokens.set(account, tok); },
+    deleteToken: async account => { baseTokens.delete(account); },
+    loadToken: async account => {
+      if (keychainMode === 'slow-ok') {
+        await new Promise(r => setTimeout(r, 80));
+        return baseTokens.get(account);
+      }
+      if (keychainMode === 'throw') {
+        throw new Error('钥匙串授权被拒绝');
+      }
+      return baseTokens.get(account);
+    },
+    fetchImpl: async (url, init = {}) => {
+      if (fetchMode === 'hang') {
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => {
+            const err = new Error('The operation was aborted');
+            err.name = 'AbortError';
+            reject(err);
+          }, { once: true });
+        });
+      }
+      return Response.json({
+        hostId: 'host_home_1',
+        hostName: 'MacBook-Pro-2',
+        runningCount: 0,
+        attentionCount: 1,
+      });
+    },
+  });
+
+  const pLocal = registry.upsertProfile({
+    baseUrl: 'http://127.0.0.1:7420',
+    hostId: 'host_local_air',
+    hostName: 'qinfengdeMacBook-Air',
+    authKind: 'admin',
+    localHostConfirmed: true,
+    keychainAccount: newKeychainAccount('admin', 'http://127.0.0.1:7420'),
+  });
+  await registry.saveProfileCredential(pLocal.id, 'tok_local');
+
+  const pRemote = registry.upsertProfile({
+    baseUrl: 'https://macbook-pro-2.tail15e925.ts.net',
+    hostId: 'host_home_1',
+    hostName: 'MacBook-Pro-2',
+    authKind: 'device',
+    scope: 'remote_desktop',
+    deviceId: 'dev_home',
+    capabilities: { multiHost: true, remoteDesktopPairing: true },
+    keychainAccount: newKeychainAccount('device', 'https://macbook-pro-2.tail15e925.ts.net', 'dev_home'),
+  });
+  await registry.saveProfileCredential(pRemote.id, 'tok_home');
+
+  // Keychain takes 80ms while HTTP timeout is 50ms -> must STILL succeed because timer starts after keychain read
+  const slowKcProbes = await registry.probeOtherHosts(pLocal.id, { remoteTimeoutMs: 50 });
+  assert.equal(slowKcProbes.get(pRemote.id)?.status, 'online');
+  assert.ok((slowKcProbes.get(pRemote.id)?.latencyMs ?? 999) < 60, 'latencyMs excludes keychain read time');
+
+  // Keychain throw -> errorKind: 'keychain'
+  keychainMode = 'throw';
+  const kcErrProbes = await registry.probeOtherHosts(pLocal.id, { remoteTimeoutMs: 50 });
+  assert.equal(kcErrProbes.get(pRemote.id)?.status, 'offline');
+  assert.equal(kcErrProbes.get(pRemote.id)?.errorKind, 'keychain');
+
+  // Network timeout -> errorKind: 'timeout'
+  keychainMode = 'fast';
+  fetchMode = 'hang';
+  const timeoutProbes = await registry.probeOtherHosts(pLocal.id, { remoteTimeoutMs: 30 });
+  assert.equal(timeoutProbes.get(pRemote.id)?.status, 'offline');
+  assert.equal(timeoutProbes.get(pRemote.id)?.errorKind, 'timeout');
+
+  // 3) HostSwitcherController: splits URL & status, renders '超时' / '需授权', clears stale offline into '检测中…' on re-open
+  let resolveSecondProbe;
+  let probeCallCount = 0;
+  const switcherRegistry = new HostRegistry({
+    storage: memoryStorage(),
+    saveToken: async () => {},
+    loadToken: async () => 'tok',
+    deleteToken: async () => {},
+  });
+  const activeHost = switcherRegistry.upsertProfile({
+    baseUrl: 'http://127.0.0.1:7420',
+    hostId: 'host_a',
+    hostName: 'Air',
+    authKind: 'admin',
+    keychainAccount: 'admin:http://127.0.0.1:7420',
+  });
+  const remoteHost = switcherRegistry.upsertProfile({
+    baseUrl: 'https://macbook-pro-2.tail15e925.ts.net',
+    hostId: 'host_b',
+    hostName: 'MacBook-Pro-2',
+    authKind: 'device',
+    scope: 'remote_desktop',
+    deviceId: 'dev_b',
+    capabilities: { multiHost: true },
+    keychainAccount: 'device:https://macbook-pro-2.tail15e925.ts.net:dev_b',
+  });
+  switcherRegistry.probeOtherHosts = async () => {
+    probeCallCount += 1;
+    if (probeCallCount === 1) {
+      return new Map([[remoteHost.id, { profileId: remoteHost.id, status: 'offline', errorKind: 'timeout', error: '连接超时' }]]);
+    }
+    return new Promise(resolve => { resolveSecondProbe = resolve; });
+  };
+
+  const switcherHost = dom.window.document.createElement('div');
+  dom.window.document.body.appendChild(switcherHost);
+  const ctrl = new HostSwitcherController({
+    container: switcherHost,
+    registry: switcherRegistry,
+    activeProfileId: activeHost.id,
+    onSelectHost: () => {},
+    onOpenAddRemote: () => {},
+  });
+  ctrl.onPopoverOpen();
+  await new Promise(r => setTimeout(r, 20));
+  const remoteRow = switcherHost.querySelector(`[data-host-row="${remoteHost.id}"]`);
+  assert.equal(remoteRow.querySelector('.hs-row-url')?.textContent, 'macbook-pro-2.tail15e925.ts.net');
+  assert.equal(remoteRow.querySelector('[data-host-state]')?.textContent, '超时');
+
+  // Re-open while second probe is in flight -> immediately shows '检测中…' instead of stale '超时'/'离线'
+  ctrl.onPopoverOpen();
+  const reOpenRow = switcherHost.querySelector(`[data-host-row="${remoteHost.id}"]`);
+  assert.equal(reOpenRow.querySelector('[data-host-state]')?.textContent, '检测中…');
+
+  resolveSecondProbe(new Map([[remoteHost.id, { profileId: remoteHost.id, status: 'offline', errorKind: 'keychain', error: '无法读取钥匙串凭据' }]]));
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(switcherHost.querySelector(`[data-host-row="${remoteHost.id}"] [data-host-state]`)?.textContent, '需授权');
+  ctrl.destroy();
+
+  // 4) switchHost() bounds hanging remote /health + /whoami with connectTimeoutMs instead of hanging forever
+  const rtRoot = dom.window.document.createElement('div');
+  dom.window.document.body.appendChild(rtRoot);
+  let whoamiCalled = 0;
+  let healthAborted = false;
+  const rtRegistry = new HostRegistry({
+    storage: memoryStorage(),
+    saveToken: async () => {},
+    loadToken: async () => 'tok_remote_hang',
+    deleteToken: async () => {},
+  });
+  const hangingRemote = rtRegistry.upsertProfile({
+    baseUrl: 'https://macbook-pro-2.tail15e925.ts.net',
+    hostId: 'host_hang',
+    hostName: 'MacBook-Pro-2',
+    authKind: 'device',
+    scope: 'remote_desktop',
+    deviceId: 'dev_hang',
+    capabilities: { multiHost: true },
+    keychainAccount: 'device:https://macbook-pro-2.tail15e925.ts.net:dev_hang',
+  });
+  const runtime = createDesktopRuntime(rtRoot, {
+    registry: rtRegistry,
+    hasPersistedSavedHosts: () => true,
+    hasPersistedCoreUrl: () => true,
+    loadLegacyToken: async () => undefined,
+    getSidecarCoreStatus: async () => ({ available: false, running: false }),
+    ensureSidecarCore: async () => { throw new Error('unused'); },
+    stopSidecarCore: async () => {},
+    retrySaveSidecarToken: async () => {},
+    listenTaskLinkTargets: async () => {},
+    connectTimeoutMs: 40,
+    createClient: (baseUrl, token) => ({
+      baseUrl,
+      token,
+      healthInfo: async signal => new Promise((_resolve, reject) => {
+        signal?.addEventListener('abort', () => {
+          healthAborted = true;
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          reject(err);
+        }, { once: true });
+      }),
+      whoami: async () => {
+        whoamiCalled += 1;
+        return { kind: 'device', actor: 'desktop:dev_hang', hostId: 'host_hang', hostName: 'MacBook-Pro-2', protocolVersion: 1 };
+      },
+    }),
+  });
+  await runtime.switchHost(hangingRemote);
+  assert.equal(healthAborted, true, 'switchHost aborts hanging healthInfo at connectTimeoutMs');
+  assert.equal(whoamiCalled, 0, 'switchHost short-circuits to recovery card without waiting a second timeout on whoami');
+  assert.ok(rtRoot.querySelector('[data-host-recovery="offline"]'), 'renders offline recovery card on timeout');
+  assert.match(rtRoot.querySelector('.host-recovery-detail')?.textContent ?? '', /超时/);
+  runtime.stop();
 });

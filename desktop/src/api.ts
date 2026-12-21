@@ -1163,9 +1163,12 @@ export class CoreClient {
 
   /* ==================== 移动端伴侣配对、设备治理、保活与推送（M-DESK-01 ~ M-DESK-03） ==================== */
 
-  async healthInfo(): Promise<HealthCapabilitiesResponse | null> {
+  async healthInfo(signal?: AbortSignal): Promise<HealthCapabilitiesResponse | null> {
     try {
-      const res = await fetch(`${this.baseUrl}/api/v1/health`, { cache: 'no-store' });
+      const res = await fetch(`${this.baseUrl}/api/v1/health`, {
+        cache: 'no-store',
+        ...(signal ? { signal } : {}),
+      });
       if (!res.ok) return null;
       return await res.json() as HealthCapabilitiesResponse;
     } catch {
@@ -1180,8 +1183,8 @@ export class CoreClient {
     });
   }
 
-  whoami(): Promise<AuthWhoAmIResponse> {
-    return this.request('/api/v1/auth/whoami');
+  whoami(signal?: AbortSignal): Promise<AuthWhoAmIResponse> {
+    return this.request('/api/v1/auth/whoami', signal ? { signal } : {});
   }
 
   hostIdentity(): Promise<HostIdentityView> {

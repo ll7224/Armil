@@ -22,6 +22,7 @@ import {
   HostRegistry,
   hostPreferenceScopeKey,
   isLocalHostContext,
+  isLoopbackEndpoint,
   isReservedSidecarProfile,
   newKeychainAccount,
   normalizeEndpoint,
@@ -59,6 +60,8 @@ export interface DesktopRuntimeDeps {
   retrySaveSidecarToken: () => Promise<void>;
   listenTaskLinkTargets: (onTarget: (target: TaskLinkTarget) => void) => Promise<void>;
   createClient: (baseUrl: string, token: string, options?: CoreClientOptions) => CoreClient;
+  /** 切换主机首连握手超时（毫秒）；未指定时本机回环默认 5000ms、远端 HTTPS 默认 12000ms */
+  connectTimeoutMs?: number;
   createCockpitApp?: (
     client: CoreClient,
     mount: HTMLElement,
@@ -107,6 +110,7 @@ export function createDesktopRuntime(
     retrySaveSidecarToken: overrides.retrySaveSidecarToken ?? retrySaveSidecarToken,
     listenTaskLinkTargets: overrides.listenTaskLinkTargets ?? (onTarget => listenTaskLinkTargets(onTarget)),
     createClient: overrides.createClient ?? ((baseUrl, token, options) => new CoreClient(baseUrl, token, options)),
+    connectTimeoutMs: overrides.connectTimeoutMs,
     createCockpitApp: overrides.createCockpitApp,
   };
   const hostRegistry = deps.registry;
@@ -546,8 +550,25 @@ export function createDesktopRuntime(
     let restartPreviousPid: number | undefined;
     let pendingVerifyPromise: Promise<boolean> | undefined;
     const isGateDisposed = (): boolean => openGeneration !== generation || gateState === 'disposed';
+    const connectTimeoutMs = deps.connectTimeoutMs
+      ?? (isLoopbackEndpoint(profile.baseUrl).loopback ? 5_000 : 12_000);
+    const connectAbort = new AbortController();
+    let connectTimedOut = false;
+    let connectTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
+      connectTimedOut = true;
+      connectAbort.abort();
+    }, connectTimeoutMs);
+    const clearConnectTimer = () => {
+      if (connectTimer !== undefined) {
+        clearTimeout(connectTimer);
+        connectTimer = undefined;
+      }
+    };
+    const timeoutDetail = `连接 ${label} 超时（目标主机可能离线，或当前网络 / Tailscale 隧道受阻）。可点击重试或切换到其他主机。`;
     disposeActiveClient = () => {
       gateState = 'disposed';
+      clearConnectTimer();
+      connectAbort.abort();
     };
 
     const markSidecarDisconnected = () => {
@@ -645,8 +666,16 @@ export function createDesktopRuntime(
     // 先探测无鉴权 /health（与 connect / host-switcher / probeOtherHosts 共享统一身份核验策略，P0-01 Path B）：
     // 仅允许首次存量升级迁移（legacy-primary 且尚未完成过连接）或本次刚经手动表单认证的新连接在无 hostId 时放行，
     // 其余已保存回环主机快捷重连均要求绑定 hostId，避免向无身份依据的本地端口发送旧管理员令牌。
-    const health = await client.healthInfo().catch(() => null);
-    if (openGeneration !== generation) return;
+    const health = await client.healthInfo(connectAbort.signal).catch(() => null);
+    if (openGeneration !== generation) {
+      clearConnectTimer();
+      return;
+    }
+    if (connectTimedOut) {
+      clearConnectTimer();
+      renderHostRecovery(profile, 'offline', timeoutDetail);
+      return;
+    }
     activeCapabilities = health?.capabilities ?? profile.capabilities;
     activeHealthReachedLegacyCore = Boolean(health?.ok && health.capabilities?.multiHost !== true);
 
@@ -659,6 +688,7 @@ export function createDesktopRuntime(
       health,
     });
     if (!identityCheck.ok) {
+      clearConnectTimer();
       renderHostRecovery(
         profile,
         identityCheck.kind === 'offline' ? 'offline' : 'host_mismatch',
@@ -667,17 +697,21 @@ export function createDesktopRuntime(
       return;
     }
 
-    const whoamiOutcome = await client.whoami().then(
+    const whoamiOutcome = await client.whoami(connectAbort.signal).then(
       value => ({ ok: true as const, value }),
       error => ({ ok: false as const, error }),
     );
-    if (openGeneration !== generation) return;
+    if (openGeneration !== generation) {
+      clearConnectTimer();
+      return;
+    }
 
     let whoami: AuthWhoAmIResponse | undefined;
     if (whoamiOutcome.ok) {
       whoami = whoamiOutcome.value;
       const synced = hostRegistry.syncMetadataFromServer(profile.id, whoami, health);
       if (synced.hostIdMismatch) {
+        clearConnectTimer();
         renderHostRecovery(
           profile,
           'host_mismatch',
@@ -693,12 +727,19 @@ export function createDesktopRuntime(
       setActiveHostPreferenceScope(hostPreferenceScopeKey(profile));
     } else {
       const err = whoamiOutcome.error as Error & { status?: number; code?: string };
+      if (connectTimedOut || err.name === 'AbortError') {
+        clearConnectTimer();
+        renderHostRecovery(profile, 'offline', timeoutDetail);
+        return;
+      }
       if (err instanceof AuthError || err.status === 401) {
+        clearConnectTimer();
         handleActiveAuthRevoked(generation, profile, err.code, err.message, activeHealthReachedLegacyCore);
         return;
       }
       // 仅旧版 Core 无 /auth/whoami（404）才放行继续拉 /cockpit；网络/5xx 错误直接进离线恢复卡（保留令牌）
       if (err.status !== 404) {
+        clearConnectTimer();
         renderHostRecovery(profile, 'offline', err.message || '目标核心当前不可达，请确认核心已启动且 Tailscale 在线。');
         return;
       }
@@ -806,13 +847,14 @@ export function createDesktopRuntime(
       });
     };
 
-    const mountCockpit = async () => {
+    const mountCockpit = async (initialSignal?: AbortSignal) => {
       const nav = ++navigation;
       app?.stop();
       app = undefined;
       mount.innerHTML = `<main class="connect-room"><p role="status">正在读取 ${esc(displayHostLabel(profile))} 的驾驶舱…</p></main>`;
       try {
-        const data = await client.cockpit(undefined, { history: 'summary', limit: 10, view: 'sidebar', archivedLimit: 20 });
+        const data = await client.cockpit(initialSignal, { history: 'summary', limit: 10, view: 'sidebar', archivedLimit: 20 });
+        clearConnectTimer();
         if (generation !== openGeneration || nav !== navigation) return;
         hasCockpit = true;
         const hostContext: CockpitHostContext = {
@@ -896,8 +938,13 @@ export function createDesktopRuntime(
         await current.start();
         applyPendingTarget(current);
       } catch (error) {
+        clearConnectTimer();
         if (generation !== openGeneration || nav !== navigation) return;
         const err = error as Error & { status?: number; code?: string };
+        if (connectTimedOut || err.name === 'AbortError') {
+          renderHostRecovery(profile, 'offline', timeoutDetail);
+          return;
+        }
         if (err instanceof AuthError || err.status === 401) {
           handleActiveAuthRevoked(generation, profile, err.code, err.message, activeHealthReachedLegacyCore);
           return;
@@ -911,7 +958,7 @@ export function createDesktopRuntime(
       }
     };
 
-    await mountCockpit();
+    await mountCockpit(connectAbort.signal);
   }
 
   function handleIncomingLinkTarget(target: TaskLinkTarget): void {

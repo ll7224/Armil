@@ -52,7 +52,7 @@ export class HostSwitcherController {
   private readonly onProfileRenamed?: (profile: SavedHostProfile) => void;
 
   private probes = new Map<string, HostProbeResult>();
-  private probing = false;
+  private probingIds = new Set<string>();
   private probeSeq = 0;
   private renamingId = '';
   private renameDraft = '';
@@ -163,25 +163,32 @@ export class HostSwitcherController {
     this.render();
   }
 
-  /** 浮层展开时触发：并发轻探其他已保存主机（2s 超时），绝不干扰当前激活主机 */
+  /** 浮层展开时触发：并发轻探其他已保存主机（本机 2s / 远端 HTTPS 6s 超时），绝不干扰当前激活主机 */
   onPopoverOpen(): void {
-    this.render();
     const seq = ++this.probeSeq;
     const others = this.registry.list().filter(p => p.id !== this.activeProfileId);
-    if (others.length === 0) return;
-    this.probing = true;
+    if (others.length === 0) {
+      this.probingIds.clear();
+      this.render();
+      return;
+    }
+    this.probingIds = new Set(others.filter(p => !p.revoked).map(p => p.id));
+    // 重新展开浮层时清除旧的 offline/超时缓存，让界面立即反馈「检测中…」而不是卡在旧状态
+    for (const id of this.probingIds) {
+      const prev = this.probes.get(id);
+      if (prev?.status === 'offline') this.probes.delete(id);
+    }
     this.render();
     void this.registry.probeOtherHosts(this.activeProfileId, {
-      timeoutMs: 2000,
       getSidecarStatus: getSidecarCoreStatus,
     }).then(results => {
       if (this.destroyed || seq !== this.probeSeq) return;
       this.probes = results;
-      this.probing = false;
+      this.probingIds.clear();
       this.render();
     }).catch(() => {
       if (this.destroyed || seq !== this.probeSeq) return;
-      this.probing = false;
+      this.probingIds.clear();
       this.render();
     });
   }
@@ -222,29 +229,47 @@ export class HostSwitcherController {
     const rowsHtml = profiles.map(profile => {
       const isActive = profile.id === this.activeProfileId;
       const probe = this.probes.get(profile.id);
+      const isProbingRow = !isActive && this.probingIds.has(profile.id);
       const label = displayHostLabel(profile);
       const shortUrl = shortenEndpointLabel(profile.baseUrl);
       const isRevoked = Boolean(profile.revoked || probe?.status === 'revoked');
-      const isOffline = !isActive && !isRevoked && probe?.status === 'offline';
+      const isOffline = !isActive && !isRevoked && !isProbingRow && probe?.status === 'offline';
 
       let dotClass = 'hs-dot';
       if (isActive) dotClass += ' is-active';
       else if (isRevoked || isOffline) dotClass += ' is-hollow';
       else if (probe?.status === 'online') dotClass += ' is-online';
 
-      const metaParts: string[] = [shortUrl];
+      let stateText = '';
+      let stateClass = '';
+      let stateTitle = '';
       if (isRevoked) {
-        metaParts.push('已吊销');
+        stateText = '已吊销';
+        stateTitle = probe?.error || '该主机凭据已吊销';
       } else if (isActive) {
-        metaParts.push(profile.authKind === 'device' ? '远端' : profile.managedSidecar ? '内置' : '当前');
+        stateText = profile.authKind === 'device' ? '远端' : profile.managedSidecar ? '内置' : '当前';
+        stateClass = 'is-active';
       } else if (profile.managedSidecar) {
-        metaParts.push(probe?.status === 'online' ? '内置' : '内置 · 点击启动');
+        stateText = isProbingRow
+          ? '内置 · 检测中…'
+          : probe?.status === 'online'
+            ? '内置'
+            : '内置 · 点击启动';
+      } else if (isProbingRow && probe?.status !== 'online') {
+        stateText = '检测中…';
       } else if (probe?.status === 'online') {
-        if (probe.latencyMs !== undefined) metaParts.push(`${probe.latencyMs}ms`);
+        stateText = probe.latencyMs !== undefined ? `${probe.latencyMs}ms` : '在线';
       } else if (probe?.status === 'offline') {
-        metaParts.push('离线');
-      } else if (this.probing) {
-        metaParts.push('检测中…');
+        if (probe.errorKind === 'timeout') {
+          stateText = '超时';
+          stateTitle = '连接超时，点击仍可尝试连接';
+        } else if (probe.errorKind === 'keychain') {
+          stateText = '需授权';
+          stateTitle = probe.error || '无法读取钥匙串凭据';
+        } else {
+          stateText = '离线';
+          stateTitle = probe.error || '当前无法连接该主机';
+        }
       }
 
       const rawAttention = probe?.summary?.attentionCount;
@@ -279,12 +304,16 @@ export class HostSwitcherController {
       }
 
       const removeLabel = profile.authKind === 'device' ? '解绑' : '移除';
+      const metaHtml = `<span class="hs-row-meta">
+            <span class="hs-row-url" title="${esc(shortUrl)}">${esc(shortUrl)}</span>
+            ${stateText ? `<span class="hs-row-sep" aria-hidden="true">·</span><span class="hs-row-state${stateClass ? ` ${stateClass}` : ''}" data-host-state${stateTitle ? ` title="${esc(stateTitle)}"` : ''}>${esc(stateText)}</span>` : ''}
+          </span>`;
       return `<div class="hs-row${isActive ? ' is-active' : ''}${isRevoked ? ' is-revoked' : ''}" data-host-row="${esc(profile.id)}">
-        <button type="button" class="hs-row-hit" data-hs-act="select" data-host-id="${esc(profile.id)}" aria-current="${isActive ? 'true' : 'false'}">
+        <button type="button" class="hs-row-hit" data-hs-act="select" data-host-id="${esc(profile.id)}" aria-current="${isActive ? 'true' : 'false'}"${stateTitle ? ` title="${esc(stateTitle)}"` : ''}>
           <span class="${dotClass}" aria-hidden="true"></span>
           <span class="hs-row-body">
-            <span class="hs-row-name">${esc(label)}</span>
-            <span class="hs-row-meta">${esc(metaParts.join(' · '))}</span>
+            <span class="hs-row-name" title="${esc(label)}">${esc(label)}</span>
+            ${metaHtml}
           </span>
         </button>
         ${attentionHtml}
