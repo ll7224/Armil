@@ -1,5 +1,5 @@
 import { choices, groupRoutes, handled, faultNames, resolveGroupActiveRoute, routeGroupKey, type AttemptRecord, type ChainExecutionSummary, type CollaborationUsageSummary, type Route, type TaskCommand } from '../../../src/task-center/collaboration-v3.js';
-import { delegationStatusLabel, formatContextTokens, isActiveDelegationStatus, type DelegationRecord } from '../cockpit.js';
+import { delegationStatusLabel, formatContextTokens, isActiveDelegationStatus, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, type DelegationRecord } from '../cockpit.js';
 import type { WorkbenchDelegationTab } from '../workbench.js';
 import type { SessionCollaborationPolicyInput } from '../types.js';
 import { clock, esc } from './dom.js';
@@ -204,15 +204,30 @@ export function inspector(tab: WorkbenchDelegationTab, options: InspectorOptions
   const t = d.task!;
   const page = tab.page ?? 'history';
   const pages = { history: '执行历史', basis: '决策依据', conversation: '子会话' };
+  const childSession = tab.item?.session;
+  const silenceMs = d.status === 'running' && childSession ? runningSilenceMs(childSession) : undefined;
+  const lastRoundSteps = childSession?.rounds.at(-1)?.steps ?? [];
+  const hasRunningTool = lastRoundSteps.some(s => s.status === 'running' && s.kind !== 'reasoning' && s.kind !== 'text');
+  const showSilenceHint = silenceMs !== undefined && silenceMs >= RUNNING_SILENCE_HINT_MS;
+  const isUpstreamSilent = showSilenceHint && !hasRunningTool;
+  const silenceNotice = showSilenceHint
+    ? (hasRunningTool
+      ? `已 ${sessionDuration(silenceMs)} 无新输出 · 后台命令或工具执行中`
+      : `已 ${sessionDuration(silenceMs)} 无上游新输出 · 持续无响应将自动断开重连重试，也可点「干预」改派或终止`)
+    : '';
   const headHtml = `<div class="wb-dlg-head"><div class="cv-line"><strong>${esc(t.route.name)} · ${d.mode === 'write' ? '可写' : '只读'}</strong><span>${esc(taskStatus(d))}</span></div>
     <div class="cv-nav">${Object.entries(pages).map(([k,v])=>`<button type="button" data-cv-tab="${k}" aria-pressed="${page===k}">${v}</button>`).join('')}</div>
     ${t.owner === 'user' ? '<small>由你接管 · 已暂停自动接力与回传，原权限和审批不变</small>' : t.hold ? `<small>${esc(t.hold)}</small>` : ''}
+    ${silenceNotice ? `<small data-cv-silence-hint>${esc(silenceNotice)}</small>` : ''}
     ${tab.error ? `<p role="alert">${esc(tab.error)}</p>` : ''}</div>`;
   const scrollBodyHtml = page === 'history' ? history(tab,d,options) : page === 'basis' ? basis(tab,d,options.policy) : conversation;
   const supplements = t.supplements ?? [];
   const latest = supplements.at(-1);
   const sent = latest && tab.item?.session.rounds.some(r=>r.inputs.some(i=>i.clientMessageId === latest.id && i.delivered));
-  const note = latest ? `<small class="cv-send-state">${sent ? '已送达' : '已提交'} · ${esc(latest.text.slice(0,80))}</small>` : '';
+  const sendLabel = sent
+    ? (isUpstreamSilent ? '已入队当前轮次（上游流静默中，待重连后生效）' : '已送达')
+    : '已提交';
+  const note = latest ? `<small class="cv-send-state">${sendLabel} · ${esc(latest.text.slice(0,80))}</small>` : '';
   const canReply = !t.stopping && !t.stopped && !t.hold && !d.deliveredToParent
     && (d.status === 'running' || (t.owner === 'user' && (d.status === 'completed' || d.status === 'needs_clarification')));
   const footerHtml = `${note}${canReply ? input : ''}${tools(d,options,busy)}`;

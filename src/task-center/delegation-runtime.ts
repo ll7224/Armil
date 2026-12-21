@@ -301,6 +301,17 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
       } catch { /* ignore preview errors */ }
       return undefined;
     },
+    captureChildExecution(delegation: DelegationRecord) {
+      const stage = store.getStageTask(delegation.childStageId);
+      if (!stage || stage.attempts < 1) return undefined;
+      try {
+        return typeof executor.captureChildExecution === 'function'
+          ? executor.captureChildExecution(stage)
+          : undefined;
+      } catch {
+        return undefined;
+      }
+    },
     async inspectChildAfterRestart(delegation: DelegationRecord) {
       const stage = store.getStageTask(delegation.childStageId);
       if (!stage) return { alive: false, settled: { sessionState: 'failed', error: '子会话阶段不存在' } };

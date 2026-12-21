@@ -254,6 +254,7 @@ const localCli = config.executor === 'docker'
     codexCommand: config.local.codexCommand,
     agyIdleTimeoutMs: config.local.agyIdleTimeoutMs,
     idleTimeoutMs: config.local.idleTimeoutMs,
+    streamStallTimeoutMs: config.local.streamStallTimeoutMs,
     maxIdleHotProcesses: config.local.maxIdleHotProcesses,
     autoRetireOutdatedCodex: config.local.autoRetireOutdatedCodex,
     handoffSummary: config.local.handoffSummary,

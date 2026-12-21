@@ -33,6 +33,15 @@ import {
   type PiRpcState,
 } from './engines/index.js';
 import { resolveMidTurnInputCapability, type FollowUpQueueSnapshot } from './session-followup-queue.js';
+import {
+  DEFAULT_MAIN_STREAM_STALL_AUTO_RETRIES,
+  evaluateStreamStall,
+  extractReconnectPrompt,
+  formatStreamStallError,
+  isDelegationRoundEffectsClear,
+  isMeaningfulStreamEvent,
+  resolveStreamStallTimeoutMs,
+} from './session-stream-stall.js';
 import { codexBusy, codexClearGoal, codexCompact, CodexDriver, codexApprovalLine, codexEndedRequests, codexNeedsServiceTierSync, codexPauseGoal, codexResumeGoal, codexSetGoal, isCodexRolloutFile, readCodexPrompt, codexHandshake, codexInterrupt, codexSendText, codexServerRequest, codexSessionFiles, codexStartReview, codexTurnSettings, readCodexState, saveCodexPrompt, type CodexSkillInput, type CodexWakeupGoalAction } from './codex-live.js';
 import { readCodexBinaryVersion, resolveCodexBinary, resolveCodexCommand } from './codex-bin.js';
 import { buildRuntimeEnvForBinary } from './probe-env.js';
@@ -121,6 +130,8 @@ interface PendingWakeupPayload {
   automatic?: boolean;
   /** 失败消息重试沿用原指令链，不能重置故障记忆、额度或点名。 */
   replay?: boolean;
+  /** 上游响应流静默断连自动重连触发的唤醒输入（不走账号自动轮换开关） */
+  streamReconnect?: boolean;
   /** 首轮尚未建立原生会话时，由用户新发消息触发的透明重启提示词 */
   restartPrompt?: boolean;
   kind: 'prompt' | 'command' | 'goal';
@@ -261,6 +272,8 @@ interface LocalRecord {
   cliBinaryPath?: string;
   cliVersion?: string;
   replayedRotation?: boolean;
+  /** 连续因上游流静默断连触发的自动重连次数（正常落定一轮后清零，防死循环） */
+  streamStallReconnects?: number;
   failedInputSeq?: number;
   crossAccountResume?: boolean;
   resumeInput?: PendingWakeupPayload;
@@ -375,6 +388,8 @@ export interface LocalExecutorOptions {
   agyIdleTimeoutMs?: number;
   /** 三引擎统一空闲休眠超时（毫秒）；缺省 30 分钟，0 表示关闭定时休眠 */
   idleTimeoutMs?: number;
+  /** 运行中上游响应流静默断连判定超时（毫秒）；缺省 6 分钟，0 表示关闭 */
+  streamStallTimeoutMs?: number;
   /** 全局空闲热进程保留上限（三引擎合并计数，LRU 优雅休眠）；缺省 3，0 表示不限 */
   maxIdleHotProcesses?: number;
   /** 检测到本机 Codex 升级后是否自动回收旧版常驻进程；缺省 true */
@@ -994,14 +1009,37 @@ export class LocalStageExecutor implements StageExecutor {
     return record && input ? childExecution(stage.attempts, record, input, round) : undefined;
   }
 
+  /** 抓取当前子会话最新一轮已产生的执行回执（含已累计的 token 与耗时，供取消/断连前保留实证） */
+  captureChildExecution(stage: StageTask): DelegationExecution | undefined {
+    if (stage.attempts < 1) return undefined;
+    const inbox = this.inbox(stage);
+    const entries = inbox.entries();
+    const view = this.session(stage);
+    const lastRound = view.rounds.at(-1);
+    const base = this.childRoundExecution(stage, lastRound, entries);
+    if (!base) return undefined;
+    if (base.durationMs !== undefined) return base;
+    const startedAt = this.record(stage)?.startedAt;
+    const startedMs = startedAt ? Date.parse(startedAt) : NaN;
+    const elapsedMs = Number.isFinite(startedMs) ? Math.max(1, Date.now() - startedMs) : undefined;
+    return elapsedMs ? { ...base, durationMs: elapsedMs } : base;
+  }
+
   delegationSettlement(stage: StageTask, view: LocalCockpitSession, exitError?: string): ChildTurnSettlement {
     const inbox = this.inbox(stage);
     const entries = inbox.entries();
+    const record = this.record(stage);
+    const lastRound = view.rounds.at(-1);
+    const baseExecution = this.childRoundExecution(stage, lastRound, entries);
+    const startedMs = record?.startedAt ? Date.parse(record.startedAt) : NaN;
+    const execution = baseExecution && baseExecution.durationMs === undefined && Number.isFinite(startedMs)
+      ? { ...baseExecution, durationMs: Math.max(1, Date.now() - startedMs) }
+      : baseExecution;
     return {
       ...childTurnOutcome(view, entries, inbox.acked(), exitError),
-      effectsClear: !!view.rounds.at(-1) && !roundHasSideEffects(view.rounds.at(-1)!) && !view.pendingInputs.length,
+      effectsClear: isDelegationRoundEffectsClear(record, lastRound, view.pendingInputs.length),
       pendingApproval: view.approvals.some(a => a.status === 'pending'),
-      execution: this.childRoundExecution(stage, view.rounds.at(-1), entries),
+      execution,
     };
   }
 
@@ -3121,6 +3159,7 @@ export class LocalStageExecutor implements StageExecutor {
       } : {}),
       ...(workItem.accountPinned ? { accountPinned: true } : {}),
       ...(pendingWakeup?.rotationAccountId || switchRequest?.accountContinuation ? { replayedRotation: true } : {}),
+      ...(pendingWakeup?.streamReconnect && previous?.streamStallReconnects ? { streamStallReconnects: previous.streamStallReconnects } : {}),
       ...(previousSessionId && previous?.accountId && pickedAccount && previous.accountId !== pickedAccount.id && !switching
         ? { crossAccountResume: true, resumeInput: pendingWakeup } : {}),
       ...(isolatedAgyEnv || accountIsolated ? { credentialIsolated: true } : {}),
@@ -3655,6 +3694,14 @@ export class LocalStageExecutor implements StageExecutor {
     let lastInboxCount = inbox.entries().length;
     let lastAcked = inbox.acked();
     let lastActivityAt = Math.max(Date.parse(record.lastTurnEndedAt ?? '') || 0, Date.parse(record.startedAt) || 0) || Date.now();
+    const initialLogMtimeMs = (() => {
+      try { const st = statSync(logPath); return st.size > 0 ? st.mtimeMs : 0; } catch { return 0; }
+    })();
+    let replayedMeaningfulEventAt = 0;
+    let lastStreamProgressAt = Math.max(initialLogMtimeMs, Date.parse(record.lastTurnEndedAt ?? '') || 0, Date.parse(record.startedAt) || 0) || Date.now();
+    let lastStreamStallCheckedAt = 0;
+    let prevHasPendingApproval = false;
+    let prevSessionState: SessionState | undefined;
     const runKey = `${stage.id}:${stage.attempts}`;
     let wakePending: (() => void) | undefined;
     const wake = () => {
@@ -3788,7 +3835,8 @@ export class LocalStageExecutor implements StageExecutor {
         && (e.kind === 'prompt' || !e.kind) && (record.engine !== 'codex' || e.method === 'turn/start'));
       if (!input) return;
       publishedInputSeq = input.seq;
-      this.delegationHooks.onChildExecution(stage.id, childExecution(stage.attempts, this.record(stage) ?? record, input));
+      const matchingRound = this.session(stage).rounds.find(r => r.inputs.some(i => i.seq === input.seq && (i.attempt === undefined || i.attempt === stage.attempts)));
+      this.delegationHooks.onChildExecution(stage.id, childExecution(stage.attempts, this.record(stage) ?? record, input, matchingRound));
     };
     const handleAccountFailure = (engine: SessionModelEngine, errText: string, isFreshLine = true, evidence?: SessionRoundError) => {
       if (!isFreshLine || !record.accountId || !this.options.accountPool || !this.options.engineAccounts) return;
@@ -3863,6 +3911,9 @@ export class LocalStageExecutor implements StageExecutor {
       let linesProcessed = 0;
       let turnSettledInBatch = false;
       let modelReceiptInBatch = false;
+      let usageReceiptInBatch = false;
+      let meaningfulProgressInBatch = false;
+      let cachedInboxEntries: InboxEntry[] | undefined;
       const fd = openSync(logPath, 'r');
       const chunkBuf = Buffer.allocUnsafe(Math.min(FOLLOW_LOG_CHUNK_BYTES, totalSize - offset));
       try {
@@ -4103,6 +4154,29 @@ export class LocalStageExecutor implements StageExecutor {
         )) {
           modelReceiptInBatch = true;
         }
+        if (record.isDelegationChild && (
+          (!isForeignCodexEvent && (event.method === 'thread/tokenUsage/updated' || event.method === 'turn/completed'))
+          || event.type === 'assistant'
+          || event.type === 'result'
+          || event.type === 'message_end'
+        )) {
+          usageReceiptInBatch = true;
+        }
+        if (cachedInboxEntries === undefined) cachedInboxEntries = inbox.entries();
+        if (isMeaningfulStreamEvent(record.engine, followProto, event as Record<string, unknown>, { isForeignCodexEvent, entries: cachedInboxEntries })) {
+          if (initialReplayDone) {
+            meaningfulProgressInBatch = true;
+          } else {
+            const emittedAt = typeof event.emittedAtMs === 'number' && Number.isFinite(event.emittedAtMs)
+              ? event.emittedAtMs
+              : typeof event.timestamp === 'string'
+                ? Date.parse(event.timestamp)
+                : NaN;
+            if (Number.isFinite(emittedAt) && emittedAt > replayedMeaningfulEventAt) {
+              replayedMeaningfulEventAt = emittedAt;
+            }
+          }
+        }
         const rejectedStart = followProto === 'codex-rpc' && event.error && !event.method && event.id !== undefined
           ? inbox.entries().find(e => e.seq === Number(event.id) && e.method === 'turn/start') : undefined;
         if (record.engine === 'codex' && event.method === 'account/rateLimits/updated' && event.params) {
@@ -4225,14 +4299,18 @@ export class LocalStageExecutor implements StageExecutor {
           if (processedOffset > (latest.lastResultOffset ?? 0)) {
             const acpSessionId = followProto === 'acp' ? this.acpState(this.dir(stage), record.engine)?.sessionId : undefined;
             const piSnap = followProto === 'pi-rpc' ? this.piState(this.dir(stage)) : undefined;
-            writeJson(join(this.dir(stage), 'local.json'), {
+            const nextRecord: LocalRecord = {
               ...latest,
               ...(acpSessionId ? { sessionId: acpSessionId } : {}),
               ...(piSnap?.sessionId ? { sessionId: piSnap.sessionId } : {}),
               ...(piSnap?.sessionFile ? { piSessionFile: piSnap.sessionFile } : {}),
               lastResultOffset: processedOffset,
               ...(turnSettledCleanly ? { lastTurnEndedAt: new Date().toISOString() } : {}),
-            });
+            };
+            if (turnSettledCleanly && nextRecord.streamStallReconnects) {
+              delete nextRecord.streamStallReconnects;
+            }
+            writeJson(join(this.dir(stage), 'local.json'), nextRecord);
             lastActivityAt = Date.now();
             turnSettledInBatch = true;
           }
@@ -4471,14 +4549,17 @@ export class LocalStageExecutor implements StageExecutor {
           }
         }
       } finally { closeSync(fd); }
+      if (meaningfulProgressInBatch) {
+        lastStreamProgressAt = Date.now();
+      }
       this.notifySessionChange(stage.id);
       if (turnSettledInBatch) {
         void this.enforceHotProcessLru().catch(() => {});
         notifyDelegationTurnSettled();
         this.followUpHooks?.onRoundSettled(stage.id);
-      } else if (modelReceiptInBatch) {
+      } else if (modelReceiptInBatch || usageReceiptInBatch) {
         const lastRound = this.session(stage).rounds.at(-1);
-        if (lastRound?.state === 'running' && lastRound.reportedModel) {
+        if (lastRound?.state === 'running' && (lastRound.reportedModel || lastRound.inputTokens || lastRound.outputTokens)) {
           const execution = this.childRoundExecution(stage, lastRound, inbox.entries());
           if (execution) this.delegationHooks?.onChildExecution?.(stage.id, execution);
         }
@@ -4518,12 +4599,18 @@ export class LocalStageExecutor implements StageExecutor {
         await readOutput();
         if (!initialReplayDone) {
           initialReplayDone = true;
+          if (replayedMeaningfulEventAt > 0) {
+            lastStreamProgressAt = replayedMeaningfulEventAt;
+          }
           lastInboxDirSig = inbox.inboxDirSig();
           lastAckFileSig = inbox.ackFileSig();
           lastInboxFallbackAt = Date.now();
           lastInboxCount = inbox.countEntries();
           lastAcked = inbox.acked();
           publishChildRequest(lastAcked);
+          const initView = this.session(stage);
+          prevHasPendingApproval = initView.approvals.some(a => a.status === 'pending');
+          prevSessionState = initView.state;
         } else {
           const nowMs = Date.now();
           const curInboxDirSig = inbox.inboxDirSig();
@@ -4534,9 +4621,16 @@ export class LocalStageExecutor implements StageExecutor {
             lastInboxDirSig = curInboxDirSig;
             const curInboxCount = inbox.countEntries();
             if (curInboxCount !== lastInboxCount) {
+              const prevCount = lastInboxCount;
               lastInboxCount = curInboxCount;
               lastActivityAt = nowMs;
               inboxChanged = true;
+              // 仅在新增非 turn/steer 实质输入（如新开轮次 prompt 或回答审批）时重置流静默时钟；
+              // 在卡死流上发 turn/steer 催促消息不能把静默计时归零。
+              const addedEntries = inbox.entries().slice(prevCount);
+              if (addedEntries.some(e => e.method !== 'turn/steer' && e.kind !== 'interrupt')) {
+                lastStreamProgressAt = nowMs;
+              }
             }
           }
           if (curAckFileSig !== lastAckFileSig || fallbackDue) {
@@ -4550,6 +4644,113 @@ export class LocalStageExecutor implements StageExecutor {
           }
           if (fallbackDue) lastInboxFallbackAt = nowMs;
           if (inboxChanged) this.notifySessionChange(stage.id);
+        }
+        // 上游响应流静默/断连看门狗：运行中且无本机工具在跑、无待审批时，超时自动断开僵死连接并触发重连/重试
+        const stallTimeoutMs = resolveStreamStallTimeoutMs(this.options.streamStallTimeoutMs);
+        const stallCheckIntervalMs = stallTimeoutMs > 0 ? Math.min(1_000, Math.max(50, Math.floor(stallTimeoutMs / 4))) : 1_000;
+        if (initialReplayDone && stallTimeoutMs > 0 && Date.now() - lastStreamStallCheckedAt >= stallCheckIntervalMs) {
+          const nowMs = Date.now();
+          lastStreamStallCheckedAt = nowMs;
+          const curView = this.session(stage);
+          const hasPendingApproval = curView.approvals.some(a => a.status === 'pending');
+          if ((prevHasPendingApproval && !hasPendingApproval) || (prevSessionState && prevSessionState !== 'running' && curView.state === 'running')) {
+            lastStreamProgressAt = nowMs;
+          }
+          prevHasPendingApproval = hasPendingApproval;
+          prevSessionState = curView.state;
+          const stall = evaluateStreamStall({
+            state: curView.state,
+            lastRound: curView.rounds.at(-1),
+            hasPendingApproval,
+            lastProgressAtMs: lastStreamProgressAt,
+            nowMs,
+            timeoutMs: stallTimeoutMs,
+          });
+          if (stall.stalled) {
+            const latest = this.record(stage) ?? record;
+            await this.stopRecord(latest, this.dir(stage));
+            this.cleanupAgyHome(this.dir(stage), stage.id, stage.attempts);
+            const postStop = this.record(stage) ?? latest;
+            const settledView = this.session(stage);
+            const at = new Date().toISOString();
+            if (postStop.isDelegationChild) {
+              const stallError = formatStreamStallError(stall.silenceMs, { isDelegationChild: true });
+              const nextRec: LocalRecord = { ...postStop, exitError: stallError, exitAt: at };
+              delete nextRec.retireAfterTurn; delete nextRec.retireReason;
+              writeJson(join(this.dir(stage), 'local.json'), nextRec);
+              this.sessionCache.delete(stage.id);
+              const baseSettlement = this.delegationSettlement(stage, settledView, stallError);
+              this.delegationHooks?.onChildRoundSettled(stage.id, {
+                ...baseSettlement,
+                sessionState: 'failed',
+                faultKind: 'network',
+                error: stallError,
+              });
+              return { output: settledView.rounds.at(-1)?.conclusion ?? '', needsAttention: stallError };
+            }
+            const lastRound = settledView.rounds.at(-1);
+            const priorReconnects = postStop.streamStallReconnects ?? 0;
+            const safeEntry = priorReconnects < DEFAULT_MAIN_STREAM_STALL_AUTO_RETRIES
+              ? this.safeRotationInput(stage, lastRound)
+              : undefined;
+            const reconnectPrompt = safeEntry ? extractReconnectPrompt(safeEntry) : undefined;
+            const postSid = postStop.sessionId
+              ?? (postStop.engine === 'codex' ? readCodexState(this.dir(stage)).threadId : undefined)
+              ?? (followProto === 'acp' ? this.acpState(this.dir(stage), postStop.engine)?.sessionId : undefined)
+              ?? (followProto === 'pi-rpc' ? this.piState(this.dir(stage))?.sessionId : undefined);
+            const canResumeNative = Boolean(
+              postStop.engine === 'codex' ? (postSid && codexSessionFiles(this.codexHome(), postSid).length)
+                : postStop.engine === 'claude-code' ? (postSid && this.sessionFileExists(postSid))
+                : followProto === 'acp' ? postSid
+                : followProto === 'pi-rpc' ? (postStop.piSessionFile && existsSync(postStop.piSessionFile))
+                : false,
+            );
+            if (safeEntry && reconnectPrompt) {
+              const stallError = formatStreamStallError(stall.silenceMs, { willAutoReconnect: true });
+              const nextRec: LocalRecord = {
+                ...postStop,
+                ...(postSid ? { sessionId: postSid } : {}),
+                streamStallReconnects: priorReconnects + 1,
+                exitError: stallError,
+                exitAt: at,
+              };
+              delete nextRec.retireAfterTurn; delete nextRec.retireReason;
+              writeJson(join(this.dir(stage), 'local.json'), nextRec);
+              this.writePendingWakeupAtomic(stage, {
+                streamReconnect: true,
+                ...(canResumeNative ? {} : { restartPrompt: true }),
+                kind: 'prompt',
+                at,
+                actor: safeEntry.actor ?? 'admin',
+                label: safeEntry.text!,
+                promptText: reconnectPrompt.text,
+                attachments: this.attachments.deliver(stage.workItemId, safeEntry.attachments ?? []),
+                publicAttachments: safeEntry.attachments,
+                skills: safeEntry.skills,
+                ...(reconnectPrompt.codexSkills ? { codexSkills: reconnectPrompt.codexSkills } : {}),
+              }, postStop.controlDir);
+              this.sessionCache.delete(stage.id);
+              if (canResumeNative) {
+                return {
+                  output: '',
+                  switchTo: {
+                    requestId: randomUUID(),
+                    agentId: execution.agent.id,
+                    actor: 'core',
+                    requestedAt: at,
+                    streamReconnect: true,
+                  },
+                };
+              }
+              return { output: '', interrupted: stallError };
+            }
+            const stallError = formatStreamStallError(stall.silenceMs, { willAutoReconnect: false });
+            const nextRec: LocalRecord = { ...postStop, exitError: stallError, exitAt: at };
+            delete nextRec.retireAfterTurn; delete nextRec.retireReason;
+            writeJson(join(this.dir(stage), 'local.json'), nextRec);
+            this.sessionCache.delete(stage.id);
+            return { output: settledView.rounds.at(-1)?.conclusion ?? '', needsAttention: stallError };
+          }
         }
         // Claude / agy 待落定的温柔解除动作：等当前轮完全落定后自动送出 /goal clear 或 agy 取消标记指令
         const pendingGoalPath = join(this.dir(stage), 'pending-goal-action.json');

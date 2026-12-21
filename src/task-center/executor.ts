@@ -130,6 +130,8 @@ export type InterruptedAttempt =
 export interface SessionSwitch {
   /** 自动账号接力，仍由相同 Agent 沿原阶段续接，不记为一次人工交接。 */
   accountContinuation?: string;
+  /** 上游响应流静默断连自动重连：同 Agent 沿原会话重新建立连接，不记为人工交接。 */
+  streamReconnect?: boolean;
   requestId: string;
   agentId: string;
   actor: string;

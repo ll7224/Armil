@@ -20,6 +20,10 @@ import {
   MAX_IDLE_HOT_PROCESSES_LIMIT,
   MAX_PROCESS_IDLE_TIMEOUT_MS,
 } from './local-processes.js';
+import {
+  DEFAULT_STREAM_STALL_TIMEOUT_MS,
+  MAX_STREAM_STALL_TIMEOUT_MS,
+} from './session-stream-stall.js';
 
 /** 模型厂商标识：决定代理使用哪种协议（Anthropic Messages / OpenAI Responses / Gemini generateContent）转发与计量 */
 export const MODEL_PROVIDERS = ['anthropic', 'openai', 'google'] as const;
@@ -474,6 +478,8 @@ const TaskCenterConfigSchema = z.object({
     maxIdleHotProcesses: z.number().int().min(0).max(MAX_IDLE_HOT_PROCESSES_LIMIT).default(DEFAULT_MAX_IDLE_HOT_PROCESSES),
     /** 检测到本机 Codex 二进制版本升级后，自动回收旧版常驻 app-server 进程（空闲立即休眠，运行中本轮结束后回收）；默认开启。 */
     autoRetireOutdatedCodex: z.boolean().default(DEFAULT_AUTO_RETIRE_OUTDATED_CODEX),
+    /** 运行中上游响应流静默断连判定超时（毫秒，仅在无本机工具执行、无待审批时计时）；默认 6 分钟，0 表示关闭。 */
+    streamStallTimeoutMs: z.number().int().min(0).max(MAX_STREAM_STALL_TIMEOUT_MS).default(DEFAULT_STREAM_STALL_TIMEOUT_MS),
     /**
      * 交接摘要方式 B（NX-05，预留）：本会话交接与带摘要新开会话时先用轻量模型提炼对话，超时或失败回退方式 A（规则提纯）。
      * 默认关闭；目前核心还没有接入具体的摘要实现，打开也按方式 A。
