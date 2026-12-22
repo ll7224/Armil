@@ -94,6 +94,17 @@ export function cockpitNotificationCandidate(item: CockpitItem, agentName = 'Cla
   }
   const collab = item.session.collaboration;
   if (collab) {
+    if (collab.lifecycle?.phase === 'awaiting_plan_approval' && collab.lifecycle.plan) {
+      const plan = collab.lifecycle.plan;
+      const reason = plan.escalationReasons[0];
+      return {
+        key: `${item.workItem.id}:plan:${collab.lifecycle.chainId}:v${plan.version}`,
+        workItemId: item.workItem.id,
+        title: `#${callsign(item.workItem.id)} 执行方案等你审批`,
+        body: (reason ? `${reason} · ${plan.goalSummary}` : plan.goalSummary).slice(0, 180),
+        kind: 'delegation_approval',
+      };
+    }
     const childApproval = collab.pendingApprovals?.[0];
     if (childApproval) {
       const label = childApproval.kind === 'question'

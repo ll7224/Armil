@@ -5,18 +5,17 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readF
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { processAlive, processStartedAt } from '../src/core/process-identity.ts';
+import { processAlive, processStartedAt } from '../src/task-center/process-identity.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
-import { stageLogPath } from '../src/task-center/docker-executor.ts';
+import { stageLogPath } from '../src/task-center/stage-logs.ts';
 import { parseClaudeProjectRounds, parseSessionRounds, sessionConclusion } from '../src/task-center/session.ts';
 import { claudeUserLine } from '../src/task-center/live-input.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { CockpitSchema, LocalDiffResponseSchema, WorktreeFileSchema, LocalEscapeResultSchema, SessionHistoryPageSchema, buildOpenApiDocument } from '../src/task-center/api-contract.ts';
 
@@ -244,7 +243,7 @@ test('real relay: create → stream a round → steer → ask → answer → acc
   const local = new LocalStageExecutor({ dataDir: config.dataDir, worktreeDir: join(root, 'worktrees'), command: [process.execPath, resolve('tests/fixtures/cockpit-cli.cjs')] });
   const scheduler = new TaskScheduler(store, local, config.projects, { owner: 'core-1', agents: new AgentRegistry(config.agents, config.projects, [], {}, true), leaseMs: 1000, pollIntervalMs: 50, globalConcurrency: 2 });
   const tokens = new AdminTokenStore(db); const token = tokens.issue();
-  const server = createTaskCenterServer({ store, tokens, projects: config.projects, ledger: new UsageLedger(db), controls: scheduler, liveInput: local,
+  const server = createTaskCenterServer({ store, tokens, projects: config.projects, controls: scheduler, liveInput: local,
     cockpit: { executor: local, projectId: 'p', agents: config.agents } });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
@@ -495,7 +494,7 @@ test('escape waits for the current turn, stops the relay before terminal resume,
   const item = store.createWorkItem({ projectId: 'p', template: 'session', title: '安全交出', goal: '慢任务：等这一轮结束', requestedAgents: { develop: 'claude' } });
   const [stage] = store.listStageTasks(item.id);
   const token = new AdminTokenStore(db).issue();
-  const server = createTaskCenterServer({ store, tokens: new AdminTokenStore(db), projects: config.projects, ledger: new UsageLedger(db), controls: scheduler,
+  const server = createTaskCenterServer({ store, tokens: new AdminTokenStore(db), projects: config.projects, controls: scheduler,
     liveInput: local, cockpit: { executor: local, projectId: 'p', agents: config.agents } });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   scheduler.start();
@@ -627,7 +626,8 @@ test('Claude Code cockpit passes initial --model, syncs runtime model & options,
   assert.equal(session.model.value, 'claude-haiku-4-5');
 
   await local.escape(store.getStageTask(stage.id), 'now', 'admin');
-  await until(() => local.session(store.getStageTask(stage.id)).state === 'elsewhere');
+  await until(() => store.getStageTask(stage.id).status === 'needs_attention'
+    && local.session(store.getStageTask(stage.id)).state === 'elsewhere');
   await scheduler.controlWorkItem(item.id, 'resume', { stageId: stage.id, attempt: 1 }, 'admin');
   await until(() => store.getStageTask(stage.id).attempts === 2 && store.getStageTask(stage.id).status === 'claimed');
   const lines = await until(() => {
@@ -648,7 +648,7 @@ test('cockpit API exposes model catalog, validates work-item model by template, 
   const local = new LocalStageExecutor({ dataDir: config.dataDir, worktreeDir: join(root, 'worktrees'), command: [process.execPath, resolve('tests/fixtures/cockpit-cli.cjs')], env: { CLAUDE_CONFIG_DIR: join(root, 'claude-home') } });
   const scheduler = new TaskScheduler(store, local, config.projects, { owner: 'api-model-core', agents: new AgentRegistry(config.agents, config.projects, [], {}, true), leaseMs: 1000, pollIntervalMs: 50, globalConcurrency: 1 });
   const tokens = new AdminTokenStore(db); const token = tokens.issue();
-  const server = createTaskCenterServer({ store, tokens, projects: config.projects, ledger: new UsageLedger(db), controls: scheduler, liveInput: local,
+  const server = createTaskCenterServer({ store, tokens, projects: config.projects, controls: scheduler, liveInput: local,
     cockpit: { executor: local, projectId: 'p', agents: config.agents } });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   scheduler.start();

@@ -1,14 +1,29 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createServer } from 'node:net';
-import { processStartedAt } from '../src/core/process-identity.ts';
+import { processStartedAt } from '../src/task-center/process-identity.ts';
 
 const listen = server => new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
 const close = server => new Promise(resolve => server.close(resolve));
+
+test('legacy Docker config never opens the database or starts a local executor', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'cockpit-refuse-docker-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const configPath = join(directory, 'config.json');
+  const dataDir = join(directory, 'data');
+  writeFileSync(configPath, JSON.stringify({ executor: 'docker', dataDir, projects: [], agents: [] }));
+  const core = spawnSync(process.execPath, ['--import', resolve('node_modules/tsx/dist/loader.mjs'), resolve('src/task-center/main.ts')], {
+    cwd: directory, env: { PATH: process.env.PATH, HOME: directory, TASK_CENTER_CONFIG: configPath },
+    timeout: 15000, encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  assert.equal(core.status, 1);
+  assert.match(core.stderr, /Docker 执行器已移除.*executor: local/);
+  assert.equal(existsSync(join(dataDir, 'task-center.db')), false);
+});
 
 test('actual local core starts without Docker, GitHub App or model keys, and never opens either proxy port', { timeout: 20000 }, async t => {
   const directory = mkdtempSync(join(tmpdir(), 'cockpit-startup-'));
@@ -21,7 +36,7 @@ test('actual local core starts without Docker, GitHub App or model keys, and nev
   mkdirSync(controlDir, { recursive: true });
   mkdirSync(join(controlDir, 'receipts'), { recursive: true });
   const relayPath = join(directory, 'relay.cjs');
-  copyFileSync(resolve('docker/worker/agent-os-relay'), relayPath);
+  copyFileSync(resolve('scripts/cockpit/agent-os-relay'), relayPath);
   const orphan = spawn(process.execPath, [relayPath, controlDir, '--local', '--', process.execPath, '-e', 'setInterval(() => {}, 1000)'], {
     cwd: directory, env: { ...process.env, AGENT_OS_RELAY_POLL_MS: '10' }, detached: true, stdio: 'ignore',
   });

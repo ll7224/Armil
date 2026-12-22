@@ -227,10 +227,16 @@ function main() {
     execFileSync('pnpm', ['build'], { cwd: repoRoot, stdio: 'inherit' });
   }
 
-  const distMain = join(repoRoot, 'dist', 'task-center', 'main.js');
-  const distTokenCli = join(repoRoot, 'dist', 'task-center', 'token-cli.js');
-  if (!existsSync(distMain) || !existsSync(distTokenCli)) {
-    throw new Error(`找不到编译后的核心入口：${distMain}`);
+  // tsc 不清除已删除模块的旧产物。按 tsconfig 的 src/**/*.ts → dist/**/*.js
+  // 映射组装，不把本地增量构建目录里的历史工厂代码带进安装包。
+  const modules = readdirSync(join(repoRoot, 'src'), { recursive: true })
+    .filter(name => name.endsWith('.ts') && !name.endsWith('.d.ts'))
+    .map(name => name.slice(0, -3) + '.js');
+  for (const entry of ['task-center/main.js', 'task-center/token-cli.js']) {
+    if (!modules.includes(entry)) throw new Error(`找不到核心入口：${entry}`);
+  }
+  for (const name of modules) {
+    if (!existsSync(join(repoRoot, 'dist', name))) throw new Error(`缺少核心编译产物：${name}，请先运行 pnpm build`);
   }
 
   const rootPkg = readJson(join(repoRoot, 'package.json'));
@@ -262,31 +268,26 @@ function main() {
   writeFileSync(join(outRoot, 'package.json'), `${JSON.stringify(minimalPkg, null, 2)}\n`, 'utf8');
 
   // 3. 编译后的 dist/
-  cpSync(join(repoRoot, 'dist'), join(outRoot, 'dist'), {
-    recursive: true,
-    dereference: true,
-    filter: src => !src.endsWith('.map') && !src.endsWith('.tsbuildinfo'),
-  });
-
-  // 4. 运行时伴生脚本与内置协作技能（保持 ../../ 相对路径一致）
-  const workerDst = join(outRoot, 'docker', 'worker');
-  mkdirSync(workerDst, { recursive: true });
-  for (const name of ['agent-os-relay', 'local-snapshots.cjs']) {
-    const src = join(repoRoot, 'docker', 'worker', name);
-    if (!existsSync(src)) throw new Error(`缺少必需伴生脚本：${src}`);
-    const dst = join(workerDst, name);
-    copyFileSync(src, dst);
-    chmodSync(dst, name === 'agent-os-relay' ? 0o755 : 0o644);
+  for (const name of modules) {
+    const dst = join(outRoot, 'dist', name);
+    mkdirSync(dirname(dst), { recursive: true });
+    copyFileSync(join(repoRoot, 'dist', name), dst);
   }
 
+  // 4. 运行时伴生脚本与内置协作技能（保持 ../../ 相对路径一致）
   const cockpitScriptsDst = join(outRoot, 'scripts', 'cockpit');
   mkdirSync(cockpitScriptsDst, { recursive: true });
-  for (const name of ['yanshi-collab.cjs', 'yanshi-collab-mcp.cjs']) {
+  for (const [name, mode] of [
+    ['agent-os-relay', 0o755],
+    ['local-snapshots.cjs', 0o644],
+    ['yanshi-collab.cjs', 0o755],
+    ['yanshi-collab-mcp.cjs', 0o755],
+  ]) {
     const src = join(repoRoot, 'scripts', 'cockpit', name);
-    if (!existsSync(src)) throw new Error(`缺少必需协作脚本：${src}`);
+    if (!existsSync(src)) throw new Error(`缺少必需伴生脚本：${src}`);
     const dst = join(cockpitScriptsDst, name);
     copyFileSync(src, dst);
-    chmodSync(dst, 0o755);
+    chmodSync(dst, mode);
   }
 
   const bundledSkillsSrc = join(repoRoot, 'agent', 'skills');

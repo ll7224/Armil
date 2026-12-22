@@ -5,7 +5,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { JSDOM } from 'jsdom';
-import { processAlive, processStartedAt } from '../src/core/process-identity.ts';
+import { processAlive, processStartedAt } from '../src/task-center/process-identity.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
@@ -14,7 +14,6 @@ import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
 import { LocalModelCatalog } from '../src/task-center/session-model.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { CockpitSchema } from '../src/task-center/api-contract.ts';
 import {
@@ -338,7 +337,6 @@ async function createHttpHarness(t, opts = {}) {
   const store = new TaskStore(db);
   const tokens = new AdminTokenStore(db);
   const adminToken = tokens.issue();
-  const ledger = new UsageLedger(db);
   const agents = new AgentRegistry(config.agents, config.projects, [], {}, true);
   const agyAuth = opts.agyAuth ?? createDefaultAgyAuthAdapter({ useKeychain: false });
   const agyCommand = [process.execPath, fixtureScript];
@@ -371,7 +369,6 @@ async function createHttpHarness(t, opts = {}) {
     store,
     tokens,
     projects: config.projects,
-    ledger,
     controls: scheduler,
     liveInput: local,
     cockpit: { executor: local, projectId: 'p', agents: config.agents, modelCatalog },
@@ -653,7 +650,7 @@ test('cockpit DOM keeps composer enabled with calm status for hibernated session
   assert.equal(primary.dataset.replyDisabled, 'false', 'parking never locks the send button');
   assert.equal(primary.dataset.mode, 'idle');
   assert.ok(document.querySelector('[data-session-accept]'), 'accept button stays available while parked');
-  assert.match(document.querySelector('[data-session-compose-hints]').textContent, /已随 agy 切号回收旧账号进程/);
+  assert.match(document.querySelector('[data-session-compose-hints]').textContent, /已随 Antigravity 切号回收旧账号进程/);
 
   const compose = document.querySelector('[name="input"]');
   compose.value = '继续下一步';
@@ -882,8 +879,14 @@ test('archived parked sessions cannot be woken or accepted, API-key sessions ign
   }));
   const failedWakeupView = h.local.session(stage2);
   assert.equal(failedWakeupView.state, 'interrupted');
-  assert.equal(failedWakeupView.pendingInputs.length, 1);
-  assert.equal(failedWakeupView.pendingInputs[0].text, '跨账号失败后仍应保留的用户消息');
+  const undelivered = failedWakeupView.rounds.at(-1);
+  assert.equal(undelivered.state, 'interrupted');
+  assert.equal(undelivered.error.retrySource.kind, 'wakeup');
+  assert.equal(undelivered.error.retrySource.attempt, 2);
+  assert.equal(undelivered.error.retryable, true);
+  assert.equal(undelivered.inputs[0].text, '跨账号失败后仍应保留的用户消息');
+  assert.equal(undelivered.inputs[0].delivered, false);
+  assert.equal(failedWakeupView.pendingInputs.length, 0, '失败输入已进入重试卡，不重复显示为待发送');
 });
 
 test('Magpie API-key agy sessions do not bind OAuth accountKey and are not evicted by OAuth account switch', async t => {

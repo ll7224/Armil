@@ -12,7 +12,6 @@ import { AgentRegistry } from '../src/task-center/agents.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { SetupService, projectHasHistory } from '../src/task-center/setup.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { CockpitSchema, SetupSnapshotSchema, buildOpenApiDocument } from '../src/task-center/api-contract.ts';
@@ -87,7 +86,6 @@ async function createHarness(t, initialProjects = []) {
     tokens,
     projects: config.projects,
     projectRegistry: registry,
-    ledger: new UsageLedger(db),
     setup,
     controls: scheduler,
     liveInput: local,

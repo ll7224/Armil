@@ -4,7 +4,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFile
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
-import { stageLogPath } from '../src/task-center/docker-executor.ts';
+import { stageLogPath } from '../src/task-center/stage-logs.ts';
 import { AttemptInbox, claudeUserLine } from '../src/task-center/live-input.ts';
 import { parseClaudeProjectRounds, parseSessionRounds } from '../src/task-center/session.ts';
 import { agyPromptLine, parseAgySessionRounds } from '../src/task-center/agy-live.ts';

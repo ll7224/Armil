@@ -258,14 +258,17 @@ test('E2E: stalled Codex readonly delegation ignores turn/steer ack, preserves p
   });
   // 写入父会话的 local.json 以提供 workspaceContextForWorkItem
   const parentCtrl = join(dataDir, 'control', `${parentStage.id}-a1`);
-  mkdirSync(parentCtrl, { recursive: true });
+  mkdirSync(join(parentCtrl, 'receipts'), { recursive: true });
+  writeFileSync(join(parentCtrl, 'receipts', 'state.json'), JSON.stringify({ neverSpawned: true, exitedAt: new Date().toISOString() }));
   const baseCommit = git(repo, 'rev-parse', 'HEAD');
   writeFileSync(join(parentCtrl, 'local.json'), JSON.stringify({
     engine: 'codex', protocol: 'codex-rpc', workspaceMode: 'local', isGitRepo: true,
     projectWorkspaceDir: repo, worktree: repo, base: baseCommit,
     permissionMode: 'bypassPermissions', startedAt: new Date().toISOString(), controlDir: parentCtrl,
   }));
-  db.prepare('UPDATE stage_tasks SET attempts = 1 WHERE id = ?').run(parentStage.id);
+  // 模拟已由当前核心接管的父会话。只改 attempts 仍会留下 ready 阶段，
+  // 父子两个 CLI 将争抢 fake Codex 的首次启动，导致子任务跳过静默分支。
+  assert.equal(store.claimStage(parentStage.id, 'stall-dlg-core', 30_000, 'local-codex')?.attempts, 1);
 
   // 发起 v3 只读子委派（通过父会话的 File-Box IPC，与真实驾驶舱完全同链路）
   const { collabDir, nonce } = coordinator.attachParentSession(parent.id, parentStage.id, 1);

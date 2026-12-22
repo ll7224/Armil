@@ -123,7 +123,10 @@ async function main() {
         'yanshi-collab agents',
         'yanshi-collab status [--id <delegationId>]',
         'yanshi-collab receipt --id <任务> --revision <版本> --run <工作轮> --attempt <尝试> --decision <adopted|rejected|pending> --evidence <证据位置；改写已有条目须与原记录逐字相同> --reason <决定依据> [--verification <验证结果>]',
-        'yanshi-collab delegate --to <codex|claude|agy|agentId> --title <一句话> --task <要求> [--reason <触发原因>] [--mode readonly|write] [--model <模型>] [--effort <强度>] [--files a.ts,b.ts] [--include-context] [--intent <意图>] [--expected <交付条件>] [--continue <delegationId> --evidence <新证据>]',
+        'yanshi-collab plan (--json <JSON> | --plan-file <路径> | --goal <目标> --subtasks <JSON数组> --risk <low|medium|high> [...])',
+        'yanshi-collab plan-step --subtask <id> --status <pending|in_progress|done|blocked> [--verification <验证说明>] [--delegation <delegationId>] [--note <备注>]',
+        'yanshi-collab deliver (--json <JSON> | --summary <总结> [--tests <JSON数组>] [--branch-slug <分支后缀>] [--commit-message <提交说明>])',
+        'yanshi-collab delegate --to <codex|claude|agy|agentId> --title <一句话> --task <要求> [--reason <触发原因>] [--mode readonly|write] [--model <模型>] [--effort <强度>] [--files a.ts,b.ts] [--include-context] [--subtask <id>] [--intent <意图>] [--expected <交付条件>] [--continue <delegationId> --evidence <新证据>]',
       ],
     }, 0);
   }
@@ -158,6 +161,100 @@ async function main() {
       delegationId: flags.id, revision: Number(flags.revision), runNo: Number(flags.run), attemptNo: Number(flags.attempt),
       findings: [{ decision: flags.decision, evidence: flags.evidence, reason: flags.reason, verification: flags.verification }],
     }, timeoutMs);
+    printJson(res, res.ok ? 0 : 1);
+  }
+
+  function readScopedJsonFile(filePath, flagName) {
+    let resolved;
+    try {
+      resolved = fs.realpathSync(path.resolve(filePath));
+    } catch (err) {
+      printJson({ ok: false, code: 'FILE_READ_FAILED', error: `无法读取 ${flagName}：${err.message}` }, 1);
+    }
+    const allowedRoots = [safeRealpath(process.cwd()), safeRealpath(collabDir)];
+    if (!allowedRoots.some(root => isWithinRoot(resolved, root))) {
+      printJson({ ok: false, code: 'FILE_FORBIDDEN', error: `${flagName} 仅允许读取当前工作区或本会话协作控制目录内的文件` }, 1);
+    }
+    try {
+      return JSON.parse(fs.readFileSync(resolved, 'utf8'));
+    } catch (err) {
+      printJson({ ok: false, code: 'INVALID_JSON', error: `${flagName} 不是合法 JSON：${err.message}` }, 1);
+    }
+  }
+
+  function parseJsonFlag(raw, flagName) {
+    try {
+      return JSON.parse(raw);
+    } catch (err) {
+      printJson({ ok: false, code: 'INVALID_JSON', error: `${flagName} 不是合法 JSON：${err.message}` }, 1);
+    }
+  }
+
+  if (sub === 'plan') {
+    let payload;
+    if (typeof flags['plan-file'] === 'string') {
+      payload = readScopedJsonFile(flags['plan-file'], '--plan-file');
+    } else if (typeof flags.json === 'string') {
+      payload = parseJsonFlag(flags.json, '--json');
+    } else {
+      const stdinText = !flags.goal ? readStdinIfPiped().trim() : '';
+      if (stdinText) {
+        payload = parseJsonFlag(stdinText, 'stdin');
+      } else {
+        payload = {
+          goalSummary: typeof flags.goal === 'string' ? flags.goal : '',
+          ...(typeof flags.architecture === 'string' ? { architectureSummary: flags.architecture } : {}),
+          subtasks: typeof flags.subtasks === 'string' ? parseJsonFlag(flags.subtasks, '--subtasks') : [],
+          ...(typeof flags.areas === 'string' ? { affectedAreas: flags.areas.split(',').map(s => s.trim()).filter(Boolean) } : {}),
+          riskLevel: typeof flags.risk === 'string' ? flags.risk : 'low',
+          ...(typeof flags['risk-factors'] === 'string' ? { riskFactors: flags['risk-factors'].split(',').map(s => s.trim()).filter(Boolean) } : {}),
+          ...(typeof flags['high-risks'] === 'string' ? { triggeredHighRisks: flags['high-risks'].split(',').map(s => s.trim()).filter(Boolean) } : {}),
+          ...(typeof flags.questions === 'string' ? { openQuestions: parseJsonFlag(flags.questions, '--questions') } : {}),
+          ...(typeof flags['challenge-id'] === 'string' ? { challengeDelegationId: flags['challenge-id'].trim() } : {}),
+          ...(typeof flags['challenge-verdict'] === 'string' ? { challengeVerdict: flags['challenge-verdict'].trim() } : {}),
+          ...(typeof flags['challenge-summary'] === 'string' ? { challengeSummary: flags['challenge-summary'].trim() } : {}),
+        };
+      }
+    }
+    const res = await sendIpc(collabDir, nonce, stageId, 'plan', payload, timeoutMs);
+    printJson(res, res.ok ? 0 : 1);
+  }
+
+  if (sub === 'plan-step') {
+    const payload = typeof flags.json === 'string'
+      ? parseJsonFlag(flags.json, '--json')
+      : {
+          subtaskId: typeof flags.subtask === 'string' ? flags.subtask.trim() : (typeof flags.id === 'string' ? flags.id.trim() : ''),
+          status: typeof flags.status === 'string' ? flags.status.trim() : '',
+          ...(typeof flags.verification === 'string' ? { verification: flags.verification.trim() } : {}),
+          ...(typeof flags.delegation === 'string' ? { delegationId: flags.delegation.trim() } : {}),
+          ...(typeof flags.note === 'string' ? { note: flags.note.trim() } : {}),
+        };
+    const res = await sendIpc(collabDir, nonce, stageId, 'plan_step', payload, timeoutMs);
+    printJson(res, res.ok ? 0 : 1);
+  }
+
+  if (sub === 'deliver') {
+    let payload;
+    if (typeof flags['report-file'] === 'string') {
+      payload = readScopedJsonFile(flags['report-file'], '--report-file');
+    } else if (typeof flags.json === 'string') {
+      payload = parseJsonFlag(flags.json, '--json');
+    } else {
+      const stdinText = !flags.summary ? readStdinIfPiped().trim() : '';
+      if (stdinText) {
+        payload = parseJsonFlag(stdinText, 'stdin');
+      } else {
+        payload = {
+          summary: typeof flags.summary === 'string' ? flags.summary : '',
+          ...(typeof flags.tests === 'string' ? { testCommands: parseJsonFlag(flags.tests, '--tests') } : {}),
+          ...(typeof flags['waiver-reason'] === 'string' && flags['waiver-reason'].trim() ? { verificationWaiverReason: flags['waiver-reason'].trim() } : {}),
+          ...(typeof flags['branch-slug'] === 'string' ? { branchSlug: flags['branch-slug'].trim() } : {}),
+          ...(typeof flags['commit-message'] === 'string' ? { commitMessage: flags['commit-message'].trim() } : {}),
+        };
+      }
+    }
+    const res = await sendIpc(collabDir, nonce, stageId, 'deliver', payload, timeoutMs);
     printJson(res, res.ok ? 0 : 1);
   }
 
@@ -225,12 +322,13 @@ async function main() {
       ...(effort ? { effort } : {}),
       ...(files && files.length ? { files } : {}),
       ...(includeContext ? { includeContext: true } : {}),
+      ...(typeof flags.subtask === 'string' && flags.subtask.trim() ? { subtaskId: flags.subtask.trim() } : {}),
       ...(continueId ? { continueDelegationId: continueId } : {}),
     }, timeoutMs);
     printJson(res, res.ok ? 0 : 1);
   }
 
-  printJson({ ok: false, code: 'UNKNOWN_SUBCOMMAND', error: `未知子命令：${sub}（支持 delegate | agents | status）` }, 1);
+  printJson({ ok: false, code: 'UNKNOWN_SUBCOMMAND', error: `未知子命令：${sub}（支持 delegate | agents | status | receipt | plan | plan-step | deliver）` }, 1);
 }
 
 main().catch(err => {

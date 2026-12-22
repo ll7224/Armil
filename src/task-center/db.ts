@@ -1958,6 +1958,163 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
           CHECK (scope IN ('mobile_cockpit', 'remote_desktop'));
     `,
   },
+  {
+    // v73：自主协作 v4 全流程闭环方案、进度与交付报告持久化表（按协作链归一，级联清理）
+    version: 73,
+    sql: `
+      CREATE TABLE IF NOT EXISTS session_collaboration_lifecycles (
+        chain_id TEXT PRIMARY KEY REFERENCES session_collaboration_chains(chain_id) ON DELETE CASCADE,
+        parent_work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        phase TEXT NOT NULL CHECK (phase IN ('analyze', 'awaiting_plan_approval', 'execute', 'verify', 'delivered')),
+        plan_json TEXT,
+        delivery_json TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_session_collab_lifecycles_parent
+        ON session_collaboration_lifecycles(parent_work_item_id, updated_at DESC);
+    `,
+  },
+  {
+    // v74：24 小时无人值守异步会话队列、项目路由规则与出站 Webhook 持久化表（支柱 3）
+    version: 74,
+    sql: `
+      CREATE TABLE IF NOT EXISTS intake_queue_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        paused INTEGER NOT NULL DEFAULT 0,
+        max_concurrent_sessions INTEGER NOT NULL DEFAULT 2,
+        max_concurrent_per_project INTEGER NOT NULL DEFAULT 1,
+        default_workspace_mode TEXT NOT NULL DEFAULT 'worktree'
+          CHECK (default_workspace_mode IN ('worktree', 'local')),
+        default_lifecycle_mode TEXT NOT NULL DEFAULT 'full_cycle'
+          CHECK (default_lifecycle_mode IN ('full_cycle', 'standard')),
+        default_delivery_action TEXT NOT NULL DEFAULT 'commit_branch'
+          CHECK (default_delivery_action IN ('ready_for_review', 'commit_branch')),
+        default_plan_approval_policy TEXT NOT NULL DEFAULT 'auto_unless_high_risk'
+          CHECK (default_plan_approval_policy IN ('auto_unless_high_risk', 'always_ask')),
+        auto_keep_awake INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS intake_routing_rules (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        match_kind TEXT NOT NULL CHECK (match_kind IN ('channel_group', 'repo', 'keyword', 'channel')),
+        match_value TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        agent_id TEXT,
+        workspace_mode TEXT CHECK (workspace_mode IS NULL OR workspace_mode IN ('worktree', 'local')),
+        lifecycle_mode TEXT CHECK (lifecycle_mode IS NULL OR lifecycle_mode IN ('full_cycle', 'standard')),
+        delivery_action TEXT CHECK (delivery_action IS NULL OR delivery_action IN ('ready_for_review', 'commit_branch')),
+        plan_approval_policy TEXT CHECK (plan_approval_policy IS NULL OR plan_approval_policy IN ('auto_unless_high_risk', 'always_ask')),
+        priority INTEGER NOT NULL DEFAULT 100,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_intake_routing_rules_order
+        ON intake_routing_rules(enabled, priority, created_at);
+
+      CREATE TABLE IF NOT EXISTS session_intake_queue (
+        id TEXT PRIMARY KEY,
+        idempotency_key TEXT,
+        status TEXT NOT NULL DEFAULT 'queued'
+          CHECK (status IN ('needs_routing', 'queued', 'running', 'awaiting_human', 'completed', 'failed', 'cancelled')),
+        priority TEXT NOT NULL DEFAULT 'normal'
+          CHECK (priority IN ('urgent', 'high', 'normal', 'low')),
+        priority_rank INTEGER NOT NULL DEFAULT 20,
+        title TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        project_id TEXT,
+        project_hint TEXT,
+        agent_id TEXT,
+        model TEXT,
+        effort TEXT,
+        workspace_mode TEXT CHECK (workspace_mode IS NULL OR workspace_mode IN ('worktree', 'local')),
+        workspace_base_ref TEXT,
+        collaboration_json TEXT,
+        source_json TEXT,
+        work_item_id TEXT REFERENCES work_items(id) ON DELETE SET NULL,
+        stage_id TEXT REFERENCES stage_tasks(id) ON DELETE SET NULL,
+        result_summary TEXT,
+        delivery_json TEXT,
+        last_error TEXT,
+        created_by TEXT NOT NULL DEFAULT 'admin',
+        created_at TEXT NOT NULL,
+        dispatched_at TEXT,
+        finished_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_session_intake_queue_idem
+        ON session_intake_queue(idempotency_key)
+        WHERE idempotency_key IS NOT NULL AND status != 'cancelled';
+
+      CREATE INDEX IF NOT EXISTS idx_session_intake_queue_dispatch
+        ON session_intake_queue(status, priority_rank, created_at);
+
+      CREATE INDEX IF NOT EXISTS idx_session_intake_queue_work_item
+        ON session_intake_queue(work_item_id)
+        WHERE work_item_id IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS outbound_webhooks (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        url TEXT NOT NULL,
+        secret TEXT NOT NULL DEFAULT '',
+        events_json TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS outbound_webhook_deliveries (
+        id TEXT PRIMARY KEY,
+        webhook_id TEXT NOT NULL REFERENCES outbound_webhooks(id) ON DELETE CASCADE,
+        event_type TEXT NOT NULL,
+        event_key TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('delivered', 'failed')),
+        http_status INTEGER,
+        attempts INTEGER NOT NULL DEFAULT 1,
+        latency_ms INTEGER,
+        error TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_outbound_webhook_deliveries_recent
+        ON outbound_webhook_deliveries(created_at DESC);
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_outbound_webhook_deliveries_dedup
+        ON outbound_webhook_deliveries(webhook_id, event_key)
+        WHERE status = 'delivered';
+    `,
+  },
+  {
+    // v75：无人值守队列调用主体权限封顶约束表 + 出站 Webhook 独立原子去重表（P0-02 / P1-07）
+    version: 75,
+    sql: `
+      CREATE TABLE IF NOT EXISTS session_intake_auth_constraints (
+        queue_item_id TEXT PRIMARY KEY REFERENCES session_intake_queue(id) ON DELETE CASCADE,
+        actor_kind TEXT NOT NULL DEFAULT 'admin' CHECK (actor_kind IN ('admin', 'device')),
+        actor_scope TEXT CHECK (actor_scope IS NULL OR actor_scope IN ('mobile_cockpit', 'remote_desktop')),
+        requested_permission_mode TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS outbound_webhook_dedup (
+        webhook_id TEXT NOT NULL REFERENCES outbound_webhooks(id) ON DELETE CASCADE,
+        event_key TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('in_flight', 'delivered')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (webhook_id, event_key)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_outbound_webhook_dedup_updated
+        ON outbound_webhook_dedup(updated_at DESC);
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

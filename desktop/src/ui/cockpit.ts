@@ -1,4 +1,5 @@
 import { applyCollabCaliperVisual, CollaborationPanel, newPolicy, parseCollabCaliperStops, settingsButtons, type Scope } from './collaboration-settings.js';
+import { lifecycleProgressStripHtml, planApprovalCardHtml, readPlanDecisionDraft, planDecisionFromButton } from './collaboration-lifecycle.js';
 import { CollaborationDefaultsSync } from './collaboration-defaults-sync.js';
 import type { Route, TaskCommand } from '../../../src/task-center/collaboration-v3.js';
 import { Marked } from 'marked';
@@ -19,7 +20,7 @@ import {
   renderAppUpdaterMenuSlot,
   type AppUpdaterBridge,
 } from '../app-updater.js';
-import { formatMobileActor } from '../timeline.js';
+import { formatMobileActor } from '../actor-format.js';
 import { deleteToken, loadPreference, rememberTheme, savePreference, savedTheme } from '../credentials.js';
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { AuthError, StreamGoneError, StreamUnsupportedError, streamSessionEvents } from '../sse.js';
@@ -54,7 +55,8 @@ import {
   roundCollaborationStepperHtml,
   sessionOverviewAnchorHtml,
 } from './delegation-ui.js';
-import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, WORKTREE_KIND_LABELS } from './worktrees-settings.js';
+import { formatWorktreeBytes, isBlockedInventoryItem, isDirtyInventoryItem, WORKTREE_KIND_LABELS, WorktreesSettingsController } from './worktrees-settings.js';
+import { IntakeQueueSettingsController } from './intake-queue-settings.js';
 import { processesDialogHtml, type ProcessPolicyDraft } from './processes-settings.js';
 import type { MobileSettingsController } from './mobile-settings.js';
 import { HostSwitcherController } from './host-switcher.js';
@@ -170,7 +172,6 @@ const HANDOFF_ICONS = {
 const RAIL_ICONS = {
   chat: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v6A2.5 2.5 0 0 1 13.5 14H8.5L4.5 17v-3.2A2.5 2.5 0 0 1 4 11.5v-6Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
   skills: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><path d="m10 2.8 1.9 4.4 4.7.5-3.5 3.2 1 4.7L10 13.2l-4.1 2.4 1-4.7-3.5-3.2 4.7-.5L10 2.8Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
-  factory: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><path d="M3 16.5V9.5l4.5 2.2V9.5l4.5 2.2V5.5h5v11H3Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M14.5 8.5h.01M14.5 11.5h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
   engines: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><rect x="6" y="6" width="8" height="8" rx="1.8" stroke="currentColor" stroke-width="1.5"/><path d="M8 2.8v2.2M12 2.8v2.2M8 15v2.2M12 15v2.2M2.8 8H5M2.8 12H5M15 8h2.2M15 12h2.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
   sun: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="3.5" stroke="currentColor" stroke-width="1.5"/><path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
   moon: '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true"><path d="M15.8 12.6A6.5 6.5 0 0 1 7.4 4.2a6.5 6.5 0 1 0 8.4 8.4Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
@@ -1989,6 +1990,8 @@ export class CockpitApp {
     | { kind: 'project-settings'; projectId: string; setupCommand: string; cleanupCommand: string; accountPolicies: Record<CockpitEngineId, { mode: 'inherit' | 'pin' | 'allowlist'; allowedAccountIds: string[]; blockRelays: boolean }>; dirtyEngines: CockpitEngineId[]; error?: string }
     | { kind: 'project-remove'; projectId: string; projectName: string; loading: boolean; preview?: CockpitProjectRemoveResponse; choice: 'unload' | 'keep'; error?: string }
     | { kind: 'process-governance'; loading: boolean; busy: boolean; parkingId?: string; data?: ProcessInventoryResponse; error?: string; notice?: { message: string; error?: boolean }; policyDraft?: ProcessPolicyDraft }
+    | { kind: 'worktrees-governance' }
+    | { kind: 'intake-queue' }
     | { kind: 'mobile-pairing' }
     | {
         kind: 'workbench-unsaved';
@@ -2004,6 +2007,8 @@ export class CockpitApp {
       } = null;
   private mobileSettingsCtrl?: MobileSettingsController;
   private mobileSettingsLoadSeq = 0;
+  private worktreesSettingsCtrl?: WorktreesSettingsController;
+  private intakeQueueCtrl?: IntakeQueueSettingsController;
   private hostSwitcherCtrl?: HostSwitcherController;
   private mobileDeviceNames?: Map<string, string>;
   private mobileDeviceNamesPending = false;
@@ -2167,7 +2172,7 @@ export class CockpitApp {
   private readonly opener: NativeOpener;
 
   constructor(private readonly client: CoreClient, private readonly root: HTMLElement, private readonly onSignOut: (message?: string) => void,
-    private readonly onFactory: (id?: string, settingsTab?: 'project') => void, initial?: CockpitSnapshot,
+    _legacyOnFactory?: (...args: unknown[]) => void, initial?: CockpitSnapshot,
     terminal?: SessionTerminal, notificationTracker?: CockpitNotificationTracker,
     private readonly timing: {
       pollIntervalMs?: number;
@@ -2480,9 +2485,6 @@ export class CockpitApp {
           <div class="cockpit-rail-item">
             <button type="button" class="cockpit-rail-btn" data-rail-skills aria-label="技能管理" aria-pressed="false">${RAIL_ICONS.skills}<span class="cockpit-rail-badge" data-rail-skills-badge aria-hidden="true" hidden></span><span class="cockpit-rail-tip" data-rail-skills-tip>技能管理</span></button>
           </div>
-          <div class="cockpit-rail-item"${this.isRemoteDevice ? ' hidden' : ''}>
-            <button type="button" class="cockpit-rail-btn" data-factory aria-label="工厂大厅"${this.isRemoteDevice ? ' hidden disabled' : ''}>${RAIL_ICONS.factory}<span class="cockpit-rail-tip">工厂大厅</span></button>
-          </div>
         </div>
         <div class="cockpit-rail-spacer"></div>
         <div class="cockpit-rail-divider" aria-hidden="true"></div>
@@ -2513,6 +2515,8 @@ export class CockpitApp {
                 <div data-app-updater-slot hidden></div>
                 <button type="button" class="cockpit-menu-row" data-open-mobile-pairing>${esc(pairBtnLabel)}</button>
                 <button type="button" class="cockpit-menu-row" data-open-process-governance>本机进程治理…</button>
+                <button type="button" class="cockpit-menu-row" data-open-worktrees-governance>Worktree 治理…</button>
+                <button type="button" class="cockpit-menu-row" data-open-intake-queue>值守队列与 Webhook…</button>
                 <button type="button" class="cockpit-menu-row" data-restart-core><span>重启核心</span><span class="cockpit-menu-meta" data-restart-core-meta></span></button>
                 <button type="button" class="cockpit-menu-row" data-switch-core>切换核心</button>
                 <button type="button" class="cockpit-menu-row is-danger" data-cockpit-disconnect>断开</button>
@@ -2759,6 +2763,10 @@ export class CockpitApp {
     this.mobileSettingsLoadSeq++;
     this.mobileSettingsCtrl?.destroy();
     this.mobileSettingsCtrl = undefined;
+    this.worktreesSettingsCtrl?.destroy();
+    this.worktreesSettingsCtrl = undefined;
+    this.intakeQueueCtrl?.destroy();
+    this.intakeQueueCtrl = undefined;
     this.lifetime.abort(); this.live?.stop(); clearTimeout(this.pollTimer);
     clearTimeout(this.coreRestartNoticeTimer);
     this.coreRestartNoticeTimer = undefined;
@@ -2995,6 +3003,11 @@ export class CockpitApp {
     if (this.streamRenderRaf !== undefined) return;
     this.streamRenderRaf = requestAnimationFrame(flush);
   }
+  private pruneOptimisticQueueEntry(scope: string, localId: string): void {
+    const rest = this.optimisticInputs.get(scope)?.filter(entry => entry.localId !== localId);
+    if (rest?.length) this.optimisticInputs.set(scope, rest);
+    else this.optimisticInputs.delete(scope);
+  }
   private pruneOptimisticInputs(item: CockpitItem): void {
     const list = this.optimisticInputs?.get(item.workItem.id);
     if (!list?.length) return;
@@ -3003,6 +3016,7 @@ export class CockpitApp {
     const consumedServerInputs = new Set<SessionInput>();
     const now = Date.now();
     const remaining = list.filter(entry => {
+      if (item.session.queuedInputs?.some(queued => queued.clientMessageId === entry.localId)) return false;
       // 1. 精确 clientMessageId 匹配（最高优先级：即便此前 HTTP 回包丢失标了 failedError，只要 SSE 已带回同 ID 服务端记录就立即收起假失败气泡）
       const matchedById = allServerInputs.find(serverInput => !consumedServerInputs.has(serverInput) && serverInput.clientMessageId && serverInput.clientMessageId === entry.localId);
       if (matchedById) {
@@ -3418,8 +3432,7 @@ export class CockpitApp {
       this.requestSelect(id, {
         onAfterSelect: delegationId ? () => { void this.openDelegationTab(delegationId); } : undefined,
       });
-    } else if (this.isRemoteDevice) {
-      // 远端 Mac 配对会话永不跳转工厂大厅：改由 /cockpit 拉取一次确认会话是否刚同步或已归档
+    } else {
       void this.client.cockpit(this.lifetime.signal, {
         history: 'summary',
         limit: SESSION_ROUNDS_PER_PAGE,
@@ -3439,11 +3452,6 @@ export class CockpitApp {
           this.showHostNotice('当前主机未找到对应会话，可能已被移除或暂无权限访问。');
         }
       }).catch(() => undefined);
-    } else {
-      this.guardWorkbenchUnsaved(() => this.onFactory(id), {
-        desc: '离开驾驶舱前是否保存以下文件的修改？',
-        saveLabel: '保存并离开',
-      });
     }
   }
   private requestSelect(id?: string, options?: { onAfterSelect?: () => void }): void {
@@ -7071,7 +7079,7 @@ export class CockpitApp {
       } else if (noGlobalAgents) {
         agentEmpty.innerHTML = `<span>尚未接入任何本机 CLI 引擎（支持 Claude / Codex / Antigravity / DSH / OMP / CodeBuddy 等 30+ 主流 Agent）。</span> <button type="button" class="btn-line" data-open-engines-view>扫描 / 添加本机 CLI</button>`;
       } else if (empty) {
-        agentEmpty.textContent = `没有能用于「${project!.name}」的 Agent。在工厂的设置里给 Agent 加上这个项目，重启核心后生效。`;
+        agentEmpty.textContent = `没有能用于「${project!.name}」的 Agent。请在「Agent 接入中心」启用可用引擎或调整项目范围。`;
       } else {
         agentEmpty.textContent = '';
       }
@@ -7536,10 +7544,17 @@ export class CockpitApp {
       const d = session.collaboration?.delegations.find(d => d.id === a.delegationId);
       return !d?.task || (d.startApprovalStatus !== 'pending' && !(activeWbTab?.kind === 'delegation' && activeWbTab.delegationId === d.id && activeWbTab.item));
     });
-    const approvalKey = JSON.stringify([engine, currentPermissionMode, item.stage.status, pendingApprovals, childPendingApprovals, this.online, this.busy]);
+    const pendingPlanLifecycle = session.collaboration?.lifecycle?.phase === 'awaiting_plan_approval'
+      ? session.collaboration.lifecycle
+      : undefined;
+    const approvalKey = JSON.stringify([engine, currentPermissionMode, item.stage.status, pendingApprovals, childPendingApprovals, pendingPlanLifecycle ?? null, this.online, this.busy]);
     if (approvals.dataset.renderKey !== approvalKey) {
       const drafts = new Map([...approvals.querySelectorAll<HTMLElement>('[data-approval-card]')].map(card => [card.dataset.approvalCard!, card.querySelector<HTMLTextAreaElement>('textarea')?.value ?? '']));
       const questionDrafts = readAllQuestionDrafts(approvals);
+      const card = approvals.querySelector<HTMLElement>('[data-collab-plan-card]');
+      const planDraft = card && card.dataset.collabPlanCard === pendingPlanLifecycle?.chainId
+        && Number(card.dataset.planVersion) === pendingPlanLifecycle?.plan?.version
+        ? readPlanDecisionDraft(card) : undefined;
       const focused = document.activeElement as HTMLTextAreaElement | null;
       const focusedId = focused?.matches('[data-approval-message]') ? focused.closest<HTMLElement>('[data-approval-card]')?.dataset.approvalCard : undefined;
       const selection = focusedId ? [focused?.selectionStart ?? 0, focused?.selectionEnd ?? 0] : undefined;
@@ -7552,7 +7567,11 @@ export class CockpitApp {
         questionDrafts,
         rejectionDrafts: drafts,
       });
-      approvals.innerHTML = `${parentApprovalsHtml}${childApprovalsHtml}`;
+      const planApprovalHtml = planApprovalCardHtml(pendingPlanLifecycle, {
+        busy: !this.online || this.busy,
+        draft: planDraft,
+      });
+      approvals.innerHTML = `${parentApprovalsHtml}${planApprovalHtml}${childApprovalsHtml}`;
       approvals.dataset.renderKey = approvalKey;
       if (focusedId && selection) {
         const restored = [...approvals.querySelectorAll<HTMLElement>('[data-approval-card]')].find(card => card.dataset.approvalCard === focusedId)?.querySelector<HTMLTextAreaElement>('textarea');
@@ -7772,6 +7791,8 @@ export class CockpitApp {
       ? [
         collab.policy.enabled,
         collab.policy.strategy ?? 'auto',
+        collab.policy.lifecycleMode ?? 'standard',
+        collab.policy.lifecycleScope ?? '',
         collab.policy.maxDelegationsPerChain,
         collab.activeChainId ?? '',
         collab.activeChainUsed,
@@ -7784,6 +7805,7 @@ export class CockpitApp {
         collab.blockedDetail ?? '',
         collab.blockedDelegationIds ?? [],
         collab.pendingRestartNotice ?? '',
+        collab.lifecycle ?? null,
         collab.pendingApprovals?.map(a => [a.delegationId, a.approvalId, a.tool, contentSignature(a.detail), a.kind ?? '', a.questions?.length ?? 0]) ?? [],
         collab.delegations.map(d => [d.id, d.task?.revision, d.task?.waived ?? false, d.task?.hold ?? '', d.deliveredToParent, d.status, d.title, d.targetAgentId, d.mode, d.changedFilesCount, d.readonlyBreachFiles?.length ?? 0, contentSignature(d.livePreview), contentSignature(d.error), d.finishedAt ?? '']),
       ]
@@ -7797,13 +7819,14 @@ export class CockpitApp {
     const nudgeHtml = showSkillNudge
       ? `<div class="collab-skill-nudge" data-collab-skill-nudge="session" role="status"><span>检测到协作技能模板，但本会话未开启自主协作。</span><button type="button" class="btn-line" data-collab-nudge-enable="session"${busy ? ' disabled' : ''}>一键开启 ⇄ 协作</button></div>`
       : '';
+    const lifecycleStripHtml = lifecycleProgressStripHtml(collab, { busy });
     // 单槽互斥：有停靠条或主 Agent 正在运行时不叠显示静态交付缺口条，点 × 收起停靠条后也不会回退露出缺口条
     const collabBarHtml = collaborationComposerBarHtml(collab, this.data?.agents ?? [], {
       busy,
       sessionRunning,
       dismissedFingerprints: dismissedSet,
     });
-    const html = `${guardHtml}${nudgeHtml}${collabBarHtml}`;
+    const html = `${guardHtml}${nudgeHtml}${lifecycleStripHtml}${collabBarHtml}`;
     slot.hidden = !html;
     slot.innerHTML = html;
   }
@@ -11791,6 +11814,7 @@ export class CockpitApp {
       collab?.pendingRestartNotice ?? '',
       collab?.activeChainUsed ?? 0,
       collab?.activeChainLimit ?? 0,
+      collab?.lifecycle ?? null,
       effectiveAgents.map(a => [a.id, a.name, a.engine]),
       (collab?.delegations ?? []).map(d => [d.id, d.task?.revision, d.deliveredToParent, d.parentAttempt, d.parentRoundNumber, d.chainId, d.chainSeq, d.status, d.title, d.targetAgentId, d.execution, d.faultKind, d.targetModel ?? '', d.targetEffort ?? '', d.mode, d.continuedFromRun, d.changedFilesCount, d.readonlyBreachFiles?.join(',') ?? '', d.livePreview ?? '', d.conclusion ?? '', d.error ?? '', d.startedAt ?? '', d.finishedAt ?? '']),
     ]);
@@ -13968,7 +13992,9 @@ export class CockpitApp {
       }
       if (target.hasAttribute('data-cockpit-engines-refresh')) { void this.refreshEngines(); return; }
       if (target.hasAttribute('data-open-mobile-pairing')) { this.railPopover = null; this.renderRailState(); this.confirmDialog = { kind: 'mobile-pairing' }; this.renderConfirmDialog(); return; }
-    if (target.hasAttribute('data-open-process-governance')) { this.railPopover = null; this.renderRailState(); this.openProcessGovernanceDialog(); return; }
+      if (target.hasAttribute('data-open-process-governance')) { this.railPopover = null; this.renderRailState(); this.openProcessGovernanceDialog(); return; }
+      if (target.hasAttribute('data-open-worktrees-governance')) { this.railPopover = null; this.renderRailState(); this.confirmDialog = { kind: 'worktrees-governance' }; this.renderConfirmDialog(); return; }
+      if (target.hasAttribute('data-open-intake-queue')) { this.railPopover = null; this.renderRailState(); this.confirmDialog = { kind: 'intake-queue' }; this.renderConfirmDialog(); return; }
       if (target.hasAttribute('data-proc-refresh') && this.confirmDialog?.kind === 'process-governance') { this.openProcessGovernanceDialog(this.confirmDialog.notice); return; }
       if (target.hasAttribute('data-proc-park-idle') && this.confirmDialog?.kind === 'process-governance') { void this.runParkAllIdleFromDialog(); return; }
       if (target.dataset.procPark && this.confirmDialog?.kind === 'process-governance') { void this.runParkOneFromDialog(target.dataset.procPark); return; }
@@ -14182,14 +14208,6 @@ export class CockpitApp {
         return;
       }
       if (target.dataset.fileImageZoom !== undefined) { this.openFileImage(target.dataset.fileImageZoom); return; }
-      if (target.hasAttribute('data-factory')) {
-        if (this.isRemoteDevice) return;
-        this.guardWorkbenchUnsaved(() => this.onFactory(), {
-          desc: '离开驾驶舱前是否保存以下文件的修改？',
-          saveLabel: '保存并离开',
-        });
-        return;
-      }
       if (target.hasAttribute('data-archived-load-more')) { void this.loadMoreArchivedSessions(); return; }
       if (target.hasAttribute('data-new-session')) { this.requestSelect(); return; }
       if (target.dataset.session) { this.requestSelect(target.dataset.session); return; }
@@ -14577,6 +14595,36 @@ export class CockpitApp {
         void this.loadCollabRoutes(this.panelFor('session'));
         return;
       }
+      if (target.dataset.collabPlanOption) {
+        const qid = target.dataset.collabPlanOption;
+        const val = target.dataset.optionVal ?? '';
+        const card = target.closest<HTMLElement>('[data-collab-plan-card]');
+        const input = card?.querySelector<HTMLInputElement>(`[data-collab-plan-answer="${CSS.escape ? CSS.escape(qid) : qid}"]`);
+        if (input) input.value = val;
+        for (const btn of card?.querySelectorAll<HTMLButtonElement>(`[data-collab-plan-option="${CSS.escape ? CSS.escape(qid) : qid}"]`) ?? []) {
+          btn.classList.toggle('is-selected', btn === target);
+        }
+        return;
+      }
+      if (target.dataset.collabPlanDecide && this.current) {
+        const item = this.current;
+        const decision = planDecisionFromButton(target);
+        if (!decision) return;
+        void this.action(async () => {
+          const res = await this.client.decideStageCollaborationPlan(item.stage.id, decision);
+          if (res.collaboration && this.current?.workItem.id === item.workItem.id) {
+            this.replaceSessionItem({
+              ...this.current,
+              session: {
+                ...this.current.session,
+                collaboration: res.collaboration,
+                ...(res.collaboration.deliveryGap ? { canAccept: false } : {}),
+              },
+            });
+          }
+        });
+        return;
+      }
       if (target.dataset.collabDismiss && this.current) {
         const item = this.current;
         const kind = target.dataset.collabDismiss as 'consecutive_failures' | 'rate_limited' | 'limit_reached' | 'loop_detected' | 'held_tasks';
@@ -14812,9 +14860,7 @@ export class CockpitApp {
         const list = this.optimisticInputs.get(scope);
         const entry = list?.find(e => e.localId === localId);
         if (entry) {
-          const rest = list!.filter(e => e.localId !== localId);
-          if (rest.length) this.optimisticInputs.set(scope, rest);
-          else this.optimisticInputs.delete(scope);
+          this.pruneOptimisticQueueEntry(scope, localId);
           if (entry.rawAttachments?.length) this.attachments.restore(scope, entry.rawAttachments);
           if (entry.text) {
             this.drafts.set(scope, entry.text);
@@ -15761,7 +15807,7 @@ export class CockpitApp {
       if (composerEditor) {
         const scope = composerEditor.dataset.composerEditor === 'new' ? 'new' : 'session';
         if (scope === 'session' && this.current && !consumeImeKeyEvent(event, { target: composerEditor })) {
-          if (event.altKey && !event.shiftKey && !event.metaKey && !event.ctrlKey && event.key === 'Enter' && this.current.session.state === 'running') {
+          if (!this.slashCtrl.isOpen && event.altKey && !event.shiftKey && !event.metaKey && !event.ctrlKey && event.key === 'Enter' && this.current.session.state === 'running') {
             event.preventDefault();
             this.pendingSubmitDeliveryMode = 'steer';
             this.submitComposerFromEnter(composerEditor, 'session');
@@ -16357,11 +16403,10 @@ export class CockpitApp {
           ...(attachmentMetas.length ? { attachments: attachmentMetas } : {}),
           ...(takenAttachments.length ? { rawAttachments: takenAttachments } : {}),
         };
-        if (!usesFollowUpDock) {
-          const queue = this.optimisticInputs.get(scope) ?? [];
-          queue.push(optimisticEntry);
-          this.optimisticInputs.set(scope, queue);
-        }
+        // POST 在途也要保留消息和附件的可见反馈。收到 queued 确认后才移交给引导条。
+        const queue = this.optimisticInputs.get(scope) ?? [];
+        queue.push(optimisticEntry);
+        this.optimisticInputs.set(scope, queue);
         this.error = '';
         this.render();
         const logEl = this.getSessionRefs(scope)?.log ?? this.root.querySelector<HTMLElement>('[data-session-log]');
@@ -16382,6 +16427,7 @@ export class CockpitApp {
             this.attachments.release(takenAttachments);
             if (this.lifetime.signal.aborted) return;
             if (result?.queued) {
+              this.pruneOptimisticQueueEntry(scope, localId);
               this.patchSessionQueuedLocal(scope, list => {
                 if (list.some(q => q.id === result.queued!.id)) return list.map(q => q.id === result.queued!.id ? result.queued! : q);
                 return result.queued!.status === 'steering' ? [result.queued!, ...list] : [...list, result.queued!];
@@ -16410,12 +16456,7 @@ export class CockpitApp {
               this.render();
               return;
             }
-            const cur = this.optimisticInputs.get(scope);
-            if (cur) {
-              const next = cur.filter(entry => entry.localId !== localId);
-              if (next.length) this.optimisticInputs.set(scope, next);
-              else this.optimisticInputs.delete(scope);
-            }
+            this.pruneOptimisticQueueEntry(scope, localId);
             if (takenAttachments.length) this.attachments.restore(scope, takenAttachments);
             if (text && !this.drafts.get(scope)) {
               this.drafts.set(scope, text);
@@ -18752,6 +18793,10 @@ export class CockpitApp {
     this.mobileSettingsLoadSeq++;
     this.mobileSettingsCtrl?.destroy();
     this.mobileSettingsCtrl = undefined;
+    this.worktreesSettingsCtrl?.destroy();
+    this.worktreesSettingsCtrl = undefined;
+    this.intakeQueueCtrl?.destroy();
+    this.intakeQueueCtrl = undefined;
     this.confirmDialog = null;
     this.confirmDialogKey = '';
     this.confirmBackdropDown = false;
@@ -18832,6 +18877,8 @@ export class CockpitApp {
           this.busy,
         ]);
       case 'mobile-pairing':
+      case 'worktrees-governance':
+      case 'intake-queue':
         return JSON.stringify([dlg.kind]);
       case 'process-governance':
         return JSON.stringify([
@@ -18957,15 +19004,54 @@ export class CockpitApp {
       return;
     }
     this.confirmDialogKey = key;
-    dialog.classList.toggle('is-wide', this.confirmDialog.kind === 'project-cleanup' || this.confirmDialog.kind === 'process-governance' || this.confirmDialog.kind === 'mobile-pairing');
+    dialog.classList.toggle('is-wide', this.confirmDialog.kind === 'project-cleanup' || this.confirmDialog.kind === 'process-governance' || this.confirmDialog.kind === 'worktrees-governance' || this.confirmDialog.kind === 'intake-queue' || this.confirmDialog.kind === 'mobile-pairing');
 
     if (this.confirmDialog.kind !== 'mobile-pairing' && this.mobileSettingsCtrl) {
       this.mobileSettingsLoadSeq++;
       this.mobileSettingsCtrl.destroy();
       this.mobileSettingsCtrl = undefined;
     }
+    if (this.confirmDialog.kind !== 'worktrees-governance' && this.worktreesSettingsCtrl) {
+      this.worktreesSettingsCtrl.destroy();
+      this.worktreesSettingsCtrl = undefined;
+    }
+    if (this.confirmDialog.kind !== 'intake-queue' && this.intakeQueueCtrl) {
+      this.intakeQueueCtrl.destroy();
+      this.intakeQueueCtrl = undefined;
+    }
 
-    if (this.confirmDialog.kind === 'mobile-pairing') {
+    if (this.confirmDialog.kind === 'intake-queue') {
+      this.intakeQueueCtrl?.destroy();
+      this.intakeQueueCtrl = undefined;
+      dialog.innerHTML = '<div data-iq-dialog-host></div>';
+      const host = dialog.querySelector<HTMLElement>('[data-iq-dialog-host]');
+      if (host) {
+        this.intakeQueueCtrl = new IntakeQueueSettingsController({
+          container: host,
+          client: this.client,
+          projects: () => cockpitProjects(this.data),
+          canManageAdmin: () => this.isLocalCore(),
+          onOpenSession: workItemId => {
+            this.requestSelect(workItemId);
+            void this.refresh();
+          },
+          onClose: () => this.closeConfirmDialog(),
+        });
+      }
+    } else if (this.confirmDialog.kind === 'worktrees-governance') {
+      this.worktreesSettingsCtrl?.destroy();
+      this.worktreesSettingsCtrl = undefined;
+      dialog.innerHTML = '<div data-wt-dialog-host></div>';
+      const host = dialog.querySelector<HTMLElement>('[data-wt-dialog-host]');
+      if (host) {
+        this.worktreesSettingsCtrl = new WorktreesSettingsController({
+          container: host,
+          client: this.client,
+          isLocalCore: () => this.isLocalCore(),
+          onClose: () => this.closeConfirmDialog(),
+        });
+      }
+    } else if (this.confirmDialog.kind === 'mobile-pairing') {
       this.mobileSettingsCtrl?.destroy();
       this.mobileSettingsCtrl = undefined;
       const loadSeq = ++this.mobileSettingsLoadSeq;

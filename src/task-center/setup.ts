@@ -6,13 +6,18 @@ import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { z } from 'zod/v4';
 import type { TaskStore } from './store.js';
-import type { CodeHost, RepoRef } from './code-host.js';
 import { DEFAULT_PROVIDER_BASE_URLS, MODEL_PROVIDERS, UPSTREAM_AUTH_MODES, ModelConnectionSchema, managedSourcePath, parseTaskCenterConfig, type ModelConnection, type ModelProvider, type TaskCenterConfig } from './config.js';
 import { managedGitlabTokenEnv, managedKeyEnv, mergeSetupOverlay, readSetupOverlay, setupRevision, writeSetupOverlay, type SetupOverlay } from './setup-overrides.js';
-import { GitLabCodeHost } from './gitlab-host.js';
 import { COCKPIT_PERMISSION_MODES } from './permission.js';
 import { parseScrubbedRemoteLabel } from './local-worktrees.js';
 import type { ProjectRegistry } from './project-registry.js';
+
+export interface RepoRef {
+  platform?: 'github' | 'gitlab';
+  host?: string;
+  owner: string;
+  repo: string;
+}
 
 /** 只读探测本地仓库的脱敏远端展示名（用于工厂「设置 → 项目」副标题，不参与鉴权与推送） */
 function detectLocalRemoteLabel(workspaceDir: string | undefined): string | undefined {
@@ -162,10 +167,9 @@ export function parseRepository(value: string): RepoRef {
   return { platform: 'gitlab', host: url.host.toLowerCase(), owner: segments.slice(0, -1).join('/'), repo: segments.at(-1)! };
 }
 
-/** 任务和收录状态都绑定仓库身份，不能随项目编辑转移。 */
-export function projectHasHistory(store: Pick<TaskStore, 'listWorkItems' | 'listCandidates' | 'intakeCursor' | 'getIntakeState'> & Partial<Pick<TaskStore,'listProjectDiscussion'>>, projectId: string): boolean {
-  return (store.listProjectDiscussion?.(projectId).length ?? 0) > 0 || store.listWorkItems(projectId).length > 0 || store.listCandidates({ projectId }).length > 0
-    || Boolean(store.intakeCursor(projectId) || store.getIntakeState(projectId));
+/** 工作项历史绑定工作区身份，不能随项目编辑转移。 */
+export function projectHasHistory(store: Pick<TaskStore, 'listWorkItems'>, projectId: string): boolean {
+  return store.listWorkItems(projectId).length > 0;
 }
 
 export class SetupService {
@@ -173,7 +177,7 @@ export class SetupService {
   constructor(
     private readonly configPath: string,
     private readonly active: TaskCenterConfig,
-    private readonly codeHost: CodeHost | string,
+    _legacyCodeHost?: unknown,
     private readonly env: NodeJS.ProcessEnv = process.env,
     startupRevision?: string,
     private readonly hasProjectHistory: (projectId: string) => boolean = () => true,
@@ -481,37 +485,9 @@ export class SetupService {
     };
   }
 
-  /**
-   * 「检查访问」：GitHub 仓库检查 GitHub App 能否访问；GitLab 项目用表单里的令牌（或已配置的令牌）
-   * 核对令牌有效、角色为 Maintainer、权限范围、目标分支，并给出到期日（D23）。令牌不回显。
-   */
-  async checkRepository(url: string, gitlab: { token?: string; tokenEnv?: string; apiBaseUrl?: string | null; caFile?: string | null; baseBranch?: string; projectId?: string } = {}): Promise<{ ok: boolean; message: string; expiresAt?: string }> {
-    const repo = parseRepository(url);
-    if (repo.platform === 'gitlab') {
-      const configured = gitlab.projectId ? this.current().config.projects.find(project => project.id === gitlab.projectId)?.repository : undefined;
-      let target: ReturnType<SetupService['checkGitlabDestination']>;
-      try { target = this.checkGitlabDestination(repo.host!, gitlab.apiBaseUrl, configured, gitlab.token, gitlab.tokenEnv, gitlab.caFile); }
-      catch (error) { return { ok: false, message: (error as Error).message }; }
-      const tokenEnv = gitlab.tokenEnv ?? (target.sameDestination ? configured?.tokenEnv : undefined);
-      if (!gitlab.token && tokenEnv) {
-        try { assertCredentialDestination(this.current().config, tokenEnv, gitlabDestination(target), { projectId: gitlab.projectId }); }
-        catch (error) { return { ok: false, message: (error as Error).message }; }
-      }
-      const secrets = readSetupOverlay(this.active.dataDir).secrets;
-      const managed = target.sameDestination && tokenEnv === configured?.tokenEnv && gitlab.projectId && tokenEnv === managedGitlabTokenEnv(gitlab.projectId);
-      const token = gitlab.token ?? (tokenEnv ? (managed ? secrets[tokenEnv] : undefined) ?? this.env[tokenEnv] : undefined);
-      if (!token) return { ok: false, message: '请填写 GitLab 项目访问令牌，或核心主机上已设置的环境变量名' };
-      try {
-        const host = new GitLabCodeHost({ host: repo.host!, token, dataDir: this.active.dataDir,
-          apiBaseUrl: target.apiBaseUrl,
-          ...(target.caFile ? { caFile: resolve(target.caFile) } : {}) });
-        return await host.inspectAccess(repo, gitlab.baseBranch ?? configured?.baseBranch ?? 'main');
-      } catch (error) {
-        return { ok: false, message: `无法检查 GitLab 项目：${(error as Error).message}` };
-      }
-    }
-    if (typeof this.codeHost === 'string') return { ok: false, message: this.codeHost };
-    try { await this.codeHost.repositoryId(repo); return { ok: true, message: `GitHub App 可以访问 ${repo.owner}/${repo.repo}` }; }
-    catch { return { ok: false, message: `无法确认 GitHub App 对 ${repo.owner}/${repo.repo} 的访问；请检查仓库地址和 App 安装权限` }; }
+  /** 旧工厂远端仓库权限检查接口已退役，仅保留地址格式校验。 */
+  async checkRepository(url: string): Promise<{ ok: boolean; message: string; expiresAt?: string }> {
+    parseRepository(url);
+    return { ok: false, message: '远端仓库自动接入已随工厂模式移除，驾驶舱直接使用本机文件夹即可' };
   }
 }

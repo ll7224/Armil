@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { AccountPoolSelector } from '../src/task-center/account-pool.js';
+import { AdminTokenStore } from '../src/task-center/auth.js';
 import { AttachmentStore } from '../src/task-center/attachments.js';
 import { buildOpenApiDocument } from '../src/task-center/api-contract.js';
 import { openDatabase } from '../src/task-center/db.js';
@@ -613,7 +614,8 @@ test('HTTP E2E: /input idempotency & concurrent wakeup race safety, /retry-input
       return undefined;
     },
   };
-  const tokens = { verify: tok => tok === 'tok-test' };
+  const tokens = new AdminTokenStore(db);
+  const adminToken = tokens.issue();
   const handler = createTaskCenterHandler({
     store,
     tokens,
@@ -634,7 +636,7 @@ test('HTTP E2E: /input idempotency & concurrent wakeup race safety, /retry-input
     const req = {
       method,
       url: path,
-      headers: { authorization: 'Bearer tok-test', 'content-type': 'application/json', ...headers },
+      headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json', ...headers },
       async *[Symbol.asyncIterator]() { if (payload.length) yield payload; },
     };
     let statusCode = 200;
@@ -975,14 +977,16 @@ test('P1 #1/#2/#4/#7/#10 HTTP & Executor E2E: strict inputId retry, legacy wakeu
     db.prepare('UPDATE stage_tasks SET status = ? WHERE id = ?').run('ready', stage.id);
     return { action: 'retry', workItem };
   };
+  const tokens = new AdminTokenStore(db);
+  const adminToken = tokens.issue();
   const handler = createTaskCenterHandler({
     store,
-    tokens: { verify: tok => tok === 'test-token' },
+    tokens,
     projects: [{ id: 'p1', name: 'Demo', workspaceDir: projDir, maxConcurrency: 2 }],
     liveInput: executor,
     controls: { controlWorkItem: async (...args) => controlAction(...args) },
     cockpit: {
-      executor,
+      projectIds: ['p1'], executor,
       agents: [{ id: 'codex-dev', name: 'Codex', engine: 'codex', role: 'codex', model: 'default' }],
       engineAccounts: registry,
       accountPool: pool,
@@ -992,7 +996,7 @@ test('P1 #1/#2/#4/#7/#10 HTTP & Executor E2E: strict inputId retry, legacy wakeu
     const raw = body !== undefined ? Buffer.from(JSON.stringify(body)) : Buffer.alloc(0);
     const req = {
       method, url: path,
-      headers: { authorization: 'Bearer test-token', 'content-type': 'application/json', ...headers },
+      headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json', ...headers },
       async *[Symbol.asyncIterator]() { if (raw.length) yield raw; },
     };
     let statusCode = 200;
@@ -1195,9 +1199,11 @@ test('Round 2 P1 #10: crash after writing restart/wakeup file completes single d
 
   let dispatchCount = 0;
   const dispatchModes = [];
+  const tokens = new AdminTokenStore(db);
+  const adminToken = tokens.issue();
   const handler = createTaskCenterHandler({
     store,
-    tokens: { verify: tok => tok === 'tok' },
+    tokens,
     projects: [{ id: 'p1', name: 'Demo', workspaceDir: projDir, maxConcurrency: 2 }],
     liveInput: executor,
     controls: {
@@ -1217,7 +1223,7 @@ test('Round 2 P1 #10: crash after writing restart/wakeup file completes single d
     const raw = Buffer.from(JSON.stringify(body));
     const req = {
       method: 'POST', url: path,
-      headers: { authorization: 'Bearer tok', 'content-type': 'application/json', ...headers },
+      headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json', ...headers },
       async *[Symbol.asyncIterator]() { yield raw; },
     };
     let statusCode = 200;
@@ -1342,9 +1348,11 @@ test('Round 2 P1 #7: live and resume Goal Mode retries preserve goalAction, toke
   const attachments = new AttachmentStore(dataDir);
   const savedAtt = attachments.save('spec.txt', 'text/plain', Buffer.from('goal attachment spec\n'));
   const executor = new LocalStageExecutor({ dataDir, worktreeDir, attachments, env: { HOME: root, CODEX_HOME: join(root, '.codex'), CLAUDE_CONFIG_DIR: join(root, '.claude') } });
+  const tokens = new AdminTokenStore(db);
+  const adminToken = tokens.issue();
   const handler = createTaskCenterHandler({
     store,
-    tokens: { verify: tok => tok === 'tok' },
+    tokens,
     projects: [{ id: 'p1', name: 'Demo', workspaceDir: projDir, maxConcurrency: 2 }],
     attachments,
     liveInput: executor,
@@ -1365,7 +1373,7 @@ test('Round 2 P1 #7: live and resume Goal Mode retries preserve goalAction, toke
     const raw = Buffer.from(JSON.stringify(body));
     const req = {
       method: 'POST', url: path,
-      headers: { authorization: 'Bearer tok', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json' },
       async *[Symbol.asyncIterator]() { yield raw; },
     };
     let statusCode = 200;

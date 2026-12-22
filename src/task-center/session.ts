@@ -410,6 +410,8 @@ export function selectSingleRequestMetric(samples: readonly SingleRequestMetric[
 
 export interface SessionRound {
   number: number;
+  /** 仅由结束尝试的未送达输入合成；没有执行过这一轮，快照仍属于上一个真实轮次。 */
+  undeliveredOnly?: boolean;
   /** 只取本轮引擎事件里的回执；不从请求、线程默认值或上一轮推断。 */
   reportedModel?: string;
   reportedEffort?: string;

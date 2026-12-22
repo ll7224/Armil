@@ -1,10 +1,13 @@
 /**
- * 工厂「设置 → Worktrees」全局治理页渲染（WT-06）：
- * - 不在驾驶舱主侧栏引入「工作区」一级导航，跨项目全局策略与四类存量/孤儿盘点统一收口在此分页；
+ * 驾驶舱「Worktree 治理」全局视图与弹窗控制器（WT-06）：
+ * - 不在驾驶舱主侧栏引入「工作区」一级导航，跨项目全局策略与四类存量/孤儿盘点统一收口在此弹窗；
  * - 上区：托管根目录只读展示（含在 Finder 中显示）、自动清理开关、全局保留上限（实时显示 活跃数 / 上限）；
  * - 下区：按项目分组的四类盘点表（活跃托管 / 历史平铺 / 孤儿目录 / 遗留 agent-os/* 分支）与一键安全清理。
  */
-import { formatWorktreeChangeStatus, type WorktreeInventoryItem, type WorktreeInventoryKind, type WorktreeInventoryResponse } from '../cockpit.js';
+import { invoke } from '@tauri-apps/api/core';
+import type { CoreClient } from '../api.js';
+import { formatWorktreeChangeStatus, type WorktreeCleanupTarget, type WorktreeInventoryItem, type WorktreeInventoryKind, type WorktreeInventoryResponse } from '../cockpit.js';
+import { inTauri } from '../credentials.js';
 import { callsign, esc } from './dom.js';
 
 export const WORKTREE_KIND_LABELS: Record<WorktreeInventoryKind, string> = {
@@ -185,4 +188,301 @@ export function worktreesSettingsHtml(state: WorktreesSettingsViewState): string
     ${policyHtml}
     ${worktreesInventoryHtml(state)}
   </div>`;
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === 'string') return error;
+  return String(error);
+}
+
+export type WorktreesSettingsApi = Pick<
+  CoreClient,
+  'cockpitWorktrees' | 'updateWorktreeSettings' | 'cleanupCockpitWorktrees'
+>;
+
+export interface WorktreesSettingsControllerOptions {
+  container: HTMLElement;
+  client: WorktreesSettingsApi;
+  isLocalCore: () => boolean;
+  onClose?: () => void;
+}
+
+export class WorktreesSettingsController {
+  private readonly container: HTMLElement;
+  private readonly client: WorktreesSettingsApi;
+  private readonly isLocalCore: () => boolean;
+  private readonly onClose?: () => void;
+
+  private data?: WorktreeInventoryResponse;
+  private loading = true;
+  private busy = false;
+  private error?: string;
+  private notice?: { message: string; error?: boolean };
+  private selected = new Set<string>();
+  private forceConfirm = false;
+  private policyDraft?: WorktreePolicyDraft;
+  private loadSeq = 0;
+  private destroyed = false;
+
+  private readonly handleClick = (event: Event) => {
+    const target = (event.target as HTMLElement | null)?.closest<HTMLElement>('button');
+    if (!target) return;
+    if (target.hasAttribute('data-wt-close')) {
+      this.onClose?.();
+      return;
+    }
+    if (target.hasAttribute('data-wt-refresh')) {
+      void this.loadWorktrees();
+      return;
+    }
+    if (target.hasAttribute('data-wt-clean-safe')) {
+      void this.runWorktreeCleanup('safe');
+      return;
+    }
+    if (target.hasAttribute('data-wt-clean-selected')) {
+      void this.runWorktreeCleanup('selected');
+      return;
+    }
+    if (target.hasAttribute('data-wt-reveal-root')) {
+      void this.revealWorktreeRoot();
+    }
+  };
+
+  private readonly handleInput = (event: Event) => {
+    const el = event.target as HTMLElement | null;
+    const form = el?.closest<HTMLFormElement>('[data-wt-settings-form]');
+    if (form) this.rememberPolicyDraft(form);
+  };
+
+  private readonly handleChange = (event: Event) => {
+    const target = event.target as HTMLInputElement | null;
+    if (!target) return;
+    const form = target.closest<HTMLFormElement>('[data-wt-settings-form]');
+    if (form) {
+      this.rememberPolicyDraft(form);
+      return;
+    }
+    if (target.dataset.wtSelect) {
+      const id = target.dataset.wtSelect;
+      if (target.checked) this.selected.add(id);
+      else this.selected.delete(id);
+      this.renderInventoryOnly({ kind: 'select', id });
+      return;
+    }
+    if (target.hasAttribute('data-wt-force-confirm')) {
+      this.forceConfirm = target.checked;
+      this.renderInventoryOnly({ kind: 'force' });
+    }
+  };
+
+  private readonly handleSubmit = (event: Event) => {
+    const form = (event.target as HTMLElement | null)?.closest<HTMLFormElement>('[data-wt-settings-form]');
+    if (!form) return;
+    event.preventDefault();
+    void this.saveWorktreeSettings(form);
+  };
+
+  constructor(options: WorktreesSettingsControllerOptions) {
+    this.container = options.container;
+    this.client = options.client;
+    this.isLocalCore = options.isLocalCore;
+    this.onClose = options.onClose;
+    this.container.addEventListener('click', this.handleClick);
+    this.container.addEventListener('input', this.handleInput);
+    this.container.addEventListener('change', this.handleChange);
+    this.container.addEventListener('submit', this.handleSubmit);
+    this.render();
+    void this.loadWorktrees();
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    this.loadSeq++;
+    this.container.removeEventListener('click', this.handleClick);
+    this.container.removeEventListener('input', this.handleInput);
+    this.container.removeEventListener('change', this.handleChange);
+    this.container.removeEventListener('submit', this.handleSubmit);
+  }
+
+  private rememberPolicyDraft(form: HTMLFormElement): void {
+    const autoCleanup = form.querySelector<HTMLInputElement>('input[name="autoCleanup"]')?.checked
+      ?? this.policyDraft?.autoCleanup
+      ?? this.data?.settings.autoCleanup
+      ?? true;
+    const maxRetained = form.querySelector<HTMLInputElement>('input[name="maxRetained"]')?.value
+      ?? this.policyDraft?.maxRetained
+      ?? String(this.data?.settings.maxRetained ?? 0);
+    this.policyDraft = { autoCleanup, maxRetained };
+  }
+
+  private viewState(): WorktreesSettingsViewState {
+    return {
+      data: this.data,
+      loading: this.loading,
+      busy: this.busy,
+      error: this.error,
+      notice: this.notice,
+      selectedIds: this.selected,
+      forceConfirm: this.forceConfirm,
+      canRevealInFinder: inTauri() && this.isLocalCore(),
+      policyDraft: this.policyDraft,
+    };
+  }
+
+  private renderInventoryOnly(focusTarget?: { kind: 'select'; id: string } | { kind: 'force' }): void {
+    const form = this.container.querySelector<HTMLFormElement>('[data-wt-settings-form]');
+    if (form) this.rememberPolicyDraft(form);
+    const inv = this.container.querySelector<HTMLElement>('[data-wt-inventory]');
+    if (!inv || !this.data) {
+      this.render();
+      return;
+    }
+    inv.outerHTML = worktreesInventoryHtml(this.viewState());
+    if (focusTarget?.kind === 'select') {
+      [...this.container.querySelectorAll<HTMLInputElement>('[data-wt-select]')]
+        .find(el => el.dataset.wtSelect === focusTarget.id)?.focus({ preventScroll: true });
+    } else if (focusTarget?.kind === 'force') {
+      this.container.querySelector<HTMLElement>('[data-wt-force-confirm]')?.focus({ preventScroll: true });
+    }
+  }
+
+  async loadWorktrees(preserveNotice = false): Promise<void> {
+    const seq = ++this.loadSeq;
+    this.loading = true;
+    if (!preserveNotice) this.notice = undefined;
+    this.render();
+    try {
+      const data = await this.client.cockpitWorktrees();
+      if (seq !== this.loadSeq || this.destroyed) return;
+      this.data = data;
+      this.error = undefined;
+      this.selected = new Set(data.items.filter(item => item.safeDefault && !isBlockedInventoryItem(item)).map(item => item.id));
+      this.forceConfirm = false;
+    } catch (error) {
+      if (seq !== this.loadSeq || this.destroyed) return;
+      this.error = errorMessage(error);
+    } finally {
+      if (seq === this.loadSeq && !this.destroyed) {
+        this.loading = false;
+        this.render();
+      }
+    }
+  }
+
+  private async saveWorktreeSettings(form: HTMLFormElement): Promise<void> {
+    if (this.busy) return;
+    this.rememberPolicyDraft(form);
+    const formData = new FormData(form);
+    const autoCleanup = formData.has('autoCleanup');
+    const rawMax = String(formData.get('maxRetained') ?? '').trim();
+    const maxRetained = rawMax === '' ? Number.NaN : Number(rawMax);
+    if (!rawMax || !/^\d+$/.test(rawMax) || !Number.isInteger(maxRetained) || maxRetained < 0 || maxRetained > 200) {
+      this.notice = { message: '请填写 0 至 200 的整数作为保留上限（留空不可保存；设为 0 表示关闭上限淘汰）', error: true };
+      this.render();
+      return;
+    }
+    this.busy = true;
+    this.notice = undefined;
+    this.render();
+    try {
+      const updated = await this.client.updateWorktreeSettings({ autoCleanup, maxRetained });
+      if (this.destroyed) return;
+      this.policyDraft = undefined;
+      const evictedCount = updated.evicted?.length ?? 0;
+      this.notice = {
+        message: evictedCount > 0
+          ? `策略已保存并立即生效，已自动快照卸载 ${evictedCount} 个超限空闲 Worktree。`
+          : '策略已保存并立即生效。',
+      };
+      await this.loadWorktrees(true);
+    } catch (error) {
+      if (this.destroyed) return;
+      this.notice = { message: `保存失败：${errorMessage(error)}`, error: true };
+    } finally {
+      if (!this.destroyed) {
+        this.busy = false;
+        this.render();
+      }
+    }
+  }
+
+  private async runWorktreeCleanup(mode: 'safe' | 'selected'): Promise<void> {
+    if (this.busy || !this.data) return;
+    const chosen = mode === 'safe'
+      ? this.data.items.filter(item => item.safeDefault && !isBlockedInventoryItem(item))
+      : this.data.items.filter(item => this.selected.has(item.id) && !isBlockedInventoryItem(item));
+    if (!chosen.length) return;
+    const hasDirty = chosen.some(isDirtyInventoryItem);
+    if (hasDirty && !this.forceConfirm) {
+      this.notice = { message: '已勾选含未提交或未合并改动的条目，请先勾选下方红框确认后再清理。', error: true };
+      this.render();
+      return;
+    }
+    const targets: WorktreeCleanupTarget[] = chosen.map(item => ({
+      kind: item.kind,
+      ...(item.projectId ? { projectId: item.projectId } : {}),
+      ...(item.path ? { path: item.path } : {}),
+      ...(item.branch ? { branch: item.branch } : {}),
+      ...(item.workItemId ? { workItemId: item.workItemId } : {}),
+    }));
+    this.busy = true;
+    this.notice = undefined;
+    this.render();
+    try {
+      const result = await this.client.cleanupCockpitWorktrees(targets, hasDirty);
+      if (this.destroyed) return;
+      const bits: string[] = [];
+      if (result.cleaned.length) bits.push(`已清理 ${result.cleaned.length} 项（释放 ${formatWorktreeBytes(result.freedBytes)}）`);
+      if (result.skipped.length) bits.push(`跳过 ${result.skipped.length} 项（${result.skipped[0].reason}）`);
+      this.notice = {
+        message: bits.join('；') || '没有可清理的条目。',
+        error: result.cleaned.length === 0 && result.skipped.length > 0,
+      };
+      await this.loadWorktrees(true);
+    } catch (error) {
+      if (this.destroyed) return;
+      this.notice = { message: `清理失败：${errorMessage(error)}`, error: true };
+    } finally {
+      if (!this.destroyed) {
+        this.busy = false;
+        this.render();
+      }
+    }
+  }
+
+  private async revealWorktreeRoot(): Promise<void> {
+    const dir = this.data?.settings.worktreeDir;
+    if (!dir) return;
+    if (!inTauri() || !this.isLocalCore()) {
+      this.notice = {
+        message: `当前连接的是远端核心，无法直接打开本机 Finder：${dir}`,
+        error: true,
+      };
+      this.render();
+      return;
+    }
+    try {
+      await invoke('open_worktree_path', { worktree: dir, path: '.', reveal: true });
+    } catch (error) {
+      if (this.destroyed) return;
+      const raw = errorMessage(error);
+      const message = raw.includes('目录尚未创建') || raw.includes('找不到会话的 worktree') || raw.includes('找不到该目录')
+        ? `托管根目录尚未在本机创建（首次创建 Worktree 会话后会自动生成；若连接的是远程核心，则无法直接打开本机 Finder）：${dir}`
+        : `无法在 Finder 中打开：${raw}`;
+      this.notice = { message, error: true };
+      this.render();
+    }
+  }
+
+  private render(): void {
+    if (this.destroyed) return;
+    this.container.innerHTML = `<div class="cockpit-confirm-card wt-dialog-card" data-wt-dialog>
+      <div class="proc-dialog-head">
+        <h2>Worktree 治理</h2>
+        <button type="button" class="btn-line" data-wt-close${this.busy ? ' disabled' : ''}>关闭</button>
+      </div>
+      ${worktreesSettingsHtml(this.viewState())}
+    </div>`;
+  }
 }

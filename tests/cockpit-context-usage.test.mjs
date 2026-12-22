@@ -348,7 +348,8 @@ test('cockpit DOM: removes dropdown chevron icons and renders interactive contex
   const meter = document.querySelector('[data-session-context-meter]');
   const btn = meter.querySelector('[data-context-toggle]');
   const tip = meter.querySelector('[data-context-tooltip]');
-  assert.equal(btn.querySelector('.cockpit-context-pct').textContent, '21%');
+  assert.ok(btn.querySelector('.cockpit-context-ring .cockpit-context-arc'));
+  assert.match(btn.getAttribute('aria-label'), /21%/);
   assert.match(tip.textContent, /上下文窗口：/);
   assert.match(tip.textContent, /21% 已用（剩余 79%）/);
   assert.match(tip.textContent, /已用 203k tokens，共 950k/);
@@ -378,7 +379,7 @@ test('agent-os-relay writes exitedAt and error receipt and exits non-zero immedi
   const dir = mkdtempSync(join(tmpdir(), 'relay-enoent-'));
   try {
     const relay = join(dir, 'relay.cjs');
-    copyFileSync(resolve('docker/worker/agent-os-relay'), relay);
+    copyFileSync(resolve('scripts/cockpit/agent-os-relay'), relay);
     let exitStatus = 0;
     try {
       execFileSync(process.execPath, [relay, dir, '--local', '--', '__nonexistent_cli_binary_xyz__'], {

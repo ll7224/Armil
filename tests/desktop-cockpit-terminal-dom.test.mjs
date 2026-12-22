@@ -52,10 +52,11 @@ async function harness(t, { engine = 'claude-code', mode = 'now', available = tr
   const { CockpitApp } = await import('../desktop/src/ui/cockpit.ts');
   const terminal = { available, async open(target) { launches.push(target); launchReads.push(queuedReads); if (nativeError && launches.length === 1) throw nativeError; } };
   const root = document.querySelector('#app');
-  app = new CockpitApp(new CoreClient('http://terminal-component.invalid', 'component-test'), root, () => {}, () => {}, snapshot, terminal);
+  app = new CockpitApp(new CoreClient('http://127.0.0.1:7420', 'component-test'), root, () => {}, () => {}, snapshot, terminal);
   await app.start(); app.focusTask(item.workItem.id);
   await until(() => root.querySelector('[data-cockpit-connection]').textContent === '核心已连接');
   const escape = async () => {
+    root.querySelector('[data-session-more-toggle]').click();
     if (mode !== 'now') root.querySelector('[data-session-escape]').click();
     root.querySelector(`[data-session-escape-mode="${mode}"]`).click();
     await until(() => requests.length === 1);

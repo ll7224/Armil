@@ -106,7 +106,8 @@ test('问你 / 等你时回复输入框描强调色边，运行中不描；点�
   };
   await app.start();
   app.focusTask('w-md');
-  await until(() => document.querySelector('[data-session-log] .session-code'));
+  await until(() => document.querySelector('[data-session-log] .session-code')
+    && document.querySelector('[data-session-primary]')?.dataset.replyDisabled === 'false');
   const composer = () => document.querySelector('.cockpit-composer-reply');
   assert.equal(composer().classList.contains('is-awaiting'), true, '问你时输入框描强调色边');
   assert.equal(document.querySelector('.session-answer').getAttribute('style'), null);

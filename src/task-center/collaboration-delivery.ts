@@ -1,4 +1,5 @@
 import { handled, matchesLocks } from './collaboration-v3.js';
+import { evaluateLifecycleDeliveryGap, type CollaborationLifecycleState } from './collaboration-v4.js';
 import { isActiveDelegationStatus, type CollaborationReviewerSpec, type DelegationChainState, type DelegationRecord, type SessionCollaborationPolicy } from './delegation.js';
 
 /** 一个槽位只认同一份输入、同一待交付版本且已处理过的独立验证。 */
@@ -72,7 +73,7 @@ export interface DeliveryAssessment {
 
 /** 纯投影用于批量侧栏和会话流；正式验收必须传入重新采集的版本，取不到时不可回退。 */
 export function assessDelivery(p: SessionCollaborationPolicy, chain: DelegationChainState | undefined,
-  delegations: DelegationRecord[], snapshot?: { tree?: string }): DeliveryAssessment {
+  delegations: DelegationRecord[], snapshot?: { tree?: string; lifecycle?: CollaborationLifecycleState }): DeliveryAssessment {
   if (p.version !== 3) return {};
   const active = delegations.filter(d => d.task && !d.task.waived);
   if (active.some(d => d.task!.owner === 'user' || d.task!.hold || d.task!.stopping)) return { gap: '有协作任务等待你处理' };
@@ -86,7 +87,7 @@ export function assessDelivery(p: SessionCollaborationPolicy, chain: DelegationC
   const records = delegations.filter(d => d.task && d.chainId === chain?.chainId);
   if (chain && pendingUserRequest(chain, records)) return { gap: '点名的协作尚未完成' };
   const { count, reviewers } = reviewRequirement(p, chain);
-  const tree = snapshot ? snapshot.tree : records.filter(d => d.afterTree).at(-1)?.afterTree ?? chain?.directive?.reviewedTree;
+  const tree = snapshot && 'tree' in snapshot ? snapshot.tree : records.filter(d => d.afterTree).at(-1)?.afterTree ?? chain?.directive?.reviewedTree;
   const engines = new Set<string>();
   for (let i = 0; i < count; i++) {
     const slot = reviewers?.[i];
@@ -96,11 +97,13 @@ export function assessDelivery(p: SessionCollaborationPolicy, chain: DelegationC
     if (!proof) return { gap: `缺少当前版本的独立复核 ${i + 1}/${count} · ${slot?.agentId ?? '请先指定复核对象'}（需回传并处理发现）` };
     engines.add(proof.targetEngine);
   }
+  const lifecycleGap = evaluateLifecycleDeliveryGap(p, snapshot?.lifecycle);
+  if (lifecycleGap) return { gap: lifecycleGap };
   return {};
 }
 
 /** 只要缺口说明的场合（验收 409、整链还原）沿用这个入口，判定与 assessDelivery 完全一致。 */
 export function evaluateDelivery(p: SessionCollaborationPolicy, chain: DelegationChainState | undefined,
-  delegations: DelegationRecord[], snapshot?: { tree?: string }): string | undefined {
+  delegations: DelegationRecord[], snapshot?: { tree?: string; lifecycle?: CollaborationLifecycleState }): string | undefined {
   return assessDelivery(p, chain, delegations, snapshot).gap;
 }

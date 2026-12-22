@@ -172,8 +172,8 @@ function launchViaRelay(attemptName, sessionId, resume) {
   mkdirSync(inbox, { recursive: true });
   mkdirSync(receipts, { recursive: true });
   const relayFile = join(dir, 'relay.cjs');
-  copyFileSync(resolve('docker/worker/agent-os-relay'), relayFile);
-  copyFileSync(resolve('docker/worker/local-snapshots.cjs'), join(dir, 'local-snapshots.cjs'));
+  copyFileSync(resolve('scripts/cockpit/agent-os-relay'), relayFile);
+  copyFileSync(resolve('scripts/cockpit/local-snapshots.cjs'), join(dir, 'local-snapshots.cjs'));
   writeFileSync(join(dir, 'local.json'), JSON.stringify({
     engine: 'claude-code',
     sessionId,

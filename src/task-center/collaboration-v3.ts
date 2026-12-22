@@ -98,6 +98,20 @@ export interface CollaborationSettings {
   confirmModels?: string[];
   relayLimit?: number;
   maxRecoveries?: number;
+  /** v4 全流程弹性闭环：standard=轻量日常模式（默认），full_cycle=分析论证→执行落地→独立验收交付 */
+  lifecycleMode?: 'standard' | 'full_cycle';
+  /** full_cycle 生效粒度：turn=仅本轮（交付后自动恢复轻量模式），session=持续生效 */
+  lifecycleScope?: 'turn' | 'session';
+  /** Phase 1 方案门控策略：auto_unless_high_risk=低中风险自动执行（默认），always_ask=每次执行前均询问 */
+  planApprovalPolicy?: 'auto_unless_high_risk' | 'always_ask';
+  /** Phase 1 提交方案前是否强制跨引擎只读方案质疑（单引擎环境自动降级） */
+  planChallengeRequired?: boolean;
+  /** 命中任一高风险标签时强制暂停并通知人类审批 */
+  highRiskTriggers?: ('db_migration' | 'breaking_api' | 'auth_security' | 'destructive_change' | 'wide_refactor')[];
+  /** Phase 3 交付边界：ready_for_review=保持工作区已验证态（默认），commit_branch=整理到本地 armil/<slug> 分支（绝不 push） */
+  deliveryAction?: 'ready_for_review' | 'commit_branch';
+  /** 显式开启后，已批准方案内绑定 subtaskId 的写委派免除逐次启动弹窗（破坏性/越界/凭据红线永不降级） */
+  allowPlanWriteDelegation?: boolean;
 }
 export interface Finding {
   decision: 'adopted' | 'rejected' | 'pending';

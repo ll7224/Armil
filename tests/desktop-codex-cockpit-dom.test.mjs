@@ -2,31 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 
-test('Codex DOM: save engine policy, publish its default, change next-turn policy, and render the correct agent', async t => {
+test('Codex DOM: publish engine default permission policy, change next-turn policy, and handle turn approvals', async t => {
   const dom = new JSDOM('<div id="app"></div>', { url: 'http://codex-component.invalid/' });
   const originals = new Map(['window', 'document', 'FormData', 'AbortController', 'fetch'].map(key => [key, globalThis[key]]));
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, FormData: dom.window.FormData, AbortController: dom.window.AbortController });
   let cockpit;
   t.after(() => { cockpit?.stop(); dom.window.close(); for (const [key, value] of originals) globalThis[key] = value; });
-  const { App } = await import('../desktop/src/ui/app.ts');
-  const { setupSheet } = await import('../desktop/src/ui/setup.ts');
   const root = document.querySelector('#app');
-  const agent = { id: 'codex', role: 'Codex', capabilities: ['develop'], engine: 'codex', provider: 'openai', model: 'default', permissionMode: 'bypassPermissions', maxConcurrency: 1 };
-  const setup = { revision: 'r', connections: [], agents: [agent], projects: [], pricing: [] };
-  root.innerHTML = setupSheet('agent', setup, 'codex');
-  const form = root.querySelector('form');
-  assert.equal(form.querySelector('[data-permission-modes="codex"]').hidden, false);
-  assert.equal(form.querySelector('[data-permission-mode="codex"]').value, 'bypassPermissions');
-  const saved = [];
-  const app = Object.assign(Object.create(App.prototype), { setupData: setup, root, renderDesk() {}, connectionDiagnostics: { hasProbeResults: () => false }, client: { async saveSetup(change) { saved.push(change); return setup; } } });
-  const engine = form.querySelector('[name="engine"]');
-  engine.value = 'claude-code'; app.onSetupChange(engine);
-  assert.equal(form.querySelector('[data-permission-modes="codex"]').hidden, true);
-  engine.value = 'codex'; app.onSetupChange(engine);
-  form.querySelector('[name="modelRef"]').value = 'legacy';
-  await app.saveSetup(form);
-  assert.equal(saved[0]?.agent.engine, 'codex');
-  assert.equal(saved[0]?.agent.permissionMode, 'bypassPermissions');
 
   const at = '2026-11-21T00:00:00Z';
   const calls = [];

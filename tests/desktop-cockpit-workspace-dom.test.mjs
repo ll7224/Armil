@@ -641,28 +641,7 @@ test('cockpit DOM (WT-03): change status badges, Apply conflict modal -> Create 
   assert.equal(document.querySelector('[data-session-worktree-branch]'), null);
 });
 
-test('cockpit & setup DOM (WT-05): session header renders hookError banner and project setup form exposes setupCommand/cleanupCommand', async t => {
-  const { setupSheet } = await import('../desktop/src/ui/setup.ts');
-  const setupHtml = setupSheet('project', {
-    revision: 'rev-1',
-    restartRequired: false,
-    connections: [],
-    agents: [],
-    pricing: [],
-    projects: [{
-      id: 'proj-a',
-      name: 'Project A',
-      workspaceDir: '/tmp/proj-a',
-      repository: null,
-      issuesEnabled: false,
-      worktree: { setupCommand: 'cp "$AGENT_OS_PROJECT_DIR/.env" .env', cleanupCommand: './scripts/clean.sh' },
-    }],
-  }, 'proj-a');
-  assert.match(setupHtml, /name="worktreeSetupCommand"/);
-  assert.match(setupHtml, /name="worktreeCleanupCommand"/);
-  assert.match(setupHtml, /AGENT_OS_PROJECT_DIR/);
-  assert.match(setupHtml, /\.\/scripts\/clean\.sh/);
-
+test('cockpit DOM (WT-05): session header renders hookError banner', async t => {
   const dom = new JSDOM('<div id="app"></div>', { url: 'http://cockpit-wt05.invalid/' });
   const originals = new Map(['window', 'document', 'FormData', 'AbortController', 'fetch', 'localStorage'].map(key => [key, globalThis[key]]));
   Object.assign(globalThis, {
@@ -734,11 +713,8 @@ test('cockpit & setup DOM (WT-05): session header renders hookError banner and p
   assert.match(banner.textContent, /missing \.env/);
 });
 
-test('cockpit & settings DOM (WT-06): no standalone Workspaces nav, Project ... cleanup modal, and Factory Settings -> Worktrees tab', async t => {
-  // 1. 验证工厂设置页分页包含 Worktrees，且 worktreesSettingsHtml 渲染策略、盘点表与脏项二次确认
-  const { SETTINGS_TABS } = await import('../desktop/src/ui/lobby.ts');
-  assert.ok(SETTINGS_TABS.some(([key, label]) => key === 'worktrees' && label === 'Worktrees'), 'SETTINGS_TABS includes Worktrees');
-
+test('cockpit & settings DOM (WT-06): no standalone Workspaces nav, Project ... cleanup modal, and Cockpit Worktrees governance dialog', async t => {
+  // 1. 验证 worktreesSettingsHtml 渲染策略、盘点表与脏项二次确认
   const { worktreesSettingsHtml } = await import('../desktop/src/ui/worktrees-settings.ts');
   const inventoryData = {
     settings: { autoCleanup: true, maxRetained: 15, worktreeDir: '/Users/dev/.agent-os/worktrees', mountedCount: 3 },
@@ -1366,8 +1342,8 @@ test('cockpit DOM regressions (P0 #7/#8, P1 #14, P2): modal drafts survive polli
   assert.match(document.querySelector('[data-worktree-notice]').textContent, /会话已归档，但未卸载 Worktree：工作区已锁定，跳过自动卸载/);
 });
 
-test('factory settings Worktrees regressions (P1 #12, P1 #13, P2): orphan group sorts last, empty maxRetained rejected, draft survives toggle & SSE, refresh error preserves inventory, and Tauri Finder string error handled', async t => {
-  const { worktreesSettingsHtml } = await import('../desktop/src/ui/worktrees-settings.ts');
+test('cockpit Worktrees governance dialog regressions (P1 #12, P1 #13, P2): orphan group sorts last, empty maxRetained rejected, draft survives toggle, refresh error preserves inventory, and Tauri Finder string error handled', async t => {
+  const { worktreesSettingsHtml, WorktreesSettingsController } = await import('../desktop/src/ui/worktrees-settings.ts');
 
   // 1. P2: 未归属孤儿组排在最后，即便输入列表中出现在最前面；maxRetained 带 required 属性
   const sortedHtml = worktreesSettingsHtml({
@@ -1386,8 +1362,8 @@ test('factory settings Worktrees regressions (P1 #12, P1 #13, P2): orphan group 
   assert.deepEqual(groupIds, ['p1', 'p2', '__unassigned__'], 'unassigned orphan group must sort last');
   assert.match(sortedHtml, /<input type="number" name="maxRetained"[^>]*\brequired\b/, 'maxRetained input has required attribute');
 
-  // 2. App 设置 → Worktrees 交互与 SSE 保护
-  const dom = new JSDOM('<div id="app"></div>', { url: 'http://factory-wt.invalid/' });
+  // 2. WorktreesSettingsController 交互与并发/错误保护（挂载在驾驶舱弹窗）
+  const dom = new JSDOM('<div id="app"></div>', { url: 'http://cockpit-wt.invalid/' });
   const originals = new Map(['window', 'document', 'FormData', 'AbortController', 'fetch', 'localStorage', 'matchMedia'].map(key => [key, globalThis[key]]));
   let invokeRejection = '目录尚未创建或不存在于本机（首次创建 Worktree 会话后会自动生成；若连接的是远程核心，则无法直接打开本机 Finder）';
   dom.window.__TAURI_INTERNALS__ = {
@@ -1403,7 +1379,6 @@ test('factory settings Worktrees regressions (P1 #12, P1 #13, P2): orphan group 
   });
 
   let settingsPatchCalls = 0;
-  let worktreesFetchCount = 0;
   let failWorktreesFetch = false;
   let deferredFirst;
   let overlapMode = false;
@@ -1418,26 +1393,7 @@ test('factory settings Worktrees regressions (P1 #12, P1 #13, P2): orphan group 
 
   globalThis.fetch = async (url, options = {}) => {
     const path = new URL(url).pathname;
-    if (path === '/api/v1/events') return new Response(new ReadableStream({
-      start(controller) { options.signal?.addEventListener('abort', () => { try { controller.close(); } catch {} }, { once: true }); },
-    }), { headers: { 'content-type': 'text/event-stream' } });
-    if (path === '/api/v1/snapshot') return Response.json({ seq: 1, workItems: [] });
-    if (path === '/api/v1/projects') return Response.json({ projects: [{ id: 'p1', name: 'Alpha', issues: false }] });
-    if (path === '/api/v1/usage') return Response.json({ totalUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, unknownCostCalls: 0, byProject: {} });
-    if (path === '/api/v1/progress') return Response.json({ items: [], relations: [] });
-    if (path === '/api/v1/coordination/main') return Response.json({ id: 'c-main', title: '总管', agentId: 'coord', projectIds: ['p1'], workItemIds: [], createdAt: '2026-11-29T00:00:00Z' });
-    if (path === '/api/v1/coordination/status') return Response.json({ queued: { messages: 0, followups: 0 }, failed: { messages: [], followups: [] } });
-    if (path === '/api/v1/coordination/conversations/c-main/messages') return Response.json({ conversation: { id: 'c-main' }, messages: [], hasMore: false });
-    if (path === '/api/v1/coordination/conversations/c-main/followups') return Response.json({ followups: [] });
-    if (path === '/api/v1/coordination/advice') return Response.json({ advice: [] });
-    if (path === '/api/v1/policies') return Response.json({ rules: [], projectRules: {}, actions: [] });
-    if (path === '/api/v1/gates' || path === '/api/v1/clarifications' || path === '/api/v1/escalations' || path === '/api/v1/candidates' || path === '/api/v1/instructions' || path === '/api/v1/work-item-relations') {
-      return Response.json({ gates: [], clarifications: [], escalations: [], candidates: [], instructions: [], relations: [] });
-    }
-    if (path === '/api/v1/project-reviews') return Response.json({ plans: [], suggestions: [] });
-    if (path === '/api/v1/setup') return Response.json({ revision: 'r1', restartRequired: false, connections: [], agents: [], pricing: [], projects: [] });
     if (path === '/api/v1/cockpit/worktrees') {
-      worktreesFetchCount++;
       if (failWorktreesFetch) return Response.json({ error: '扫描超时' }, { status: 500 });
       if (overlapMode) {
         const callNo = ++overlapCalls;
@@ -1463,19 +1419,19 @@ test('factory settings Worktrees regressions (P1 #12, P1 #13, P2): orphan group 
   };
 
   const { CoreClient } = await import('../desktop/src/api.ts');
-  const { App } = await import('../desktop/src/ui/app.ts');
-  const app = new App(new CoreClient('http://factory-wt.invalid', 'test-token'), document.querySelector('#app'), () => {});
-  t.after(() => { app.stop(); dom.window.close(); for (const [key, value] of originals) globalThis[key] = value; });
+  let closed = false;
+  const ctrl = new WorktreesSettingsController({
+    container: document.querySelector('#app'),
+    client: new CoreClient('http://cockpit-wt.invalid', 'test-token'),
+    isLocalCore: () => true,
+    onClose: () => { closed = true; },
+  });
+  t.after(() => { ctrl.destroy(); dom.window.close(); for (const [key, value] of originals) globalThis[key] = value; });
   const until = async (fn, ms = 2500) => {
     const end = Date.now() + ms;
     while (!fn()) { if (Date.now() > end) throw new Error('timed out'); await new Promise(r => setTimeout(r, 10)); }
   };
 
-  await app.start();
-  await until(() => document.querySelector('[data-view="settings"]'));
-  document.querySelector('[data-view="settings"]').click();
-  await until(() => document.querySelector('[data-settings-tab="worktrees"]'));
-  document.querySelector('[data-settings-tab="worktrees"]').click();
   await until(() => document.querySelector('[data-wt-settings-form]'));
 
   // P1 #13: 空 maxRetained 被拒绝，不会静默强转为 0
@@ -1486,7 +1442,7 @@ test('factory settings Worktrees regressions (P1 #12, P1 #13, P2): orphan group 
   await until(() => document.querySelector('[data-wt-notice]')?.textContent?.includes('保留上限'));
   assert.equal(settingsPatchCalls, 0, 'empty maxRetained must NOT send PATCH request');
 
-  // P1 #13: 策略表单未保存草稿在勾选盘点项和无关 SSE 回调（onBoard / refreshDecisions / refreshPolicies）后保持不变
+  // P1 #13: 策略表单未保存草稿在勾选盘点项后保持不变且不重建表单 DOM
   const maxInput2 = document.querySelector('[data-wt-settings-form] input[name="maxRetained"]');
   const autoBox = document.querySelector('[data-wt-settings-form] input[name="autoCleanup"]');
   maxInput2.value = '42';
@@ -1501,13 +1457,6 @@ test('factory settings Worktrees regressions (P1 #12, P1 #13, P2): orphan group 
   assert.equal(maxInput2.value, '42');
   assert.equal(autoBox.checked, false);
 
-  app.onBoard({ seq: 2, items: new Map() });
-  await app.refreshDecisions();
-  await app.refreshPolicies();
-  assert.strictEqual(document.querySelector('[data-wt-settings-form] input[name="maxRetained"]'), maxInput2, 'unrelated SSE callbacks must not re-render worktrees settings desk');
-  assert.equal(maxInput2.value, '42');
-  assert.equal(autoBox.checked, false);
-
   // P2: 刷新盘点失败时保留已加载列表并展示错误提示
   failWorktreesFetch = true;
   document.querySelector('[data-wt-refresh]').click();
@@ -1515,24 +1464,18 @@ test('factory settings Worktrees regressions (P1 #12, P1 #13, P2): orphan group 
   assert.ok(document.querySelector('[data-wt-item-row="legacy:p1:/tmp/wt/p1/flat"]'), 'existing inventory preserved on refresh error');
   assert.equal(document.querySelector('[data-wt-settings-form] input[name="maxRetained"]').value, '42', 'draft preserved across refresh error');
 
-  // P2: 并发 loadWorktrees 乱序返回时丢弃过期响应（worktreesLoadSeq）
+  // P2: 并发 loadWorktrees 乱序返回时丢弃过期响应（loadSeq）
   failWorktreesFetch = false;
   overlapMode = true;
   overlapCalls = 0;
-  const pSlow = app.loadWorktrees(true);
-  const pFast = app.loadWorktrees(true);
+  const pSlow = ctrl.loadWorktrees(true);
+  const pFast = ctrl.loadWorktrees(true);
   await pFast;
   assert.match(document.querySelector('[data-wt-mounted-meter]').textContent, /当前活跃 7/);
   deferredFirst();
   await pSlow;
   assert.match(document.querySelector('[data-wt-mounted-meter]').textContent, /当前活跃 7/, 'stale earlier loadWorktrees response must be ignored');
   overlapMode = false;
-
-  // P2: SSE 重连 (onConnection live) 在 worktrees 分页自动刷新盘点，且保留未保存草稿
-  const countBeforeReconnect = worktreesFetchCount;
-  app.onConnection({ kind: 'live' });
-  await until(() => worktreesFetchCount > countBeforeReconnect);
-  assert.equal(document.querySelector('[data-wt-settings-form] input[name="maxRetained"]').value, '42', 'policy draft survives SSE reconnect refresh');
 
   // P1 #12: Finder 打开失败收到 Tauri 纯字符串 reject 时正确展示友好中文提示，绝不出现 undefined
   document.querySelector('[data-wt-reveal-root]').click();
@@ -1544,30 +1487,7 @@ test('factory settings Worktrees regressions (P1 #12, P1 #13, P2): orphan group 
   document.querySelector('[data-wt-reveal-root]').click();
   await until(() => document.querySelector('[data-wt-notice]')?.textContent?.includes('无法在 Finder 中打开：权限不足'));
   assert.doesNotMatch(document.querySelector('[data-wt-notice]').textContent, /undefined/);
-});
 
-test('setupSheet (P2): worktree hook inputs enforce maxlength=2000 and escape values defensively', async () => {
-  const { setupSheet } = await import('../desktop/src/ui/setup.ts');
-  const html = setupSheet('project', {
-    revision: 'rev-1',
-    restartRequired: false,
-    connections: [],
-    agents: [],
-    pricing: [],
-    projects: [{
-      id: 'proj-esc',
-      name: 'Escaped Project',
-      workspaceDir: '/tmp/proj',
-      repository: null,
-      issuesEnabled: false,
-      worktree: {
-        setupCommand: 'echo "hi" <tag> & \'x\'',
-        cleanupCommand: './stop.sh "arg"',
-      },
-    }],
-  }, 'proj-esc');
-  assert.match(html, /name="worktreeSetupCommand"[^>]*maxlength="2000"/);
-  assert.match(html, /name="worktreeCleanupCommand"[^>]*maxlength="2000"/);
-  assert.match(html, /echo &quot;hi&quot; &lt;tag&gt; &amp; &#39;x&#39;/);
-  assert.match(html, /\.\/stop\.sh &quot;arg&quot;/);
+  document.querySelector('[data-wt-close]').click();
+  assert.equal(closed, true);
 });

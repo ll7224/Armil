@@ -18,7 +18,7 @@ import { homedir } from 'node:os';
 import { gunzipSync } from 'node:zlib';
 import type { ModelPrice, ModelProvider } from './config.js';
 import type { LocalAccountRecord } from './engine-account-registry.js';
-import { costMicros, microsToUsd, MICROS_PER_USD, type NormalizedUsage } from './model-usage.js';
+import { costMicros, microsToUsd, MICROS_PER_USD, type NormalizedUsage } from './usage-math.js';
 import type { SessionModelEngine } from './session-model.js';
 import { agyTranscriptPath } from './agy-live.js';
 

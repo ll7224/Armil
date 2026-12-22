@@ -6,10 +6,68 @@
  * 核心回复 reset（缺口过大或数据库被重置）时重新拉快照重建看板。令牌无效时停止重连，等用户重新输入。
  */
 import type { CoreClient } from './api.js';
-import { applyEvent, emptyBoard, fromSnapshot, type Board } from './board.js';
 import type { CockpitSnapshot } from './cockpit.js';
 import { AuthError, streamEvents } from './sse.js';
-import type { TaskEvent } from './types.js';
+import type { BoardItem, Snapshot, StageTask, TaskEvent } from './types.js';
+
+export interface Board {
+  /** 已应用到的最新事件序号；订阅 SSE 时作为 Last-Event-ID */
+  seq: number;
+  /** 工作项 id → 工作项（含阶段，按 seq 排序） */
+  items: Map<string, BoardItem>;
+}
+
+export function emptyBoard(): Board {
+  return { seq: 0, items: new Map() };
+}
+
+function sortStages(stages: StageTask[]): StageTask[] {
+  return [...stages].sort((a, b) => a.seq - b.seq);
+}
+
+/** 用快照整体替换看板（首次连接、断线后缺口过大时） */
+export function fromSnapshot(snapshot: Snapshot): Board {
+  return {
+    seq: snapshot.seq,
+    items: new Map(snapshot.workItems.map(item => [item.id, { ...item, stages: sortStages(item.stages) }])),
+  };
+}
+
+/**
+ * 应用一条事件，返回新看板（不修改原看板）。
+ * 序号不大于当前序号的事件视为重复，直接忽略——重连补发时可能收到已处理过的事件。
+ */
+export function applyEvent(board: Board, event: TaskEvent): Board {
+  if (event.seq <= board.seq) return board;
+  const items = new Map(board.items);
+  switch (event.type) {
+    case 'work_item.created':
+      items.set(event.payload.workItem.id, { ...event.payload.workItem, stages: sortStages(event.payload.stages) });
+      break;
+    case 'work_item.updated': {
+      const existing = items.get(event.payload.workItem.id);
+      items.set(event.payload.workItem.id, { ...event.payload.workItem, stages: existing?.stages ?? [] });
+      break;
+    }
+    case 'work_item.deleted':
+      items.delete(event.payload.workItemId);
+      break;
+    case 'stage_task.updated': {
+      const stage = event.payload.stageTask;
+      const item = items.get(stage.workItemId);
+      if (item) items.set(item.id, { ...item, stages: sortStages([...item.stages.filter(s => s.id !== stage.id), stage]) });
+      break;
+    }
+    case 'cockpit.projects.updated':
+    case 'cockpit.engines.updated':
+    case 'cockpit.accounts.updated':
+      // 项目/引擎/账号列表由驾驶舱通过 /api/v1/cockpit 刷新；推进 board.seq 即可触发 LiveBoard.onBoard 自动刷新
+      break;
+    default:
+      break;
+  }
+  return { seq: event.seq, items };
+}
 
 /** 连接状态，界面据此显示指示灯 */
 export type ConnectionState =

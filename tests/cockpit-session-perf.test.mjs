@@ -8,7 +8,7 @@ import { parseAgySessionRounds, agyPromptLine } from '../src/task-center/agy-liv
 import { AttemptInbox } from '../src/task-center/live-input.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
 import { diffStreamRound, roundBaseline } from '../src/task-center/session-stream.ts';
-import { stageLogPath } from '../src/task-center/docker-executor.ts';
+import { stageLogPath } from '../src/task-center/stage-logs.ts';
 
 function jsonl(rows) {
   return `${rows.map(row => JSON.stringify(row)).join('\n')}\n`;

@@ -2,6 +2,7 @@
  * 驾驶舱自主协作运行时桥接层（CD-03）：
  * 将 DelegationCoordinator 接入 LocalStageExecutor、TaskStore 与 TaskScheduler 控制面。
  */
+import { execFileSync } from 'node:child_process';
 import type { AgentConfig } from './config.js';
 import { collaborationPolicySignature, isTerminalDelegationStatus, type DelegationPendingApproval, type DelegationRecord } from './delegation.js';
 import { buildParentCollaborationHint, buildTurnCollaborationDirective } from './delegation-briefing.js';
@@ -10,7 +11,7 @@ import {
   type DelegationRuntimeAdapter,
   type DelegationTargetAgent,
 } from './delegation-coordinator.js';
-import { stageLogPath } from './docker-executor.js';
+import { stageLogPath } from './stage-logs.js';
 import { buildHandoffBriefing } from './handoff-briefing.js';
 import type { LocalDelegationHooks, LocalStageExecutor } from './local-executor.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine } from './permission.js';
@@ -23,6 +24,7 @@ export interface DelegationRuntimeDeps {
   executor: LocalStageExecutor;
   agents: readonly AgentConfig[] | (() => readonly AgentConfig[]);
   resolveAgentProjectIds: (agentId: string) => readonly string[];
+  projectWorkspaceDir?: (projectId: string) => string | undefined;
   dataDir: string;
   controlWorkItem?: (
     workItemId: string,
@@ -333,6 +335,59 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
       const exitError = stage.status === 'failed' ? stage.error || '核心重启时子任务进程已意外退出' : undefined;
       return { alive: false, settled: executor.delegationSettlement(stage, view, exitError) };
     },
+    commitDeliveryToLocalBranch(worktree, branchName, commitMessage, parent) {
+      const stage = store.listStageTasks(parent.id)[0];
+      const ws = stage && executor.workspaceContextForWorkItem(stage);
+      const projectDir = deps.projectWorkspaceDir?.(parent.projectId);
+      if (!projectDir || !ws || ws.worktree !== worktree) throw new Error('无法确认当前会话的工作区归属');
+      executor.worktrees.assertDeliveryWorktree(parent, ws, projectDir);
+      const runGit = (args: string[]) => execFileSync('git', args, {
+        cwd: worktree,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+      const currentBranch = runGit(['rev-parse', '--abbrev-ref', 'HEAD']);
+      const isArmilBranch = currentBranch.startsWith('armil/');
+
+      let activeBranch = currentBranch;
+      let createdBranch: string | undefined;
+      const prevHeadRef = currentBranch === 'HEAD' ? runGit(['rev-parse', 'HEAD']) : currentBranch;
+      // 隔离 Worktree 下若尚未处于 armil/* 分支，先切出独立本地 armil/<slug> 分支（绝不直接提交到 main/master/其他业务分支，绝不 push）
+      if (!isArmilBranch) {
+        let candidate = branchName;
+        const exists = (name: string) => {
+          try { runGit(['show-ref', '--verify', '--quiet', `refs/heads/${name}`]); return true; }
+          catch { return false; }
+        };
+        if (exists(candidate)) {
+          candidate = `${branchName}-${Date.now().toString(36).slice(-4)}`;
+        }
+        runGit(['checkout', '-b', candidate]);
+        activeBranch = candidate;
+        createdBranch = candidate;
+      }
+
+      const porcelain = runGit(['status', '--porcelain']);
+      if (!porcelain) {
+        const headSha = runGit(['rev-parse', '--short', 'HEAD']);
+        return { branchName: activeBranch, commitSha: headSha, note: '工作区已干净，无需新建提交' };
+      }
+
+      try {
+        runGit(['add', '-A']);
+        runGit(['commit', '-m', commitMessage]);
+        const commitSha = runGit(['rev-parse', '--short', 'HEAD']);
+        return { branchName: activeBranch, commitSha, note: `已提交至本地分支 ${activeBranch}（未推送远端）` };
+      } catch (error) {
+        // 提交失败时尝试回滚暂存与新建分支，避免留下半成品分支
+        try { runGit(['reset']); } catch { /* ignore */ }
+        if (createdBranch) {
+          try { runGit(['checkout', prevHeadRef]); } catch { /* ignore */ }
+          try { runGit(['branch', '-D', createdBranch]); } catch { /* ignore */ }
+        }
+        throw error;
+      }
+    },
     notifyParentChanged(parentWorkItemId: string, parentStageId: string) {
       deps.notifyParentChanged?.(parentWorkItemId, parentStageId);
     },
@@ -407,11 +462,11 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
         };
       }
       if (ctx.lastSignature && ctx.lastSignature !== policySignature) {
-        if (policy.strategy === 'auto') {
+        if (policy.strategy === 'auto' && policy.lifecycleMode !== 'full_cycle') {
           return {
             policySignature,
             enabled: true,
-            directive: '【协作策略已恢复为：按需自主】本轮起不再强制要求每轮兜底校验；请自主判断是否需要其他 Agent 协助，小范围修复或普通问答直接自行闭环即可。',
+            directive: '【协作策略已恢复为：按需自主】本轮起不再强制要求每轮兜底校验或全流程闭环；请自主判断是否需要其他 Agent 协助，小范围修复或普通问答直接自行闭环即可。',
           };
         }
         return {

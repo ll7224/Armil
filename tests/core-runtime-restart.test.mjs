@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import { openDatabase, LATEST_SCHEMA_VERSION } from '../src/task-center/db.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { TaskStore } from '../src/task-center/store.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import {
   buildOpenApiDocument,
@@ -154,7 +153,6 @@ test('CR-01: /api/v1/health exposes runtime meta and POST /api/v1/core/restart e
   const { db } = makeTmpDb(t);
   const store = new TaskStore(db);
   const tokens = new AdminTokenStore(db);
-  const ledger = new UsageLedger(db);
   const adminToken = tokens.issue();
   const challenge = tokens.createPairingChallenge({ endpointHint: 'http://127.0.0.1:7420' });
   const device = tokens.redeemPairingChallenge({
@@ -221,7 +219,6 @@ test('CR-01: /api/v1/health exposes runtime meta and POST /api/v1/core/restart e
   const { req } = await startTestServer(t, {
     store,
     tokens,
-    ledger,
     projects: [{ id: 'p1', name: 'Demo', workspaceDir: projDir, baseRef: 'main', worktree: false }],
     cockpit: {
       executor: mockExecutor,
@@ -295,7 +292,6 @@ test('CR-01: POST /api/v1/core/restart succeeds immediately without force when n
   const { db } = makeTmpDb(t);
   const store = new TaskStore(db);
   const tokens = new AdminTokenStore(db);
-  const ledger = new UsageLedger(db);
   const adminToken = tokens.issue();
   const projDir = makeTmpDir(t, 'core-idle-proj-');
   const workItem = store.createWorkItem({
@@ -311,7 +307,6 @@ test('CR-01: POST /api/v1/core/restart succeeds immediately without force when n
   const { req } = await startTestServer(t, {
     store,
     tokens,
-    ledger,
     projects: [{ id: 'p-idle', name: 'Idle', workspaceDir: projDir, baseRef: 'main', worktree: false }],
     cockpit: {
       executor: {

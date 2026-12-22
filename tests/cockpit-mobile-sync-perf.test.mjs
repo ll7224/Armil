@@ -8,7 +8,6 @@ import { join } from 'node:path';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 
@@ -92,11 +91,9 @@ test('HTTP gzip handles pre-compressed OpenAPI, async large JSON (>64KB), RFC911
   const store = new TaskStore(db);
   const tokens = new AdminTokenStore(db);
   const token = tokens.issue();
-  const ledger = new UsageLedger(db);
   const server = createTaskCenterServer({
     store,
     tokens,
-    ledger,
     projects: [],
     agents: [],
     corsOrigins: ['http://127.0.0.1:4173'],
@@ -194,7 +191,6 @@ test('GET /api/v1/cockpit?view=mobile preserves hibernated needs_attention revie
   const store = new TaskStore(db);
   const tokens = new AdminTokenStore(db);
   const token = tokens.issue();
-  const ledger = new UsageLedger(db);
   const executor = new LocalStageExecutor({ dataDir: dir, worktreeDir: join(dir, 'wt') });
   const project = { id: 'p1', name: 'P1', workspaceDir: dir, baseRef: 'HEAD' };
   const agent = { id: 'local-claude', role: 'Claude', engine: 'claude-code', permissionMode: 'auto' };
@@ -266,7 +262,6 @@ test('GET /api/v1/cockpit?view=mobile preserves hibernated needs_attention revie
   const server = createTaskCenterServer({
     store,
     tokens,
-    ledger,
     projects: [project],
     agents: [],
     cockpit: {

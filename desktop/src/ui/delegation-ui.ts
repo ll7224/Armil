@@ -1,4 +1,5 @@
 import { formatChainUsage, inspector, taskNote, taskStatus, inlineControls, type InspectorOptions } from './collaboration-inspector.js';
+import { lifecyclePhaseShortLabel, lifecycleWorkbenchSectionHtml } from './collaboration-lifecycle.js';
 /**
  * 驾驶舱三引擎自主协作 UI 纯渲染模块（CD-04 / CD-05 / B+C 融合改版）。
  *
@@ -806,6 +807,8 @@ export function collaborationTimelineWorkbenchHtml(opts: {
     ? `<div class="wb-tl-chain-meta" data-wb-tl-chain-summary>全链共启动 ${chainSummary.startedCount} 次 · 全链用量 ${esc(formatChainUsage(chainSummary))}</div>`
     : '';
 
+  const lifecycleHtml = lifecycleWorkbenchSectionHtml(collab?.lifecycle, agents);
+
   return `<div class="wb-tl-shell" data-wb-collab-timeline>
     <header class="wb-dlg-head wb-tl-head">
       <div class="wb-dlg-head-main">
@@ -813,7 +816,7 @@ export function collaborationTimelineWorkbenchHtml(opts: {
           <span class="wb-tl-icon" aria-hidden="true">${ICONS.collab}</span>
           <strong class="wb-dlg-title">协作链路</strong>
           <span class="dlg-status-pill ${readinessTone}">${esc(readinessLabel)}</span>
-          <span class="dlg-pill is-muted">${esc(strategyText)}</span>
+          <span class="dlg-pill is-muted">${esc(policy?.lifecycleMode === 'full_cycle' ? '全流程闭环' : strategyText)}</span>
           <span class="collab-dock-quota n">${used}/${limit}</span>
         </div>
         ${chainSummaryHtml}
@@ -823,7 +826,7 @@ export function collaborationTimelineWorkbenchHtml(opts: {
       </div>
     </header>
     ${reviewerSummaryHtml}
-    <div class="wb-dlg-scroll wb-tl-scroll">${timelineBodyHtml}</div>
+    <div class="wb-dlg-scroll wb-tl-scroll">${lifecycleHtml}${timelineBodyHtml}</div>
   </div>`;
 }
 
@@ -842,7 +845,8 @@ export function sessionCollabHeaderPillHtml(opts: {
   const delegations = collab.delegations;
   const active = delegations.filter(d => isActiveDelegationStatus(d.status));
   const needsMe = Boolean(
-    collab.pendingApprovals?.length
+    collab.lifecycle?.phase === 'awaiting_plan_approval'
+    || collab.pendingApprovals?.length
     || collab.blockedReason
     || delegations.some(d =>
       d.status === 'waiting_approval'
@@ -855,13 +859,19 @@ export function sessionCollabHeaderPillHtml(opts: {
   const used = collab.activeChainUsed;
   const limit = collab.activeChainLimit;
   const strategy = normalizeCollaborationStrategyUi(collab.policy.strategy);
-  const strategyShort = collaborationStrategyLabel(strategy, true);
+  const strategyShort = collab.policy.lifecycleMode === 'full_cycle'
+    ? lifecyclePhaseShortLabel(collab.lifecycle)
+    : collaborationStrategyLabel(strategy, true);
 
   let tone = 'is-ended';
   let dotHtml = '<span class="collab-pill-dot is-muted" aria-hidden="true"></span>';
   let labelHtml = '';
 
-  if (needsMe) {
+  if (collab.lifecycle?.phase === 'awaiting_plan_approval') {
+    tone = 'is-needs-me';
+    dotHtml = '<span class="collab-pill-dot is-needs-me" aria-hidden="true"></span>';
+    labelHtml = `<span>方案等你审批</span>`;
+  } else if (needsMe) {
     tone = 'is-needs-me';
     dotHtml = '<span class="collab-pill-dot is-needs-me" aria-hidden="true"></span>';
     labelHtml = `<span>协作等你处理</span><span class="collab-pill-quota n">${used}/${limit}</span>`;

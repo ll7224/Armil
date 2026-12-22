@@ -8,11 +8,9 @@ keywords: [project, local-project, worktree, snapshot, diff, unload, rehydrate, 
 owns:
   - src/task-center/local-worktrees.ts
   - src/task-center/project-registry.ts
-  - src/task-center/project-inspection.ts
   - src/task-center/fs-snapshot.ts
-  - docker/worker/local-snapshots.cjs
+  - scripts/cockpit/local-snapshots.cjs
   - desktop/src/ui/worktrees-settings.ts
-  - desktop/src/ui/project-inspection.ts
 touches:
   - file: src/task-center/http.ts
     anchors:
@@ -61,12 +59,11 @@ specs:
 - **当前提供**：
   - 本地优先多项目热管理：添加本地文件夹（含非 Git 目录）、实时预览、自定义重命名、拖拽/`⌥⇧↑/↓` 排序、失联目录重新定位、安全移除（先 `dryRun` 预检，绝不删磁盘文件）。
   - Local / Worktree 双模式：新建默认 `local` 并按项目记住选择；Worktree 按 `<worktreeDir>/<projectId>/<workItemId>` 以 Detached HEAD 启动（可选 `workspaceBaseRef`）。
-  - 按轮快照与只读 Diff：`docker/worker/local-snapshots.cjs` 在每轮结束行前保存临时 index 完整 tree 至 `refs/agent-os/snapshots/<尝试>/*`，支持累计与逐轮增量 Diff。
+  - 按轮快照与只读 Diff：`scripts/cockpit/local-snapshots.cjs` 在每轮结束行前保存临时 index 完整 tree 至 `refs/agent-os/snapshots/<尝试>/*`，支持累计与逐轮增量 Diff。
   - Worktree 生命周期治理：卸载自动冻结未提交改动至 `refs/agent-os/archived/<workItemId>`、卸载态直接从主仓库 `.git` 只读看 Diff/文件/图片、无损复水、零破坏冲突预检「应用回本地」、建分支（含 WIP 封装）、全局 LRU 保留策略、项目级 `setupCommand`/`cleanupCommand` 钩子与存量安全清理。
 - **明确不管（Non-goals）**：
   - 文件树浏览与在线编辑归 [cockpit-workbench-and-inputs.md](./cockpit-workbench-and-inputs.md)。
   - Local → Worktree 转出与跨 Agent 快照转交归 [cockpit-handoff-and-collaboration.md](./cockpit-handoff-and-collaboration.md)。
-  - 工厂 Docker 容器裸镜像 `core-repos/` 归 [deprecated-factory-and-coordination.md](./deprecated-factory-and-coordination.md)。
 
 ## 2. 架构不变量与防漂移红线（Architecture Invariants）
 
@@ -75,18 +72,18 @@ specs:
 3. **未合入归档快照不可按天数自动销毁**：`RetentionService.sweep()` 的跨项目 LRU 卸载豁免运行中/待审批/外部终端占用与已锁定会话，且**绝不按天数自动删除** `refs/agent-os/archived/*`。
 4. **冲突预检零副作用**：`worktree/apply` 必须先经 `--check` 与对象库 `git merge-tree --write-tree` 预检，有冲突返回 `409 { conflict: true, files }`，严禁改坏主仓库工作区或 `.git/index`。
 5. **零隐式环境复制**：未配置 `project.worktree.setupCommand` 时不做任何隐式 `.env` 复制；钩子在独立进程组运行并超时强杀，错误写 `local.json.hookError`。
-6. **防误删资产**：`docker/worker/local-snapshots.cjs` 是本机驾驶舱强依赖运行时，移除工厂 Docker 时不可误删。
+6. **运行时快照引擎**：`scripts/cockpit/local-snapshots.cjs` 是本机驾驶舱按轮快照的强依赖运行时并随 Sidecar 打包。
 
 ## 3. 端到端代码导航（Code Map）
 
 - **桌面 UI**：
   - `desktop/src/ui/cockpit.ts`（左侧项目分组、`⇧⌘O` 添加项目、项目 `⋯` 菜单、卸载横幅 `data-worktree-unloaded-banner`、四态改动角标 `data-worktree-change`、钩子报错 `data-worktree-hook-error`）。
-  - `desktop/src/ui/worktrees-settings.ts`（存量盘点、全局上限与安全清理弹窗/设置页）、`desktop/src/ui/project-inspection.ts`（项目巡检）。
+  - `desktop/src/ui/worktrees-settings.ts`（`WorktreesSettingsController`：驾驶舱「Worktree 治理」弹窗，跨项目策略与四类存量安全清理）。
 - **API 契约与 HTTP 路由**：
   - `src/task-center/http.ts`：`/api/v1/cockpit/projects`、`/projects/inspect`、`/projects/order`、`PATCH/DELETE /cockpit/projects/:id`、`/cockpit/worktrees`、`/worktrees/cleanup`、`/worktrees/settings`、`/cockpit/sessions/:id/worktree/{unload,rehydrate,apply,branch,pin,discard-snapshot}`。
 - **核心治理层**：
-  - `src/task-center/local-worktrees.ts`（`LocalWorktreeManager`、`inventoryWorktrees`、`cleanupWorktrees`）、`src/task-center/project-registry.ts`（热增删改排序）、`src/task-center/fs-snapshot.ts`、`src/task-center/project-inspection.ts`。
-  - `docker/worker/local-snapshots.cjs`（由 `agent-os-relay --local` 加载）。
+  - `src/task-center/local-worktrees.ts`（`LocalWorktreeManager`、`inventoryWorktrees`、`cleanupWorktrees`）、`src/task-center/project-registry.ts`（热增删改排序）、`src/task-center/fs-snapshot.ts`。
+  - `scripts/cockpit/local-snapshots.cjs`（由 `agent-os-relay --local` 加载）。
   - `src/task-center/local-executor.ts`（`inspectProjectGit`、`captureWorktreeTree`、`diffWorktreeTrees`、`validateBaseRef`）。
 - **持久化 / Git Refs**：
   - SQLite `work_items`（`workspace_mode` / `workspace_base_ref` / `worktree_pinned`）；`<dataDir>/cockpit-worktree-prefs.json`；主仓库 Git refs：`refs/agent-os/snapshots/*`、`refs/agent-os/archived/*`。
@@ -97,7 +94,7 @@ specs:
 - **用户视角入口**：
   - 左栏 `Projects` 旁 `+` 或 `⇧⌘O` 添加本地项目；项目行 `⋯` 菜单可重定位、在 Finder/终端打开、改名、配置 Worktree 钩子、清理 Worktree 或移除项目。
   - 新建会话切换 `本地 | Worktree`；Worktree 会话顶部状态栏操作卸载/复水/应用回本地/建分支/锁定。
-  - 工厂/设置 → 「Worktrees」查看跨项目存量体积与四类条目清理。
+  - 核心连接菜单 → 「Worktree 治理…」弹窗查看跨项目存量体积与四类条目清理。
 - **关键观察点**：确认 `GET /api/v1/cockpit/worktrees` 返回四态盘点；卸载后会话顶部出现 `data-worktree-unloaded-banner` 且右侧工作台仍可查看历史 Diff。
 
 ## 5. 如何驱动与验证（How to Drive & Verify）

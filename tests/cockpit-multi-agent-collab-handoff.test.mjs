@@ -10,7 +10,6 @@ import { Readable } from 'node:stream';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
@@ -138,7 +137,10 @@ test('MA-03: stdio MCP collab server speaks MCP JSON-RPC over File-Box IPC and b
     ],
   );
   assert.equal(okRes.get(1).result.serverInfo.name, 'armil-collab');
-  assert.deepEqual(okRes.get(2).result.tools.map(t => t.name), ['collab_agents', 'collab_delegate', 'collab_continue', 'collab_status', 'collab_receipt']);
+  const lifecycleTools = ['collab_plan', 'collab_plan_step', 'collab_deliver'];
+  assert.deepEqual(okRes.get(2).result.tools.map(t => t.name), [
+    'collab_agents', 'collab_delegate', 'collab_continue', 'collab_status', 'collab_receipt', ...lifecycleTools,
+  ]);
   assert.equal(JSON.parse(okRes.get(3).result.content[0].text).data.agents[0].id, 'local-omp');
   assert.equal(JSON.parse(okRes.get(4).result.content[0].text).data.delegationId, 'del-99');
   assert.equal(received[2].params.continueDelegationId, 'del-99');
@@ -151,11 +153,13 @@ test('MA-03: stdio MCP collab server speaks MCP JSON-RPC over File-Box IPC and b
   delete cleanEnv.YANSHI_COLLAB_DIR;
   delete cleanEnv.YANSHI_COLLAB_NONCE;
   delete cleanEnv.YANSHI_COLLAB_STAGE_ID;
-  const blocked = await runRpc(cleanEnv, [
-    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'collab_agents', arguments: {} } },
-  ]);
-  assert.equal(blocked.get(1).result.isError, true);
-  assert.equal(JSON.parse(blocked.get(1).result.content[0].text).code, 'COLLAB_DISABLED');
+  const blocked = await runRpc(cleanEnv, ['collab_agents', ...lifecycleTools].map((name, i) => ({
+    jsonrpc: '2.0', id: i + 1, method: 'tools/call', params: { name, arguments: {} },
+  })));
+  for (const { result } of blocked.values()) {
+    assert.equal(result.isError, true);
+    assert.equal(JSON.parse(result.content[0].text).code, 'COLLAB_DISABLED');
+  }
 });
 
 test('MA-03 & MA-05 unit/HTTP: handoff-preflight, collaboration-presets CRUD, ACP Registry sync & mobile 403', async t => {
@@ -220,7 +224,6 @@ test('MA-03 & MA-05 unit/HTTP: handoff-preflight, collaboration-presets CRUD, AC
     store,
     tokens,
     projects: [],
-    ledger: new UsageLedger(db),
     cockpit: {
       executor,
       dataDir,
@@ -375,7 +378,6 @@ test('MA-03 E2E: ACP master auto-mounts MCP to delegate to Pi child, L2 redlines
     store,
     tokens,
     projects: [project],
-    ledger: new UsageLedger(db),
     controls: scheduler,
     liveInput: local,
     cockpit: {

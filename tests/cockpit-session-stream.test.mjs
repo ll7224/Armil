@@ -6,9 +6,8 @@ import { join } from 'node:path';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
-import { stageLogPath } from '../src/task-center/docker-executor.ts';
+import { stageLogPath } from '../src/task-center/stage-logs.ts';
 import { AttemptInbox } from '../src/task-center/live-input.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { CockpitSchema, CockpitSessionItemSchema } from '../src/task-center/api-contract.ts';
@@ -44,7 +43,6 @@ test('cockpit single-session endpoint and SSE session stream emit initial snapsh
   const store = new TaskStore(db);
   const tokens = new AdminTokenStore(db);
   const token = tokens.issue();
-  const ledger = new UsageLedger(db, {});
   const local = new LocalStageExecutor({ dataDir, worktreeDir: join(root, 'worktrees') });
 
   const project = { id: 'p1', name: 'Demo', workspaceDir, maxConcurrency: 2 };
@@ -85,7 +83,6 @@ test('cockpit single-session endpoint and SSE session stream emit initial snapsh
   const server = createTaskCenterServer({
     store,
     tokens,
-    ledger,
     projects: [project],
     cockpit: { projectId: 'p1', projectIds: ['p1'], agents: [agent], executor: local },
     heartbeatMs: 60_000,
@@ -204,8 +201,7 @@ test('a failure while pushing a stream frame closes only that stream instead of 
   new AttemptInbox(dir);
   writeFileSync(join(dir, 'local.json'), JSON.stringify({ engine: 'codex', controlDir: dir, sessionId: 'th', worktree: workspaceDir, isGitRepo: false, workspaceMode: 'local', permissionMode: 'auto', startedAt: claimed.updatedAt, agentId: 'codex' }));
   writeFileSync(stageLogPath(dataDir, claimed.id, claimed.attempts), '');
-  const server = createTaskCenterServer({ store, tokens, projects: [{ id: 'p1', name: 'P', workspaceDir, maxConcurrency: 1 }], ledger: new UsageLedger(db, {}),
-    liveInput: local, cockpit: { executor: local, projectId: 'p1', agents: [agent] }, sessionStreamThrottleMs: 10 });
+  const server = createTaskCenterServer({ store, tokens, projects: [{ id: 'p1', name: 'P', workspaceDir, maxConcurrency: 1 }],    liveInput: local, cockpit: { executor: local, projectId: 'p1', agents: [agent] }, sessionStreamThrottleMs: 10 });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const errors = [];
   const originalError = console.error;

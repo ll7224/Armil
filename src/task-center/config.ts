@@ -455,7 +455,7 @@ const TaskCenterConfigSchema = z.object({
   eventRetention: z.number().int().min(100).default(10_000),
   /** 数据库与备份所在目录 */
   dataDir: z.string().default('data/task-center'),
-  /** CLI 类阶段的执行器：mock 回放固定事件流（不调用模型）；docker 在隔离容器中运行真实 CLI */
+  /** 保留旧 docker 配置供备份、迁移等运维入口读取；核心只允许显式 local 或 mock 启动。 */
   executor: z.enum(['mock', 'docker', 'local']).default('mock'),
   /** 驾驶舱：可信本机仓库，CLI 使用用户自己的登录与配置，不经过模型代理。 */
   local: z.object({
@@ -829,7 +829,7 @@ export async function loadTaskCenterConfig(path: string): Promise<TaskCenterConf
     raw = await readFile(resolve(path), 'utf8');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    throw new Error(`找不到任务中心配置 ${path}，请先复制 config/task-center.example.json 并按需修改`);
+    throw new Error(`找不到任务中心配置 ${path}，请先复制 config/task-center.local.example.json 并按需修改`);
   }
   const base = JSON.parse(raw) as Record<string, unknown>;
   const initial = parseTaskCenterConfig(base, process.cwd());

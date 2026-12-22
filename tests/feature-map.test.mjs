@@ -199,8 +199,9 @@ test('仓库真实 Feature Map 满足全部防漂移规则（C1～C6）', () => 
     true,
     `仓库 feature-map 校验未通过：\n${res.issues.map((i) => `- [${i.code}] ${i.file ?? ''}: ${i.message}`).join('\n')}`,
   );
-  assert.equal(res.stats.activeSlices, 9);
-  assert.equal(res.stats.deprecatedSlices, 2);
-  assert.ok(res.stats.managedFiles >= 200, `期望受管源码数 >= 200，实际 ${res.stats.managedFiles}`);
+  assert.equal(res.stats.activeSlices, 10);
+  assert.equal(res.stats.deprecatedSlices, 0);
+  assert.equal(res.stats.activeToDeprecatedEdges, 0);
+  assert.ok(res.stats.managedFiles >= 140, `期望受管源码数 >= 140，实际 ${res.stats.managedFiles}`);
   assert.ok(res.stats.anchorsChecked >= 25, `期望校验 Hub 锚点 >= 25，实际 ${res.stats.anchorsChecked}`);
 });

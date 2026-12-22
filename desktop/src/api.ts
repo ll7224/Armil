@@ -3,8 +3,7 @@ import type { Route, TaskCommand } from '../../src/task-center/collaboration-v3.
  * 核心管理 API 客户端：所有请求都带管理员令牌（Bearer）。
  */
 import { AuthError } from './sse.js';
-import type { HistoryEvent } from './timeline.js';
-import type { ConnectionDiagnosticRequest, ConnectionDiagnosticResult, BoardItem, CoreManagedBy, CoreRestartResponse, CoreRestartRunningSession, CoreRuntimeMeta, Discussion, DiscussionMessage, ProjectDiscussion, ProjectPlan, ProjectSuggestion, ProjectDiscussionMessage, Escalation, GateAction, GateApproval, IntakeReport, IssueCandidate, NewWorkItem, ProductArtifact, ProjectSummary, SetupChange, SetupSnapshot, Snapshot, WorkItemDetail, WorkItem, WorkItemInstruction, WorkItemRelation, Machine, Machines, MachineSettings, JoinCode } from './types.js';
+import type { BoardItem, CoreManagedBy, CoreRestartResponse, CoreRestartRunningSession, CoreRuntimeMeta, NewWorkItem, ProjectSummary, SetupChange, SetupSnapshot, Snapshot, WorkItemDetail, WorkItem } from './types.js';
 
 export interface HealthCapabilitiesResponse {
   ok: boolean;
@@ -18,7 +17,10 @@ export interface HealthCapabilitiesResponse {
     remoteDesktopPairing?: boolean;
     collaborationV2?: boolean;
     collaborationV3?: boolean;
+    collaborationV4?: boolean;
     collaborationDefaults?: boolean;
+    intakeQueue?: boolean;
+    outboundWebhooks?: boolean;
     coreRestart?: boolean;
     dynamicEngines?: boolean;
     mcpCollaboration?: boolean;
@@ -160,21 +162,6 @@ export interface PushRelayTestResult {
   error?: string;
 }
 
-/** 待管理员处理的全部事项 */
-export interface PendingDecisions {
-  gates: GateApproval[];
-  clarifications: ProductArtifact[];
-  escalations: Escalation[];
-  /** 建议区：未自动准入的 Issue 候选 */
-  candidates: IssueCandidate[];
-  /** 仍处于影子模式的项目的收录概况 */
-  intakes: IntakeReport[];
-  /** 待批准的改变方案（运行中纠正，PC-02）；旧核心没有该接口时为空 */
-  instructions: WorkItemInstruction[];
-  /** 等批准的任务关系（PC-03）；旧核心没有该接口时为空 */
-  relations?: WorkItemRelation[];
-}
-
 export interface CoreClientOptions {
   /** 同步代次/失效判定：在守卫前后确认连接未被废弃（P0-01 Path C-4） */
   isDisposed?: () => boolean;
@@ -275,14 +262,6 @@ export class CoreClient {
     }
   }
 
-  coordinationIndex(): Promise<import('./coordination.js').CoordinationIndex> { return this.request('/api/v1/coordination/conversations'); }
-  coordinationCreate(input: Omit<import('./coordination.js').CoordinationConversation,'id'|'createdAt'>): Promise<import('./coordination.js').CoordinationConversation> { return this.request('/api/v1/coordination/conversations',{method:'POST',body:JSON.stringify(input)}); }
-  coordinationHistory(id:string,before?:number): Promise<import('./coordination.js').CoordinationSnapshot> { return this.request(`/api/v1/coordination/conversations/${encodeURIComponent(id)}/messages${before?`?before=${before}`:''}`); }
-  coordinationPost(id:string,input:{body:string;clientKey:string;intent?:'discuss'|'delegate';scope?:string|null}): Promise<import('./coordination.js').CoordinationMessage> { return this.request(`/api/v1/coordination/conversations/${encodeURIComponent(id)}/messages`,{method:'POST',body:JSON.stringify(input)}); }
-  /** 协调的运行状态（PC-05）：是否暂停、正在处理、排队与失败的输入 */
-  /** 执行中的 Agent 在做什么（大厅 L6 的第一步：旁观） */
-  stageActivity(stageId:string,attempt?:number): Promise<import('./types.js').StageActivity> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/activity${attempt?`?attempt=${attempt}`:''}`); }
-  /** 给执行中的 Agent 补充一条消息（PC-07 第一片）；不能补充时核心以 409 说明原因 */
   /** 给会话发消息；attachments 为已上传附件的 id，skills 为显式引用的 Skill（只适用于本机驾驶舱会话） */
   sendStageInput(
     stageId: string,
@@ -464,26 +443,6 @@ export class CoreClient {
   stageTakeover(stageId:string,action:'takeover'|'interrupt'|'handback',attempt:number): Promise<unknown> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/${action}?attempt=${attempt}`,{method:'POST'}); }
   /** 接管期间的工具审批（PC-07 第三片）：允许这一次或拒绝 */
   decideStageApproval(stageId:string,requestId:string,decision:'allow'|'deny',attempt:number,message?:string,answers?:Record<string,string[]>): Promise<unknown> { return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/approvals/${encodeURIComponent(requestId)}?attempt=${attempt}`,{method:'POST',body:JSON.stringify({decision,...(message?.trim() ? { message: message.trim() } : {}),...(answers ? { answers } : {})})}); }
-  /** 审批规则（大厅 L7）：规则表、各项目开关与最近的代办 */
-  policies(): Promise<import('./types.js').Policies> { return this.request('/api/v1/policies'); }
-  setPolicy(projectId:string,rule:string,enabled:boolean): Promise<unknown> { return this.request('/api/v1/policies',{method:'PUT',body:JSON.stringify({projectId,rule,enabled})}); }
-  revokePolicyAction(id:string): Promise<import('./types.js').PolicyAction> { return this.request(`/api/v1/policies/actions/${encodeURIComponent(id)}/revoke`,{method:'POST',body:'{}'}); }
-  /** 打断这一步：中止这个任务正在生成的产品经理回复（大厅 L5） */
-  interruptDiscussion(workItemId:string): Promise<{ok:boolean}> { return this.request(`/api/v1/work-items/${encodeURIComponent(workItemId)}/discussion/interrupt`,{method:'POST',body:'{}'}); }
-  /** 总管对每组待决定事项的处理建议（大厅 L4） */
-  coordinationAdvice(): Promise<{advice:import('./coordination.js').CoordinationAdvice[]}> { return this.request('/api/v1/coordination/advice'); }
-  coordinationRetryAdvice(group:string): Promise<{ok:boolean}> { return this.request(`/api/v1/coordination/advice/${encodeURIComponent(group)}/retry`,{method:'POST',body:'{}'}); }
-  /** 取得（必要时创建）总管对话（大厅 L3） */
-  coordinationMain(): Promise<import('./coordination.js').CoordinationConversation> { return this.request('/api/v1/coordination/main',{method:'POST',body:'{}'}); }
-  /** 确认或作废总管的提议 */
-  coordinationProposal(id:string,decision:'confirm'|'decline'): Promise<import('./coordination.js').CoordinationProposal> { return this.request(`/api/v1/coordination/proposals/${encodeURIComponent(id)}/${decision}`,{method:'POST',body:'{}'}); }
-  coordinationStatus(): Promise<import('./coordination.js').CoordinationStatus> { return this.request('/api/v1/coordination/status'); }
-  coordinationPause(reason?:string): Promise<import('./coordination.js').CoordinationStatus> { return this.request('/api/v1/coordination/pause',{method:'POST',body:JSON.stringify(reason?{reason}:{})}); }
-  coordinationResume(): Promise<import('./coordination.js').CoordinationStatus> { return this.request('/api/v1/coordination/resume',{method:'POST',body:'{}'}); }
-  coordinationFollowups(id:string): Promise<{followups:import('./coordination.js').CoordinationFollowup[]}> { return this.request(`/api/v1/coordination/conversations/${encodeURIComponent(id)}/followups`); }
-  coordinationRetryFollowup(id:string): Promise<{ok:boolean}> { return this.request(`/api/v1/coordination/followups/${encodeURIComponent(id)}/retry`,{method:'POST'}); }
-  coordinationLabel(id:string,messageId:string,label:import('./coordination.js').CoordinationLabel|null): Promise<import('./coordination.js').CoordinationMessage> { return this.request(`/api/v1/coordination/conversations/${encodeURIComponent(id)}/messages/${encodeURIComponent(messageId)}/label`,{method:'POST',body:JSON.stringify({label})}); }
-  coordinationRetry(id:string,messageId:string): Promise<{ok:boolean}> { return this.request(`/api/v1/coordination/conversations/${encodeURIComponent(id)}/messages/${encodeURIComponent(messageId)}/retry`,{method:'POST'}); }
 
   projects(): Promise<{ projects: ProjectSummary[] }> {
     return this.request('/api/v1/projects');
@@ -843,6 +802,76 @@ export class CoreClient {
   ): Promise<{ collaboration: import('./cockpit.js').SessionCollaborationState }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/collaboration/dismiss`, { method: 'POST', body: JSON.stringify(body) });
   }
+  decideStageCollaborationPlan(
+    stageId: string,
+    body: import('./cockpit.js').PlanDecisionInput,
+  ): Promise<{ collaboration: import('./cockpit.js').SessionCollaborationState }> {
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/collaboration/plan-decision`, { method: 'POST', body: JSON.stringify(body) });
+  }
+  /** 24 小时无人值守队列、路由规则与出站 Webhook（支柱 3） */
+  intakeQueue(query?: { status?: string; projectId?: string; limit?: number }): Promise<{
+    items: import('../../src/task-center/intake-queue.js').IntakeQueueItem[];
+    counts: Record<import('../../src/task-center/intake-queue.js').IntakeQueueStatus, number>;
+    settings: import('../../src/task-center/intake-queue.js').IntakeQueueSettings;
+    routes: import('../../src/task-center/intake-queue.js').IntakeRoutingRule[];
+    webhooks?: import('../../src/task-center/outbound-webhooks.js').OutboundWebhookRecord[];
+  }> {
+    const qs = new URLSearchParams();
+    if (query?.status) qs.set('status', query.status);
+    if (query?.projectId) qs.set('projectId', query.projectId);
+    if (query?.limit) qs.set('limit', String(query.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request(`/api/v1/intake/queue${suffix}`);
+  }
+  enqueueIntakeTask(body: import('../../src/task-center/intake-queue.js').EnqueueTaskInput): Promise<{
+    item: import('../../src/task-center/intake-queue.js').IntakeQueueItem;
+    deduplicated: boolean;
+    dispatched: boolean;
+  }> {
+    return this.request('/api/v1/intake/queue', { method: 'POST', body: JSON.stringify(body) });
+  }
+  cancelIntakeItem(id: string, reason?: string): Promise<{ item: import('../../src/task-center/intake-queue.js').IntakeQueueItem }> {
+    return this.request(`/api/v1/intake/queue/${encodeURIComponent(id)}/cancel`, { method: 'POST', body: JSON.stringify(reason ? { reason } : {}) });
+  }
+  routeIntakeItem(id: string, body: { projectId: string; agentId?: string; workspaceMode?: 'worktree' | 'local' }): Promise<{ item: import('../../src/task-center/intake-queue.js').IntakeQueueItem }> {
+    return this.request(`/api/v1/intake/queue/${encodeURIComponent(id)}/route`, { method: 'POST', body: JSON.stringify(body) });
+  }
+  retryIntakeItem(id: string): Promise<{ item: import('../../src/task-center/intake-queue.js').IntakeQueueItem }> {
+    return this.request(`/api/v1/intake/queue/${encodeURIComponent(id)}/retry`, { method: 'POST', body: JSON.stringify({}) });
+  }
+  patchIntakeSettings(patch: import('../../src/task-center/intake-queue.js').IntakeQueueSettingsPatch): Promise<{ settings: import('../../src/task-center/intake-queue.js').IntakeQueueSettings }> {
+    return this.request('/api/v1/intake/settings', { method: 'PATCH', body: JSON.stringify(patch) });
+  }
+  upsertIntakeRoute(body: import('../../src/task-center/intake-queue.js').IntakeRoutingRuleInput): Promise<{
+    rule: import('../../src/task-center/intake-queue.js').IntakeRoutingRule;
+    routes: import('../../src/task-center/intake-queue.js').IntakeRoutingRule[];
+  }> {
+    return this.request('/api/v1/intake/routes', { method: 'PUT', body: JSON.stringify(body) });
+  }
+  deleteIntakeRoute(id: string): Promise<{ ok: boolean; id: string; routes: import('../../src/task-center/intake-queue.js').IntakeRoutingRule[] }> {
+    return this.request(`/api/v1/intake/routes/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+  createIntakeWebhook(body: import('../../src/task-center/outbound-webhooks.js').OutboundWebhookCreateInput): Promise<{
+    webhook: import('../../src/task-center/outbound-webhooks.js').OutboundWebhookRecord;
+    webhooks: import('../../src/task-center/outbound-webhooks.js').OutboundWebhookRecord[];
+  }> {
+    return this.request('/api/v1/intake/webhooks', { method: 'POST', body: JSON.stringify(body) });
+  }
+  patchIntakeWebhook(id: string, patch: import('../../src/task-center/outbound-webhooks.js').OutboundWebhookPatchInput): Promise<{
+    webhook: import('../../src/task-center/outbound-webhooks.js').OutboundWebhookRecord;
+    webhooks: import('../../src/task-center/outbound-webhooks.js').OutboundWebhookRecord[];
+  }> {
+    return this.request(`/api/v1/intake/webhooks/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(patch) });
+  }
+  deleteIntakeWebhook(id: string): Promise<{ ok: boolean; id: string; webhooks: import('../../src/task-center/outbound-webhooks.js').OutboundWebhookRecord[] }> {
+    return this.request(`/api/v1/intake/webhooks/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+  testIntakeWebhook(id: string): Promise<{ delivery: import('../../src/task-center/outbound-webhooks.js').OutboundWebhookDeliveryRecord }> {
+    return this.request(`/api/v1/intake/webhooks/${encodeURIComponent(id)}/test`, { method: 'POST', body: JSON.stringify({}) });
+  }
+  intakeWebhookDeliveries(limit = 30): Promise<{ deliveries: import('../../src/task-center/outbound-webhooks.js').OutboundWebhookDeliveryRecord[] }> {
+    return this.request(`/api/v1/intake/webhooks/deliveries?limit=${limit}`);
+  }
   stageDelegations(stageId: string): Promise<{ collaboration: import('./cockpit.js').SessionCollaborationState }> {
     return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/delegations`);
   }
@@ -986,179 +1015,32 @@ export class CoreClient {
   saveSetup(change: SetupChange): Promise<SetupSnapshot> {
     return this.request('/api/v1/setup', { method: 'POST', body: JSON.stringify(change) });
   }
-  /** 检查仓库访问；GitLab 项目带上表单里的令牌（或环境变量名）与实例字段，都不填时核心用已配置的令牌 */
-  checkRepository(url: string, gitlab: { token?: string; tokenEnv?: string; apiBaseUrl?: string | null; caFile?: string | null; baseBranch?: string; projectId?: string } = {}): Promise<{ ok: boolean; message: string; expiresAt?: string }> {
-    return this.request('/api/v1/setup/check-repository', { method: 'POST', body: JSON.stringify({ url, ...gitlab }) });
-  }
 
   /** 归档或取消归档已结束的任务（一次可以多个）；没变化的任务在 skipped 里给出原因 */
   archiveWorkItems(ids: string[], archived: boolean): Promise<{ changed: WorkItem[]; skipped: Array<{ id: string; reason: string }> }> {
     return this.request('/api/v1/work-items/archive', { method: 'POST', body: JSON.stringify({ ids, archived }) });
   }
 
-  /** 远端机器（D24）：列表、生成加入码、修改设置、吊销 */
-  machines(): Promise<Machines> { return this.request('/api/v1/machines'); }
-  createJoinCode(settings: MachineSettings): Promise<JoinCode> {
-    return this.request('/api/v1/machines/join-codes', { method: 'POST', body: JSON.stringify(settings) });
-  }
-  updateMachine(id: string, settings: MachineSettings): Promise<Machine> {
-    return this.request(`/api/v1/machines/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(settings) });
-  }
-  revokeMachine(id: string): Promise<Machine> {
-    return this.request(`/api/v1/machines/${encodeURIComponent(id)}/revoke`, { method: 'POST' });
-  }
-
-  connectionDiagnostics(input: ConnectionDiagnosticRequest, signal?: AbortSignal): Promise<ConnectionDiagnosticResult> {
-    return this.request('/api/v1/setup/connection-diagnostics', { method: 'POST', body: JSON.stringify(input), signal });
-  }
-
-
   snapshot(): Promise<Snapshot> {
     return this.request('/api/v1/snapshot');
   }
 
-  /** 工作项详情：阶段、门禁、越界请求、产品产物与改动摘要 */
+  /** 工作项详情 */
   workItem(id: string): Promise<WorkItemDetail> {
     return this.request(`/api/v1/work-items/${encodeURIComponent(id)}`);
   }
 
-  /** 工作项的事件历史，供任务详情的时间线使用 */
-  workItemEvents(id: string): Promise<{ events: HistoryEvent[]; truncated: boolean }> {
+  /** 工作项的事件历史 */
+  workItemEvents(id: string): Promise<{ events: Array<{ seq: number; type: string; payload: unknown; createdAt: string }>; truncated: boolean }> {
     return this.request(`/api/v1/work-items/${encodeURIComponent(id)}/events`);
-  }
-
-  /** 追加执行要求：返回 202 时只是已收到并建立阻挡，之后的进展看要求的状态 */
-  instructWorkItem(id: string, input: { clientKey: string; expectedControlVersion: number; body: string; mode: WorkItemInstruction['mode'] }): Promise<{ instruction: WorkItemInstruction; workItem: WorkItemDetail }> {
-    return this.request(`/api/v1/work-items/${encodeURIComponent(id)}/instructions`, { method: 'POST', body: JSON.stringify(input) });
-  }
-
-  /** 登记任务关系：返回 201 的关系；会成环、重复、目标已完成或停止时核心返回 409 并说明原因 */
-  createRelation(input: { kind: WorkItemRelation['kind']; sourceWorkItemId: string; targetWorkItemId: string; reason: string; affectsCommitments?: boolean; clientKey?: string }): Promise<WorkItemRelation> {
-    return this.request('/api/v1/work-item-relations', { method: 'POST', body: JSON.stringify(input) });
-  }
-
-  decideRelation(id: string, decision: 'approved' | 'rejected', note?: string): Promise<WorkItemRelation> {
-    return this.request(`/api/v1/work-item-relations/${encodeURIComponent(id)}/decision`, { method: 'POST', body: JSON.stringify({ decision, ...(note ? { note } : {}) }) });
-  }
-
-  removeRelation(id: string, reason: string): Promise<WorkItemRelation> {
-    return this.request(`/api/v1/work-item-relations/${encodeURIComponent(id)}/remove`, { method: 'POST', body: JSON.stringify({ reason }) });
-  }
-
-  decideInstruction(workItemId: string, instructionId: string, decision: 'approved' | 'rejected', note?: string): Promise<WorkItemDetail> {
-    return this.request(`/api/v1/work-items/${encodeURIComponent(workItemId)}/instructions/${encodeURIComponent(instructionId)}/decision`,
-      { method: 'POST', body: JSON.stringify({ decision, ...(note ? { note } : {}) }) });
   }
 
   controlWorkItem(id: string, action: 'retry' | 'stop' | 'resume', input: { stageId: string; attempt: number; note?: string; agentId?: string }): Promise<WorkItemDetail> {
     return this.request(`/api/v1/work-items/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: JSON.stringify(input) });
   }
 
-  /**
-   * 发布未收到回执时由管理员核对：runId 为原运行编号；null 表示已在 GitHub Actions 核对、这次派发没有产生运行（之后重新审批发布）。
-   */
-  attachReleaseReceipt(id: string, input: { stageId: string; attempt: number; operationKey: string; runId: number | null; note: string }): Promise<WorkItemDetail> {
-    return this.request(`/api/v1/work-items/${encodeURIComponent(id)}/release-receipt`, { method: 'POST', body: JSON.stringify(input) });
-  }
-
-  /**
-   * 进度图：since 之后有变化或还没结束的任务的阶段时间段与关系。
-   * @param workItemId 只要这一个任务（按 SSE 事件增量更新时用）
-   */
-  progress(options: { since?: string; workItemId?: string } = {}): Promise<import('./types.js').ProgressSnapshot> {
-    const query = new URLSearchParams(Object.entries(options).filter((entry): entry is [string, string] => Boolean(entry[1])));
-    return this.request(`/api/v1/progress${query.size ? `?${query}` : ''}`);
-  }
-
-  /**
-   * 用量总览：所有项目合计与各项目合计，用于设置里的「用量」。
-   * @param since 只统计该时刻（ISO）及之后的调用，顶栏的「今日花费」传本机当天 0 点
-   */
-  usageOverview(since?: string): Promise<import('./types.js').UsageOverview> {
-    return this.request(`/api/v1/usage${since ? `?since=${encodeURIComponent(since)}` : ''}`);
-  }
-
-  /** 项目用量与最近调用，用于任务详情 */
-  usage(projectId: string): Promise<import('./types.js').ProjectUsage> {
-    return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/usage`);
-  }
-
   publish(input: NewWorkItem): Promise<BoardItem> {
     return this.request('/api/v1/work-items', { method: 'POST', body: JSON.stringify(input) });
-  }
-
-  /** 发布任务时按阶段能力可选的执行 Agent */
-  agentOptions(projectId: string): Promise<import('./types.js').PublishAgentOptions> {
-    return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/agent-options`);
-  }
-
-  /**
-   * 「需要我决定」：待定的门禁审批、待作答的澄清、待处理的越界请求、建议区候选，以及影子模式中的项目。
-   * @param intakeProjects 配置了 Issue 收录的项目 id
-   */
-  async pendingDecisions(intakeProjects: string[] = []): Promise<PendingDecisions> {
-    const [{ gates }, { clarifications }, { escalations }, { candidates }] = await Promise.all([
-      this.request<{ gates: GateApproval[] }>('/api/v1/gates?status=pending'),
-      this.request<{ clarifications: ProductArtifact[] }>('/api/v1/clarifications?status=pending'),
-      this.request<{ escalations: Escalation[] }>('/api/v1/escalations?status=pending'),
-      this.request<{ candidates: IssueCandidate[] }>('/api/v1/candidates?status=suggested'),
-    ]);
-    const reports = await Promise.all(intakeProjects.map(id => this.request<IntakeReport>(`/api/v1/projects/${encodeURIComponent(id)}/intake`)));
-    // 旧核心没有运行中纠正的接口：不影响其他待决定事项
-    const instructions = await this.request<{ instructions: WorkItemInstruction[] }>('/api/v1/instructions?status=awaiting_approval')
-      .then(result => result.instructions, () => []);
-    const relations = await this.request<{ relations: WorkItemRelation[] }>('/api/v1/work-item-relations?status=awaiting_decision')
-      .then(result => result.relations, () => []);
-    return { gates, clarifications, escalations, candidates, intakes: reports.filter(report => report.mode === 'shadow'), instructions, relations };
-  }
-
-  /** 回答一轮澄清；answers 与问题一一对应 */
-  /** 工作项讨论区 */
-  projectReviews(): Promise<{plans:ProjectPlan[];suggestions:ProjectSuggestion[]}> { return this.request('/api/v1/project-reviews'); }
-  inspectProject(projectId:string, scope:string):Promise<ProjectDiscussionMessage> {return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/inspection`,{method:'POST',body:JSON.stringify({scope})});}
-  decideSuggestions(projectId:string, ids:string[], decision:'accepted'|'rejected'):Promise<unknown> {return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/suggestions/decision`,{method:'POST',body:JSON.stringify({ids,decision})});}
-  projectDiscussion(projectId: string): Promise<ProjectDiscussion> { return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/discussion`); }
-  postProjectDiscussion(projectId: string, body: string): Promise<ProjectDiscussionMessage> { return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/discussion`, {method:'POST',body:JSON.stringify({body})}); }
-  retryProjectDiscussion(projectId: string): Promise<ProjectDiscussionMessage> { return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/discussion/retry`,{method:'POST'}); }
-  decideProjectPlan(projectId:string,id:string,version:number,decision:'approved'|'rejected'|'changes_requested',note?:string):Promise<unknown> {return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/plans/${encodeURIComponent(id)}/decision`,{method:'POST',body:JSON.stringify({version,decision,...(note?{note}:{})})});}
-
-  discussion(workItemId: string): Promise<Discussion> {
-    return this.request(`/api/v1/work-items/${encodeURIComponent(workItemId)}/discussion`);
-  }
-  /** 发言；产品经理在后台回复，经 discussion.updated 事件推送 */
-  postDiscussion(workItemId: string, body: string): Promise<DiscussionMessage> {
-    return this.request(`/api/v1/work-items/${encodeURIComponent(workItemId)}/discussion`, { method: 'POST', body: JSON.stringify({ body }) });
-  }
-  retryDiscussion(workItemId: string): Promise<DiscussionMessage> {
-    return this.request(`/api/v1/work-items/${encodeURIComponent(workItemId)}/discussion/retry`, { method: 'POST' });
-  }
-  answerClarification(id: string, answers: string[]): Promise<ProductArtifact> {
-    return this.request(`/api/v1/clarifications/${encodeURIComponent(id)}/answer`, { method: 'POST', body: JSON.stringify({ answers }) });
-  }
-
-  /** 对门禁审批作决定；note 在要求修改时作为修改意见 */
-  decideGate(id: string, action: GateAction, note?: string): Promise<GateApproval> {
-    return this.request(`/api/v1/gates/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: JSON.stringify(note ? { note } : {}) });
-  }
-
-  /** 建议区：批准生成工作项、拒绝或要求重评 */
-  decideCandidate(id: string, action: 'approve' | 'reject' | 'rescore', note?: string): Promise<IssueCandidate> {
-    return this.request(`/api/v1/candidates/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: JSON.stringify(note ? { note } : {}) });
-  }
-
-  /** 影子模式结束后确认自动准入阈值 */
-  confirmThreshold(projectId: string, threshold: number): Promise<IntakeReport> {
-    return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/intake/confirm`, { method: 'POST', body: JSON.stringify({ threshold }) });
-  }
-
-  /** 跳过影子模式，按配置阈值开启自动准入 */
-  skipShadow(projectId: string): Promise<IntakeReport> {
-    return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/intake/skip-shadow`, { method: 'POST' });
-  }
-
-  /** 批准或拒绝越界请求 */
-  decideEscalation(id: string, action: 'approve' | 'reject' | 'dismiss-loopback', note?: string): Promise<Escalation> {
-    return this.request(`/api/v1/escalations/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: JSON.stringify(note ? { note } : {}) });
   }
 
   /* ==================== 移动端伴侣配对、设备治理、保活与推送（M-DESK-01 ~ M-DESK-03） ==================== */

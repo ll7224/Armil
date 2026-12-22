@@ -8,7 +8,6 @@ import { join, resolve } from 'node:path';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
@@ -294,7 +293,6 @@ test('MA-02 probe & HTTP: probe-custom validates both ACP (v2->v1) and Pi-RPC li
   const store = new TaskStore(db);
   const tokens = new AdminTokenStore(db);
   const adminToken = tokens.issue();
-  const ledger = new UsageLedger(db);
   const engineAccounts = new EngineAccountRegistry({ db, dataDir: root, store });
   const cliScanner = new CliScanner({ env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: root }, timeoutMs: 4_000, catalog: engineAccounts.catalog });
   const authManager = new AccountAuthManager({ dataDir: root, registry: engineAccounts, env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: root } });
@@ -307,7 +305,6 @@ test('MA-02 probe & HTTP: probe-custom validates both ACP (v2->v1) and Pi-RPC li
     store,
     tokens,
     projects: [],
-    ledger,
     cockpit: {
       executor,
       dataDir: root,

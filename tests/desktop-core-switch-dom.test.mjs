@@ -2,15 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 
-test('switching cores from the factory or cockpit preserves both saved tokens; disconnect still removes only the current token', async t => {
+test('switching cores from the cockpit preserves both saved tokens; disconnect still removes only the current token', async t => {
   const dom = new JSDOM('<div id="app"></div>', { url: 'https://core-switch-component.invalid/' });
   const originals = new Map(['window', 'document', 'FormData', 'AbortController', 'fetch'].map(key => [key, globalThis[key]]));
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, FormData: dom.window.FormData, AbortController: dom.window.AbortController });
   const { CoreClient } = await import('../desktop/src/api.ts');
   const { saveToken, loadToken, deleteToken } = await import('../desktop/src/credentials.ts');
-  const { App } = await import('../desktop/src/ui/app.ts');
   const { CockpitApp } = await import('../desktop/src/ui/cockpit.ts');
-  const { topBar } = await import('../desktop/src/ui/lobby.ts');
   const { renderConnect } = await import('../desktop/src/ui/connect.ts');
   const oldCore = 'https://core-switch-component.invalid';
   const newCore = 'https://other-core-switch-component.invalid';
@@ -34,14 +32,7 @@ test('switching cores from the factory or cockpit preserves both saved tokens; d
     dom.window.close();
     for (const [key, value] of originals) globalThis[key] = value;
   });
-  root.innerHTML = topBar({ now: new Date(), running: 0, waiting: 0, doneToday: 0, connection: { kind: 'live', text: '核心已连接', title: oldCore }, inSettings: false, theme: 'system' });
   const switches = [];
-  const factory = new App(new CoreClient(oldCore, 'old-core-fixture'), root, () => { switches.push('factory'); factory.stop(); });
-  factory.bind();
-  root.querySelector('[data-switch-core]').click();
-  assert.deepEqual(switches, ['factory']);
-  assert.equal(await loadToken(oldCore), 'old-core-fixture');
-  assert.equal(await loadToken(newCore), 'new-core-fixture');
 
   cockpit = new CockpitApp(new CoreClient(newCore, 'new-core-fixture'), root, () => { switches.push('cockpit'); cockpit.stop(); }, () => {}, snapshot);
   await cockpit.start();
@@ -49,7 +40,7 @@ test('switching cores from the factory or cockpit preserves both saved tokens; d
   assert.equal(root.querySelector('[data-ended-drawer]').open, false);
   assert.equal(root.querySelector('.cockpit-group.is-ended .cockpit-group-empty').textContent, '归档或验收后的会话留在这里');
   root.querySelector('[data-switch-core]').click();
-  assert.deepEqual(switches, ['factory', 'cockpit']);
+  assert.deepEqual(switches, ['cockpit']);
   assert.equal(await loadToken(oldCore), 'old-core-fixture');
   assert.equal(await loadToken(newCore), 'new-core-fixture');
 
@@ -57,7 +48,7 @@ test('switching cores from the factory or cockpit preserves both saved tokens; d
   await cockpit.start();
   root.querySelector('[data-cockpit-disconnect]').click();
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(switches, ['factory', 'cockpit', 'disconnect']);
+  assert.deepEqual(switches, ['cockpit', 'disconnect']);
   assert.equal(await loadToken(newCore), undefined);
   assert.equal(await loadToken(oldCore), 'old-core-fixture');
 

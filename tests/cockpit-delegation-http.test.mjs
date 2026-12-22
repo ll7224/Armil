@@ -14,7 +14,6 @@ import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
 import { LocalSkillCatalog } from '../src/task-center/session-skills.ts';
 import { codexTurnSettings } from '../src/task-center/codex-live.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { AttachmentStore } from '../src/task-center/attachments.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
@@ -319,7 +318,6 @@ rl.on('line', line => {
 
   const { db } = openDatabase(join(dataDir, 'center.db'));
   const store = new TaskStore(db);
-  const ledger = new UsageLedger(db);
   const tokens = new AdminTokenStore(db);
   const adminToken = tokens.issue();
   const attachments = new AttachmentStore(dataDir);
@@ -347,7 +345,6 @@ rl.on('line', line => {
   const server = createTaskCenterServer({
     store,
     projects: config.projects,
-    ledger,
     tokens,
     attachments,
     controls: scheduler,

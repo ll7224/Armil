@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { processAlive } from '../src/core/process-identity.ts';
+import { processAlive } from '../src/task-center/process-identity.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 import { EngineAccountRegistry } from '../src/task-center/engine-account-registry.ts';
 import { AccountPoolSelector } from '../src/task-center/account-pool.ts';
@@ -16,7 +16,6 @@ import { AgentRegistry } from '../src/task-center/agents.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -66,7 +65,7 @@ async function harness(t, engine, { idleTimeoutMs = 400, executor = {}, accounts
   const item = store.createWorkItem({ projectId: 'p', template: 'session', title: '空闲休眠', goal: writes ? '写操作后遇到限额' : '完成第一轮', requestedAgents: { develop: 'agent' } });
   const stageId = store.listStageTasks(item.id)[0].id;
   const token = new AdminTokenStore(db).issue();
-  const server = createTaskCenterServer({ store, tokens: new AdminTokenStore(db), projects: config.projects, ledger: new UsageLedger(db), controls: scheduler,
+  const server = createTaskCenterServer({ store, tokens: new AdminTokenStore(db), projects: config.projects, controls: scheduler,
     liveInput: local, cockpit: { executor: local, projectId: 'p', agents: config.agents, ...(accounts ? {dataDir:config.dataDir, engineAccounts,accountPool,cliScanner:new CliScanner(),authManager:new AccountAuthManager({dataDir:config.dataDir,registry:engineAccounts})} : {}) } });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {

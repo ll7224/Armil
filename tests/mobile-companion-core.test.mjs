@@ -8,7 +8,6 @@ import { join } from 'node:path';
 import { openDatabase, LATEST_SCHEMA_VERSION } from '../src/task-center/db.ts';
 import { AdminTokenStore, DEVICE_TOKEN_PREFIX, PairingError } from '../src/task-center/auth.ts';
 import { TaskStore } from '../src/task-center/store.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { HostKeepAwakeService, parseAcPowerFromPmset } from '../src/task-center/host-keep-awake.ts';
 import { extractCockpitPushCandidate, isPublicIpAddress, PushRelayService, validatePushRelayUrl } from '../src/task-center/push-relay.ts';
 import { probeTailscaleServe } from '../src/task-center/tailscale-probe.ts';
@@ -118,7 +117,6 @@ test('M-CORE-01: migration v62 idempotency and admin rotate isolation vs --all',
 test('M-CORE-02: pairing challenge, redeem, single-use replay, expiry, rate limiting, and device revocation over HTTP', async t => {
   const { db } = makeTmpDb(t);
   const store = new TaskStore(db);
-  const ledger = new UsageLedger(db);
   const tokens = new AdminTokenStore(db);
   const adminToken = tokens.issue();
 
@@ -126,7 +124,6 @@ test('M-CORE-02: pairing challenge, redeem, single-use replay, expiry, rate limi
     store,
     tokens,
     projects: [],
-    ledger,
     mobile: {
       hostName: 'mac-studio-test',
       listenPort: 7420,
@@ -146,6 +143,8 @@ test('M-CORE-02: pairing challenge, redeem, single-use replay, expiry, rate limi
     multiHost: true,
     remoteDesktopPairing: true,
     collaborationV2: true,
+    intakeQueue: true,
+    outboundWebhooks: true,
     coreRestart: true,
     dynamicEngines: true,
     mcpCollaboration: true,
@@ -247,7 +246,6 @@ test('M-CORE-02: pairing challenge, redeem, single-use replay, expiry, rate limi
 test('M-CORE-01: mechanical HTTP RBAC (403 DESKTOP_ONLY) & takeover compatibility with mobile:<deviceId> audit', async t => {
   const { db } = makeTmpDb(t);
   const store = new TaskStore(db);
-  const ledger = new UsageLedger(db);
   const tokens = new AdminTokenStore(db);
   const adminToken = tokens.issue();
   const ch = tokens.createPairingChallenge();
@@ -322,7 +320,6 @@ test('M-CORE-01: mechanical HTTP RBAC (403 DESKTOP_ONLY) & takeover compatibilit
     store,
     tokens,
     projects: [project],
-    ledger,
     liveInput: fakeLiveInput,
     cockpit: {
       executor: fakeExecutor,
@@ -457,7 +454,6 @@ test('M-CORE-04: PushRelayService URL guard, redaction, 60s desktop suppression,
 
   const pushRelay = new PushRelayService({ db, fetchImpl: fakeFetch, now: () => clock });
   const store = new TaskStore(db);
-  const ledger = new UsageLedger(db);
   const tokens = new AdminTokenStore(db);
   const adminToken = tokens.issue();
   const ch = tokens.createPairingChallenge();
@@ -467,7 +463,6 @@ test('M-CORE-04: PushRelayService URL guard, redaction, 60s desktop suppression,
     store,
     tokens,
     projects: [],
-    ledger,
     mobile: { pushRelay },
   });
 
@@ -762,7 +757,6 @@ test('P1-4, P1-5 & P1-6: Push Relay concurrent dedup, real Goal status enums, an
 test('P1-2, P1-3, P1-7 & P2-3: concurrent pair rate-limit, factory activity 403, workItemId/stageId & history contract, audit actor', async t => {
   const { db } = makeTmpDb(t);
   const store = new TaskStore(db);
-  const ledger = new UsageLedger(db);
   const tokens = new AdminTokenStore(db);
   const adminToken = tokens.issue();
   const ch = tokens.createPairingChallenge();
@@ -808,7 +802,6 @@ test('P1-2, P1-3, P1-7 & P2-3: concurrent pair rate-limit, factory activity 403,
     store,
     tokens,
     projects: [cockpitProject],
-    ledger,
     cockpit: {
       executor: fakeExecutor,
       projectId: 'p-local',
@@ -828,12 +821,12 @@ test('P1-2, P1-3, P1-7 & P2-3: concurrent pair rate-limit, factory activity 403,
   assert.equal(status401, 5, `expected 5 401s, got ${status401}`);
   assert.equal(status429, 7, `expected 7 429s, got ${status429}`);
 
-  // P1-3: Device token blocked with 403 DESKTOP_ONLY on factory stage activity; admin allowed
-  const devAct = await req('GET', `/api/v1/stages/${factoryStage.id}/activity`, { token: dev.token });
+  // P1-3: Device token blocked with 403 DESKTOP_ONLY on non-session stage history; admin gets 409 (not session)
+  const devAct = await req('GET', `/api/v1/stages/${factoryStage.id}/session-history?beforeRound=2`, { token: dev.token });
   assert.equal(devAct.status, 403);
   assert.equal(devAct.json.code, 'DESKTOP_ONLY');
-  const adminAct = await req('GET', `/api/v1/stages/${factoryStage.id}/activity`, { token: adminToken });
-  assert.equal(adminAct.status, 200);
+  const adminAct = await req('GET', `/api/v1/stages/${factoryStage.id}/session-history?beforeRound=2`, { token: adminToken });
+  assert.equal(adminAct.status, 409);
 
   // P1-7: Single-session GET accepts BOTH workItemId and stageId
   const byWorkItem = await req('GET', `/api/v1/cockpit/sessions/${sessionItem.id}`, { token: dev.token });
@@ -960,7 +953,6 @@ test('P1-1 production pinned-IP transport sends via verified IP, blocks 3xx redi
 test('mobile device switch + collaboration APIs enforce strict contract and push immediate SSE updates', async t => {
   const { dir, db } = makeTmpDb(t);
   const store = new TaskStore(db);
-  const ledger = new UsageLedger(db);
   const tokens = new AdminTokenStore(db);
   const ch = tokens.createPairingChallenge();
   const dev = tokens.redeemPairingChallenge({ code: ch.code, deviceName: 'iPhone 16 Pro', platform: 'ios' });
@@ -1024,7 +1016,6 @@ test('mobile device switch + collaboration APIs enforce strict contract and push
     store,
     tokens,
     projects: [project],
-    ledger,
     sessionStreamThrottleMs: 10,
     cockpit: {
       executor: fakeExecutor,
@@ -1160,7 +1151,6 @@ test('mobile device switch + collaboration APIs enforce strict contract and push
 test('mobile device token supports V3 collaboration routes, versioned control, child supplement, and preserves DESKTOP_ONLY account boundary', async t => {
   const { dir, db } = makeTmpDb(t);
   const store = new TaskStore(db);
-  const ledger = new UsageLedger(db);
   const tokens = new AdminTokenStore(db);
   const ch = tokens.createPairingChallenge();
   const dev = tokens.redeemPairingChallenge({ code: ch.code, deviceName: 'iPhone 16 Pro', platform: 'ios' });
@@ -1233,7 +1223,6 @@ test('mobile device token supports V3 collaboration routes, versioned control, c
     store,
     tokens,
     projects: [project],
-    ledger,
     liveInput: fakeExecutor,
     cockpit: {
       executor: fakeExecutor,

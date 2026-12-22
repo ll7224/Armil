@@ -11,7 +11,6 @@ import { HostIdentityService, HostIdentityError } from '../src/task-center/host-
 import { HostKeepAwakeService } from '../src/task-center/host-keep-awake.ts';
 import { PushRelayService, extractCockpitPushCandidate } from '../src/task-center/push-relay.ts';
 import { TaskStore } from '../src/task-center/store.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { ProjectRegistry } from '../src/task-center/project-registry.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { buildOpenApiDocument } from '../src/task-center/api-contract.ts';
@@ -225,7 +224,6 @@ test('MH-CORE-01: HostIdentityService stability, rename, reset, and sensitive re
 test('MH-CORE-02: dual-scope pairing, QR 213B capacity with 40-hanzi hostname, challenge status, and cross-scope 409', async t => {
   const { db } = makeTmpDb(t);
   const store = new TaskStore(db);
-  const ledger = new UsageLedger(db);
   const tokens = new AdminTokenStore(db);
   const adminToken = tokens.issue();
   const hostIdentity = new HostIdentityService({ db, osHostname: 'company-mbp' });
@@ -239,7 +237,6 @@ test('MH-CORE-02: dual-scope pairing, QR 213B capacity with 40-hanzi hostname, c
     store,
     tokens,
     projects: [],
-    ledger,
     mobile: {
       hostIdentity,
       probeTailscale: () => ({ installed: true, dnsName: 'company-mbp.tail12345.ts.net', serveUrl: 'https://company-mbp.tail12345.ts.net' }),
@@ -360,7 +357,6 @@ test('MH-CORE-02: dual-scope pairing, QR 213B capacity with 40-hanzi hostname, c
 test('MH-CORE-02: strict remote_desktop vs mobile_cockpit RBAC, object-level factory guards, project root whitelist, and permissionModeCap', async t => {
   const { dir, db } = makeTmpDb(t);
   const store = new TaskStore(db);
-  const ledger = new UsageLedger(db);
   const tokens = new AdminTokenStore(db);
   const adminToken = tokens.issue();
   const hostIdentity = new HostIdentityService({ db, osHostname: 'work-mac', homeDir: join(dir, 'home') });
@@ -467,7 +463,6 @@ test('MH-CORE-02: strict remote_desktop vs mobile_cockpit RBAC, object-level fac
     tokens,
     projects: [],
     projectRegistry,
-    ledger,
     liveInput: fakeLiveInput,
     controls: fakeControls,
     mobile: { hostIdentity, pushRelay },
@@ -686,7 +681,6 @@ test('MH-CORE-02: strict remote_desktop vs mobile_cockpit RBAC, object-level fac
 test('MH-CORE-02: non-cockpit /core/restart 409 hides factory work-item IDs and titles from remote_desktop', async t => {
   const { db } = makeTmpDb(t);
   const store = new TaskStore(db);
-  const ledger = new UsageLedger(db);
   const tokens = new AdminTokenStore(db);
   const chMac = tokens.createPairingChallenge({ scope: 'remote_desktop' });
   const mac = tokens.redeemPairingChallenge({ code: chMac.code, deviceName: 'Remote Mac', platform: 'macos', scope: 'remote_desktop' });
@@ -703,7 +697,6 @@ test('MH-CORE-02: non-cockpit /core/restart 409 hides factory work-item IDs and 
     store,
     tokens,
     projects: [],
-    ledger,
     coreRuntime: {
       inspect: () => ({ pid: process.pid, startedAt: '2026-12-17T00:00:00Z', managedBy: 'launchd', canSelfRestart: true, needsRestart: false }),
     },
@@ -721,7 +714,6 @@ test('MH-CORE-02: non-cockpit /core/restart 409 hides factory work-item IDs and 
 test('MH-CORE-02: GET /api/v1/events strictly isolates factory events, emits sync watermark, and closes immediately on revoke', async t => {
   const { db } = makeTmpDb(t);
   const store = new TaskStore(db);
-  const ledger = new UsageLedger(db);
   const tokens = new AdminTokenStore(db);
   const adminToken = tokens.issue();
   const chMac = tokens.createPairingChallenge({ scope: 'remote_desktop' });
@@ -753,7 +745,6 @@ test('MH-CORE-02: GET /api/v1/events strictly isolates factory events, emits syn
     store,
     tokens,
     projects: [project],
-    ledger,
     heartbeatMs: 30_000,
     tokenCheckMs: 30_000,
     cockpit: {
@@ -831,7 +822,6 @@ test('MH-CORE-02: GET /api/v1/events strictly isolates factory events, emits syn
 test('MH-CORE-03: GET /api/v1/host/summary reports accurate non-blocking counts and invalidates on rename & session updates', async t => {
   const { db } = makeTmpDb(t);
   const store = new TaskStore(db);
-  const ledger = new UsageLedger(db);
   const tokens = new AdminTokenStore(db);
   const adminToken = tokens.issue();
   const chMob = tokens.createPairingChallenge({ scope: 'mobile_cockpit' });
@@ -844,7 +834,6 @@ test('MH-CORE-03: GET /api/v1/host/summary reports accurate non-blocking counts 
     store,
     tokens,
     projects: [],
-    ledger,
     mobile: { hostIdentity },
   });
   const emptySum = await nonCockpit.req('GET', '/api/v1/host/summary', { token: mob.token });
@@ -881,7 +870,6 @@ test('MH-CORE-03: GET /api/v1/host/summary reports accurate non-blocking counts 
     store,
     tokens,
     projects: [project],
-    ledger,
     mobile: { hostIdentity, keepAwake },
     cockpit: {
       executor: {

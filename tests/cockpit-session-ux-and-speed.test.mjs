@@ -12,7 +12,6 @@ import { TaskStore } from '../src/task-center/store.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { SessionSchema } from '../src/task-center/api-contract.ts';
@@ -204,8 +203,7 @@ test('unarchived interrupted Claude session wakes transparently on /input while 
   const tokens = new AdminTokenStore(db);
   const token = tokens.issue();
   const server = createTaskCenterServer({
-    store, tokens, projects: config.projects, ledger: new UsageLedger(db),
-    controls: scheduler, liveInput: local,
+    store, tokens, projects: config.projects,    controls: scheduler, liveInput: local,
     cockpit: { executor: local, projectId: 'p', agents: config.agents },
   });
   await new Promise((resolveListen, rejectListen) => {
@@ -500,7 +498,7 @@ test('cockpit DOM: Codex-style header, resizable sidebar, hover-only context rin
 
   const { CoreClient } = await import('../desktop/src/api.ts');
   const { CockpitApp } = await import('../desktop/src/ui/cockpit.ts');
-  const app = new CockpitApp(new CoreClient('http://cockpit-ui-polish.invalid', 'token'), document.querySelector('#app'), () => {}, () => {}, snapshot,
+  const app = new CockpitApp(new CoreClient('http://127.0.0.1:7420', 'token'), document.querySelector('#app'), () => {}, () => {}, snapshot,
     undefined, undefined, { pollIntervalMs: 80, minRetryMs: 20, maxRetryMs: 80 });
   t.after(() => { app.stop(); dom.window.close(); for (const [key, value] of originals) globalThis[key] = value; });
 

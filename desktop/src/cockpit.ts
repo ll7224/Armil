@@ -1,5 +1,6 @@
 import type { AttemptRecord, ChainExecutionSummary, CollaborationSettings, CollaborationTask, CollaborationUsageSummary, TaskCommand } from '../../src/task-center/collaboration-v3.js';
-export type { ChainExecutionSummary, CollaborationUsageSummary };
+import type { CollaborationLifecycleState, PlanDecisionInput } from '../../src/task-center/collaboration-v4.js';
+export type { ChainExecutionSummary, CollaborationLifecycleState, CollaborationUsageSummary, PlanDecisionInput };
 import type { CollaborationReturnTarget, CollaborationReviewerSpec, CollaborationStrategy, CollaborationStrategyScope, PermissionMode, SafetyRedlineHit, SessionCollaborationPolicy, StageApproval, StageApprovalQuestion, StageTask, UnifiedPermissionMode, WorkItem, WorkspaceMode } from './types.js';
 import { isImagePath, stepFilePaths } from './links.js';
 
@@ -986,6 +987,7 @@ export interface SessionCollaborationState {
   blockedDelegationIds?: string[];
   pendingApprovals?: DelegationPendingApproval[];
   delegations: DelegationRecord[];
+  lifecycle?: CollaborationLifecycleState;
   envReady?: boolean;
   pendingRestartNotice?: string;
 }
@@ -2318,9 +2320,10 @@ export function formatDelegationElapsed(delegation: Pick<DelegationRecord, 'crea
   return sessionDuration(diff);
 }
 
-/** 协作子任务是否需要人类立即关注（自动提升父会话至「等我」分组） */
+/** 协作子任务或全流程方案是否需要人类立即关注（自动提升父会话至「等我」分组） */
 export function collaborationNeedsMe(collab?: SessionCollaborationState): boolean {
   if (!collab) return false;
+  if (collab.lifecycle?.phase === 'awaiting_plan_approval') return true;
   if (collab.pendingApprovals && collab.pendingApprovals.length > 0) return true;
   if (collab.blockedReason) return true;
   if (collab.delegations.some(d =>

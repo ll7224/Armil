@@ -292,7 +292,7 @@ test('cockpit right-hand split workbench keeps chat interactive, supports multi-
   const { CoreClient } = await import('../desktop/src/api.ts');
   const { CockpitApp } = await import('../desktop/src/ui/cockpit.ts');
   const root = document.querySelector('#app');
-  app = new CockpitApp(new CoreClient('http://workbench-component.invalid', 'component-test'), root, () => {}, () => {}, snapshot, undefined, undefined, {}, opener, spyFactory);
+  app = new CockpitApp(new CoreClient('http://127.0.0.1:7420', 'component-test'), root, () => {}, () => {}, snapshot, undefined, undefined, {}, opener, spyFactory);
   await app.start();
   app.focusTask('w1');
 

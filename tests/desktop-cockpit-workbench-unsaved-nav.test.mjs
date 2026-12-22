@@ -374,12 +374,12 @@ test('unsaved workbench edits guard session switching, new session, shortcuts, a
   dom.window.dispatchEvent(dirtyUnload);
   assert.equal(dirtyUnload.defaultPrevented, true, 'beforeunload prevented when dirty');
 
-  // focusTask for unknown task (routes to factory) is guarded
-  app.focusTask('unknown-task');
-  await until(() => root.querySelector('[data-wb-unsaved-dialog]'), 'unsaved dialog on factory leave');
-  assert.equal(factoryCalls.length, 0);
+  // focusTask to another session is guarded by unsaved workbench check
+  app.focusTask('w2');
+  await until(() => root.querySelector('[data-wb-unsaved-dialog]'), 'unsaved dialog on focusTask switch');
+  assert.equal(selectedSessionId(), 'w1');
   root.querySelector('[data-confirm-cancel]').click();
-  assert.equal(factoryCalls.length, 0);
+  assert.equal(selectedSessionId(), 'w1');
 
   // Archive current session via context menu is guarded and saves before archiving
   const w1NavBtn = root.querySelector('[data-cockpit-nav] [data-session="w1"]');

@@ -12,6 +12,7 @@ owns:
   - src/task-center/account-pool.ts
   - src/task-center/account-secrets.ts
   - src/task-center/account-usage.ts
+  - src/task-center/usage-math.ts
   - src/task-center/agy-auth.ts
   - src/task-center/codex-bin.ts
   - src/task-center/probe-env.ts
@@ -82,7 +83,7 @@ specs:
   - 开放式 `EngineId` 注册表与 4 协议内核（`claude-stream`、`codex-rpc`、`UniversalAcpDriver`、`PiRpcDriver`）及 33+ 内置 Preset、官方 ACP Registry 只读发现、自定义握手接入。
   - 两级 CLI 扫描、受控白名单安装、按来源识别的远端版本检查与一键升级（升级后自动热回收旧进程）及登录态接管。
   - 多账号隔离池（独立 HOME、5H/7D 额度、429 轮换）、桌面「Agent 接入中心」与进程休眠/LRU/配置漂移治理。
-- **明确不管**：会话回放见 [cockpit-sessions.md](./cockpit-sessions.md)；交接与协作见 [cockpit-handoff-and-collaboration.md](./cockpit-handoff-and-collaboration.md)；工厂容器见 [deprecated-factory-and-coordination.md](./deprecated-factory-and-coordination.md)。
+- **明确不管**：会话回放见 [cockpit-sessions.md](./cockpit-sessions.md)；交接与协作见 [cockpit-handoff-and-collaboration.md](./cockpit-handoff-and-collaboration.md)。
 
 ## 2. 架构不变量与防漂移红线（Architecture Invariants）
 
@@ -92,7 +93,7 @@ specs:
 4. **账号能力诚实分层**：仅 `accountPool: 'full-isolated'` 展示多号池与 5H/7D 额度；`env-profiles` / `host-only` 绝不渲染空白配额条。
 5. **移动端权限墙**：引擎增删改、自定义命令、账号登录/密钥写入在 HTTP 层强制拦截移动端令牌（`403 DESKTOP_ONLY`）；`/api/v1/*` 只做增量元数据投影，不破坏旧版 iOS 客户端。
 6. **配置与版本漂移即时退场**：追踪外部配置文件变更时，空闲热驻留进程立即休眠、运行中标记 `retireAfterTurn`，回收时连带清理独立 PGID 后代进程。
-7. **防误删资产**：`desktop/src/ui/usage-format.ts` 归属本域服务多账号额度展示，移除工厂用量页时不可连带删除。
+7. **额度格式化资产**：`desktop/src/ui/usage-format.ts` 与 `src/task-center/usage-math.ts` 归属本域服务多账号额度遥测与展示。
 8. **严守 CQRS 与无环收敛**：`GET /engines`、`POST /check-updates` 及前端 `open()/load()` 严禁写库或广播扫描事件；后端 `EngineLifecycleCoordinator` 统一编排冷启动（跳过禁用引擎）与 6h 远端缓存刷新（仅跃迁时广播 `updates_checked`），前端借 `EnginesStore`（单调 `asOfSeq` + 脏草稿保护）与 `EnginesSync`（防抖单飞 + 自回流抑制）收敛。
 
 ## 3. 端到端代码导航（Code Map）

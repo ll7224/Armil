@@ -74,13 +74,28 @@ export function sanitizeCollaborationDefaultPolicy(
     }
   }
 
-  const enabled = processEnabled || strategy !== 'auto';
+  const isTurnLifecycle = normalized.lifecycleMode === 'full_cycle' && normalized.lifecycleScope !== 'session';
+  const persistentLifecycle = normalized.lifecycleMode === 'full_cycle' && normalized.lifecycleScope === 'session';
+  let lifecycleMode = persistentLifecycle ? ('full_cycle' as const) : (normalized.lifecycleMode === 'standard' ? ('standard' as const) : undefined);
+  if (isTurnLifecycle) {
+    const rawRet = raw?.returnAfterTurn;
+    if (rawRet?.lifecycleMode === 'full_cycle' && rawRet.lifecycleScope === 'session') {
+      lifecycleMode = 'full_cycle';
+    } else if (options.preserveReviewFrom?.lifecycleMode === 'full_cycle' && options.preserveReviewFrom.lifecycleScope === 'session') {
+      lifecycleMode = 'full_cycle';
+    } else {
+      lifecycleMode = 'standard';
+    }
+  }
+
+  const effectiveProcess = lifecycleMode === 'full_cycle' ? true : processEnabled;
+  const enabled = effectiveProcess || strategy !== 'auto' || lifecycleMode === 'full_cycle';
   return normalizeCollaborationPolicy(
     {
       version: 3,
       revision: 1,
       enabled,
-      processEnabled,
+      processEnabled: effectiveProcess,
       strategy,
       ...(strategy !== 'auto'
         ? {
@@ -88,6 +103,13 @@ export function sanitizeCollaborationDefaultPolicy(
             ...(reviewers ? { reviewers } : {}),
           }
         : {}),
+      ...(lifecycleMode ? { lifecycleMode } : {}),
+      ...(lifecycleMode === 'full_cycle' ? { lifecycleScope: 'session' as const } : {}),
+      ...(normalized.planApprovalPolicy ? { planApprovalPolicy: normalized.planApprovalPolicy } : {}),
+      ...(normalized.planChallengeRequired !== undefined ? { planChallengeRequired: normalized.planChallengeRequired } : {}),
+      ...(normalized.highRiskTriggers !== undefined ? { highRiskTriggers: normalized.highRiskTriggers } : {}),
+      ...(normalized.deliveryAction ? { deliveryAction: normalized.deliveryAction } : {}),
+      ...(normalized.allowPlanWriteDelegation !== undefined ? { allowPlanWriteDelegation: normalized.allowPlanWriteDelegation } : {}),
       ...(normalized.allowedAgentIds !== undefined ? { allowedAgentIds: normalized.allowedAgentIds } : {}),
       excludedAgentIds: normalized.excludedAgentIds ?? [],
       allowedRoutes: normalized.allowedRoutes ?? {},
@@ -120,6 +142,13 @@ export function toCollaborationDefaultInput(
           ...(clean.reviewers ? { reviewers: clean.reviewers } : {}),
         }
       : {}),
+    ...(clean.lifecycleMode ? { lifecycleMode: clean.lifecycleMode } : {}),
+    ...(clean.lifecycleMode === 'full_cycle' ? { lifecycleScope: clean.lifecycleScope ?? 'session' } : {}),
+    ...(clean.planApprovalPolicy ? { planApprovalPolicy: clean.planApprovalPolicy } : {}),
+    ...(clean.planChallengeRequired !== undefined ? { planChallengeRequired: clean.planChallengeRequired } : {}),
+    ...(clean.highRiskTriggers !== undefined ? { highRiskTriggers: clean.highRiskTriggers } : {}),
+    ...(clean.deliveryAction ? { deliveryAction: clean.deliveryAction } : {}),
+    ...(clean.allowPlanWriteDelegation !== undefined ? { allowPlanWriteDelegation: clean.allowPlanWriteDelegation } : {}),
     ...(clean.allowedAgentIds !== undefined ? { allowedAgentIds: clean.allowedAgentIds } : {}),
     ...(clean.excludedAgentIds !== undefined ? { excludedAgentIds: clean.excludedAgentIds } : {}),
     ...(clean.allowedRoutes !== undefined ? { allowedRoutes: clean.allowedRoutes } : {}),

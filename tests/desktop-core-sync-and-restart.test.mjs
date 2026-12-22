@@ -9,7 +9,6 @@ import {
   restartAndWaitForCore,
   stripLegacyCollabV2Fields,
 } from '../desktop/src/core-sync.ts';
-import { settingsHtml } from '../desktop/src/ui/lobby.ts';
 import { CoreClient } from '../desktop/src/api.ts';
 
 const EXPECTED = { desktopVersion: '0.1.0', schemaVersion: 65, buildCommit: 'abc1234' };
@@ -739,15 +738,4 @@ test('CR-02 JSDOM: CockpitApp banner restart (idle direct, running inline confir
       app.stop();
     }
   }
-});
-
-test('CR-02: factory settingsHtml renders one-click restart button when restartRequired is true', () => {
-  const html = settingsHtml('connection', '<div>body</div>', true);
-  assert.match(html, /配置已保存，待重启核心生效/);
-  assert.match(html, /data-restart-core/);
-  assert.match(html, /立即重启核心/);
-
-  const restartingHtml = settingsHtml('connection', '<div>body</div>', true, { restarting: true });
-  assert.match(restartingHtml, /核心重启中/);
-  assert.doesNotMatch(restartingHtml, /data-restart-core/);
 });

@@ -56,6 +56,10 @@ export function isMobileCockpitAllowedRoute(method: string, path: string): boole
   if (path === '/api/v1/cockpit/collaboration-presets' && method === 'GET') return true;
   if (path === '/api/v1/collaboration/routes' && method === 'GET') return true;
   if (path === '/api/v1/collaboration/defaults' && (method === 'GET' || method === 'PUT')) return true;
+  if (path === '/api/v1/intake/queue' && (method === 'GET' || method === 'POST')) return true;
+  if (/^\/api\/v1\/intake\/queue\/[^/]+\/(cancel|route|retry)$/.test(path) && method === 'POST') return true;
+  if (path === '/api/v1/intake/settings' && (method === 'GET' || method === 'PATCH')) return true;
+  if (path === '/api/v1/intake/routes' && method === 'GET') return true;
   if (path === '/api/v1/cockpit/skills' && method === 'GET') return true;
   if (path === '/api/v1/cockpit/slash-catalog' && method === 'GET') return true;
   if (/^\/api\/v1\/cockpit\/sessions\/[^/]+$/.test(path) && method === 'GET') return true;
@@ -63,7 +67,7 @@ export function isMobileCockpitAllowedRoute(method: string, path: string): boole
   if (/^\/api\/v1\/cockpit\/sessions\/[^/]+\/(worktree\/apply|archive|switch-account|confirm-rotation)$/.test(path) && method === 'POST') return true;
   if (path === '/api/v1/work-items' && method === 'POST') return true;
   if (/^\/api\/v1\/stages\/[^/]+\/(diffs|session-history|activity|files(?:\/(raw|tree))?|delegations|handoff-preflight)$/.test(path) && method === 'GET') return true;
-  if (/^\/api\/v1\/stages\/[^/]+\/(input|command|interrupt|model|effort|service-tier|switch|fork-summary|permission-mode|accept|goal(?:\/(pause|resume))?|collaboration\/(pause|extend-limit|dismiss)|delegations\/dispatch|queue\/resume|queue\/[^/]+\/steer)$/.test(path) && method === 'POST') return true;
+  if (/^\/api\/v1\/stages\/[^/]+\/(input|command|interrupt|model|effort|service-tier|switch|fork-summary|permission-mode|accept|goal(?:\/(pause|resume))?|collaboration\/(pause|extend-limit|dismiss|plan-decision)|delegations\/dispatch|queue\/resume|queue\/[^/]+\/steer)$/.test(path) && method === 'POST') return true;
   if (/^\/api\/v1\/stages\/[^/]+\/(switch|goal|queue\/[^/]+)$/.test(path) && method === 'DELETE') return true;
   if (/^\/api\/v1\/stages\/[^/]+\/(collaboration|queue\/[^/]+)$/.test(path) && method === 'PATCH') return true;
   if (/^\/api\/v1\/stages\/[^/]+\/approvals\/[^/]+$/.test(path) && method === 'POST') return true;

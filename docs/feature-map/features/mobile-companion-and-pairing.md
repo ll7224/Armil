@@ -12,6 +12,7 @@ owns:
   - src/task-center/host-keep-awake.ts
   - src/task-center/tailscale-probe.ts
   - src/task-center/push-relay.ts
+  - desktop/src/actor-format.ts
   - desktop/src/qr.ts
   - desktop/src/desktop-activity.ts
   - desktop/src/ui/mobile-settings.ts
