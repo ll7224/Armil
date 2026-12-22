@@ -8,7 +8,6 @@ import { openDatabase, LATEST_SCHEMA_VERSION } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { AttachmentStore } from '../src/task-center/attachments.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
@@ -294,7 +293,6 @@ test('HTTP /api/v1/collaboration/defaults persists global defaults, exposes in /
   const tokens = new AdminTokenStore(db);
   const token = tokens.issue();
   const attachments = new AttachmentStore(cfg.dataDir);
-  const ledger = new UsageLedger(db);
   const executor = new LocalStageExecutor({
     dataDir: cfg.dataDir,
     worktreeDir: join(dir, 'worktrees'),
@@ -313,7 +311,6 @@ test('HTTP /api/v1/collaboration/defaults persists global defaults, exposes in /
     store,
     tokens,
     attachments,
-    ledger,
     projects: cfg.projects,
     controls: scheduler,
     liveInput: executor,

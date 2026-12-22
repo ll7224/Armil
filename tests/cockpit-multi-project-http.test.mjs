@@ -13,7 +13,6 @@ import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { LocalSkillCatalog } from '../src/task-center/session-skills.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { CockpitSchema, InterventionSummarySchema, buildOpenApiDocument } from '../src/task-center/api-contract.ts';
 
@@ -60,7 +59,7 @@ async function harness(t) {
   const tokens = new AdminTokenStore(db); const token = tokens.issue();
   // 技能目录只用本机文件（隔离 HOME），不探测真实 CLI
   const skillCatalog = new LocalSkillCatalog(config.dataDir, { env: { HOME: join(root, 'home') }, probeCodex: async () => ({ skills: [], errors: [] }), probeClaude: async () => ({ commands: [] }) });
-  const server = createTaskCenterServer({ store, tokens, projects: config.projects, ledger: new UsageLedger(db), controls: scheduler, liveInput: local,
+  const server = createTaskCenterServer({ store, tokens, projects: config.projects, controls: scheduler, liveInput: local,
     cockpit: { executor: local, projectId: cockpitProjects.defaultProjectId, projectIds, agents: config.agents, agentProjectIds, skillCatalog } });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {

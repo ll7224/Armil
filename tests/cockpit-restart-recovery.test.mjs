@@ -9,7 +9,6 @@ import { JSDOM } from 'jsdom';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
@@ -178,8 +177,7 @@ test('agy startup authenticate failure: exposes restart, allows switching model/
     leaseMs: 10_000, pollIntervalMs: 30, globalConcurrency: 2,
   });
   const server = createTaskCenterServer({
-    store, tokens, projects: [project], ledger: new UsageLedger(db),
-    controls: scheduler, liveInput: executor,
+    store, tokens, projects: [project],    controls: scheduler, liveInput: executor,
     cockpit: { executor, projectId: 'p', agents: [claudeAgent, agyAgent], modelCatalog },
     engineOf: id => [claudeAgent, agyAgent].find(a => a.id === id)?.engine,
   });
@@ -388,8 +386,7 @@ test('claude-code and codex startup failures before native session file expose r
     leaseMs: 10_000, pollIntervalMs: 30, globalConcurrency: 4,
   });
   const server = createTaskCenterServer({
-    store, tokens, projects: [project], ledger: new UsageLedger(db),
-    controls: scheduler, liveInput: executor,
+    store, tokens, projects: [project],    controls: scheduler, liveInput: executor,
     cockpit: { executor, projectId: 'p', agents: [claudeAgent, codexAgent] },
     engineOf: id => [claudeAgent, codexAgent].find(a => a.id === id)?.engine,
   });
@@ -553,8 +550,7 @@ test('failed in-place switch before target sessionId exposes restart kind=switch
     leaseMs: 10_000, pollIntervalMs: 30, globalConcurrency: 2,
   });
   const server = createTaskCenterServer({
-    store, tokens, projects: [project], ledger: new UsageLedger(db),
-    controls: scheduler, liveInput: executor, attachments: new AttachmentStore(dataDir),
+    store, tokens, projects: [project],    controls: scheduler, liveInput: executor, attachments: new AttachmentStore(dataDir),
     cockpit: { executor, projectId: 'p', agents: [claudeAgent, agyAgent], modelCatalog },
     engineOf: id => [claudeAgent, agyAgent].find(a => a.id === id)?.engine,
   });
@@ -668,8 +664,7 @@ test('unrecoverable interrupted session, pre-spawn failure neverSpawned receipt,
     leaseMs: 10_000, pollIntervalMs: 30, globalConcurrency: 3,
   });
   const server = createTaskCenterServer({
-    store, tokens, projects: [project], ledger: new UsageLedger(db),
-    controls: scheduler, liveInput: executor, attachments: new AttachmentStore(dataDir),
+    store, tokens, projects: [project],    controls: scheduler, liveInput: executor, attachments: new AttachmentStore(dataDir),
     cockpit: { executor, projectId: 'p', agents: [claudeAgent, agyAgent], modelCatalog },
     engineOf: id => [claudeAgent, agyAgent].find(a => a.id === id)?.engine,
   });

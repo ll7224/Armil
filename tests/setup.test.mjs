@@ -7,7 +7,6 @@ import { parseTaskCenterConfig, loadTaskCenterConfig, modelEnvironment } from '.
 import { SetupChangeSchema, SetupService } from '../src/task-center/setup.ts';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 
@@ -72,14 +71,14 @@ test('project and agent edits preserve existing settings, allow clearing optiona
   const a = h.setup.save(SetupChangeSchema.parse({ kind: 'agent', mode: 'edit', expectedId: 'old', revision: c.revision, agent: { id: 'old', role: 'new', capabilities: ['develop'], engine: 'claude-code', provider: 'anthropic', model: 'm', connectionId: 'c', projects: null } }));
   assert.equal(a.agents.find(v => v.id === 'old').prompt, 'keep this');
   assert.equal(a.agents.find(v => v.id === 'old').projects, undefined);
-  assert.deepEqual(await h.setup.checkRepository('https://github.com/org/repo.git'), { ok: true, message: 'GitHub App 可以访问 org/repo' });
+  assert.equal((await h.setup.checkRepository('https://github.com/org/repo.git')).ok, false);
   assert.equal((await h.setup.checkRepository('https://github.com/org/denied')).ok, false);
 });
 
 test('setup HTTP endpoints require admin auth, never return API keys and return conflict for stale writes', async t => {
   const h = harness(t); const db = openDatabase(join(h.dir, 'core.db')).db; t.after(() => db.close());
   const tokens = new AdminTokenStore(db); const token = tokens.issue();
-  const server = createTaskCenterServer({ store: new TaskStore(db), tokens, projects: h.active.projects, ledger: new UsageLedger(db), setup: h.setup });
+  const server = createTaskCenterServer({ store: new TaskStore(db), tokens, projects: h.active.projects, setup: h.setup });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); t.after(() => { server.closeAllConnections(); server.close(); });
   const base = `http://127.0.0.1:${server.address().port}/api/v1/setup`;
   assert.equal((await fetch(base)).status, 401);
@@ -299,32 +298,10 @@ test('a project without history can switch from a local path to cloning, clearin
   assert.equal(project.issues.goal, 'keep-this-goal');
 });
 
-test('intake candidates, cursor or state each protect project identity', async t => {
+test('existing work items protect project identity', async () => {
   const { projectHasHistory } = await import('../src/task-center/setup.ts');
-  const none = { listWorkItems: () => [], listCandidates: () => [], intakeCursor: () => undefined, getIntakeState: () => undefined };
-  assert.equal(projectHasHistory(none, 'p'), false);
-  for (const [name, result] of [['listWorkItems', [{}]], ['listCandidates', [{}]], ['intakeCursor', 'cursor'], ['getIntakeState', {}]]) {
-    assert.equal(projectHasHistory({ ...none, [name]: () => result }, 'p'), true, name);
-  }
-});
-
-
-test('real intake cursor prevents changing project repository without any work items', async t => {
-  const h = harness(t); const db = openDatabase(join(h.dir, 'history.db')).db; t.after(() => db.close());
-  const store = new TaskStore(db); store.setIntakeCursor('p', '2026-01-01T00:00:00Z');
-  const { projectHasHistory } = await import('../src/task-center/setup.ts');
-  const setup = new SetupService(h.path, h.active, 'disabled', {}, undefined, id => projectHasHistory(store, id));
-  assert.throws(() => setup.save(SetupChangeSchema.parse({ kind: 'project', mode: 'edit', expectedId: 'p', revision: setup.view().revision,
-    project: { id: 'p', name: 'old', workspaceDir: h.dir, limitUsd: 2, repositoryUrl: 'https://github.com/new/repo', baseBranch: 'main' } })), /收录记录/);
-});
-
-test('project discussion alone protects repository identity before any work item exists',async t=>{
- const h=harness(t),db=openDatabase(join(h.dir,'discussion-history.db')).db;t.after(()=>db.close());
- const store=new TaskStore(db);store.postProjectDiscussion('p','只讨论，尚未创建工作项');
- const {projectHasHistory}=await import('../src/task-center/setup.ts');assert.equal(projectHasHistory(store,'p'),true);assert.equal(store.listWorkItems('p').length,0);
- const setup=new SetupService(h.path,h.active,'disabled',{},undefined,id=>projectHasHistory(store,id));
- assert.throws(()=>setup.save(SetupChangeSchema.parse({kind:'project',mode:'edit',expectedId:'p',revision:setup.view().revision,
- project:{id:'p',name:'old',workspaceDir:h.dir,limitUsd:2,repositoryUrl:'https://github.com/new/repo',baseBranch:'main'}})),/项目对话/);
+  assert.equal(projectHasHistory({ listWorkItems: () => [] }, 'p'), false);
+  assert.equal(projectHasHistory({ listWorkItems: () => [{}] }, 'p'), true);
 });
 
 test('diagnostic draft reports the offending connection field without echoing input', t => {

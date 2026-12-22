@@ -22,7 +22,7 @@ import { AttachmentStore } from '../src/task-center/attachments.ts';
 import { scanClaudeDiskSkills } from '../src/task-center/session-skills.ts';
 
 const require = createRequire(import.meta.url);
-const snapshots = require(resolve('docker/worker/local-snapshots.cjs'));
+const snapshots = require(resolve('scripts/cockpit/local-snapshots.cjs'));
 
 function tmpDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));

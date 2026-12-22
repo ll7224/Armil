@@ -321,6 +321,7 @@ test('MF-01: HTTP 队列端点鉴权、移动端白名单与工厂 403 DESKTOP_O
     projects: [{ id: 'p1', name: 'P1', workspaceDir: env.dir }],
     liveInput: executor,
     cockpit: {
+      projectIds: ['p1'],
       executor,
       agents: [{ id: 'local-codex', role: 'Codex', engine: 'codex', provider: 'openai', model: 'default', permissionMode: 'auto', capabilities: ['develop'], projects: ['p1'] }],
     },

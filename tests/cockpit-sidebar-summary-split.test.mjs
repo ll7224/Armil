@@ -195,7 +195,7 @@ test('P1 #8 desktop: requests sidebar mode, fetches detail on session open, and 
   };
 
   await app.start();
-  await until(() => document.querySelector('[data-archived-load-more]'));
+  await until(() => document.querySelector('[data-archived-load-more]:enabled'));
 
   const initialCall = calls.find(c => c.path === '/api/v1/cockpit');
   assert.ok(initialCall.query.includes('view=sidebar'), 'desktop homepage requests lightweight sidebar mode');

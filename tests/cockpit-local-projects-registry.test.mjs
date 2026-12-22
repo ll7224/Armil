@@ -13,7 +13,6 @@ import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
 import { LocalSkillCatalog } from '../src/task-center/session-skills.ts';
 import { RetentionService } from '../src/task-center/retention.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { CockpitSchema } from '../src/task-center/api-contract.ts';
 
@@ -335,7 +334,6 @@ test('TaskScheduler, LocalSkillCatalog, RetentionService, and HTTP /cockpit reac
     tokens,
     projects: config.projects,
     projectRegistry: registry,
-    ledger: new UsageLedger(db),
     controls: scheduler,
     cockpit: {
       executor: localExec,

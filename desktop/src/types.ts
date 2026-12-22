@@ -42,6 +42,8 @@ export type CollaborationStrategyScope = 'turn' | 'session';
 export interface CollaborationReturnTarget {
   reviewers?: CollaborationReviewerSpec[];
   strategyScope?: CollaborationStrategyScope;
+  lifecycleMode?: 'standard' | 'full_cycle';
+  lifecycleScope?: CollaborationStrategyScope;
   enabled: boolean;
   strategy: CollaborationStrategy;
 }

@@ -1068,9 +1068,11 @@ test('serviceTier edge regressions: Codex resume-to-standard, CLI-default-Fast c
   assert.equal(resumeEvt?.hasTier, true, 'thread/resume must explicitly carry serviceTier: null when reverting to Standard');
   assert.equal(resumeEvt?.serviceTier, null);
 
-  await fetch(`${baseUrl}/api/v1/stages/${codexStageId}/input?attempt=2`, {
+  await until(async () => (await executor.liveState(store.getStageTask(codexStageId))).available);
+  const resumedInput = await fetch(`${baseUrl}/api/v1/stages/${codexStageId}/input?attempt=2`, {
     method: 'POST', headers, body: JSON.stringify({ body: '恢复后标准档轮次' }),
   });
+  assert.equal(resumedInput.status, 202, await resumedInput.text());
   await until(() => readCodexEvents().slice(eventsBeforeResume).some(e => e.method === 'turn/start'));
   const resumedTurn = readCodexEvents().slice(eventsBeforeResume).find(e => e.method === 'turn/start');
   assert.equal(resumedTurn?.hasTier, true, 'turn/start after resume must still send serviceTier: null if thread/resume reported stale priority');

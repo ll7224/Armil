@@ -21,7 +21,6 @@ import {
   displayHostLabel,
   HostRegistry,
   hostPreferenceScopeKey,
-  isLocalHostContext,
   isLoopbackEndpoint,
   isReservedSidecarProfile,
   newKeychainAccount,
@@ -43,7 +42,6 @@ import {
   type SidecarCoreStatus,
 } from './sidecar-core.js';
 import { AuthError } from './sse.js';
-import type { App } from './ui/app.js';
 import { CockpitApp, type CockpitHostContext } from './ui/cockpit.js';
 import { renderConnect } from './ui/connect.js';
 import { esc } from './ui/dom.js';
@@ -119,7 +117,7 @@ export function createDesktopRuntime(
   let pendingTarget: TaskLinkTarget | undefined;
   /** 正在连接途中收到未命中 hostId 的温和提示，待当前驾驶舱挂载后展示而不打断启动 */
   let pendingHostNotice: string | undefined;
-  let app: App | CockpitApp | undefined;
+  let app: CockpitApp | undefined;
   let activeProfile: SavedHostProfile | undefined;
   let activeAuthKind: 'admin' | 'device' = 'admin';
   let activeCapabilities: HealthCapabilitiesResponse['capabilities'] | undefined;
@@ -758,16 +756,15 @@ export function createDesktopRuntime(
     root.replaceChildren(mount);
 
     let navigation = 0;
-    let hasCockpit = true;
 
     const signOut = (message?: string) => {
       if (openGeneration !== generation) return;
       showConnectScreen(message);
     };
 
-    const applyPendingTarget = (current: App | CockpitApp, explicitId?: string, explicitDelegationId?: string) => {
+    const applyPendingTarget = (current: CockpitApp, explicitId?: string, explicitDelegationId?: string) => {
       if (app !== current) return;
-      if (pendingHostNotice && current instanceof CockpitApp) {
+      if (pendingHostNotice) {
         const note = pendingHostNotice;
         pendingHostNotice = undefined;
         current.showHostNotice(note);
@@ -785,7 +782,7 @@ export function createDesktopRuntime(
           pendingTarget = undefined;
           if (matched) {
             void switchHost(matched, { focusTarget: target });
-          } else if (current instanceof CockpitApp) {
+          } else {
             current.showHostNotice('未找到对应 Mac，请先添加该主机。');
           }
           return;
@@ -797,55 +794,7 @@ export function createDesktopRuntime(
       }
     };
 
-    const factory = (id?: string, settingsTab?: 'project') => {
-      // 远端 Mac 配对会话（device）严禁进入工厂大厅
-      if (activeAuthKind === 'device') return;
-      const nav = ++navigation;
-      app?.stop();
-      app = undefined;
-      mount.innerHTML = '<main class="connect-room"><p role="status">正在加载工厂大厅…</p></main>';
-      void import('./ui/app.js').then(({ App: FactoryApp }) => {
-        if (generation !== openGeneration || nav !== navigation) return;
-        mount.replaceChildren();
-        const current = new FactoryApp(
-          client,
-          mount,
-          signOut,
-          hasCockpit ? () => { void mountCockpit(); } : undefined,
-          {
-            isLocalCore: () => isLocalHostContext(profile, { kind: activeAuthKind }),
-            onAuthRevoked: (code, reason) => {
-              handleActiveAuthRevoked(generation, profile, code, reason, activeHealthReachedLegacyCore);
-            },
-            onDisconnect: async () => {
-              if (openGeneration !== generation) return;
-              await hostRegistry.revokeProfileCredential(profile.id, profile.credentialRevision);
-              if (openGeneration !== generation) return;
-              // P1-06：工厂大厅断开统一经 signOut 触发 Sidecar 优雅停机，避免残留占用端口
-              signOut();
-            },
-            ...(verifySidecarBeforeConnect ? { verifySidecarBeforeConnect } : {}),
-            ...(isSidecarTarget ? {
-              onSidecarDisconnected: markSidecarDisconnected,
-              onSidecarRestarting: markSidecarRestarting,
-              onSidecarRestartEnded: markSidecarRestartEnded,
-              verifySidecarOwner: () => deps.getSidecarCoreStatus().catch(() => null),
-              onSidecarRebound: () => {
-                if (openGeneration === generation) void openSidecarCore(profile);
-              },
-            } : {}),
-          },
-        );
-        app = current;
-        void current.start().then(() => {
-          if (settingsTab && app === current) current.openSettings(settingsTab);
-          applyPendingTarget(current, id);
-        });
-      }).catch(error => {
-        if (generation !== openGeneration || nav !== navigation) return;
-        renderHostRecovery(profile, 'error', `无法加载工厂大厅：${(error as Error).message}`);
-      });
-    };
+    const noopLegacyNav = () => undefined;
 
     const mountCockpit = async (initialSignal?: AbortSignal) => {
       const nav = ++navigation;
@@ -856,7 +805,6 @@ export function createDesktopRuntime(
         const data = await client.cockpit(initialSignal, { history: 'summary', limit: 10, view: 'sidebar', archivedLimit: 20 });
         clearConnectTimer();
         if (generation !== openGeneration || nav !== navigation) return;
-        hasCockpit = true;
         const hostContext: CockpitHostContext = {
           profile,
           authKind: activeAuthKind,
@@ -920,12 +868,12 @@ export function createDesktopRuntime(
           } : {}),
         };
         const current = deps.createCockpitApp
-          ? deps.createCockpitApp(client, mount, signOut, factory, data, notificationTracker, hostContext)
+          ? deps.createCockpitApp(client, mount, signOut, noopLegacyNav, data, notificationTracker, hostContext)
           : new CockpitApp(
             client,
             mount,
             signOut,
-            factory,
+            noopLegacyNav,
             data,
             undefined,
             notificationTracker,
@@ -949,9 +897,8 @@ export function createDesktopRuntime(
           handleActiveAuthRevoked(generation, profile, err.code, err.message, activeHealthReachedLegacyCore);
           return;
         }
-        if (err.status === 404 && activeAuthKind === 'admin') {
-          hasCockpit = false;
-          factory();
+        if (err.status === 404) {
+          renderHostRecovery(profile, 'error', '目标核心版本过旧（未启用驾驶舱接口），请升级核心后重试。');
           return;
         }
         renderHostRecovery(profile, 'offline', `无法读取驾驶舱：${err.message}`);

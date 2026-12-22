@@ -2,26 +2,22 @@
  * 清理与保留 (Retention)
  *
  * 每个周期（默认 1 小时）执行一轮 sweep：
- * 1. 登记清理：被管理员停止或拒绝的工作项 → 立即关闭草稿 PR（附说明），远端分支保留 branchDays 天后删除；
- *    已结束的工作项 → 先把提交与 diff 摘要存库，worktree 保留 worktreeDays 天后删除；
- * 2. 磁盘超限：worktree 总大小超过上限时，从最早结束的工作项开始提前删除，直到降到上限以下（不碰进行中的工作项）；
- * 3. 执行到期的清理：每条清理以「种类:工作项」为业务键登记一次，执行本身幂等（先查现状再动手），
- *    中途崩溃后重放不会重复关闭、重复评论或报错；
- * 4. 执行日志：阶段结束后压缩为 .log.gz，超过 logDays 天删除；
- * 5. 数据库：每天一份 VACUUM INTO 快照，只保留最近 snapshotKeep 份。
- * 预览环境：首期没有单独的预览销毁接口，关闭 PR 会触发托管平台对该 PR 预览环境的回收。
+ * 1. 本机驾驶舱进程治理巡检：版本/配置漂移回收、空闲热进程 LRU 与孤儿进程清理；
+ * 2. 本机驾驶舱 Worktree 跨项目全局 LRU 上限淘汰（自动冻结快照释放磁盘）；
+ * 3. 本机驾驶舱 Git 内部引用分级回收（过期 snapshots/* 与孤儿 handoffs/*，永不按天数删 archived/*）；
+ * 4. 已结束会话的会话目录与附件副本按期清理；
+ * 5. 执行日志：阶段结束后压缩为 .log.gz，超过 logDays 天删除；
+ * 6. 数据库：每天一份 VACUUM INTO 快照，只保留最近 snapshotKeep 份。
  */
 import { createReadStream, createWriteStream, existsSync, type Dirent, type Stats } from 'node:fs';
 import { mkdir, readdir, rename, rm, stat, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
-import { codeHostUnavailable, repoRefOf, type CodeHost } from './code-host.js';
 import type { ProjectConfig, TaskCenterConfig } from './config.js';
-import type { GitWorkspaces } from './git-workspace.js';
 import type { LocalStageExecutor } from './local-executor.js';
 import { resolveWorktreeSettings, type WorktreePolicySettings } from './local-worktrees.js';
-import type { CleanupTask, TaskStore, WorkItem } from './store.js';
+import type { CleanupTask, TaskStore } from './store.js';
 
 const DAY_MS = 86_400_000;
 /** 日志最后写入后至少这么久才压缩，避免压缩到仍在写的文件 */
@@ -31,9 +27,6 @@ export const SNAPSHOT_PATTERN = /^task-center-\d{4}-\d{2}-\d{2}\.db$/;
 
 export interface RetentionOptions {
   store: TaskStore;
-  workspaces: GitWorkspaces;
-  /** 代码平台；不可用时为原因字符串，关闭 PR 与删除分支会记录错误并在下一轮重试 */
-  codeHost: CodeHost | string;
   projects: ProjectConfig[] | (() => readonly ProjectConfig[]);
   retention: TaskCenterConfig['retention'];
   dataDir: string;
@@ -60,8 +53,6 @@ export interface SweepReport {
   done: string[];
   /** 本轮执行失败的清理及原因（下一轮重试） */
   failed: Array<{ key: string; error: string }>;
-  /** 因磁盘超限提前删除 worktree 的工作项 */
-  early: string[];
   /** 本机驾驶舱因全局 LRU 上限自动快照卸载的工作项（WT-04） */
   evictedWorktrees: string[];
   /** 本轮巡检清理的本机孤儿会话数量 */
@@ -111,7 +102,6 @@ export class RetentionService {
     const report: SweepReport = {
       done: [],
       failed: [],
-      early: [],
       evictedWorktrees: [],
       prunedSnapshotRefs: 0,
       prunedHandoffRefs: 0,
@@ -126,7 +116,6 @@ export class RetentionService {
         // 各独立维护步骤逐项隔离，避免日志目录偶发异常阻断每日数据库快照。
         const steps: Array<() => Promise<void>> = [
           () => this.schedule(),
-          () => this.enforceDiskLimit(report),
           () => this.runDue(report),
           () => this.reconcileCockpitProcesses(report),
           () => this.enforceCockpitWorktreeLimit(report),
@@ -203,39 +192,16 @@ export class RetentionService {
     report.prunedHandoffRefs += pruned.handoffRefsRemoved;
   }
 
-  /** 为已结束的工作项登记清理，并补存 diff 摘要（重复登记由业务键去重） */
+  /** 为已结束的工作项登记本地临时目录清理（重复登记由业务键去重） */
   private async schedule(): Promise<void> {
-    const { store, retention } = this.options;
+    const { store, retention, dataDir } = this.options;
     for (const item of store.listEndedWorkItems()) {
       const endedAt = Date.parse(item.endedAt ?? item.updatedAt);
-      if (item.stoppedAt && item.pullRequest && !item.pullRequest.mergedSha) {
-        const stoppedAt = Date.parse(item.stoppedAt);
-        store.scheduleCleanup({ workItemId: item.id, kind: 'close_pr', dueAt: iso(stoppedAt) });
-        store.scheduleCleanup({ workItemId: item.id, kind: 'delete_branch', dueAt: iso(stoppedAt + retention.branchDays * DAY_MS) });
-      }
-      if (existsSync(this.options.workspaces.worktreeDir(item.id))) {
-        await this.recordDiff(item);
-        // 读取 diff 期间管理员可能重试失败任务；不能给已恢复的任务登记删除。
-        if (store.getWorkItem(item.id)?.endedAt !== item.endedAt) continue;
+      const hasSessions = existsSync(join(dataDir, 'sessions', item.id));
+      const hasAttachments = existsSync(join(dataDir, 'attachments', 'work-items', item.id));
+      if (hasSessions || hasAttachments) {
         store.scheduleCleanup({ workItemId: item.id, kind: 'remove_worktrees', dueAt: iso(endedAt + retention.worktreeDays * DAY_MS) });
       }
-    }
-  }
-
-  /** worktree 总大小超限时，按结束时间从早到晚提前删除已结束工作项的 worktree */
-  private async enforceDiskLimit(report: SweepReport): Promise<void> {
-    const { store, workspaces, retention } = this.options;
-    if (!retention.worktreeDiskLimitGb) return;
-    const limit = retention.worktreeDiskLimitGb * 1024 ** 3;
-    if (await workspaces.worktreesSize() <= limit) return;
-    for (const item of store.listEndedWorkItems()) {
-      if (!existsSync(workspaces.worktreeDir(item.id))) continue;
-      const cleanup = store.getCleanup(`remove_worktrees:${item.id}`);
-      if (!cleanup || cleanup.status === 'done') continue;
-      store.advanceCleanup(cleanup.key, iso(this.now()));
-      await this.execute(store.getCleanup(cleanup.key)!, report);
-      report.early.push(item.id);
-      if (await workspaces.worktreesSize() <= limit) return;
     }
   }
 
@@ -243,8 +209,11 @@ export class RetentionService {
   private async runDue(report: SweepReport): Promise<void> {
     const { store } = this.options;
     for (const cleanup of store.listCleanups({ dueBefore: iso(this.now()) })) {
-      // 删除分支必须等 PR 关闭成功：否则 PR 仍打开，会被误判为「有人重新打开」而永久保留分支
-      if (cleanup.kind === 'delete_branch' && store.getCleanup(`close_pr:${cleanup.workItemId}`)?.status === 'pending') continue;
+      if (cleanup.kind !== 'remove_worktrees') {
+        store.updateCleanup(cleanup.key, { status: 'done', result: { ...cleanup.result, skipped: '旧工厂远端清理类型已停用' } });
+        report.done.push(cleanup.key);
+        continue;
+      }
       await this.execute(cleanup, report);
     }
   }
@@ -262,53 +231,18 @@ export class RetentionService {
     }
   }
 
-  /** 执行一条清理；每一步都先查现状，重放时已完成的步骤会被跳过 */
   private async perform(cleanup: CleanupTask): Promise<Record<string, unknown>> {
-    const { store, workspaces } = this.options;
-    const item = store.getWorkItem(cleanup.workItemId)!;
-    const project = this.currentProjects().find(candidate => candidate.id === item.projectId);
-    if (cleanup.kind === 'remove_worktrees') {
-      await this.recordDiff(item);
-      // 接管用的 Claude Code 会话记录（PC-07 第五片）含工具输出，与 worktree 同期删除；目录不存在时 rm 什么也不做
-      const sessions = join(this.options.dataDir, 'sessions', item.id);
-      const hadSessions = existsSync(sessions);
-      await rm(sessions, { recursive: true, force: true });
-      // 驾驶舱会话的附件副本同期删除（上传区的原件按 30 天未引用另行清理）
-      const attachments = join(this.options.dataDir, 'attachments', 'work-items', item.id);
-      const hadAttachments = existsSync(attachments);
-      await rm(attachments, { recursive: true, force: true });
-      return { removed: await workspaces.removeWorkItemWorktrees(item.projectId, item.id), ...(hadSessions ? { sessionsRemoved: true } : {}),
-        ...(hadAttachments ? { attachmentsRemoved: true } : {}) };
-    }
-    const { codeHost } = this.options;
-    if (!project?.repository || !item.pullRequest) return { skipped: '项目没有配置仓库或工作项没有 PR' };
-    const repo = repoRefOf(project.repository);
-    const unavailable = codeHostUnavailable(codeHost, repo);
-    if (unavailable || typeof codeHost === 'string') throw new Error(unavailable ?? String(codeHost));
-    const pr = await codeHost.getPullRequest(repo, item.pullRequest.number);
-    if (cleanup.kind === 'close_pr') {
-      if (pr.merged) return { skipped: `PR #${pr.number} 已合并，不关闭` };
-      if (pr.state === 'closed') return { closed: true };
-      if (!cleanup.result?.commented) {
-        await codeHost.commentOnPullRequest(repo, pr.number, closingComment(item, this.options.retention.branchDays));
-        // 先记下「已评论」：之后即使在关闭前崩溃，重放也不会重复评论
-        store.updateCleanup(cleanup.key, { result: { ...cleanup.result, commented: true } });
-      }
-      await codeHost.closePullRequest(repo, pr.number);
-      return { commented: true, closed: true };
-    }
-    // delete_branch：PR 被人重新打开或已合并时保留分支
-    if (pr.merged || pr.state === 'open') return { skipped: `PR #${pr.number} ${pr.merged ? '已合并' : '已被重新打开'}，保留分支` };
-    await codeHost.deleteBranch(repo, item.pullRequest.branch);
-    return { deleted: item.pullRequest.branch };
-  }
-
-  /** 保存工作项的提交与 diff 摘要（已有则不变） */
-  private async recordDiff(item: WorkItem): Promise<void> {
-    const { store, workspaces } = this.options;
-    if (store.getDiffSummary(item.id)) return;
-    const summary = await workspaces.diffSummary(item.projectId, item.id);
-    if (summary) store.recordDiffSummary({ workItemId: item.id, ...summary });
+    const { dataDir } = this.options;
+    const sessions = join(dataDir, 'sessions', cleanup.workItemId);
+    const hadSessions = existsSync(sessions);
+    await rm(sessions, { recursive: true, force: true });
+    const attachments = join(dataDir, 'attachments', 'work-items', cleanup.workItemId);
+    const hadAttachments = existsSync(attachments);
+    await rm(attachments, { recursive: true, force: true });
+    return {
+      ...(hadSessions ? { sessionsRemoved: true } : {}),
+      ...(hadAttachments ? { attachmentsRemoved: true } : {}),
+    };
   }
 
   /** 已结束阶段的日志压缩为 .log.gz（保留原修改时间）；压缩后的日志超过保留天数即删除 */
@@ -380,16 +314,6 @@ export class RetentionService {
       report.deletedSnapshots.push(old);
     }
   }
-}
-
-/** 关闭 PR 时附上的说明 */
-export function closingComment(item: WorkItem, branchDays: number): string {
-  return [
-    `Agent OS：该任务已停止，关闭此草稿 PR。`,
-    '',
-    `原因：${item.stopReason ?? '管理员停止或拒绝了任务'}`,
-    `分支 \`${item.pullRequest?.branch}\` 将保留 ${branchDays} 天后删除；如需保留，请在此之前重新打开 PR。`,
-  ].join('\n');
 }
 
 function iso(ms: number): string {

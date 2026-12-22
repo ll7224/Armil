@@ -14,7 +14,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse as parseYaml } from 'yaml';
-import { listDescendantPids, processAlive, processStartedAt, type ProcessDescendant } from '../core/process-identity.js';
+import { listDescendantPids, processAlive, processStartedAt, type ProcessDescendant } from './process-identity.js';
 import { resolveCodexCommand } from './codex-bin.js';
 import type { SessionModelEngine } from './session-model.js';
 import { withSystemProxyEnv } from './system-proxy.js';

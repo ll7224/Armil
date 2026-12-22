@@ -4,7 +4,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { processAlive } from '../src/core/process-identity.ts';
+import { processAlive } from '../src/task-center/process-identity.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
@@ -12,7 +12,6 @@ import { AgentRegistry } from '../src/task-center/agents.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { CockpitSchema } from '../src/task-center/api-contract.ts';
 import { agyTranscriptLastStep, agyTranscriptPath, parseAgySessionRounds, parseAgyTranscriptRounds } from '../src/task-center/agy-live.ts';
@@ -477,7 +476,7 @@ test('agy cockpit API exposes ACP modes and records an engine-valid mode change'
   const h = harness(t);
   const tokens = new AdminTokenStore(h.db);
   const token = tokens.issue();
-  const server = createTaskCenterServer({ store: h.store, tokens, projects: h.config.projects, ledger: new UsageLedger(h.db), controls: h.scheduler, liveInput: h.local,
+  const server = createTaskCenterServer({ store: h.store, tokens, projects: h.config.projects, controls: h.scheduler, liveInput: h.local,
     cockpit: { executor: h.local, projectId: 'p', agents: h.config.agents }, engineOf: id => h.config.agents.find(agent => agent.id === id)?.engine });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });

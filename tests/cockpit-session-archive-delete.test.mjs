@@ -12,10 +12,11 @@ import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { createTaskCenterHandler } from '../src/task-center/http.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
+import { IntakeQueueService } from '../src/task-center/intake-queue.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
 import { AttachmentStore } from '../src/task-center/attachments.ts';
 import { TaskEventSchema, buildOpenApiDocument } from '../src/task-center/api-contract.ts';
-import { applyEvent, fromSnapshot } from '../desktop/src/board.ts';
+import { applyEvent, fromSnapshot } from '../desktop/src/live-board.ts';
 import { isArchivedSession, sessionGroups, sessionLabel } from '../desktop/src/cockpit.ts';
 import { cockpitNotificationCandidate } from '../desktop/src/notifications.ts';
 
@@ -80,8 +81,10 @@ test('cockpit backend: archive anytime (including live running process), unarchi
   });
   const registry = new AgentRegistry(agentsList, projects, [], process.env, true);
   const scheduler = new TaskScheduler(store, executor, projects, { owner: 'core-test', agents: registry, leaseMs: 60_000, pollIntervalMs: 50, globalConcurrency: 4 });
+  const queue = new IntakeQueueService({ db, store, listProjects: () => projects, listAgentIds: () => ['claude'] });
   const server = createServer(createTaskCenterHandler({
     store, tokens, projects, ledger: {},
+    intake: { queue },
     controls: scheduler,
     liveInput: executor,
     attachments: new AttachmentStore(dataDir),
@@ -89,7 +92,6 @@ test('cockpit backend: archive anytime (including live running process), unarchi
   }));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
-  scheduler.start();
   t.after(async () => {
     try { await scheduler.stop(); } catch {}
     try {
@@ -103,6 +105,18 @@ test('cockpit backend: archive anytime (including live running process), unarchi
     try { db.close(); } catch {}
     try { rmSync(root, { recursive: true, force: true }); } catch {}
   });
+
+  // 已派发但未认领：取消后第一次 tick 也不能启动该会话。
+  const ready = queue.enqueue({ projectId: 'yanshi', title: '取消未认领', goal: '不应执行' }).item;
+  assert.equal(store.getStageTask(ready.stageId).status, 'ready');
+  const stopped = await apiRequest(port, token, 'POST', `/api/v1/intake/queue/${ready.id}/cancel`, {});
+  assert.equal(stopped.status, 200);
+  assert.equal(stopped.body.item.status, 'cancelled');
+  await scheduler.tick();
+  assert.equal(store.getStageTask(ready.stageId).attempts, 0);
+  assert.equal(store.getStageTask(ready.stageId).status, 'needs_attention');
+  assert.ok(store.getWorkItem(ready.workItemId).archivedAt);
+  scheduler.start();
 
   // 1. 发布会话，等待进入「问你」状态（未进入待验收）
   const created = await apiRequest(port, token, 'POST', '/api/v1/work-items', {
@@ -181,6 +195,25 @@ test('cockpit backend: archive anytime (including live running process), unarchi
   assert.equal(archivedRunning.status, 200);
   assert.ok(archivedRunning.body.workItem.archivedAt);
   assert.equal(scheduler.running.length, 0, 'running session stopped cleanly on archive');
+
+  // 队列取消与直接归档共用真实 scheduler / relay 停止路径。
+  const enqueued = await apiRequest(port, token, 'POST', '/api/v1/intake/queue', {
+    projectId: 'yanshi', title: '取消长任务', goal: '长任务测试', agentId: 'claude',
+  });
+  assert.equal(enqueued.status, 201);
+  const queued = enqueued.body.item;
+  await until(() => {
+    const stage = store.getStageTask(queued.stageId);
+    return stage.status === 'claimed' && executor.workspaceContextForWorkItem(stage);
+  });
+  const cancelled = await apiRequest(port, token, 'POST', `/api/v1/intake/queue/${queued.id}/cancel`, {});
+  assert.equal(cancelled.status, 200);
+  assert.equal(cancelled.body.item.status, 'cancelled');
+  assert.ok(store.getWorkItem(queued.workItemId).archivedAt);
+  assert.equal(store.getStageTask(queued.stageId).status, 'needs_attention');
+  assert.equal(scheduler.running.length, 0);
+  await scheduler.tick();
+  assert.equal(store.getStageTask(queued.stageId).status, 'needs_attention');
 
   // 4. 删除预检：干净 worktree 默认勾选清理
   const cleanPreview = await apiRequest(port, token, 'GET', `/api/v1/cockpit/sessions/${sessionId}/delete-preview`);

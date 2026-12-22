@@ -12,8 +12,8 @@ import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
 import { AttemptInbox } from '../src/task-center/live-input.ts';
 import { createRequire } from 'node:module';
-import { processAlive } from '../src/core/process-identity.ts';
-const snapshotRuntime = createRequire(import.meta.url)('../docker/worker/local-snapshots.cjs');
+import { processAlive } from '../src/task-center/process-identity.ts';
+const snapshotRuntime = createRequire(import.meta.url)('../scripts/cockpit/local-snapshots.cjs');
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 async function until(check) {
@@ -110,8 +110,8 @@ test('ledger write failure terminates the owned CLI before the relay exits and p
   const root = mkdtempSync(join(tmpdir(), 'relay-ledger-failure-')); const worktree = repository(root);
   const dir = join(root, 'control', 'failure-a1'); mkdirSync(join(dir, 'receipts'), { recursive: true });
   writeFileSync(join(dir, 'local.json'), JSON.stringify({ engine: 'agy', worktree, base: git(worktree, 'rev-parse', 'HEAD') }));
-  copyFileSync(resolve('docker/worker/agent-os-relay'), join(dir, 'relay.cjs'));
-  copyFileSync(resolve('docker/worker/local-snapshots.cjs'), join(dir, 'local-snapshots.cjs'));
+  copyFileSync(resolve('scripts/cockpit/agent-os-relay'), join(dir, 'relay.cjs'));
+  copyFileSync(resolve('scripts/cockpit/local-snapshots.cjs'), join(dir, 'local-snapshots.cjs'));
   const script = `require('readline').createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);process.stdout.write(JSON.stringify({id:m.id,result:{stopReason:'end_turn'}})+'\\n');});`;
   const relay = spawn(process.execPath, [join(dir, 'relay.cjs'), dir, '--local', '--', process.execPath, '-e', script], { cwd: worktree, env: { ...process.env, AGENT_OS_RELAY_POLL_MS: '5' }, stdio: ['ignore', 'pipe', 'pipe'] });
   const exited = new Promise(resolve => relay.once('exit', resolve));
@@ -154,9 +154,9 @@ test('the independent relay snapshots queued ACP rounds while core is down, with
   const root = mkdtempSync(join(tmpdir(), 'relay-snapshots-')); const worktree = repository(root);
   const dir = join(root, 'control', 'snapshot-a1'); mkdirSync(join(dir, 'receipts'), { recursive: true });
   writeFileSync(join(dir, 'local.json'), JSON.stringify({ engine: 'agy', worktree, base: git(worktree, 'rev-parse', 'HEAD') }));
-  copyFileSync(resolve('docker/worker/agent-os-relay'), join(dir, 'relay.cjs'));
+  copyFileSync(resolve('scripts/cockpit/agent-os-relay'), join(dir, 'relay.cjs'));
   // New relays get the same standalone snapshot runtime as LocalStageExecutor.
-  if (existsSync(resolve('docker/worker/local-snapshots.cjs'))) copyFileSync(resolve('docker/worker/local-snapshots.cjs'), join(dir, 'local-snapshots.cjs'));
+  if (existsSync(resolve('scripts/cockpit/local-snapshots.cjs'))) copyFileSync(resolve('scripts/cockpit/local-snapshots.cjs'), join(dir, 'local-snapshots.cjs'));
   const script = `const fs=require('fs'); let active; require('readline').createInterface({input:process.stdin}).on('line',line=>{
     const m=JSON.parse(line); if(m.method==='session/prompt') {
       active={id:m.id,text:m.params.text}; if(m.params.text==='long') return;
@@ -187,8 +187,8 @@ test('Claude prompt callbacks preserve separate trees when a result and the next
   const root = mkdtempSync(join(tmpdir(), 'relay-claude-boundaries-')); const worktree = repository(root);
   const dir = join(root, 'control', 'claude-a1'); mkdirSync(join(dir, 'receipts'), { recursive: true });
   writeFileSync(join(dir, 'local.json'), JSON.stringify({ engine: 'claude-code', worktree, base: git(worktree, 'rev-parse', 'HEAD') }));
-  copyFileSync(resolve('docker/worker/agent-os-relay'), join(dir, 'relay.cjs'));
-  copyFileSync(resolve('docker/worker/local-snapshots.cjs'), join(dir, 'local-snapshots.cjs'));
+  copyFileSync(resolve('scripts/cockpit/agent-os-relay'), join(dir, 'relay.cjs'));
+  copyFileSync(resolve('scripts/cockpit/local-snapshots.cjs'), join(dir, 'local-snapshots.cjs'));
   const script = `const fs=require('fs');let hookId,waiting,number=0;const queue=[];
     const hook=()=>({type:'control_request',request_id:'hook-'+(++number),request:{subtype:'hook_callback',callback_id:hookId,input:{hook_event_name:'UserPromptSubmit'}}});
     const emit=rows=>process.stdout.write(rows.map(row=>JSON.stringify(row)).join('\\n')+'\\n');
@@ -217,8 +217,8 @@ function claudeRelay(t, script) {
   const root = mkdtempSync(join(tmpdir(), 'relay-claude-local-command-')); const worktree = repository(root);
   const dir = join(root, 'control', 'claude-a1'); mkdirSync(join(dir, 'receipts'), { recursive: true });
   writeFileSync(join(dir, 'local.json'), JSON.stringify({ engine: 'claude-code', worktree, base: git(worktree, 'rev-parse', 'HEAD') }));
-  copyFileSync(resolve('docker/worker/agent-os-relay'), join(dir, 'relay.cjs'));
-  copyFileSync(resolve('docker/worker/local-snapshots.cjs'), join(dir, 'local-snapshots.cjs'));
+  copyFileSync(resolve('scripts/cockpit/agent-os-relay'), join(dir, 'relay.cjs'));
+  copyFileSync(resolve('scripts/cockpit/local-snapshots.cjs'), join(dir, 'local-snapshots.cjs'));
   const relay = spawn(process.execPath, [join(dir, 'relay.cjs'), dir, '--local', '--', process.execPath, '-e', script], { cwd: worktree, env: { ...process.env, AGENT_OS_RELAY_POLL_MS: '5' }, stdio: ['ignore', 'pipe', 'pipe'] });
   const exited = new Promise(resolve => relay.once('exit', resolve));
   const io = { out: '', err: '' };

@@ -7,6 +7,9 @@ test('a refresh requested after publish or handoff waits for a fresh snapshot in
   const snapshot = items => ({ available: true, items });
   const app = Object.assign(Object.create(CockpitApp.prototype), {
     lifetime: new AbortController(), reading: false, refreshAgain: false, refreshWaiters: [],
+    collabDefaults: { captureGeneration: () => 0, applySnapshot() {}, pruneSessions() {} },
+    followupExpanded: new Map(), dismissedCollabBars: new Map(), recentConfirmedCollab: new Map(),
+    syncSessionStream() {}, refreshCoreHealth() {},
     loadedOlderRounds: new Map(), summaryRounds: new Map(),
     collabStageVersion: new Map(), collabLatestSeq: new Map(), collabPatchInFlight: new Set(), collabNeedsReconcile: new Set(),
     expandedGoalContRounds: new Map(), goalExpanded: new Map(), goalEditing: new Map(), goalBudgetDrafts: new Map(), goalNotices: new Map(),
@@ -24,6 +27,7 @@ test('a refresh requested after publish or handoff waits for a fresh snapshot in
   assert.equal(newReadCompleted, false, 'the create flow must not proceed with the old snapshot');
   reads[1](snapshot([{ workItem: { id: 'new-session' }, stage: { attempts: 1 }, session: { rounds: [] } }]));
   await afterCreate;
+  assert.equal(app.loadError, '');
   assert.equal(app.data.items[0].workItem.id, 'new-session');
   assert.equal(newReadCompleted, true);
   assert.equal(app.reading, false);

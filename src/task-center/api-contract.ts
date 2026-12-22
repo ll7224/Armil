@@ -1,7 +1,18 @@
 import { accountApiPaths, accountPreview, engineCapabilities, engineModelPrefs, poolSummary, rotationNotice, sessionAccount, usageSummary } from './cockpit-account-contract.js';
+import {
+  COLLABORATION_DELIVERY_ACTIONS,
+  COLLABORATION_LIFECYCLE_MODES,
+  COLLABORATION_LIFECYCLE_PHASES,
+  COLLABORATION_PLAN_APPROVAL_POLICIES,
+  HIGH_RISK_TRIGGERS,
+  PLAN_APPROVAL_STATUSES,
+  PLAN_CHALLENGE_VERDICTS,
+  PLAN_RISK_LEVELS,
+  PLAN_SUBTASK_STATUSES,
+  PlanDecisionActionSchema,
+} from './collaboration-v4.js';
 import { FindingSchema } from './delegation-ipc.js';
 import { ENGINE_ID_PATTERN } from './engines/index.js';
-import { CoordinationActionInput, CoordinationConversationInput, CoordinationMessageInput } from './coordination-contract.js';
 /**
  * 管理 API 契约 (API Contract)
  *
@@ -10,12 +21,7 @@ import { CoordinationActionInput, CoordinationConversationInput, CoordinationMes
  * 使用 zod 3.25 自带的 zod/v4，因为它内置 JSON Schema 导出。
  */
 import { z } from 'zod/v4';
-import { ClassificationSchema } from './classifier.js';
-import { IssueScoreSchema } from './intake.js';
 import { STAGE_TEMPLATE_IDS, WORK_ITEM_TEMPLATES } from './templates.js';
-import { ConnectionDiagnosticsSchema } from './connection-diagnostics.js';
-import { ProjectPlanInputSchema } from './project-plans.js';
-import { InspectionSuggestionsSchema } from './project-inspection.js';
 import { SetupChangeSchema } from './setup.js';
 import { MODEL_PROVIDERS, UPSTREAM_AUTH_MODES } from './config.js';
 import { COCKPIT_PERMISSION_MODES, COCKPIT_SELECTABLE_PERMISSION_MODES } from './permission.js';
@@ -57,21 +63,6 @@ export const SetupSnapshotSchema = z.object({
     gitlabTokenSource: z.enum(['managed', 'environment']).optional() })),
   pricing: z.array(z.object({ provider: z.string(), model: z.string(), inputPerMTok: z.number(), outputPerMTok: z.number() }).passthrough()),
 }).meta({ id: 'SetupSnapshot' });
-export const RepositoryCheckSchema = z.object({
-  url: z.string(),
-  /** GitLab（D23）：表单里的令牌或环境变量名；都不填时用该项目已配置的令牌 */
-  token: z.string().min(1).max(8192).optional(), tokenEnv: z.string().regex(/^[A-Z_][A-Z0-9_]*$/).optional(),
-  apiBaseUrl: z.string().url().nullish(), caFile: z.string().min(1).max(1024).nullish(), baseBranch: z.string().min(1).max(200).optional(), projectId: z.string().optional(),
-}).meta({ id: 'RepositoryCheck' });
-export const RepositoryCheckResultSchema = z.object({ ok: z.boolean(), message: z.string(), expiresAt: z.string().optional().describe('GitLab 令牌到期日（YYYY-MM-DD）') }).meta({ id: 'RepositoryCheckResult' });
-
-const DiagnosticUsageSchema = z.object({ inputTokens: z.number(), outputTokens: z.number(), cacheReadTokens: z.number(), cacheWriteTokens: z.number() });
-export const ConnectionDiagnosticsResultSchema = z.object({ ok: z.boolean(), kind: z.string(), message: z.string(), latencyMs: z.number(), status: z.number().optional(),
-  models: z.array(z.string()).optional(), truncated: z.boolean().optional(), projectId: z.string().optional(),
-  results: z.array(z.object({ model: z.string(), ok: z.boolean(), kind: z.string(), message: z.string(), latencyMs: z.number(), status: z.number().optional(),
-    costUsd: z.number().optional().describe('按官方价折算；模型不在官方价格表中时省略'), metering: z.enum(['metered', 'estimated', 'unmeterable']).optional(), usage: DiagnosticUsageSchema.optional() })).optional(),
-}).meta({ id: 'ConnectionDiagnosticsResult' });
-
 /** 附件 id：内容的 SHA-256（十六进制），由 POST /api/v1/attachments 返回 */
 const AttachmentIdSchema = z.string().regex(/^[a-f0-9]{64}$/, '附件 id 无效');
 /** 附件的公开信息（不含本机路径与内容） */
@@ -150,6 +141,8 @@ export const CollaborationReviewerSpecSchema = z.object({
 
 export const CollaborationReturnTargetSchema = z.object({
   strategyScope: CollaborationStrategyScopeSchema.optional(),
+  lifecycleMode: z.enum(COLLABORATION_LIFECYCLE_MODES).optional(),
+  lifecycleScope: CollaborationStrategyScopeSchema.optional(),
   reviewers: z.array(CollaborationReviewerSpecSchema).max(4).optional(),
   enabled: z.boolean(),
   strategy: CollaborationStrategySchema,
@@ -170,6 +163,13 @@ const collaborationSettings = {
   confirmation: z.enum(['never', 'next', 'model', 'always']).optional(),
   confirmModels: z.array(z.string().max(160)).max(100).optional(),
   relayLimit: z.number().int().min(-1).max(4).optional(), maxRecoveries: z.number().int().min(0).max(6).optional(),
+  lifecycleMode: z.enum(COLLABORATION_LIFECYCLE_MODES).optional(),
+  lifecycleScope: CollaborationStrategyScopeSchema.optional(),
+  planApprovalPolicy: z.enum(COLLABORATION_PLAN_APPROVAL_POLICIES).optional(),
+  planChallengeRequired: z.boolean().optional(),
+  highRiskTriggers: z.array(z.enum(HIGH_RISK_TRIGGERS)).max(10).optional(),
+  deliveryAction: z.enum(COLLABORATION_DELIVERY_ACTIONS).optional(),
+  allowPlanWriteDelegation: z.boolean().optional(),
 };
 export const TaskCommandSchema = z.object({
   requestId: z.string().trim().min(1).max(160), revision: z.number().int().positive(), runNo: z.number().int().positive(), attemptNo: z.number().int().positive(),
@@ -251,7 +251,6 @@ export const WorkItemSchema = z.object({
   projectPlanId: z.string().optional(),
   dependencies: z.array(z.string()).optional(),
   status: z.enum(['pending', 'running', 'needs_attention', 'completed', 'failed']),
-  classification: ClassificationSchema.optional().describe('分类 Agent 的结论（仅供参考，模板由核心按规则确定）'),
   pullRequest: z.object({
     number: z.number().int(),
     url: z.string(),
@@ -331,227 +330,6 @@ export const TakeoverSnapshotSchema = z.object({
   modified: z.array(z.string()),
 }).meta({ id: 'TakeoverSnapshot' });
 
-/** 越界请求 */
-export const EscalationSchema = z.object({
-  id: z.string(),
-  projectId: z.string(),
-  workItemId: z.string(),
-  stageId: z.string(),
-  attempt: z.number().int(),
-  kind: z.enum(['network', 'agent', 'delivery', 'repair']).describe('network：依赖代理拒绝的域名；agent：Agent 主动申请；delivery：交付检查未通过；repair：自动修复达到上限'),
-  subject: z.string().describe('network 为主机名；agent 为申请事项摘要；delivery 为检查发现'),
-  detail: z.string().optional(),
-  status: z.enum(['pending', 'approved', 'rejected', 'dismissed']),
-  decisionNote: z.string().optional(),
-  decidedBy: z.string().optional().describe('决定人：桌面端为 admin，飞书为 feishu:<显示名>'),
-  createdAt: z.string(),
-  decidedAt: z.string().optional(),
-}).meta({ id: 'Escalation' });
-
-/** 依赖代理拒绝记录（按尝试汇总） */
-export const NetworkDenialSchema = z.object({
-  stageId: z.string(),
-  attempt: z.number().int(),
-  host: z.string(),
-  port: z.number().int(),
-  count: z.number().int(),
-  firstAt: z.string(),
-  lastAt: z.string(),
-}).meta({ id: 'NetworkDenial' });
-
-/** 批准或拒绝越界请求的请求体 */
-export const EscalationDecisionSchema = z.object({
-  note: z.string().trim().max(2_000).optional().describe('说明；批准时会写进重新开始的执行的提示词'),
-}).meta({ id: 'EscalationDecision' });
-
-/** 门禁审批 */
-export const GateApprovalSchema = z.object({
-  id: z.string(),
-  projectId: z.string(),
-  workItemId: z.string(),
-  stageId: z.string(),
-  gate: z.enum(['plan', 'merge', 'release']).describe('plan：方案审核；merge：合并门禁；release：发布门禁'),
-  subject: z.record(z.string(), z.unknown()).describe('审批对象：方案审核为 { artifactId, version, content }；合并门禁为 PR 与头提交；发布门禁为合并提交、目标环境与流水线配置'),
-  objectVersion: z.string().describe('审批对象版本。合并绑定仓库、PR、目标分支、头提交和 CI/测试证据；发布绑定合并提交、环境和工作流等。版本变更后旧审批作废'),
-  evidence: z.record(z.string(), z.unknown()).describe('证据：CI 结论、测试结果、修复轮次、预览地址'),
-  status: z.enum(['pending', 'approved', 'rejected', 'changes_requested', 'stopped', 'superseded']),
-  decidedBy: z.string().optional(),
-  decisionNote: z.string().optional(),
-  createdAt: z.string(),
-  decidedAt: z.string().optional(),
-}).meta({ id: 'GateApproval' });
-
-/** 产品阶段产物：带版本的 Markdown 方案，或一轮澄清问题 */
-export const ProductArtifactSchema = z.object({
-  id: z.string(),
-  projectId: z.string(),
-  workItemId: z.string(),
-  stageId: z.string(),
-  attempt: z.number().int().describe('产生它的尝试次数'),
-  kind: z.enum(['plan', 'clarification']),
-  version: z.number().int().describe('同一工作项内按种类递增：方案第 N 版、第 N 轮澄清'),
-  content: z.string().describe('Markdown：方案全文，或澄清问题列表'),
-  questions: z.array(z.string()).optional().describe('澄清问题（仅 clarification）'),
-  questionOptions: z.array(z.object({ choices: z.array(z.string()), recommended: z.number().int(), reason: z.string().optional() }).nullable()).optional()
-    .describe('各问题的单选选项，与 questions 一一对应；没有选项的问题为 null'),
-  answers: z.array(z.string()).optional().describe('管理员的回答，与 questions 一一对应'),
-  answerKinds: z.array(z.enum(['recommended', 'option', 'custom'])).optional().describe('各回答的来源：采纳推荐、选了其他选项、自己填写'),
-  status: z.enum(['submitted', 'pending', 'answered', 'superseded']).describe('方案恒为 submitted（去向看方案审核）；澄清为 pending / answered，被同阶段更新的产物取代时为 superseded'),
-  createdAt: z.string(),
-  answeredAt: z.string().optional(),
-  answeredBy: z.string().optional().describe('作答人：桌面端为 admin，飞书为 feishu:<显示名>'),
-}).meta({ id: 'ProductArtifact' });
-
-/** 工作项讨论区的一条消息 */
-export const DiscussionMessageSchema = z.object({
-  id: z.string(),
-  projectId: z.string(),
-  workItemId: z.string(),
-  seq: z.number().int().describe('工作项内从 1 递增'),
-  role: z.enum(['admin', 'agent']),
-  agentId: z.string().optional(),
-  body: z.string(),
-  toolCalls: z.array(z.object({ name: z.string(), input: z.record(z.string(), z.unknown()) })).optional()
-    .describe('回复过程中调用的只读工具（只含工具名与参数，不含读到的内容）'),
-  artifactId: z.string().optional().describe('这条回复提交的方案'),
-  replyStatus: z.enum(['pending', 'replied', 'failed']).optional().describe('管理员消息的回复状态'),
-  replyError: z.string().optional(),
-  createdAt: z.string(),
-  updatedAt: z.string(),
-}).meta({ id: 'DiscussionMessage' });
-
-export const ProjectDiscussionMessageSchema = DiscussionMessageSchema.omit({ workItemId: true, artifactId: true }).extend({inspection:z.boolean().optional(),inspectionCommit:z.string().optional()}).meta({ id: 'ProjectDiscussionMessage' });
-export const ProjectPlanSchema = z.object({ ...ProjectPlanInputSchema.shape, id:z.string(),projectId:z.string(),messageId:z.string(),version:z.number().int(),
-  status:z.enum(['pending','approved','rejected','changes_requested','superseded']),workItems:z.record(z.string(),z.string()),createdAt:z.string(),decidedAt:z.string().optional(),decidedBy:z.string().optional(),decisionNote:z.string().optional() }).meta({id:'ProjectPlan'});
-export const ProjectPlanDecisionSchema = z.object({version:z.number().int().positive(),decision:z.enum(['approved','rejected','changes_requested']),note:z.string().trim().max(4000).optional()}).strict().superRefine((input,ctx)=>{
-  if(input.decision==='changes_requested'&&!input.note)ctx.addIssue({code:'custom',path:['note'],message:'请填写需要修改的内容'});
-}).meta({id:'ProjectPlanDecision'});
-export const ProjectSuggestionSchema = InspectionSuggestionsSchema.shape.suggestions.element.extend({
-  id:z.string(),projectId:z.string(),messageId:z.string(),commit:z.string(),status:z.enum(['proposed','accepted','rejected']),
-  workItemId:z.string().optional(),createdAt:z.string(),decidedAt:z.string().optional(),
-}).meta({id:'ProjectSuggestion'});
-export const ProjectInspectionSchema = z.object({scope:z.string().trim().min(1).max(4000)}).strict().meta({id:'ProjectInspection'});
-export const ProjectSuggestionsDecisionSchema = z.object({ids:z.array(z.string().min(1)).min(1).max(20),decision:z.enum(['accepted','rejected'])}).strict().meta({id:'ProjectSuggestionsDecision'});
-export const ProjectReviewsSchema = z.object({plans:z.array(ProjectPlanSchema),suggestions:z.array(ProjectSuggestionSchema)}).meta({id:'ProjectReviews'});
-export const ProjectSuggestionsSchema = z.object({suggestions:z.array(ProjectSuggestionSchema)}).meta({id:'ProjectSuggestions'});
-export const ProjectDiscussionSchema = z.object({ messages: z.array(ProjectDiscussionMessageSchema), plans:z.array(ProjectPlanSchema), suggestions:z.array(ProjectSuggestionSchema) }).meta({ id: 'ProjectDiscussion' });
-
-/** 工作项讨论区 */
-export const DiscussionSchema = z.object({
-  messages: z.array(DiscussionMessageSchema),
-  canSubmitPlan: z.boolean().describe('产品阶段正在等待讨论：产品经理可在讨论中提交方案'),
-}).meta({ id: 'Discussion' });
-
-/** 在讨论区发言的请求体 */
-export const DiscussionPostSchema = z.object({
-  body: z.string().trim().min(1, '请输入内容').max(8_000, '一条消息最多 8000 字'),
-}).meta({ id: 'DiscussionPost' });
-
-/** Issue 候选的一次评分 */
-export const CandidateScoreSchema = z.object({
-  id: z.string(),
-  candidateId: z.string(),
-  sourceVersion: z.string(),
-  round: z.number().int().describe('管理员要求重评的轮次'),
-  score: z.number().int(),
-  verdict: IssueScoreSchema,
-  provider: z.string(),
-  model: z.string(),
-  promptVersion: z.string(),
-  createdAt: z.string(),
-}).meta({ id: 'CandidateScore' });
-
-/** Issue 候选 */
-export const IssueCandidateSchema = z.object({
-  id: z.string(),
-  projectId: z.string(),
-  platform: z.string(),
-  repoId: z.string().describe('仓库稳定 id'),
-  repo: z.string().describe('owner/repo'),
-  number: z.number().int(),
-  url: z.string(),
-  title: z.string(),
-  body: z.string(),
-  labels: z.array(z.string()),
-  author: z.string(),
-  authorRole: z.string().describe('作者在仓库中的角色；none 表示非协作者'),
-  sourceAuthorized: z.boolean().describe('来源授权：维护者创建，或带可信标签'),
-  authorizationReason: z.string(),
-  issueState: z.enum(['open', 'closed']),
-  sourceVersion: z.string(),
-  sourceUpdatedAt: z.string(),
-  status: z.enum(['pending', 'suggested', 'admitted', 'rejected', 'closed']).describe('pending 待评估；suggested 建议区；admitted 已生成工作项；rejected 已拒绝；closed 准入前已关闭'),
-  reason: z.string().optional().describe('进入建议区的原因，或待评估卡住的原因'),
-  scoreRound: z.number().int(),
-  latestScore: CandidateScoreSchema.optional(),
-  scoreCurrent: z.boolean().describe('latestScore 是否针对当前源版本与轮次'),
-  workItemId: z.string().optional(),
-  decidedBy: z.string().optional().describe('auto 表示自动准入'),
-  decisionNote: z.string().optional(),
-  decidedAt: z.string().optional(),
-  createdAt: z.string(),
-  updatedAt: z.string(),
-}).meta({ id: 'IssueCandidate' });
-
-/** 项目的 Issue 准入状态 */
-export const IntakeStateSchema = z.object({
-  projectId: z.string(),
-  mode: z.enum(['shadow', 'active']).describe('shadow：影子模式，只评分、不自动准入；active：按阈值自动准入'),
-  threshold: z.number().int().optional().describe('生效的自动准入阈值；影子模式下没有'),
-  startedAt: z.string(),
-  activatedAt: z.string().optional(),
-  activatedBy: z.string().optional().describe('admin：管理员确认；config：配置关闭了影子模式'),
-  skipped: z.boolean().describe('是否跳过影子模式直接使用配置阈值'),
-  updatedAt: z.string(),
-}).meta({ id: 'IntakeState' });
-
-/** 项目的收录概况：准入模式、影子模式进度与校准统计 */
-export const IntakeReportSchema = z.object({
-  projectId: z.string(),
-  mode: z.enum(['not_started', 'shadow', 'active']).describe('not_started：还没有执行过收录'),
-  threshold: z.number().int().optional(),
-  configThreshold: z.number().int().describe('配置中的阈值，跳过影子模式时使用'),
-  state: IntakeStateSchema.optional(),
-  shadow: z.object({
-    endsAt: z.string().describe('按天数结束的时间'),
-    scoredCandidates: z.number().int(),
-    targetCandidates: z.number().int(),
-    complete: z.boolean().describe('已达到天数或候选数（先到为准），可以确认阈值'),
-  }).optional(),
-  calibration: z.object({
-    approved: z.number().int(),
-    rejected: z.number().int(),
-    approvedUnauthorized: z.number().int().describe('管理员批准但来源未授权：无论阈值多少都不会自动准入'),
-    rows: z.array(z.object({
-      threshold: z.number().int(),
-      wouldAdmit: z.number().int(),
-      falseAdmits: z.number().int().describe('误放：会被自动准入、但管理员拒绝了'),
-      misses: z.number().int().describe('漏放：管理员批准且来源获准、但评分低于阈值'),
-    })),
-    recommended: z.number().int().optional().describe('误放 + 漏放最少的阈值（并列取更高）'),
-  }),
-}).meta({ id: 'IntakeReport' });
-
-/** 确认自动准入阈值的请求体 */
-export const ThresholdConfirmSchema = z.object({
-  threshold: z.number().int().min(0).max(100),
-}).meta({ id: 'ThresholdConfirm' });
-
-/** 对候选作决定的请求体 */
-export const CandidateDecisionSchema = z.object({
-  note: z.string().trim().max(2_000).optional(),
-}).meta({ id: 'CandidateDecision' });
-
-/** 回答一轮澄清的请求体 */
-export const ClarificationAnswerSchema = z.object({
-  answers: z.array(z.string().trim().min(1, '每个问题都需要回答').max(4_000)).min(1).describe('与问题一一对应'),
-}).meta({ id: 'ClarificationAnswer' });
-
-/** 对门禁审批作决定的请求体 */
-export const GateDecisionSchema = z.object({
-  note: z.string().trim().max(4_000).optional().describe('说明；要求修改时会作为反馈写进下一轮研发的提示词'),
-}).meta({ id: 'GateDecision' });
-
 /** 工作项的提交与 diff 摘要：worktree 删除后仍可查看 */
 export const DiffSummarySchema = z.object({
   workItemId: z.string(),
@@ -590,108 +368,12 @@ export const WorkItemControlsSchema = z.object({
   agents: z.array(z.object({ id: z.string(), role: z.string(), engine: z.string(), provider: z.string(), model: z.string(), connectionId: z.string().optional(), reason: z.string().optional() })).optional(),
 }).meta({ id: 'WorkItemControls' });
 
-export const ReleaseReceiptInputSchema = z.object({
-  stageId: z.string().min(1), attempt: z.number().int().positive(), operationKey: z.string().min(1).max(512),
-  runId: z.number().int().positive().nullable()
-    .describe('原派发的 Actions 运行编号；null 表示已在 Actions 核对、这条意图没有对应的运行（按平台拒绝派发处理，重试后须重新批准）'),
-  note: z.string().trim().min(1).max(2000).describe('核对说明，必填'),
-}).strict().meta({ id: 'ReleaseReceiptInput' });
-const MissingReleaseReceiptSchema = z.object({
-  stageId: z.string(), attempt: z.number().int(), operationKey: z.string(), repo: z.string(), workflow: z.string(),
-  environment: z.string(), sha: z.string(), ref: z.string(), dispatchedAt: z.string(),
-}).meta({ id: 'MissingReleaseReceipt' });
-
-/** 追加执行要求（PC-02）：先阻挡旧方向，确认旧执行退出后再载入 */
-export const WorkItemInstructionInputSchema = z.object({
-  clientKey: z.string().trim().min(1).max(200).describe('幂等键：网络重试沿用原键；同键不同内容返回 409'),
-  expectedControlVersion: z.number().int().positive().describe('调用方看到的工作项 controlVersion；与当前不符返回 409，不会覆盖他人的修改'),
-  body: z.string().trim().min(1).max(20_000),
-  mode: z.enum(['constraint', 'replan']).default('constraint')
-    .describe('constraint：补充约束，旧执行退出后直接载入；replan：改变方案，旧执行退出后等管理员批准'),
-}).strict().meta({ id: 'WorkItemInstructionInput' });
-
-export const WorkItemInstructionSchema = z.object({
-  id: z.string(), workItemId: z.string(), clientKey: z.string(), body: z.string(),
-  mode: z.enum(['constraint', 'replan']), actor: z.string(),
-  controlVersion: z.number().int().describe('本指令建立的控制版本'),
-  inputRevision: z.number().int().optional().describe('载入的输入版本；应用前没有'),
-  status: z.enum(['pausing', 'awaiting_approval', 'applied', 'loaded', 'verified', 'rejected', 'superseded'])
-    .describe('pausing：已阻挡、正在中止并确认旧执行退出；awaiting_approval：等批准改变方案；applied：等新尝试；loaded：新尝试已带着要求开始（不是已完成）；verified：载入后测试通过或任务完成；rejected：改变方案被拒绝；superseded：任务被停止'),
-  stoppedStageId: z.string().optional(), stoppedAttempt: z.number().int().optional().describe('被中止的尝试'),
-  exitError: z.string().optional().describe('最近一次没能确认旧执行退出的原因；任务保持暂停，之后自动再试'),
-  exitConfirmedAt: z.string().optional(),
-  exitLocation: z.string().optional().describe('旧执行实际停在哪里：远端尝试的未提交文件保留在那台机器上的位置（不是核心副本）'),
-  targetWorkItemId: z.string().describe('载入本指令的工作项：通常是原任务；已合并或已完成的任务为新建的修正任务'),
-  loadedStageId: z.string().optional(), loadedAttempt: z.number().int().optional(),
-  verifiedNote: z.string().optional().describe('核验依据'),
-  decidedBy: z.string().optional(), decisionNote: z.string().optional(),
-  createdAt: z.string(), updatedAt: z.string(),
-}).meta({ id: 'WorkItemInstruction' });
-
-export const WorkItemInstructionDecisionSchema = z.object({
-  decision: z.enum(['approved', 'rejected']),
-  note: z.string().trim().max(2000).optional(),
-}).strict().meta({ id: 'WorkItemInstructionDecision' });
-
-/** 任务关系（PC-03）：context 交付来源结论的固定版本（不阻止执行），depends_on 等来源完整完成；可以跨项目 */
-export const WorkItemRelationInputSchema = z.object({
-  kind: z.enum(['context', 'depends_on']),
-  sourceWorkItemId: z.string().min(1),
-  targetWorkItemId: z.string().min(1),
-  reason: z.string().trim().min(1).max(2_000),
-  evidence: z.string().trim().max(4_000).optional(),
-  affectsCommitments: z.boolean().optional().describe('会改变目标、业务优先级或交付承诺：先等管理员批准'),
-  clientKey: z.string().trim().min(1).max(200).optional().describe('幂等键：同键同内容返回原关系，同键不同内容 409'),
-}).strict().meta({ id: 'WorkItemRelationInput' });
-
-export const WorkItemRelationSchema = z.object({
-  id: z.string(), kind: z.enum(['context', 'depends_on']), sourceWorkItemId: z.string(), targetWorkItemId: z.string(),
-  reason: z.string(), origin: z.enum(['admin', 'coordination']), evidence: z.string().optional(), actor: z.string(), clientKey: z.string().optional(),
-  status: z.enum(['awaiting_decision', 'active', 'rejected', 'removed']),
-  decidedBy: z.string().optional(), decisionNote: z.string().optional(),
-  pinned: z.object({ stageId: z.string(), attempt: z.number().int(), digest: z.string(), summary: z.string(), at: z.string() }).optional()
-    .describe('来源结论的固定版本：来源任务完成后固定；目标载入后不再替换'),
-  sourceChangedAt: z.string().optional().describe('目标载入后来源又产生了不同的结论：只标记，不替换'),
-  delivered: z.object({ stageId: z.string(), attempt: z.number().int(), inputRevision: z.number().int(), digest: z.string(), at: z.string() }).optional()
-    .describe('已送达：目标的哪次尝试载入了哪个版本'),
-  adopted: z.object({ stageId: z.string(), attempt: z.number().int(), evidence: z.string(), at: z.string() }).optional()
-    .describe('已采用：目标在结果里声明 CONTEXT_USED 的那次尝试与原文；只送达不算采用'),
-  removedReason: z.string().optional(),
-  createdAt: z.string(), updatedAt: z.string(),
-}).meta({ id: 'WorkItemRelation' });
-
-export const WorkItemRelationDecisionSchema = z.object({
-  decision: z.enum(['approved', 'rejected']),
-  note: z.string().trim().max(2000).optional(),
-}).strict().meta({ id: 'WorkItemRelationDecision' });
-
-export const WorkItemRelationRemoveSchema = z.object({ reason: z.string().trim().min(1).max(2000) }).strict().meta({ id: 'WorkItemRelationRemove' });
-
-/** 发布任务时按阶段能力可选的执行 Agent（#90）；reason 为当前不可用原因 */
-export const PublishAgentOptionsSchema = z.object({
-  options: z.array(z.object({
-    capability: z.string(),
-    agents: z.array(z.object({ id: z.string(), role: z.string(), engine: z.string(), provider: z.string(), model: z.string(),
-      connectionId: z.string().optional(), reason: z.string().optional() })),
-  })),
-}).meta({ id: 'PublishAgentOptions' });
-
-/** 工作项详情：带全部阶段、越界请求、门禁审批与网络拒绝记录 */
+/** 工作项详情：带全部阶段、diff 摘要、清理任务与受阻控制 */
 export const WorkItemDetailSchema = WorkItemSchema.extend({
   stages: z.array(StageTaskSchema),
-  escalations: z.array(EscalationSchema),
-  gates: z.array(GateApprovalSchema),
-  artifacts: z.array(ProductArtifactSchema).describe('产品阶段的方案与澄清，按创建顺序'),
-  networkDenials: z.array(NetworkDenialSchema),
   diffSummary: DiffSummarySchema.optional().describe('工作项结束后记录；worktree 删除后仍可查看'),
   cleanups: z.array(CleanupTaskSchema),
   controls: WorkItemControlsSchema.optional(),
-  missingReleaseReceipt: MissingReleaseReceiptSchema.optional(),
-  instructions: z.array(WorkItemInstructionSchema).default([]).describe('运行中追加的要求，按收到的顺序'),
-  relations: z.array(WorkItemRelationSchema).default([]).describe('与本任务相关的关系（本任务是来源或目标），按登记顺序'),
-  inputManifests: z.record(z.string(), z.object({ inputRevision: z.number().int(), contexts: z.array(z.object({
-    relationId: z.string(), sourceWorkItemId: z.string(), sourceStageId: z.string(), sourceAttempt: z.number().int(), digest: z.string() })) }))
-    .default({}).describe('各阶段最近一次尝试的输入清单：输入版本与载入的资料固定版本'),
 }).meta({ id: 'WorkItemDetail' });
 
 export const ProjectSummarySchema = z.object({
@@ -705,69 +387,6 @@ export const SnapshotSchema = z.object({
   seq: z.number().int().describe('快照对应的最新事件序号；订阅 /events 时作为 lastEventId 传入'),
   workItems: z.array(WorkItemSchema.extend({ stages: z.array(StageTaskSchema) })),
 }).meta({ id: 'Snapshot' });
-
-/** 用量汇总（D21 只统计、不限额）：costUsd 只含能按官方价折算的调用，费用未知的调用单独列出 */
-const TokenTotalsSchema = z.object({ inputTokens: z.number().int(), outputTokens: z.number().int(),
-  cacheReadTokens: z.number().int(), cacheWriteTokens: z.number().int() });
-const UsageTotalsSchema = z.object({
-  calls: z.number().int(),
-  costUsd: z.number().describe('按官方价格表折算的费用合计；不含费用未知的调用'),
-  tokens: TokenTotalsSchema.describe('全部调用的 token 合计（含费用未知的调用）；inputTokens 只含未命中缓存的部分'),
-  unmeterableCalls: z.number().int().describe('响应缺少用量、标记为无法计量的调用数'),
-  unpriced: TokenTotalsSchema.extend({ calls: z.number().int() }).describe('费用未知的调用：模型不在官方价格表中，或成功响应缺少用量、连接中断'),
-});
-
-/** 项目模型用量概览；金额单位为美元，只用于统计 */
-export const ProjectUsageSchema = UsageTotalsSchema.extend({
-  projectId: z.string(),
-  global: UsageTotalsSchema,
-  recent: z.array(z.object({
-    projectId: z.string(),
-    workItemId: z.string().optional(),
-    stageId: z.string().optional(),
-    connectionId: z.string().optional(),
-    attempt: z.number().int().optional(),
-    provider: z.enum(MODEL_PROVIDERS),
-    model: z.string(),
-    statusCode: z.number().int(),
-    inputTokens: z.number().int(),
-    outputTokens: z.number().int(),
-    cacheReadTokens: z.number().int(),
-    cacheWriteTokens: z.number().int(),
-    costUsd: z.number().nullable().describe('费用未知时为 null：模型不在官方价格表中，或响应缺少用量'),
-    metering: z.enum(['metered', 'estimated', 'unmeterable']),
-    createdAt: z.string(),
-  })).describe('最近 20 次调用，新的在前'),
-}).meta({ id: 'ProjectUsage' });
-
-/** 用量总览：所有项目合计 + 各项目合计（没有调用记录的项目不出现） */
-export const UsageOverviewSchema = z.object({
-  global: UsageTotalsSchema,
-  coordination: UsageTotalsSchema,
-  projects: z.array(UsageTotalsSchema.extend({ projectId: z.string() })),
-}).meta({ id: 'UsageOverview' });
-
-/** 进度图（偃师大厅）：每个任务停在哪个阶段、什么状态、从何时到何时；由核心从事件历史重放得出 */
-export const ProgressSchema = z.object({
-  since: z.string(),
-  now: z.string().describe('生成快照的时刻：最后一段画到这里'),
-  items: z.array(z.object({
-    id: z.string(), projectId: z.string(), title: z.string(), status: z.enum(['pending', 'running', 'needs_attention', 'completed', 'failed']),
-    stoppedAt: z.string().optional(), archivedAt: z.string().optional(), createdAt: z.string(), updatedAt: z.string(),
-    incomplete: z.boolean().describe('较早的事件已清理，起点之前的时刻不完整'),
-    reason: z.string().optional().describe('当前等待或待人处理的原因'),
-    segments: z.array(z.object({
-      stageKey: z.string().describe('核心的阶段标识；任务完成后为 done'),
-      state: z.enum(['queued', 'running', 'waiting', 'failed', 'done']),
-      attempt: z.number().int(),
-      agentId: z.string().optional(),
-      startedAt: z.string(),
-      endedAt: z.string().nullable().describe('还在这一段时为 null'),
-      returned: z.string().optional().describe('这一段之后退回了更早的阶段（返工）的原因'),
-    })),
-  })),
-  relations: z.array(WorkItemRelationSchema.pick({ id: true, kind: true, sourceWorkItemId: true, targetWorkItemId: true, status: true })),
-}).meta({ id: 'Progress' });
 
 /** 阶段某次尝试的执行日志（容器原始输出）；过长时只返回末尾部分 */
 export const StageLogSchema = z.object({
@@ -1089,27 +708,6 @@ export const StageApprovalSchema = z.object({
   safetyHits: z.array(SafetyRedlineHitSchema).optional().describe('CD2-04：命中的协作子任务绝对安全红线列表'),
 }).meta({ id: 'StageApproval' });
 
-/** 执行中的 Agent 在做什么（大厅 L6 的第一步：旁观） */
-export const StageActivitySchema = z.object({
-  stageId: z.string(), stageKey: z.string(), attempt: z.number().int(), agentId: z.string().optional(), engine: z.string(),
-  running: z.boolean().describe('这次尝试是否还在执行'),
-  steps: z.array(z.discriminatedUnion('kind', [
-    z.object({ kind: z.literal('text'), text: z.string() }),
-    z.object({ kind: z.literal('tool'), id: z.string(), label: z.string(), detail: z.string().optional(), status: z.enum(['running', 'ok', 'failed']) }),
-    z.object({ kind: z.literal('result'), text: z.string() }),
-    z.object({ kind: z.literal('error'), text: z.string() }),
-    z.object({ kind: z.literal('interrupted') }).describe('被接管的人打断的一轮（PC-07），不是执行出错'),
-  ])),
-  input: z.object({ available: z.boolean(), reason: z.string().optional(),
-    sent: z.array(z.object({ seq: z.number().int(), text: z.string(), at: z.string(), actor: z.string().optional(), delivered: z.boolean(), attachments: z.array(AttachmentSchema).optional() })) })
-    .optional().describe('运行中输入（PC-07 第一片）：能否补充消息、不能时的原因，以及补充过的消息与是否已送达'),
-  takeover: z.object({ available: z.boolean(), reason: z.string().optional(), by: z.string().optional(), at: z.string().optional() })
-    .describe('直接接管（PC-07）：能否接管、不能时的原因；by / at 表示正在被谁接管'),
-  approvals: z.array(StageApprovalSchema).optional().describe('接管期间白名单外的工具调用交给人审批（PC-07 第三片）；pending 的等接管的人决定'),
-  resumedFrom: z.number().int().optional().describe('这次尝试接着第几次尝试的会话（PC-07 第五片）'),
-  resume: z.object({ available: z.boolean(), reason: z.string().optional() }).optional()
-    .describe('能否接着这次执行的会话重新执行（PC-07 第五片）：只在阶段受阻、看的是最近一次尝试时给出'),
-}).meta({ id: 'StageActivity' });
 
 const SessionInputSchema = z.object({ seq: z.number().int(), text: z.string(), at: z.string(), delivered: z.boolean(), attempt: z.number().int().positive().optional(), attachments: z.array(AttachmentSchema).optional(), skills: z.array(SessionInputSkillSchema).optional(), actor: z.string().optional(), clientMessageId: z.string().optional(), injectedMidTurn: z.boolean().optional(), insertedAfterStepId: z.string().optional(), injectionKind: z.enum(['native-steer', 'interrupt-redirect']).optional() });
 export const SessionQueuedInputSchema = z.object({
@@ -1414,6 +1012,82 @@ export const ChainExecutionSummarySchema = z.object({
   usage: CollaborationUsageSummarySchema,
 }).meta({ id: 'ChainExecutionSummary' });
 
+export const PlanSubtaskSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  status: z.enum(PLAN_SUBTASK_STATUSES),
+  owner: z.string().optional(),
+  delegationId: z.string().optional(),
+  files: z.array(z.string()).optional(),
+  verification: z.string().optional(),
+  note: z.string().optional(),
+  updatedAt: z.string().optional(),
+}).meta({ id: 'PlanSubtask' });
+
+export const PlanOpenQuestionSchema = z.object({
+  id: z.string(),
+  question: z.string(),
+  options: z.array(z.string()).optional(),
+  recommendation: z.string().optional(),
+  answer: z.string().optional(),
+}).meta({ id: 'PlanOpenQuestion' });
+
+export const CollaborationPlanSchema = z.object({
+  version: z.number().int().positive(),
+  goalSummary: z.string(),
+  architectureSummary: z.string().optional(),
+  subtasks: z.array(PlanSubtaskSchema),
+  affectedAreas: z.array(z.string()),
+  riskLevel: z.enum(PLAN_RISK_LEVELS),
+  riskFactors: z.array(z.string()),
+  triggeredHighRisks: z.array(z.enum(HIGH_RISK_TRIGGERS)),
+  openQuestions: z.array(PlanOpenQuestionSchema),
+  challengeDelegationId: z.string().optional(),
+  challengeVerdict: z.enum(PLAN_CHALLENGE_VERDICTS).optional(),
+  challengeSummary: z.string().optional(),
+  approvalStatus: z.enum(PLAN_APPROVAL_STATUSES),
+  escalationReasons: z.array(z.string()),
+  approvedBy: z.string().optional(),
+  approvedAt: z.string().optional(),
+  userNote: z.string().optional(),
+  submittedAt: z.string(),
+  updatedAt: z.string(),
+}).meta({ id: 'CollaborationPlan' });
+
+export const CollaborationDeliveryTestResultSchema = z.object({
+  command: z.string(),
+  passed: z.boolean(),
+  summary: z.string().optional(),
+}).meta({ id: 'CollaborationDeliveryTestResult' });
+
+export const CollaborationDeliveryReportSchema = z.object({
+  summary: z.string(),
+  testCommands: z.array(CollaborationDeliveryTestResultSchema),
+  reviewDelegationIds: z.array(z.string()),
+  changedFilesCount: z.number().int().nonnegative().optional(),
+  branchName: z.string().optional(),
+  commitSha: z.string().optional(),
+  commitNote: z.string().optional(),
+  readyForAccept: z.boolean(),
+  deliveredAt: z.string(),
+}).meta({ id: 'CollaborationDeliveryReport' });
+
+export const CollaborationLifecycleStateSchema = z.object({
+  chainId: z.string(),
+  phase: z.enum(COLLABORATION_LIFECYCLE_PHASES),
+  plan: CollaborationPlanSchema.optional(),
+  deliveryReport: CollaborationDeliveryReportSchema.optional(),
+  updatedAt: z.string(),
+}).meta({ id: 'CollaborationLifecycleState' });
+
+export const StageCollaborationPlanDecisionSchema = z.object({
+  action: PlanDecisionActionSchema,
+  chainId: z.string().trim().min(1).max(128),
+  planVersion: z.number().int().positive(),
+  answers: z.record(z.string().min(1).max(32), z.string().trim().max(2000)).optional(),
+  note: z.string().trim().max(2000).optional(),
+}).strict().meta({ id: 'StageCollaborationPlanDecision' });
+
 export const SessionCollaborationStateSchema = z.object({
   deliveryGap: z.string().optional(),
   deliveryGapDelegationIds: z.array(z.string()).optional(),
@@ -1429,6 +1103,7 @@ export const SessionCollaborationStateSchema = z.object({
   blockedDelegationIds: z.array(z.string()).optional(),
   pendingApprovals: z.array(DelegationPendingApprovalSchema).optional(),
   delegations: z.array(DelegationRecordSchema),
+  lifecycle: CollaborationLifecycleStateSchema.optional(),
   envReady: z.boolean().optional(),
   pendingRestartNotice: z.string().optional(),
 }).meta({ id: 'SessionCollaborationState' });
@@ -1804,78 +1479,34 @@ export const CockpitSchema = z.object({
   actorLabels: z.record(z.string(), z.string()).optional().describe('各会话轮次输入涉及的设备 actor 最小显示名映射（mobile:* / desktop:* -> deviceName）'),
 }).meta({ id: 'Cockpit' });
 
-/** 审批规则的一条代办（大厅 L7）：命中的条件、证据快照，以及登记 / 执行 / 撤销 / 跳过 */
-export const PolicyActionSchema = z.object({
-  id: z.string(), projectId: z.string(), workItemId: z.string(),
-  rule: z.enum(['clarification', 'merge-low-risk', 'escalation-known-host', 'blocked-retry']),
-  objectKey: z.string().describe('对象及其版本：同一对象同一版本只代办一次'),
-  action: z.enum(['approve-gate', 'approve-escalation', 'retry', 'answer']), targetId: z.string(),
-  input: z.record(z.string(), z.unknown()).optional(),
-  conditions: z.array(z.string()).describe('命中的条件'), evidence: z.record(z.string(), z.unknown()).describe('登记时的证据快照'),
-  status: z.enum(['scheduled', 'done', 'revoked', 'skipped']).describe('scheduled：到 executeAt 再核对一次才执行，期间可撤销'),
-  executeAt: z.string(), reason: z.string().optional().describe('跳过或撤销的原因'),
-  createdAt: z.string(), decidedAt: z.string().optional(), decidedBy: z.string().optional(),
-}).meta({ id: 'PolicyAction' });
-
-/** 打开或关闭某个项目的一条审批规则 */
-export const PolicySetSchema = z.object({
-  projectId: z.string().min(1), rule: z.string().min(1), enabled: z.boolean(),
-}).strict().meta({ id: 'PolicySet' });
-
-/** 审批规则：规则表（含不能打开与锁定的类别）、各项目开关、最近的代办 */
-export const PoliciesSchema = z.object({
-  catalog: z.array(z.object({ category: z.string(), rule: z.string().optional(), locked: z.boolean().optional(), condition: z.string() })),
-  policies: z.array(z.object({ projectId: z.string(), rule: z.string(), enabled: z.boolean(), updatedAt: z.string().optional(), updatedBy: z.string().optional() })),
-  actions: z.array(PolicyActionSchema),
-}).meta({ id: 'Policies' });
-
 /** SSE 事件：payload 为变更后的完整实体；stage_task.updated 按「有则更新、无则插入」处理 */
 export const TaskEventSchema = z.discriminatedUnion('type', [
+  z.object({ seq:z.number().int(), type:z.literal('cockpit.projects.updated'), createdAt:z.string(), payload:z.object({action:z.string(),projectIds:z.array(z.string())}) }),
   z.object({ seq:z.number().int(), type:z.literal('cockpit.engines.updated'), createdAt:z.string(), payload:z.object({action:z.string(),engines:z.array(z.string())}) }),
   z.object({ seq:z.number().int(), type:z.literal('cockpit.accounts.updated'), createdAt:z.string(), payload:z.object({action:z.string(),engines:z.array(z.string()),accountIds:z.array(z.string())}) }),
-  z.object({ seq:z.number().int(), type:z.literal('coordination.updated'), createdAt:z.string(), payload:z.object({conversationId:z.string()}) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.created'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema, stages: z.array(StageTaskSchema) }) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.updated'), createdAt: z.string(), payload: z.object({ workItem: WorkItemSchema, collaborationOnly: z.boolean().optional(), actor: z.string().optional() }) }),
   z.object({ seq: z.number().int(), type: z.literal('stage_task.updated'), createdAt: z.string(), payload: z.object({ stageTask: StageTaskSchema, route: z.object({provider:z.string(),model:z.string(),engine:z.string(),connectionId:z.string().optional()}).optional() }) }),
-  z.object({ seq: z.number().int(), type: z.literal('escalation.updated'), createdAt: z.string(), payload: z.object({ escalation: EscalationSchema }) }),
-  z.object({ seq: z.number().int(), type: z.literal('gate.updated'), createdAt: z.string(), payload: z.object({ gate: GateApprovalSchema }) }),
-  z.object({ seq: z.number().int(), type: z.literal('artifact.updated'), createdAt: z.string(), payload: z.object({ artifact: ProductArtifactSchema }) }),
-  z.object({ seq: z.number().int(), type: z.literal('discussion.updated'), createdAt: z.string(), payload: z.object({ message: DiscussionMessageSchema }) }),
-  z.object({ seq: z.number().int(), type: z.literal('project_discussion.updated'), createdAt: z.string(), payload: z.object({ message: ProjectDiscussionMessageSchema }) }),
-  z.object({seq:z.number().int(),type:z.literal('project_suggestion.updated'),createdAt:z.string(),payload:z.object({suggestion:ProjectSuggestionSchema})}),
-  z.object({ seq: z.number().int(), type: z.literal('project_plan.updated'), createdAt: z.string(), payload: z.object({ plan:ProjectPlanSchema }) }),
-  z.object({ seq: z.number().int(), type: z.literal('candidate.updated'), createdAt: z.string(), payload: z.object({ candidate: IssueCandidateSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.archived'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), archived: z.boolean(), actor: z.string() })
     .describe('归档或取消归档任务；工作项本身的变化另见 work_item.updated') }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.deleted'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), actor: z.string() })
     .describe('删除驾驶舱会话工作项；桌面端看板据此移除') }),
   z.object({ seq: z.number().int(), type: z.literal('work_item.controlled'), createdAt: z.string(), payload: z.object({ workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), action: z.enum(['retry', 'stop', 'resume', 'switch']), actor: z.string(), note: z.string().optional(), oldAgentId: z.string().optional(), newAgentId: z.string().optional(), route: z.object({provider:z.string(),model:z.string(),engine:z.string(),connectionId:z.string().optional()}).optional() }) }),
-  z.object({ seq: z.number().int(), type: z.literal('intake.updated'), createdAt: z.string(), payload: z.object({ intake: IntakeStateSchema }) }),
-  z.object({ seq: z.number().int(), type: z.literal('work_item.instruction'), createdAt: z.string(), payload: z.object({ instruction: WorkItemInstructionSchema }) }),
-  z.object({ seq: z.number().int(), type: z.literal('work_item.relation'), createdAt: z.string(), payload: z.object({ relation: WorkItemRelationSchema }) }),
   z.object({ seq: z.number().int(), type: z.literal('stage_task.stale_result'), createdAt: z.string(), payload: z.object({
     workItemId: z.string(), stageId: z.string(), attempt: z.number().int(),
     outcome: z.enum(['completed', 'failed', 'needs_attention', 'rework', 'released']), detail: z.string().optional(),
-  }).describe('被运行中纠正取代的旧尝试迟到的结果：只留作历史证据，不推进工作项') }),
-  z.object({ seq: z.number().int(), type: z.literal('setup.billing_changed'), createdAt: z.string(), payload: z.object({
-    actor: z.string(), scope: z.enum(['connection', 'project']), id: z.string(),
-    from: z.union([z.enum(['metered', 'subscription']), z.boolean()]).nullable(), to: z.union([z.enum(['metered', 'subscription']), z.boolean()]),
-    affectedAgents: z.array(z.string()), affectedProjects: z.array(z.string()) }).describe('D20 时期的计费变更审计；D21 起不再产生，保留以读取历史事件') }),
-  z.object({ seq: z.number().int(), type: z.literal('attempt.usage_alert'), createdAt: z.string(), payload: z.object({
-    projectId: z.string(), workItemId: z.string().optional(), stageId: z.string(), attempt: z.number().int(),
-    costUsd: z.number(), tokens: z.number().int(), unpricedCalls: z.number().int(), reason: z.string() })
-    .describe('执行异常提醒（D21）：单次尝试的用量超过阈值；只提醒，不中止执行') }),
+  }).describe('旧尝试迟到的结果：只留作历史证据，不推进工作项') }),
   z.object({ seq: z.number().int(), type: z.literal('stage_task.input'), createdAt: z.string(), payload: z.object({
     workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), inputSeq: z.number().int(), body: z.string(), actor: z.string() })
-    .describe('人在执行中补充的消息（PC-07 第一片）：写进了这次尝试的控制目录，送达见阶段活动的 input.sent') }),
+    .describe('人在执行中补充的消息：写进了这次尝试的控制目录') }),
   z.object({ seq: z.number().int(), type: z.literal('stage_task.takeover'), createdAt: z.string(), payload: z.object({
     workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), action: z.enum(['taken', 'interrupted', 'handed_back', 'cancelled']), actor: z.string(),
     inputSeq: z.number().int().optional(), snapshot: TakeoverSnapshotSchema.optional(), reason: z.string().optional(),
-    resumedFrom: z.number().int().optional().describe('接着第几次尝试的会话重新执行时，认领即接管（PC-07 第五片）') })
-    .describe('人直接接管一次执行的每一步（PC-07 第二片）：接管、打断这一步（inputSeq 为控制请求的输入序号）、交还（snapshot 为核对过的现场）、接管没有生效（reason）') }),
+    resumedFrom: z.number().int().optional().describe('接着第几次尝试的会话重新执行时，认领即接管') })
+    .describe('人直接接管一次执行的每一步') }),
   z.object({ seq: z.number().int(), type: z.literal('stage_task.approval'), createdAt: z.string(), payload: z.object({
     workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), requestId: z.string(), tool: z.string(), detail: z.string(), scope: z.literal('turn').optional(), allowed: z.boolean(), actor: z.string(), inputSeq: z.number().int() })
-    .describe('接管的人对一次工具调用的审批（PC-07 第三片）：允许这一次或拒绝；无人接管时核心按白名单拒绝的不记') }),
+    .describe('工具调用的审批决定') }),
   z.object({ seq: z.number().int(), type: z.literal('stage_task.permission_mode'), createdAt: z.string(), payload: z.object({
     workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), from: z.enum(COCKPIT_PERMISSION_MODES), to: z.enum(COCKPIT_PERMISSION_MODES), inputSeq: z.number().int().optional().describe('有即时协议请求时为输入序号；Codex 在下一轮应用模式，无即时请求'), actor: z.string() })
     .describe('驾驶舱会话的权限模式变更；不计入人工介入') }),
@@ -1893,12 +1524,6 @@ export const TaskEventSchema = z.discriminatedUnion('type', [
     .describe('驾驶舱会话的速度档位变更；不计入人工介入') }),
   z.object({ seq: z.number().int(), type: z.literal('intervention.recorded'), createdAt: z.string(), payload: z.object({ intervention: InterventionSchema })
     .describe('驾驶舱人工介入记录；可从独立统计表重算') }),
-  z.object({ seq: z.number().int(), type: z.literal('policy_action.updated'), createdAt: z.string(), payload: z.object({ action: PolicyActionSchema })
-    .describe('审批规则的代办（大厅 L7）：登记待执行、执行、撤销或跳过') }),
-  z.object({ seq: z.number().int(), type: z.literal('attempt.machine'), createdAt: z.string(), payload: z.object({
-    workItemId: z.string(), stageId: z.string(), attempt: z.number().int(), machineId: z.string(), machineName: z.string(),
-    action: z.enum(['assigned', 'result', 'voided']), reason: z.string().optional() })
-    .describe('执行尝试在远端机器上的经过（D24）：派给机器、收下结果，或因失联、吊销、中止而作废') }),
   z.object({ seq: z.number().int(), type: z.literal('collaboration_defaults.updated'), createdAt: z.string(), payload: z.object({
     scope: z.enum(['global', 'project']), projectId: z.string().optional(), actor: z.string().optional() })
     .describe('自主协作全局或项目默认策略变更审计与通知事件') }),
@@ -2228,87 +1853,6 @@ export const SessionDeleteResultSchema = z.object({
   branchRemoved: z.boolean(),
 }).meta({ id: 'SessionDeleteResult' });
 
-/** 远端机器的设置（D24）：名称、最大并发与可执行的项目（null 或不填表示全部项目） */
-export const MachineSettingsSchema = z.object({
-  name: z.string().trim().min(1).max(100),
-  maxConcurrency: z.number().int().min(1).max(32),
-  projects: z.array(z.string().min(1)).max(200).nullable().optional(),
-}).meta({ id: 'MachineSettings' });
-
-/** 远端机器（不含凭证） */
-export const MachineSchema = z.object({
-  id: z.string(), name: z.string(), maxConcurrency: z.number().int(), projects: z.array(z.string()).optional(),
-  createdAt: z.string(), revokedAt: z.string().optional(), lastSeenAt: z.string().optional(),
-  status: z.object({ ready: z.boolean(), reason: z.string().optional(), version: z.string().optional(), platform: z.string().optional() }).optional()
-    .describe('守护进程最近一次自检：Docker 与 Worker 镜像是否可用'),
-  online: z.boolean().describe('未吊销、最近联络在租约时长内且自检通过'),
-  running: z.array(z.object({ stageId: z.string(), workItemId: z.string(), attempt: z.number().int() })),
-}).meta({ id: 'Machine' });
-
-export const MachinesSchema = z.object({
-  enabled: z.boolean().describe('核心是否配置了 Worker 入口并使用 Docker 执行器'),
-  entryUrl: z.string().optional().describe('守护进程连核心用的地址'),
-  machines: z.array(MachineSchema),
-}).meta({ id: 'Machines' });
-
-/** 一次性加入码：只返回这一次 */
-export const JoinCodeSchema = z.object({
-  code: z.string(), expiresAt: z.string(), command: z.string().describe('在远端机器上运行的加入命令'),
-}).meta({ id: 'JoinCode' });
-
-export const CoordinationConversationSchema = CoordinationConversationInput.extend({id:z.string(),createdAt:z.string()}).meta({id:'CoordinationConversation'});
-export const CoordinationPostSchema = CoordinationMessageInput.meta({id:'CoordinationPost'});
-export const CoordinationCreateSchema = CoordinationConversationInput.meta({id:'CoordinationCreate'});
-export const CoordinationMessageSchema = CoordinationMessageInput.extend({clientKey:z.string(),body:z.string(),id:z.string(),seq:z.number().int(),conversationId:z.string(),role:z.enum(['admin','agent','system']),status:z.enum(['queued','processing','replied','failed']),actor:z.string(),error:z.string().optional(),
-  label:z.enum(['urge','context','approval','intervention','other']).optional().describe('介入标签：催办、背景转述、审批、故障介入、其他'),labelSource:z.enum(['auto','admin']).optional(),
-  replyTo:z.object({messageId:z.string(),createdAt:z.string(),excerpt:z.string()}).optional().describe('回复对应的原消息：只在两者之间隔着管理员的其他消息时给出（#151）'),createdAt:z.string()}).meta({id:'CoordinationMessage'});
-/** 后台跟进（PC-05）：关联任务失败或待人处理时，协调 Agent 只读地给出原因、证据与推荐 */
-export const CoordinationFollowupSchema = z.object({ id:z.string(), conversationId:z.string(), objectKey:z.string(), workItemId:z.string(), trigger:z.enum(['failed','needs_attention']),
-  status:z.enum(['queued','processing','done','failed','merged']), error:z.string().optional(), createdAt:z.string(), updatedAt:z.string() }).meta({id:'CoordinationFollowup'});
-export const CoordinationStatusSchema = z.object({
-  paused: z.object({ at:z.string(), by:z.string(), reason:z.string().optional() }).optional().describe('暂停中：不调用协调模型、不回流，用户消息照常排队；任务中心照常运行'),
-  processing: z.object({ kind:z.enum(['message','followup']), id:z.string(), conversationId:z.string(), workItemId:z.string().optional() }).optional(),
-  queued: z.object({ messages:z.number().int(), followups:z.number().int() }),
-  failed: z.object({ messages:z.array(z.object({ id:z.string(), conversationId:z.string(), error:z.string().optional(), createdAt:z.string() })), followups:z.array(CoordinationFollowupSchema) }),
-}).meta({id:'CoordinationStatus'});
-/** 总管的提议卡：管理员确认后才执行写动作（大厅 L3） */
-export const CoordinationProposalSchema = z.object({
-  id:z.string(), conversationId:z.string(), messageId:z.string().describe('提出它的那条管理员消息'),
-  kind:z.enum(['publish','instruct','relate']), input:CoordinationActionInput, summary:z.string().describe('卡片上写明会做什么'),
-  status:z.enum(['proposed','confirmed','declined','failed']),
-  result:z.object({workItemId:z.string().optional(),instructionId:z.string().optional(),relationId:z.string().optional()}).optional(),
-  error:z.string().optional().describe('确认时业务校验不通过的原因'),
-  createdAt:z.string(), decidedAt:z.string().optional(), decidedBy:z.string().optional(),
-}).meta({id:'CoordinationProposal'});
-/** 总管对一组待决定事项的处理建议（大厅 L4）：只是建议，决定仍由管理员在原入口作出 */
-export const CoordinationAdviceSchema = z.object({
-  group:z.enum(['merge-ready','merge','release','plan','clarification','escalation']),
-  objects:z.array(z.string()).describe('组里当前的事项（对象键，含版本）'),
-  status:z.enum(['queued','processing','done','failed']),
-  fresh:z.boolean().describe('false：组里的事项或版本在建议写好之后变了，总管还没看过最新版本'),
-  text:z.string().optional().describe('一句话建议'), basis:z.array(z.string()).optional().describe('依据'),
-  order:z.array(z.string()).optional().describe('建议的处理顺序（合并组为门禁 id）'),
-  approve:z.array(z.string()).optional().describe('方案组：建议直接批准的方案（方案门禁 id 或项目方案 id）'),
-  error:z.string().optional(), updatedAt:z.string(),
-}).meta({id:'CoordinationAdvice'});
-export const CoordinationIndexSchema = z.object({
-  mainId:z.string().optional().describe('总管对话（常驻、覆盖协调 Agent 获准的全部项目）；其余对话是只读的历史对话'),
-  conversations:z.array(CoordinationConversationSchema),
-  agents:z.array(z.object({id:z.string(),role:z.string(),unavailable:z.string().optional(),projects:z.array(z.object({id:z.string(),name:z.string()}))})),
-}).meta({id:'CoordinationIndex'});
-export const CoordinationSnapshotSchema = z.object({
-  conversation:CoordinationConversationSchema,messages:z.array(CoordinationMessageSchema),nextBefore:z.number().int().nullable(),seq:z.number().int(),
-  actions:z.array(z.object({messageId:z.string(),kind:z.enum(['publish','plan','instruct','relate']),status:z.enum(['pending','done']),input:CoordinationActionInput,
-    result:z.object({workItemId:z.string().optional(),planId:z.string().optional(),instructionId:z.string().optional(),relationId:z.string().optional()}).nullable()})),
-  workItems:z.array(WorkItemSchema),
-  plans:z.array(z.object({id:z.string(),projectId:z.string(),version:z.number().int(),status:z.enum(['pending','approved','rejected','changes_requested','superseded']),
-    decisionNote:z.string().optional(),decidedAt:z.string().optional(),supersededBy:z.number().int().optional().describe('被取代时，取代它的新版本号'),
-    workItems:z.array(z.object({id:z.string(),title:z.string()})).optional().describe('批准后创建的工作项')})).optional()
-    .describe('对话提交过的项目方案的当前结果（#150）；旧核心不返回'),
-  main:z.boolean().optional().describe('是否总管对话；有总管对话时其余对话只读'),
-  proposals:z.array(CoordinationProposalSchema).optional().describe('总管的提议卡，按提出顺序'),
-}).meta({id:'CoordinationSnapshot'});
-
 /* ==================== 移动端伴侣接入与核心运行时控制契约（M-CORE-01 ~ M-CORE-05 / CR-01） ==================== */
 export const CoreManagedBySchema = z.enum(['launchd', 'systemd', 'sidecar', 'docker', 'manual']).meta({ id: 'CoreManagedBy' });
 
@@ -2350,7 +1894,10 @@ export const HealthResponseSchema = z.object({
     pushRelay: z.boolean(),
     collaborationV2: z.boolean().optional(),
     collaborationV3: z.boolean().optional(),
+    collaborationV4: z.boolean().optional(),
     collaborationDefaults: z.boolean().optional(),
+    intakeQueue: z.boolean().optional(),
+    outboundWebhooks: z.boolean().optional(),
     coreRestart: z.boolean().optional(),
     dynamicEngines: z.boolean().optional(),
     mcpCollaboration: z.boolean().optional(),
@@ -2531,15 +2078,11 @@ const SCHEMAS = [
   CoreManagedBySchema, CoreRuntimeMetaSchema, CoreRestartRequestSchema, CoreRestartResponseSchema,
   DevicePlatformSchema, DeviceScopeSchema,
   HealthResponseSchema, AuthWhoAmISchema, PairChallengeRequestSchema, PairChallengeResponseSchema, PairChallengeStatusResponseSchema, PairRedeemRequestSchema, PairRedeemResponseSchema, DeviceTokenViewSchema, DeviceListResponseSchema, HostIdentitySchema, HostIdentityPatchSchema, RemoteHostPolicySchema, RemoteHostPolicyPatchSchema, HostSummaryResponseSchema, HostKeepAwakeStatusSchema, HostKeepAwakePatchSchema, PushRelaySettingsSchema, PushRelayPatchSchema, PushRelayTestResultSchema, DesktopActivityRequestSchema,
-  CoordinationIndexSchema, CoordinationSnapshotSchema, CoordinationProposalSchema, CoordinationAdviceSchema, CoordinationFollowupSchema, CoordinationStatusSchema, CoordinationConversationSchema, CoordinationCreateSchema, CoordinationPostSchema, CoordinationMessageSchema,
-  ConnectionDiagnosticsSchema, ConnectionDiagnosticsResultSchema, SetupChangeSchema, SetupSnapshotSchema, RepositoryCheckSchema, RepositoryCheckResultSchema,
-  DiscussionMessageSchema, DiscussionSchema, DiscussionPostSchema, ProjectDiscussionMessageSchema, ProjectDiscussionSchema,ProjectPlanSchema,ProjectPlanDecisionSchema,ProjectSuggestionSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectReviewsSchema,ProjectSuggestionsSchema,
-  WorkItemControlSchema, WorkItemControlsSchema, MissingReleaseReceiptSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, PublishAgentOptionsSchema, ErrorSchema, AttachmentSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
-  ProjectSummarySchema, SnapshotSchema, ProjectUsageSchema, UsageOverviewSchema, ProgressSchema, StageActivitySchema, SessionSchema, SessionRoundSchema, SessionHistoryMetaSchema, SessionHistoryPageSchema, CockpitProjectSchema, CockpitProjectsAddSchema, CockpitProjectAddItemResultSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, CockpitSessionItemSchema, CockpitSchema, InterventionSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, LocalEscapeResultSchema, SessionSwitchSchema, SessionSwitchResultSchema, SessionSwitchCancelSchema, SessionHandoffSourceSchema, SessionHandoffSchema, SessionHandoffResponseSchema, LocalDiffFileSchema, LocalRoundDiffSchema, LocalDiffResponseSchema, WorktreeFileSchema, WorktreeFileWriteSchema, WorktreeFileWriteResultSchema, WorktreeFileWriteConflictSchema, WorktreeTreeEntrySchema, WorktreeTreeResponseSchema, PoliciesSchema, PolicyActionSchema, StageLogSchema, TokenSchema,
-  EscalationSchema, NetworkDenialSchema, EscalationDecisionSchema, GateApprovalSchema, GateDecisionSchema,
-  ProductArtifactSchema, ClarificationAnswerSchema, CandidateScoreSchema, IssueCandidateSchema, CandidateDecisionSchema,
-  IntakeStateSchema, IntakeReportSchema, ThresholdConfirmSchema, DiffSummarySchema, CleanupTaskSchema,
-  TaskEventSchema, WorkItemEventsSchema, SyncEventSchema, ResetEventSchema, MachineSettingsSchema, MachineSchema, MachinesSchema, JoinCodeSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, SessionArchiveSchema, SessionArchiveResultSchema, SessionWorkspaceSchema, WorktreeChangeStatusSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryItemSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicySettingsSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryItemSchema, ProcessInventorySummarySchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionDeleteResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, SessionEffortStateSchema, SessionEffortChangeSchema, CockpitEngineStatusSchema, CockpitEngineRefreshSchema, CockpitEngineRefreshResponseSchema, SessionSystemEventSchema, StageCommandSchema, StageCommandResultSchema, StageRetryInputSchema, StageRetryInputResultSchema, FollowUpDeliveryModeSchema, StageQueueUpdateSchema, StageQueueSteerSchema, SessionQueuedInputSchema, WorkItemGoalModeSchema, SessionGoalCapabilitiesSchema, SessionGoalStateSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageGoalActionResultSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, DiscoveredSkillSchema, CockpitSkillsSnapshotSchema, SkillContentResultSchema, SkillToggleResultSchema, CockpitSlashCatalogSchema, CollaborationStrategySchema, CollaborationStrategyScopeSchema, CollaborationReturnTargetSchema, CollaborationTurnBindingSchema, CollaborationReviewerSpecSchema, SafetyRedlineCodeSchema, SafetyRedlineHitSchema, SessionCollaborationPolicyInputSchema, SessionCollaborationPolicySchema, CollaborationDefaultUpdateSchema, CollaborationDefaultResponseSchema, CollaborationRouteSchema, CollaborationRoutesResponseSchema, CollaborationUsageSummarySchema, ChainExecutionSummarySchema, DelegationRecordSchema, DelegationPendingApprovalSchema, SessionCollaborationStateSchema, StageCollaborationPatchSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, StageCollaborationDismissSchema, TaskCommandSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema, DelegationDetailResponseSchema, DelegationActionResponseSchema,
+  SetupChangeSchema, SetupSnapshotSchema,
+  WorkItemControlSchema, WorkItemControlsSchema, ErrorSchema, AttachmentSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
+  ProjectSummarySchema, SnapshotSchema, SessionSchema, SessionRoundSchema, SessionHistoryMetaSchema, SessionHistoryPageSchema, CockpitProjectSchema, CockpitProjectsAddSchema, CockpitProjectAddItemResultSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, CockpitSessionItemSchema, CockpitSchema, InterventionSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, LocalEscapeResultSchema, SessionSwitchSchema, SessionSwitchResultSchema, SessionSwitchCancelSchema, SessionHandoffSourceSchema, SessionHandoffSchema, SessionHandoffResponseSchema, LocalDiffFileSchema, LocalRoundDiffSchema, LocalDiffResponseSchema, WorktreeFileSchema, WorktreeFileWriteSchema, WorktreeFileWriteResultSchema, WorktreeFileWriteConflictSchema, WorktreeTreeEntrySchema, WorktreeTreeResponseSchema, StageLogSchema, TokenSchema,
+  DiffSummarySchema, CleanupTaskSchema,
+  TaskEventSchema, WorkItemEventsSchema, SyncEventSchema, ResetEventSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, SessionArchiveSchema, SessionArchiveResultSchema, SessionWorkspaceSchema, WorktreeChangeStatusSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryItemSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicySettingsSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryItemSchema, ProcessInventorySummarySchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionDeleteResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, SessionEffortStateSchema, SessionEffortChangeSchema, CockpitEngineStatusSchema, CockpitEngineRefreshSchema, CockpitEngineRefreshResponseSchema, SessionSystemEventSchema, StageCommandSchema, StageCommandResultSchema, StageRetryInputSchema, StageRetryInputResultSchema, FollowUpDeliveryModeSchema, StageQueueUpdateSchema, StageQueueSteerSchema, SessionQueuedInputSchema, WorkItemGoalModeSchema, SessionGoalCapabilitiesSchema, SessionGoalStateSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageGoalActionResultSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, DiscoveredSkillSchema, CockpitSkillsSnapshotSchema, SkillContentResultSchema, SkillToggleResultSchema, CockpitSlashCatalogSchema, CollaborationStrategySchema, CollaborationStrategyScopeSchema, CollaborationReturnTargetSchema, CollaborationTurnBindingSchema, CollaborationReviewerSpecSchema, SafetyRedlineCodeSchema, SafetyRedlineHitSchema, SessionCollaborationPolicyInputSchema, SessionCollaborationPolicySchema, CollaborationDefaultUpdateSchema, CollaborationDefaultResponseSchema, CollaborationRouteSchema, CollaborationRoutesResponseSchema, CollaborationUsageSummarySchema, ChainExecutionSummarySchema, PlanSubtaskSchema, PlanOpenQuestionSchema, CollaborationPlanSchema, CollaborationDeliveryTestResultSchema, CollaborationDeliveryReportSchema, CollaborationLifecycleStateSchema, DelegationRecordSchema, DelegationPendingApprovalSchema, SessionCollaborationStateSchema, StageCollaborationPatchSchema, StageCollaborationPlanDecisionSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, StageCollaborationDismissSchema, TaskCommandSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema, DelegationDetailResponseSchema, DelegationActionResponseSchema,
 ];
 
 /** OpenAPI 引用与常用响应片段的简写 */
@@ -2550,7 +2093,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([CoreRestartRequestSchema, PairChallengeRequestSchema, PairRedeemRequestSchema, HostIdentityPatchSchema, RemoteHostPolicyPatchSchema, HostKeepAwakePatchSchema, PushRelayPatchSchema, DesktopActivityRequestSchema, SessionForkSummarySchema, WorktreeFileWriteSchema, CockpitProjectsAddSchema, CockpitProjectInspectSchema, CockpitProjectPatchSchema, CockpitProjectsOrderSchema, CockpitProjectRemoveSchema, SessionHandoffSchema, StageInputSchema, StageQueueUpdateSchema, StageQueueSteerSchema, StageCommandSchema, StageRetryInputSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageCollaborationPatchSchema, CollaborationDefaultUpdateSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, StageCollaborationDismissSchema, TaskCommandSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, PolicySetSchema, CoordinationPostSchema, CoordinationCreateSchema,ProjectInspectionSchema,ProjectSuggestionsDecisionSchema,ProjectPlanDecisionSchema, ConnectionDiagnosticsSchema, DiscussionPostSchema, SetupChangeSchema, RepositoryCheckSchema, WorkItemControlSchema, ReleaseReceiptInputSchema, WorkItemInstructionInputSchema, WorkItemInstructionDecisionSchema, WorkItemRelationInputSchema, WorkItemRelationDecisionSchema, WorkItemRelationRemoveSchema, NewWorkItemSchema, EscalationDecisionSchema, GateDecisionSchema, ClarificationAnswerSchema, CandidateDecisionSchema, ThresholdConfirmSchema, MachineSettingsSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, ProcessPolicyPatchSchema, SessionParkRequestSchema, SessionDeleteSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([CoreRestartRequestSchema, PairChallengeRequestSchema, PairRedeemRequestSchema, HostIdentityPatchSchema, RemoteHostPolicyPatchSchema, HostKeepAwakePatchSchema, PushRelayPatchSchema, DesktopActivityRequestSchema, SessionForkSummarySchema, WorktreeFileWriteSchema, CockpitProjectsAddSchema, CockpitProjectInspectSchema, CockpitProjectPatchSchema, CockpitProjectsOrderSchema, CockpitProjectRemoveSchema, SessionHandoffSchema, StageInputSchema, StageQueueUpdateSchema, StageQueueSteerSchema, StageCommandSchema, StageRetryInputSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageCollaborationPatchSchema, StageCollaborationPlanDecisionSchema, CollaborationDefaultUpdateSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, StageCollaborationDismissSchema, TaskCommandSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, SetupChangeSchema, WorkItemControlSchema, NewWorkItemSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, ProcessPolicyPatchSchema, SessionParkRequestSchema, SessionDeleteSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -2641,6 +2184,33 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/stages/{id}/collaboration/pause': { post: { summary: '暂停或恢复本机驾驶舱主会话的子任务完成后自动续跑（暂停后结果仍归档，由人决定是否交回主 Agent）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: true, ...json('StageCollaborationPause') }, responses: { 200: { description: '最新协作状态', content: { 'application/json': { schema: { type: 'object', properties: { collaboration: ref('SessionCollaborationState') }, required: ['collaboration'] } } } }, ...errors, 404: { description: '阶段不存在', ...json('Error') }, 409: { description: '非主会话或未启用协作', ...json('Error') } } } },
       '/api/v1/stages/{id}/collaboration/extend-limit': { post: { summary: '为单链委派达到上限的主会话追加额度并按需立即恢复唤醒', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: false, ...json('StageCollaborationExtend') }, responses: { 200: { description: '最新协作状态', content: { 'application/json': { schema: { type: 'object', properties: { collaboration: ref('SessionCollaborationState') }, required: ['collaboration'] } } } }, ...errors, 404: { description: '阶段不存在', ...json('Error') }, 409: { description: '非主会话或未启用协作', ...json('Error') } } } },
       '/api/v1/stages/{id}/collaboration/dismiss': { post: { summary: '结案并消除当前协作异常终止阻塞（连续失败 / 额度不足 / 单链上限 / 循环熔断；强制任务留存 waive 审计，不伪装通过）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: false, ...json('StageCollaborationDismiss') }, responses: { 200: { description: '最新协作状态', content: { 'application/json': { schema: { type: 'object', properties: { collaboration: ref('SessionCollaborationState') }, required: ['collaboration'] } } } }, ...errors, 404: { description: '阶段不存在', ...json('Error') }, 409: { description: '非主会话、未启用协作或存在安全红线待确认', ...json('Error') } } } },
+      '/api/v1/stages/{id}/collaboration/plan-decision': { post: { summary: '审批、要求修改或拒绝全流程闭环中命中风险门控的执行方案（桌面 / iOS 伴侣 / 远端桌面通用）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: true, ...json('StageCollaborationPlanDecision') }, responses: { 200: { description: '最新协作状态', content: { 'application/json': { schema: { type: 'object', properties: { collaboration: ref('SessionCollaborationState') }, required: ['collaboration'] } } } }, ...errors, 404: { description: '阶段不存在', ...json('Error') }, 409: { description: '当前无待审批方案或版本冲突', ...json('Error') } } } },
+      '/api/v1/intake/queue': {
+        get: { summary: '查询 24 小时无人值守异步任务队列、并发设置与项目路由规则', responses: { 200: { description: '队列与设置快照' }, 401: errors[401] } },
+        post: { summary: '向异步值守队列入队任务（支持幂等键、三层项目锚定与自动创建驾驶舱会话）', responses: { 201: { description: '入队成功' }, 200: { description: '命中幂等键复用已有项' }, ...errors } },
+      },
+      '/api/v1/intake/queue/{id}/cancel': { post: { summary: '取消队列项（运行中时同步中止关联会话）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '已取消' }, ...errors } } },
+      '/api/v1/intake/queue/{id}/route': { post: { summary: '为待路由队列项指派目标本机项目并加入执行队列', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '已路由' }, ...errors } } },
+      '/api/v1/intake/queue/{id}/retry': { post: { summary: '将失败或已取消的队列项重新入队', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '已重新入队' }, ...errors } } },
+      '/api/v1/intake/settings': {
+        get: { summary: '读取值守队列并发与默认策略设置', responses: { 200: { description: '队列设置' }, 401: errors[401] } },
+        patch: { summary: '暂停/恢复值守队列或调整并发上限与默认策略', responses: { 200: { description: '更新后的队列设置' }, ...errors } },
+      },
+      '/api/v1/intake/routes': {
+        get: { summary: '列出外部来源到本机项目的路由锚定规则', responses: { 200: { description: '路由规则列表' }, 401: errors[401] } },
+        put: { summary: '新增或更新外部来源到本机项目的路由锚定规则（仅限本机管理员）', responses: { 200: { description: '规则已保存' }, ...errors, 403: { description: '仅限本机管理员', ...json('Error') } } },
+      },
+      '/api/v1/intake/routes/{id}': { delete: { summary: '删除指定路由规则（仅限本机管理员）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '已删除' }, ...errors, 403: { description: '仅限本机管理员', ...json('Error') } } } },
+      '/api/v1/intake/webhooks': {
+        get: { summary: '列出出站 Webhook 订阅（密钥脱敏，仅限本机管理员）', responses: { 200: { description: 'Webhook 列表' }, 401: errors[401], 403: { description: '仅限本机管理员', ...json('Error') } } },
+        post: { summary: '创建出站 Webhook（HTTPS + SSRF 防护 + HMAC-SHA256 签名，仅限本机管理员）', responses: { 201: { description: '已创建' }, ...errors, 403: { description: '仅限本机管理员', ...json('Error') } } },
+      },
+      '/api/v1/intake/webhooks/{id}': {
+        patch: { summary: '更新出站 Webhook 配置（仅限本机管理员）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '已更新' }, ...errors } },
+        delete: { summary: '删除出站 Webhook（仅限本机管理员）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '已删除' }, ...errors } },
+      },
+      '/api/v1/intake/webhooks/{id}/test': { post: { summary: '发送测试 Webhook 以验证外部桥接连通性（仅限本机管理员）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '投递结果' }, ...errors } } },
+      '/api/v1/intake/webhooks/deliveries': { get: { summary: '查看最近出站 Webhook 投递审计日志（仅限本机管理员）', responses: { 200: { description: '投递记录' }, 401: errors[401], 403: { description: '仅限本机管理员', ...json('Error') } } } },
       '/api/v1/stages/{id}/delegations': { get: { summary: '列出本机驾驶舱主会话关联的全部协作子任务与运行状态', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '协作状态', content: { 'application/json': { schema: { type: 'object', properties: { collaboration: ref('SessionCollaborationState') }, required: ['collaboration'] } } } }, ...errors, 404: { description: '阶段不存在', ...json('Error') }, 409: { description: '未启用协作或非本机驾驶舱会话', ...json('Error') } } } },
       '/api/v1/stages/{id}/delegations/dispatch': { post: { summary: '由用户在驾驶舱一键补派只读兜底校验或双引擎复核（支持指定强模型与推理强度）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: false, ...json('StageDelegationDispatch') }, responses: { 201: { description: '已创建的子任务列表与最新协作状态', content: { 'application/json': { schema: { type: 'object', properties: { delegations: { type: 'array', items: ref('DelegationRecord') }, collaboration: ref('SessionCollaborationState') }, required: ['delegations', 'collaboration'] } } } }, ...errors, 404: { description: '阶段不存在', ...json('Error') }, 409: { description: '目标不可用或互斥锁冲突', ...json('Error') } } } },
       '/api/v1/delegations/{id}': { get: { summary: '读取单个协作子任务记录及对应隐藏子会话完整快照（供右侧分屏透视）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '子任务与子会话视图', ...json('DelegationDetailResponse') }, ...errors, 404: { description: '子任务不存在', ...json('Error') }, 409: { description: '未启用本机驾驶舱协作', ...json('Error') } } } },
@@ -2777,30 +2347,6 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt, stopActiveDelegationsQuery], requestBody: { required: true, ...json('SessionHandoff') },
         responses: { 201: { description: '已创建转交会话', ...json('SessionHandoffResponse') }, 200: { description: '返回已创建的同一次转交', ...json('SessionHandoffResponse') }, ...errors,
           404: { description: '来源不存在', ...json('Error') }, 409: { description: '来源状态或快照已变化', ...json('Error') } } } },
-      '/api/v1/coordination/conversations': {
-        get: { summary:'总协调对话及可用 Agent',responses:{200:{description:'对话列表与 Agent 的获准项目',...json('CoordinationIndex')},401:errors[401]} },
-        post: { summary:'创建总协调对话',requestBody:{required:true,...json('CoordinationCreate')},responses:{201:{description:'对话',...json('CoordinationConversation')},...errors} },
-      },
-      '/api/v1/coordination/conversations/{id}/messages': {
-        parameters:[{name:'id',in:'path',required:true,schema:{type:'string'}}],
-        get:{summary:'协调快照：消息、动作和关联任务；nextBefore 为较早历史游标',parameters:[{name:'before',in:'query',schema:{type:'integer',minimum:1}}],responses:{200:{description:'快照与事件序号',...json('CoordinationSnapshot')},...errors}},
-        post:{summary:'持久接收消息。总管对话：scope 为这条消息的项目范围，写动作先出提议卡；旧对话：discuss 只讨论，delegate 明确允许单任务发布（有总管对话后旧对话只读，返回 409）',requestBody:{required:true,...json('CoordinationPost')},responses:{202:{description:'已收到',...json('CoordinationMessage')},...errors,409:{description:'幂等键冲突'}}},
-      },
-      '/api/v1/coordination/advice': { get: { summary: '总管对每组待决定事项的处理建议（只含现在还有事项的组）；fresh 为 false 表示总管还没看过最新版本', responses: { 200: { description: '建议', content: { 'application/json': { schema: { type: 'object', properties: { advice: { type: 'array', items: ref('CoordinationAdvice') } }, required: ['advice'] } } } }, 401: errors[401] } } },
-      '/api/v1/coordination/advice/{group}/retry': { post: { summary: '重试写失败的处理建议', parameters: [{ name: 'group', in: 'path', required: true, schema: { type: 'string' } }], responses: { 202: { description: '已排队' }, ...errors } } },
-      '/api/v1/coordination/main': { post: { summary: '取得（必要时创建）总管对话：常驻、覆盖协调 Agent 获准的全部项目；之后其余对话只读', responses: { 200: { description: '总管对话', ...json('CoordinationConversation') }, ...errors } } },
-      '/api/v1/coordination/proposals/{id}/confirm': { post: { summary: '确认总管的提议：同一事务里登记并执行写动作，重复确认返回同一结果；业务校验不通过时提议记为失败', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '提议', ...json('CoordinationProposal') }, ...errors } } },
-      '/api/v1/coordination/proposals/{id}/decline': { post: { summary: '作废总管的提议（「先不」）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '提议', ...json('CoordinationProposal') }, ...errors } } },
-      '/api/v1/coordination/status': { get: { summary: '协调的运行状态：是否暂停、正在处理什么、排队与失败的输入', responses: { 200: { description: '状态', ...json('CoordinationStatus') }, 401: errors[401] } } },
-      '/api/v1/coordination/pause': { post: { summary: '暂停协调：不再调用协调模型、不再回流；用户消息照常排队，任务中心与 Worker 照常运行', responses: { 200: { description: '状态', ...json('CoordinationStatus') }, ...errors } } },
-      '/api/v1/coordination/resume': { post: { summary: '恢复协调：全量核对补齐暂停期间的状态，再处理排队的输入', responses: { 200: { description: '状态', ...json('CoordinationStatus') }, 401: errors[401] } } },
-      '/api/v1/coordination/interventions': { get: { summary: '介入记录：各标签的消息数、未标注的管理员消息数与后台跟进的状态分布', parameters: [{ name: 'conversationId', in: 'query', required: false, schema: { type: 'string' } }], responses: { 200: { description: '统计' }, 401: errors[401] } } },
-      '/api/v1/coordination/conversations/{id}/followups': { get: { summary: '对话的后台跟进', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '跟进', content: { 'application/json': { schema: { type: 'object', properties: { followups: { type: 'array', items: ref('CoordinationFollowup') } }, required: ['followups'] } } } }, 401: errors[401], 404: { description: '对话不存在', ...json('Error') } } } },
-      '/api/v1/coordination/followups/{id}/retry': { post: { summary: '重试失败的后台跟进', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 202: { description: '已排队' }, ...errors, 409: { description: '当前不能重试' } } } },
-      '/api/v1/coordination/conversations/{id}/messages/{messageId}/label': { post: { summary: '标注自己发出的消息的介入类型（null 清除）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, { name: 'messageId', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '更新后的消息', ...json('CoordinationMessage') }, ...errors, 404: { description: '只能标注自己发出的消息', ...json('Error') } } } },
-      '/api/v1/coordination/conversations/{id}/messages/{messageId}/retry': {
-        post:{summary:'重试失败消息，沿用已保存动作',parameters:[{name:'id',in:'path',required:true,schema:{type:'string'}},{name:'messageId',in:'path',required:true,schema:{type:'string'}}],responses:{202:{description:'已排队'},...errors,409:{description:'当前不能重试'}}},
-      },
       '/api/v1/openapi.json': { get: { summary: '本文档', security: [], responses: { 200: { description: 'OpenAPI 3.1' } } } },
       '/api/v1/auth/rotate': { post: { summary: '轮换管理员令牌（旧令牌立即失效，新令牌只返回这一次）', responses: { 200: { description: '新令牌', ...json('Token') }, 401: errors[401] } } },
       '/api/v1/setup': {
@@ -2810,29 +2356,6 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       },
       '/api/v1/setup/connection-creations/{key}': { get: { summary: '按幂等键检查供应商创建结果', parameters: [{ name:'key', in:'path', required:true, schema:{type:'string',format:'uuid'} }],
         responses: { 200: { description:'当前配置；若创建成功含 createdConnectionId', ...json('SetupSnapshot') }, ...errors } } },
-      '/api/v1/setup/connection-diagnostics': { post: { summary: '检测草稿连接、获取模型列表或测试模型（用量计入所选项目的统计，不保存草稿）', requestBody: { required: true, ...json('ConnectionDiagnostics') },
-        responses: { 200: { description: '诊断结果；上游失败也以结构化结果返回', ...json('ConnectionDiagnosticsResult') }, ...errors,
-          409: { description: '配置已变化或项目已有测试在执行', ...json('Error') }, 503: { description: '未启用连接诊断', ...json('Error') } } } },
-      '/api/v1/setup/check-repository': { post: { summary: '检查 GitHub App 是否能访问仓库', requestBody: { required: true, ...json('RepositoryCheck') },
-        responses: { 200: { description: '检查结果', ...json('RepositoryCheckResult') }, ...errors } } },
-      '/api/v1/machines': { get: { summary: '远端机器列表（D24）', responses: { 200: { description: '机器', ...json('Machines') }, 401: errors[401] } } },
-      '/api/v1/machines/join-codes': { post: { summary: '生成一次性加入码（10 分钟内有效，只返回这一次）', requestBody: { required: true, ...json('MachineSettings') },
-        responses: { 200: { description: '加入码', ...json('JoinCode') }, ...errors, 503: { description: '未配置 Worker 入口', ...json('Error') } } } },
-      '/api/v1/machines/{id}': { put: { summary: '修改机器的名称、最大并发与可执行的项目（立即生效）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-        requestBody: { required: true, ...json('MachineSettings') }, responses: { 200: { description: '修改后的机器', ...json('Machine') }, ...errors, 404: { description: '机器不存在或已吊销', ...json('Error') } } } },
-      '/api/v1/machines/{id}/revoke': { post: { summary: '吊销机器：凭证立即失效，运行中的尝试作废并重新指派', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-        responses: { 200: { description: '吊销后的机器', ...json('Machine') }, ...errors, 404: { description: '机器不存在', ...json('Error') } } } },
-      '/api/v1/projects': { get: { summary: '项目列表', responses: { 200: { description: '项目', content: { 'application/json': { schema: { type: 'object', properties: { projects: { type: 'array', items: ref('ProjectSummary') } }, required: ['projects'] } } } }, 401: errors[401] } } },
-      '/api/v1/projects/{id}/agent-options': {
-        get: {
-          summary: '发布任务时按阶段能力可选的执行 Agent',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: { 200: { description: '可选 Agent', ...json('PublishAgentOptions') }, 401: errors[401], 404: { description: '项目不存在', ...json('Error') } },
-        },
-      },
-      '/api/v1/stages/{id}/activity': { get: { summary: '执行中的 Agent 在做什么：这次尝试的日志按引擎解析成按时间排列的步骤（说的话、工具调用与成败、结论），以及能否补充消息与接管（PC-07）',
-        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, { name: 'attempt', in: 'query', required: false, schema: { type: 'integer' } }],
-        responses: { 200: { description: '活动', ...json('StageActivity') }, 401: errors[401], 404: { description: '阶段不存在', ...json('Error') } } } },
       '/api/v1/attachments': { post: { summary: '上传一个附件（驾驶舱会话用）：请求体是文件原始字节，Content-Type 为文件类型，X-Attachment-Name 为 URI 编码的文件名；图片按文件头识别，单个最多 20 MB、图片最多 5 MB',
         parameters: [{ name: 'X-Attachment-Name', in: 'header', required: false, schema: { type: 'string' } }],
         requestBody: { required: true, content: { 'application/octet-stream': { schema: { type: 'string', format: 'binary' } } } },
@@ -2868,139 +2391,6 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, { name: 'requestId', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt],
         requestBody: { required: true, ...json('StageApprovalDecision') },
         responses: { 202: { description: '已写进控制目录（seq、approval）' }, ...errors, 409: { description: '没有接管、请求不存在或已回答，原因见 error', ...json('Error') } } } },
-      '/api/v1/policies': {
-        get: { summary: '审批规则（总管代办）：规则表、各项目开关与最近 100 条代办', responses: { 200: { description: '审批规则', ...json('Policies') }, 401: errors[401] } },
-        put: { summary: '打开或关闭某个项目的一条规则；锁定的类别不能打开；关闭时撤销这条规则还没执行的代办', requestBody: { required: true, ...json('PolicySet') },
-          responses: { 200: { description: '各项目开关' }, ...errors } },
-      },
-      '/api/v1/policies/actions/{id}/revoke': { post: { summary: '撤销还没执行的代办，事情留给你', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-        responses: { 200: { description: '代办', ...json('PolicyAction') }, ...errors } } },
-      '/api/v1/progress': {
-        get: {
-          summary: '进度图：未归档、还没结束或 since 之后有变化的任务，每个任务按阶段的时间段；以及它们之间的关系',
-          parameters: [
-            { name: 'since', in: 'query', required: false, description: '缺省为 7 天前', schema: { type: 'string', format: 'date-time' } },
-            { name: 'project', in: 'query', required: false, schema: { type: 'string' } },
-            { name: 'workItemId', in: 'query', required: false, description: '只要这一个任务（含已归档的），用于按事件增量更新', schema: { type: 'string' } },
-          ],
-          responses: { 200: { description: '进度', ...json('Progress') }, 400: errors[400], 401: errors[401], 404: { description: '项目未配置', ...json('Error') } },
-        },
-      },
-      '/api/v1/usage': {
-        get: {
-          summary: '模型用量总览：所有项目合计与各项目合计（按官方价折算，只统计不限额）',
-          parameters: [{ name: 'since', in: 'query', required: false, description: '只统计该时刻（ISO 时间）及之后的调用；缺省为全部', schema: { type: 'string', format: 'date-time' } }],
-          responses: { 200: { description: '用量总览', ...json('UsageOverview') }, 400: errors[400], 401: errors[401] },
-        },
-      },
-      '/api/v1/projects/{id}/usage': {
-        get: {
-          summary: '项目模型用量统计（按官方价折算，只统计不限额）',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: { 200: { description: '用量', ...json('ProjectUsage') }, 401: errors[401], 404: { description: '项目不存在', ...json('Error') } },
-        },
-      },
-      '/api/v1/gates': {
-        get: {
-          summary: '门禁审批列表（桌面端「需要我决定」）',
-          parameters: [{ name: 'status', in: 'query', required: false, schema: { type: 'string', enum: ['pending', 'approved', 'rejected', 'changes_requested', 'stopped', 'superseded'] } }],
-          responses: { 200: { description: '门禁审批', content: { 'application/json': { schema: { type: 'object', properties: { gates: { type: 'array', items: ref('GateApproval') } }, required: ['gates'] } } } }, 401: errors[401] },
-        },
-      },
-      '/api/v1/gates/{id}/{decision}': {
-        post: {
-          summary: '对门禁审批作决定：approve 批准（方案审核交给研发；合并门禁由 App 合并；发布门禁触发发布流水线）、reject 拒绝、request-changes 要求修改（方案审核按意见出新一版；合并门禁退回研发；发布门禁不支持）、stop 停止任务',
-          parameters: [
-            { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
-            { name: 'decision', in: 'path', required: true, schema: { type: 'string', enum: ['approve', 'reject', 'request-changes', 'stop'] } },
-          ],
-          requestBody: { required: false, ...json('GateDecision') },
-          responses: { 200: { description: '决定后的审批', ...json('GateApproval') }, 401: errors[401], 404: { description: '不存在', ...json('Error') }, 409: { description: '已决定或已作废', ...json('Error') } },
-        },
-      },
-      '/api/v1/candidates': {
-        get: {
-          summary: 'Issue 候选列表（桌面端「建议区」取 status=suggested）',
-          parameters: [
-            { name: 'projectId', in: 'query', required: false, schema: { type: 'string' } },
-            { name: 'status', in: 'query', required: false, schema: { type: 'string', enum: ['pending', 'suggested', 'admitted', 'rejected', 'closed'] } },
-          ],
-          responses: { 200: { description: '候选', content: { 'application/json': { schema: { type: 'object', properties: { candidates: { type: 'array', items: ref('IssueCandidate') } }, required: ['candidates'] } } } }, 401: errors[401] },
-        },
-      },
-      '/api/v1/candidates/{id}/{decision}': {
-        post: {
-          summary: '对候选作决定：approve 生成工作项（不改写原评分）、reject 拒绝、rescore 要求重评（下一轮收录时重新评分）',
-          parameters: [
-            { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
-            { name: 'decision', in: 'path', required: true, schema: { type: 'string', enum: ['approve', 'reject', 'rescore'] } },
-          ],
-          requestBody: { required: false, ...json('CandidateDecision') },
-          responses: { 200: { description: '决定后的候选', ...json('IssueCandidate') }, 401: errors[401], 404: { description: '不存在', ...json('Error') }, 409: { description: '当前状态不能作此决定', ...json('Error') } },
-        },
-      },
-      '/api/v1/projects/{id}/intake': {
-        get: {
-          summary: 'Issue 收录概况：准入模式、影子模式进度、各阈值下的误放与漏放',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: { 200: { description: '概况', ...json('IntakeReport') }, 401: errors[401], 404: { description: '项目没有配置 Issue 收录', ...json('Error') } },
-        },
-      },
-      '/api/v1/projects/{id}/intake/confirm': {
-        post: {
-          summary: '确认自动准入阈值：影子模式须已达到天数或候选数；已开启自动准入时用于调整阈值',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          requestBody: { required: true, ...json('ThresholdConfirm') },
-          responses: { 200: { description: '新的概况', ...json('IntakeReport') }, ...errors, 404: { description: '项目没有配置 Issue 收录', ...json('Error') }, 409: { description: '影子模式尚未结束或还没有开始收录', ...json('Error') } },
-        },
-      },
-      '/api/v1/projects/{id}/intake/skip-shadow': {
-        post: {
-          summary: '跳过影子模式，直接按配置阈值（默认 80）开启自动准入',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: { 200: { description: '新的概况', ...json('IntakeReport') }, 401: errors[401], 404: { description: '项目没有配置 Issue 收录', ...json('Error') }, 409: { description: '已开启自动准入', ...json('Error') } },
-        },
-      },
-      '/api/v1/projects/{id}/issues/sync': {
-        post: {
-          summary: '立即执行一轮 Issue 收录（同步、评分、准入）',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: { 204: { description: '已完成' }, 401: errors[401], 404: { description: '项目没有配置 Issue 收录', ...json('Error') } },
-        },
-      },
-      '/api/v1/clarifications': {
-        get: {
-          summary: '澄清问题列表（桌面端「需要我决定」）',
-          parameters: [{ name: 'status', in: 'query', required: false, schema: { type: 'string', enum: ['pending', 'answered', 'superseded'] } }],
-          responses: { 200: { description: '澄清', content: { 'application/json': { schema: { type: 'object', properties: { clarifications: { type: 'array', items: ref('ProductArtifact') } }, required: ['clarifications'] } } } }, 401: errors[401] },
-        },
-      },
-      '/api/v1/clarifications/{id}/answer': {
-        post: {
-          summary: '回答一轮澄清；产品阶段随即带着回答重新执行',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          requestBody: { required: true, ...json('ClarificationAnswer') },
-          responses: { 200: { description: '作答后的澄清', ...json('ProductArtifact') }, ...errors, 404: { description: '不存在', ...json('Error') }, 409: { description: '已经作答或已作废', ...json('Error') } },
-        },
-      },
-      '/api/v1/escalations': {
-        get: {
-          summary: '越界请求列表（桌面端「需要我决定」）',
-          parameters: [{ name: 'status', in: 'query', required: false, schema: { type: 'string', enum: ['pending', 'approved', 'rejected'] } }],
-          responses: { 200: { description: '越界请求', content: { 'application/json': { schema: { type: 'object', properties: { escalations: { type: 'array', items: ref('Escalation') } }, required: ['escalations'] } } } }, 401: errors[401] },
-        },
-      },
-      '/api/v1/escalations/{id}/{decision}': {
-        post: {
-          summary: '批准（approve）或拒绝（reject）越界请求；批准后阶段重新开始，拒绝后任务停止',
-          parameters: [
-            { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
-            { name: 'decision', in: 'path', required: true, schema: { type: 'string', enum: ['approve', 'reject'] } },
-          ],
-          requestBody: { required: false, ...json('EscalationDecision') },
-          responses: { 200: { description: '决定后的越界请求', ...json('Escalation') }, 401: errors[401], 404: { description: '不存在', ...json('Error') }, 409: { description: '已经决定过', ...json('Error') } },
-        },
-      },
       '/api/v1/stages/{id}/logs': {
         get: {
           summary: '阶段执行日志（容器原始输出）',
@@ -3063,123 +2453,6 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
             503: { description: '核心未启用任务控制', ...json('Error') } },
         },
       }])),
-      '/api/v1/work-items/{id}/release-receipt': { post: {
-        summary: '人工关联原派发的运行，或以 runId: null 确认没有派发。只登记核对结果，不派发工作流也不重试阶段',
-        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-        requestBody: { required: true, ...json('ReleaseReceiptInput') },
-        responses: { 200: { description: '已登记。关联运行后重试会核验部署；确认没有派发后重试会重新开出发布审批', ...json('WorkItemDetail') }, ...errors,
-          404: { description: '工作项不存在', ...json('Error') }, 409: { description: '发布意图已变化，或运行与部署证据不匹配', ...json('Error') },
-          503: { description: '核心未启用发布回执恢复', ...json('Error') } },
-      } },
-      '/api/v1/work-item-relations': {
-        get: {
-          summary: '按状态列出任务关系（缺省为等批准的），供「待我决定」使用',
-          parameters: [{ name: 'status', in: 'query', required: false, schema: { type: 'string', enum: ['awaiting_decision', 'active', 'rejected', 'removed'] } }],
-          responses: { 200: { description: '关系', content: { 'application/json': { schema: { type: 'object', properties: { relations: { type: 'array', items: ref('WorkItemRelation') } }, required: ['relations'] } } } }, 400: errors[400], 401: errors[401] },
-        },
-        post: {
-          summary: '登记任务关系（可跨项目）：context 交付来源结论的固定版本，depends_on 等来源完整完成；给已开始的目标加前置依赖会经运行中纠正暂停',
-          requestBody: { required: true, ...json('WorkItemRelationInput') },
-          responses: { 201: { description: '已登记', ...json('WorkItemRelation') }, ...errors,
-            403: { description: '来源或目标不在核心配置的项目内', ...json('Error') }, 404: { description: '来源或目标不存在', ...json('Error') },
-            409: { description: '会形成循环、已有相同关系、目标已完成或已停止、同键不同内容', ...json('Error') } },
-        },
-      },
-      '/api/v1/work-item-relations/{id}/decision': {
-        post: {
-          summary: '批准或拒绝等决定的关系',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          requestBody: { required: true, ...json('WorkItemRelationDecision') },
-          responses: { 200: { description: '更新后的关系', ...json('WorkItemRelation') }, ...errors, 404: { description: '不存在', ...json('Error') }, 409: { description: '当前不需要决定', ...json('Error') } },
-        },
-      },
-      '/api/v1/work-item-relations/{id}/remove': {
-        post: {
-          summary: '移除关系：前置依赖不再阻止目标；已送达的资料不会从已执行的尝试里撤回',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          requestBody: { required: true, ...json('WorkItemRelationRemove') },
-          responses: { 200: { description: '更新后的关系', ...json('WorkItemRelation') }, ...errors, 404: { description: '不存在', ...json('Error') }, 409: { description: '已不再生效', ...json('Error') } },
-        },
-      },
-      '/api/v1/instructions': {
-        get: {
-          summary: '按状态列出运行中纠正的要求（缺省为待批准的改变方案），供「待我决定」使用',
-          parameters: [{ name: 'status', in: 'query', required: false, schema: { type: 'string', enum: ['pausing', 'awaiting_approval', 'applied', 'loaded', 'verified', 'rejected', 'superseded'] } }],
-          responses: { 200: { description: '要求', content: { 'application/json': { schema: { type: 'object', properties: { instructions: { type: 'array', items: ref('WorkItemInstruction') } }, required: ['instructions'] } } } },
-            400: errors[400], 401: errors[401] },
-        },
-      },
-      '/api/v1/work-items/{id}/instructions': {
-        post: {
-          summary: '给任务追加执行要求（运行中纠正）：立即阻挡旧方向，确认旧执行退出后再载入；已合并或已完成的任务改为新建修正任务',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          requestBody: { required: true, ...json('WorkItemInstructionInput') },
-          responses: { 202: { description: '已收到并建立阻挡；之后的进展见 instruction.status 与 work_item.instruction 事件',
-            content: { 'application/json': { schema: { type: 'object', properties: { instruction: ref('WorkItemInstruction'), workItem: ref('WorkItemDetail') }, required: ['instruction', 'workItem'] } } } }, ...errors,
-            404: { description: '工作项不存在', ...json('Error') },
-            409: { description: '控制版本已变化（他人刚修改过）、同键不同内容、任务已停止或已进入清理', ...json('Error') },
-            503: { description: '核心未启用任务控制', ...json('Error') } },
-        },
-      },
-      '/api/v1/work-items/{id}/instructions/{instructionId}/decision': {
-        post: {
-          summary: '批准或拒绝「改变方案」的要求；拒绝后任务按原要求继续',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, { name: 'instructionId', in: 'path', required: true, schema: { type: 'string' } }],
-          requestBody: { required: true, ...json('WorkItemInstructionDecision') },
-          responses: { 200: { description: '更新后的详情', ...json('WorkItemDetail') }, ...errors,
-            404: { description: '要求不存在', ...json('Error') },
-            409: { description: '这条要求当前不需要审批', ...json('Error') },
-            503: { description: '核心未启用任务控制', ...json('Error') } },
-        },
-      },
-      '/api/v1/work-items/{id}/discussion/interrupt': {
-        post: {
-          summary: '打断这一步：中止这个任务正在生成的产品经理回复，那条消息记为回复失败（可重试）',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: { 202: { description: '已打断' }, 401: errors[401], 404: { description: '工作项不存在', ...json('Error') }, 409: { description: '没有正在生成的回复', ...json('Error') } },
-        },
-      },
-      '/api/v1/work-items/{id}/discussion': {
-        get: {
-          summary: '工作项讨论区的全部消息',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: { 200: { description: '讨论区', ...json('Discussion') }, 401: errors[401], 404: { description: '不存在', ...json('Error') } },
-        },
-        post: {
-          summary: '在讨论区发言；产品经理在后台回复，进度经 discussion.updated 事件推送',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          requestBody: { required: true, ...json('DiscussionPost') },
-          responses: { 202: { description: '已收下的消息（回复中）', ...json('DiscussionMessage') }, ...errors, 404: { description: '不存在', ...json('Error') }, 409: { description: '正在回复上一条', ...json('Error') }, 503: { description: '核心未启用讨论区', ...json('Error') } },
-        },
-      },
-      '/api/v1/projects/{id}/discussion': {
-        get: { summary: '项目总对话，与工作项讨论隔离', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: { 200: { description: '项目消息', ...json('ProjectDiscussion') }, 401: errors[401], 404: { description: '项目不存在', ...json('Error') } } },
-        post: { summary: '在项目总对话中发言，用量计入项目统计', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          requestBody: { required: true, ...json('DiscussionPost') }, responses: { 202: { description: '已收下的消息', ...json('ProjectDiscussionMessage') }, ...errors,
-            404: { description: '项目不存在', ...json('Error') }, 409: { description: '正在回复', ...json('Error') }, 503: { description: '未启用讨论', ...json('Error') } } },
-      },
-      '/api/v1/projects/{id}/discussion/retry': { post: { summary: '重试项目最近一条失败回复',
-        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-        responses: { 202: { description: '等待回复的消息', ...json('ProjectDiscussionMessage') }, ...errors, 404: { description: '项目不存在', ...json('Error') },
-          409: { description: '没有失败消息或正在回复', ...json('Error') }, 503: { description: '未启用讨论', ...json('Error') } } } },
-      '/api/v1/project-reviews': {get:{summary:'全部已配置项目的待审方案与巡检建议',responses:{200:{description:'待审事项',...json('ProjectReviews')},401:errors[401]}}},
-      '/api/v1/projects/{id}/inspection': {post:{summary:'管理员主动发起只读巡检，用量计入项目统计',
-        parameters:[{name:'id',in:'path',required:true,schema:{type:'string'}}],requestBody:{required:true,...json('ProjectInspection')},
-        responses:{202:{description:'巡检消息',...json('ProjectDiscussionMessage')},...errors,404:{description:'项目不存在',...json('Error')},409:{description:'已有回复进行中',...json('Error')},503:{description:'未启用讨论',...json('Error')}}}},
-      '/api/v1/projects/{id}/suggestions/decision': {post:{summary:'挑选巡检建议转需求或拒绝，批量原子且幂等',
-        parameters:[{name:'id',in:'path',required:true,schema:{type:'string'}}],requestBody:{required:true,...json('ProjectSuggestionsDecision')},
-        responses:{200:{description:'已处理建议',...json('ProjectSuggestions')},...errors,404:{description:'项目或建议不存在',...json('Error')},409:{description:'建议已处理',...json('Error')}}}},
-      '/api/v1/projects/{id}/plans/{planId}/decision': {post:{summary:'审核指定版本项目方案，批准时幂等创建任务与依赖',
-        parameters:[{name:'id',in:'path',required:true,schema:{type:'string'}},{name:'planId',in:'path',required:true,schema:{type:'string'}}],
-        requestBody:{required:true,...json('ProjectPlanDecision')},responses:{200:{description:'审核结果',...json('ProjectPlan')},...errors,404:{description:'方案不存在',...json('Error')},409:{description:'版本或状态已变化',...json('Error')}}}},
-      '/api/v1/work-items/{id}/discussion/retry': {
-        post: {
-          summary: '重新回复最近一条回复失败的消息',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: { 202: { description: '重新进入回复中的消息', ...json('DiscussionMessage') }, 401: errors[401], 404: { description: '工作项不存在', ...json('Error') }, 409: { description: '没有可重试的消息或正在回复', ...json('Error') }, 503: { description: '核心未启用讨论区', ...json('Error') } },
-        },
-      },
       '/api/v1/work-items/{id}/events': {
         get: {
           summary: '工作项的事件历史（任务详情时间线）',

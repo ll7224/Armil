@@ -19,7 +19,7 @@ interface LockRow {
   heartbeat_at: number;
 }
 
-import { processAlive, processStartedAt } from '../core/process-identity.js';
+import { processAlive, processStartedAt } from './process-identity.js';
 
 /** 兼容旧的导入位置 */
 export { processAlive, processStartedAt };

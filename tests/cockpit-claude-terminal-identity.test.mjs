@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
-import { processStartedAt } from '../src/core/process-identity.ts';
+import { processStartedAt } from '../src/task-center/process-identity.ts';
 
 test('Claude terminal writer identity accepts native UTC and legacy local ps timestamps without mistaking a timezone change for PID reuse', { skip: process.platform !== 'darwin' }, t => {
   const root = mkdtempSync(join(tmpdir(), 'cockpit-native-identity-'));

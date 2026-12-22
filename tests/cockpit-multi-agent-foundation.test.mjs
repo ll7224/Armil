@@ -7,7 +7,6 @@ import { join } from 'node:path';
 import { openDatabase, LATEST_SCHEMA_VERSION } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
 import { EngineAccountRegistry } from '../src/task-center/engine-account-registry.ts';
 import { accountIsolationDir, prepareAccountEnvironment } from '../src/task-center/account-isolation.ts';
@@ -382,7 +381,6 @@ test('MA-01: HTTP catalog/custom/order/model-prefs routes, iOS additive metadata
   const handler = createTaskCenterHandler({
     store,
     tokens,
-    usage: new UsageLedger(db),
     projects: [],
     cockpit: {
       dataDir,

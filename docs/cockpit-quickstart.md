@@ -12,13 +12,11 @@
 2. 在另一个终端运行 `pnpm desktop:dev`，或打开已打包的偃师。
 3. 在连接表单填入核心地址（默认 `http://127.0.0.1:7420`）和令牌。令牌只存 macOS 钥匙串。连接已保存的同一核心时，令牌栏可留空。
 
-已有工厂核心时，保留原配置和数据。可将模板另存为 `data/cockpit/config.json`，设置不同的 `dataDir` 与 `listen.port`，再从仓库根目录运行：
+旧配置若使用 `executor: "docker"`，核心会在打开数据库前拒绝启动，不会自动改成本机执行。请保留原配置和数据，将本机模板另存为 `data/cockpit/config.json`，只填入可信仓库，并设置独立的 `dataDir` 与 `listen.port`。然后从仓库根目录运行：
 
 ```sh
 TASK_CENTER_CONFIG=data/cockpit/config.json pnpm start:center
 ```
-
-本次 CK-01 验收核心使用 `http://127.0.0.1:17421`；它与原有核心独立。
 
 ## 完成第一个任务
 
@@ -30,5 +28,5 @@ TASK_CENTER_CONFIG=data/cockpit/config.json pnpm start:center
 
 ## 切换核心与执行边界
 
-- **工厂**进入原大厅；**切换核心**保留旧核心令牌；**断开**会删除当前核心的已保存令牌。
+- **切换核心**保留旧核心令牌；**断开**会删除当前核心的已保存令牌。
 - Claude 使用 stream-json，Codex 使用 app-server。Agent 沿用你的 CLI 身份与配置，**没有容器、凭证和出口隔离**，只用于可信仓库。驾驶舱第一版不统计模型用量。

@@ -7,9 +7,8 @@ import { join } from 'node:path';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
-import { stageLogPath } from '../src/task-center/docker-executor.ts';
+import { stageLogPath } from '../src/task-center/stage-logs.ts';
 import { AttemptInbox } from '../src/task-center/live-input.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import {
@@ -49,7 +48,6 @@ test('workbench files HTTP API enforces running/archived/accepted/elsewhere/unlo
   const store = new TaskStore(db);
   const tokens = new AdminTokenStore(db);
   const token = tokens.issue();
-  const ledger = new UsageLedger(db, {});
   const local = new LocalStageExecutor({ dataDir, worktreeDir: join(root, 'worktrees') });
 
   const project = { id: 'p1', name: 'Demo', workspaceDir, maxConcurrency: 2 };
@@ -93,7 +91,6 @@ test('workbench files HTTP API enforces running/archived/accepted/elsewhere/unlo
   const server = createTaskCenterServer({
     store,
     tokens,
-    ledger,
     projects: [project],
     cockpit: { projectId: 'p1', projectIds: ['p1'], agents: [agent], executor: local },
   });

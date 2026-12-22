@@ -58,8 +58,8 @@ if [ "${ARMIL_SKIP_SIDECAR_CORE:-0}" != "1" ]; then
     "$CORE_RES/manifest.json" \
     "$CORE_RES/dist/task-center/main.js" \
     "$CORE_RES/dist/task-center/token-cli.js" \
-    "$CORE_RES/docker/worker/agent-os-relay" \
-    "$CORE_RES/docker/worker/local-snapshots.cjs" \
+    "$CORE_RES/scripts/cockpit/agent-os-relay" \
+    "$CORE_RES/scripts/cockpit/local-snapshots.cjs" \
     "$CORE_RES/scripts/cockpit/yanshi-collab.cjs" \
     "$CORE_RES/scripts/cockpit/yanshi-collab-mcp.cjs" \
     "$CORE_RES/node_modules/node-pty/prebuilds/${NODE_PREBUILD}/pty.node" \
@@ -108,7 +108,7 @@ if [ "${ARMIL_SKIP_SIDECAR_CORE:-0}" != "1" ]; then
   APP_ENT="$root/desktop/src-tauri/Entitlements.plist"
 
   chmod 755 "$CORE_RES/bin/node"
-  chmod 755 "$CORE_RES/docker/worker/agent-os-relay"
+  chmod 755 "$CORE_RES/scripts/cockpit/agent-os-relay"
   chmod 755 "$CORE_RES/scripts/cockpit/yanshi-collab.cjs"
   chmod 755 "$CORE_RES/scripts/cockpit/yanshi-collab-mcp.cjs"
   chmod 755 "$CORE_RES/node_modules/node-pty/prebuilds/${NODE_PREBUILD}/spawn-helper"

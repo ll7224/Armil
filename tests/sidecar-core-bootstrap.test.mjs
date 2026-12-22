@@ -184,7 +184,8 @@ async function runSidecarEndToEnd({ nodeBin, mainJs, tokenCliJs, envPath }) {
     assert.equal(handshake.pid, child.pid);
     assert.equal(handshake.port, port);
     assert.equal(realpathSync(handshake.dataDir), dataDir);
-    assert.equal(handshake.coreVersion, '1.0.0');
+    const expectedCoreVersion = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')).version;
+    assert.equal(handshake.coreVersion, expectedCoreVersion);
     assert.ok(typeof handshake.hostId === 'string' && handshake.hostId.startsWith('host_'));
 
     const token = handshake.bootstrapToken;
@@ -381,6 +382,11 @@ test('CR-05: 自包含内嵌资源 desktop/src-tauri/resources/core 在无系统
     t.skip('resources/core 尚未打包，请先执行 pnpm desktop:bundle-core');
     return;
   }
+  const sources = readdirSync(join(repoRoot, 'src'), { recursive: true })
+    .filter(name => name.endsWith('.ts') && !name.endsWith('.d.ts'));
+  const bundled = readdirSync(join(coreRoot, 'dist'), { recursive: true })
+    .filter(name => name.endsWith('.js')).map(name => name.replace(/\.js$/, '.ts'));
+  assert.deepEqual(bundled.sort(), sources.sort(), '安装包必须完整包含当前核心，不能混入已删除模块的旧编译产物');
   const ptyProbe = spawnSync(
     nodeBin,
     ['-e', `
@@ -1439,52 +1445,9 @@ test('CR-05 (复检 #2 回归全覆盖): 4个直接 fetch 守卫、子委派 SSE
       assert.match(connectRoot.querySelector('.plate-error')?.textContent ?? '', /尚未绑定主机身份/);
     }
 
-    // 4d. Path C-2 + C-3：子委派 SSE 走归属守卫（拒绝时零重连）+ 工厂大厅重启走 Supervisor 核验与端口迁移 rebound
+    // 4d. Path C-2：子委派 SSE 走归属守卫（拒绝时零重连）
     {
-      const { App: FactoryApp } = await import('../desktop/src/ui/app.ts');
       const { CockpitApp } = await import('../desktop/src/ui/cockpit.ts');
-
-      // Path C-3：FactoryApp.restartCoreFromSettings 在 Sidecar 模式下必须走 verifySidecarOwner，绝不信任公开 /health 提前放行
-      const factoryRoot = dom.window.document.createElement('div');
-      let factorySupChecks = 0;
-      let factoryRestartingCalls = 0;
-      let factoryReboundUrl = '';
-      let factorySetupFetched = false;
-      globalThis.fetch = async url => {
-        if (String(url).endsWith('/api/v1/health')) {
-          return Response.json({ ok: true, runtime: { pid: 9001, coreVersion: '1.0.0', schemaVersion: 72, managedBy: 'sidecar', startedAt: '2026-12-18T00:00:00Z' } });
-        }
-        if (String(url).endsWith('/api/v1/core/restart')) {
-          return Response.json({ ok: true, restarting: true, managedBy: 'sidecar', previousPid: 9001 });
-        }
-        if (String(url).endsWith('/api/v1/setup')) {
-          factorySetupFetched = true;
-          return Response.json({});
-        }
-        return Response.json({});
-      };
-      const factoryApp = new FactoryApp(
-        new CoreClient('http://127.0.0.1:7420', 'aos_factory_sc'),
-        factoryRoot,
-        () => {},
-        undefined,
-        {
-          isLocalCore: () => true,
-          verifySidecarBeforeConnect: async () => false,
-          onSidecarRestarting: () => { factoryRestartingCalls += 1; },
-          verifySidecarOwner: async () => {
-            factorySupChecks += 1;
-            return { running: true, pid: 9002, baseUrl: 'http://127.0.0.1:17420' };
-          },
-          onSidecarRebound: url => { factoryReboundUrl = url; },
-        },
-      );
-      await factoryApp.restartCoreFromSettings(true);
-      assert.ok(factorySupChecks >= 1, 'Path C-3: FactoryApp restart must verify via Rust Supervisor');
-      assert.equal(factoryRestartingCalls, 1, 'Path C-3: FactoryApp restart must trigger onSidecarRestarting');
-      assert.equal(factoryReboundUrl, 'http://127.0.0.1:17420', 'Path C-3: FactoryApp restart must propagate port rebound');
-      assert.equal(factorySetupFetched, false, 'Path C-3: FactoryApp must not fetch authenticated /setup on rebound');
-      factoryApp.stop();
 
       // Path C-2：CockpitApp.syncChildDelegationStream 在归属守卫拒绝时不发出带 Bearer 的子委派流请求
       const cockpitRoot = dom.window.document.createElement('div');

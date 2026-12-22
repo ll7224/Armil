@@ -298,8 +298,8 @@ function launchRelaySession(name, { sessionId, resume, extraArgs = [] }) {
   const ctrl = join(root, `ctrl-${name}`);
   mkdirSync(join(ctrl, 'inbox'), { recursive: true });
   mkdirSync(join(ctrl, 'receipts'), { recursive: true });
-  copyFileSync(resolve('docker/worker/agent-os-relay'), join(ctrl, 'relay.cjs'));
-  copyFileSync(resolve('docker/worker/local-snapshots.cjs'), join(ctrl, 'local-snapshots.cjs'));
+  copyFileSync(resolve('scripts/cockpit/agent-os-relay'), join(ctrl, 'relay.cjs'));
+  copyFileSync(resolve('scripts/cockpit/local-snapshots.cjs'), join(ctrl, 'local-snapshots.cjs'));
   writeFileSync(join(ctrl, 'local.json'), JSON.stringify({
     engine: 'claude-code',
     sessionId,

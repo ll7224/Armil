@@ -14,6 +14,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod/v4';
+import type { DeliverIpcParams, PlanStepIpcParams, PlanSubmitIpcParams } from './collaboration-v4.js';
 import type { DelegationMode } from './delegation.js';
 
 function safeEqualString(actual: unknown, expected: string): boolean {
@@ -24,7 +25,7 @@ function safeEqualString(actual: unknown, expected: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
-export type DelegationIpcAction = 'delegate' | 'agents' | 'status' | 'receipt';
+export type DelegationIpcAction = 'delegate' | 'agents' | 'status' | 'receipt' | 'plan' | 'plan_step' | 'deliver';
 
 export const FindingSchema = z.object({
   decision: z.enum(['adopted', 'rejected', 'pending']), evidence: z.string().trim().min(1).max(500),
@@ -53,11 +54,21 @@ export interface DelegationIpcDelegateParams {
   files?: string[];
   includeContext?: boolean;
   continueDelegationId?: string;
+  /** v4 全流程闭环：关联已批准方案中的子任务 ID */
+  subtaskId?: string;
 }
 
 export interface DelegationIpcStatusParams {
   delegationId?: string;
 }
+
+export type DelegationIpcParams =
+  | DelegationIpcDelegateParams
+  | DelegationIpcStatusParams
+  | DelegationReceipt
+  | PlanSubmitIpcParams
+  | PlanStepIpcParams
+  | DeliverIpcParams;
 
 export interface DelegationIpcRequest {
   version: 1;
@@ -65,7 +76,7 @@ export interface DelegationIpcRequest {
   nonce: string;
   stageId: string;
   action: DelegationIpcAction;
-  params?: DelegationIpcDelegateParams | DelegationIpcStatusParams | DelegationReceipt;
+  params?: DelegationIpcParams;
   createdAt: string;
 }
 
@@ -99,7 +110,7 @@ export interface FileBoxClientOptions {
 export async function sendFileBoxRequest(
   options: FileBoxClientOptions,
   action: DelegationIpcAction,
-  params?: DelegationIpcDelegateParams | DelegationIpcStatusParams | DelegationReceipt,
+  params?: DelegationIpcParams,
   requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
 ): Promise<DelegationIpcResponse> {
   const reqPath = join(options.dir, `${requestId}.req.json`);

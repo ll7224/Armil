@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { processAlive, processStartedAt } from '../src/core/process-identity.ts';
+import { processAlive, processStartedAt } from '../src/task-center/process-identity.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
 import { openDatabase } from '../src/task-center/db.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
@@ -12,7 +12,7 @@ import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 import { CockpitSchema } from '../src/task-center/api-contract.ts';
-import { stageLogPath } from '../src/task-center/docker-executor.ts';
+import { stageLogPath } from '../src/task-center/stage-logs.ts';
 import { AttemptInbox } from '../src/task-center/live-input.ts';
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();

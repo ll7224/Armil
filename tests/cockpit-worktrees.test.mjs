@@ -10,7 +10,6 @@ import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 import { LocalWorktreeManager, readWorktreePrefs, resolveWorktreeSettings, worktreePrefsPath, writeWorktreePrefs } from '../src/task-center/local-worktrees.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
-import { GitWorkspaces } from '../src/task-center/git-workspace.ts';
 import { RetentionService } from '../src/task-center/retention.ts';
 import { RoutingExecutor } from '../src/task-center/executor.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
@@ -18,7 +17,6 @@ import { AgentRegistry } from '../src/task-center/agents.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { buildOpenApiDocument, CockpitSchema, WorkItemSchema } from '../src/task-center/api-contract.ts';
 import { AttachmentStore } from '../src/task-center/attachments.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { SetupService } from '../src/task-center/setup.ts';
 
 function git(cwd, ...args) {
@@ -852,11 +850,8 @@ test('WT-04: config defaults, prefs persistence, cross-project LRU eviction, and
     worktreeDir,
     env: { ...process.env, CLAUDE_CONFIG_DIR: claudeHome },
   });
-  const workspaces = new GitWorkspaces(dataDir);
   const retention = new RetentionService({
     store,
-    workspaces,
-    codeHost: 'disabled',
     projects: parsedConfig.projects,
     retention: parsedConfig.retention,
     dataDir,
@@ -1021,8 +1016,6 @@ test('WT-04: RetentionService tiered refs/agent-os/* GC preserves unmerged archi
   const executor = new LocalStageExecutor({ dataDir, worktreeDir });
   const retention = new RetentionService({
     store,
-    workspaces: new GitWorkspaces(dataDir),
-    codeHost: 'disabled',
     projects: [project],
     retention: { branchDays: 7, worktreeDays: 3, logDays: 30, snapshotKeep: 7, sweepIntervalMs: 3600_000 },
     dataDir,
@@ -1172,7 +1165,6 @@ test('WT-04 HTTP API: /worktree/pin persistence across restart, /worktrees/setti
     store,
     tokens,
     projects: config.projects,
-    ledger: new UsageLedger(db),
     corsOrigins: ['http://localhost:1420'],
     cockpit: {
       executor,
@@ -1451,7 +1443,6 @@ test('WT-03 HTTP API: GET /cockpit changeStatus, /worktree/apply (200 & 409), /w
     store,
     tokens,
     projects: config.projects,
-    ledger: new UsageLedger(db),
     cockpit: { executor, projectId: 'p-wt03', agents: config.agents, dataDir },
   });
   t.after(() => { try { server.closeAllConnections(); server.close(); } catch {} });
@@ -1807,7 +1798,6 @@ test('WT-06: 4-kind inventory, async size estimation, safe & forceDirty batch cl
     store,
     tokens,
     projects: config.projects,
-    ledger: new UsageLedger(db),
     cockpit: { executor, projectId: 'proj-a', agents: config.agents, dataDir },
   });
   t.after(() => { try { server.closeAllConnections(); server.close(); } catch {} });
@@ -2028,7 +2018,6 @@ test('WT-07: Local -> Worktree same-project same-Agent handoff (includeLocalDirt
     store,
     tokens,
     projects: config.projects,
-    ledger: new UsageLedger(db),
     controls: {
       requestedAgentsReason: () => undefined,
       workItemControls: () => undefined,

@@ -10,8 +10,8 @@ import { TaskStore } from '../src/task-center/store.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
+import { readCodexState } from '../src/task-center/codex-live.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { AttachmentStore } from '../src/task-center/attachments.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
@@ -303,7 +303,6 @@ async function createGoalHarness(t, opts = {}) {
   const store = new TaskStore(db);
   const tokens = new AdminTokenStore(db);
   const token = tokens.issue();
-  const ledger = new UsageLedger(db);
   const attachments = new AttachmentStore(dataDir);
 
   let engineAccounts;
@@ -351,7 +350,6 @@ async function createGoalHarness(t, opts = {}) {
   const server = createTaskCenterServer({
     store,
     tokens,
-    ledger,
     projects: config.projects,
     attachments,
     controls: scheduler,
@@ -657,7 +655,7 @@ test('parked Codex clearGoal wakeup settles to idle (never stuck in running) and
 });
 
 test('interrupting an active Codex goal clears goal so subsequent normal conversation never triggers autonomous continuations', async t => {
-  const h = await createGoalHarness(t, { env: { FAKE_CODEX_TURN_MS: '600' } });
+  const h = await createGoalHarness(t, { env: { FAKE_CODEX_TURN_MS: '30000' } });
   const created = await h.req('POST', '/work-items', {
     projectId: 'p-goal',
     template: 'session',
@@ -674,7 +672,9 @@ test('interrupting an active Codex goal clears goal so subsequent normal convers
     const res = await h.req('GET', `/cockpit/sessions/${stageId}`);
     return res.body?.session?.rounds?.length >= 1
       && res.body?.session?.rounds?.[0]?.state === 'running'
-      && res.body?.session?.goal?.status === 'active';
+      && res.body?.session?.goal?.status === 'active'
+      // goal/set 的合成运行态早于真实的 turn/started，只有后者才有可打断的 turnId。
+      && readCodexState(join(h.dataDir, 'control', `${stageId}-a1`)).turnId;
   }, 10_000, 'codex goal running');
 
   const intr = await h.req('POST', `/stages/${stageId}/interrupt?attempt=1`);

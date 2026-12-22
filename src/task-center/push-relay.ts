@@ -309,6 +309,7 @@ export interface PushCandidateInput {
   pendingApproval?: { id: string; tool: string; detail?: string };
   pendingQuestion?: { id: string; prompt?: string };
   pendingDelegationApproval?: { delegationId: string; approvalId: string; title: string; tool?: string; detail?: string };
+  pendingPlanApproval?: { chainId: string; planVersion: number; goalSummary: string; riskLevel: string; escalationReasons?: string[] };
   goal?: { status: SessionGoalStatus; objective: string; statusDetail?: string; updatedAt: string };
   /** 兼容旧调用方的布尔开关（优先使用带类型约束的 goal 字段） */
   goalNeedsAttention?: boolean;
@@ -341,6 +342,17 @@ export function extractCockpitPushCandidate(input: PushCandidateInput): MobilePu
       ...baseStage,
       kind: 'delegation_approval',
       summary: d.detail ? `${d.title} · ${d.detail}` : d.title,
+    };
+  }
+  if (input.pendingPlanApproval) {
+    const p = input.pendingPlanApproval;
+    const reason = p.escalationReasons?.[0];
+    return {
+      key: `${input.workItemId}:plan:${p.chainId}:v${p.planVersion}`,
+      workItemId: input.workItemId,
+      ...baseStage,
+      kind: 'approval',
+      summary: reason ? `方案 v${p.planVersion}（${reason}）：${p.goalSummary}` : `方案 v${p.planVersion} 等待确认：${p.goalSummary}`,
     };
   }
   if (input.pendingQuestion || input.sessionState === 'question') {
@@ -425,7 +437,7 @@ function withDeadline<T>(promise: Promise<T>, remainingMs: number, message: stri
 }
 
 /** 生产直连传输：将 socket 连接严格绑定到已校验的公网 IP，防止 DNS 重绑定，且拒绝一切 3xx 重定向；使用整体截止定时器覆盖连接/TLS/响应 */
-function postWithPinnedIp(
+export function postWithPinnedIp(
   urlStr: string,
   pinned: ResolvedHostAddress,
   headers: Record<string, string>,
@@ -499,6 +511,64 @@ function postWithPinnedIp(
     req.on('error', finishReject);
     req.end(payloadBuf);
   });
+}
+
+/**
+ * 复用 Push Relay 同等运行时 SSRF 与 DNS 防护：
+ * 校验协议/域名/字面量 IP，实时解析全部 A/AAAA 记录并确认全为公网地址，返回可固定连接的 IP。
+ */
+export async function resolveAndVerifyPublicTarget(
+  urlStr: string,
+  options: {
+    allowLoopbackHttp: boolean;
+    remainingMs: number;
+    requestTimeoutMs: number;
+    resolveHost?: (hostname: string) => Promise<ResolvedHostAddress[]>;
+    skipDnsWhenCustomFetch?: boolean;
+  },
+): Promise<ResolvedHostAddress | undefined> {
+  const validated = validatePushRelayUrl(urlStr, options.allowLoopbackHttp);
+  const parsed = new URL(validated);
+  const host = unbracketHost(parsed.hostname);
+  const loopbackAllowed = options.allowLoopbackHttp && isLoopbackHost(host);
+
+  const ipFamily = isIP(host);
+  if (ipFamily === 4 || ipFamily === 6) {
+    if (!loopbackAllowed && !isPublicIpAddress(host)) {
+      throw new PushRelayError(400, '目标服务地址禁止指向本机或内网 IP 地址', 'PUSH_SSRF_BLOCKED');
+    }
+    return { address: host, family: ipFamily };
+  }
+
+  if (loopbackAllowed) {
+    return { address: '127.0.0.1', family: 4 };
+  }
+
+  if (options.skipDnsWhenCustomFetch) {
+    return undefined;
+  }
+
+  const resolver = options.resolveHost ?? (async (h: string) => {
+    const records = await dnsLookup(h, { all: true, verbatim: true });
+    return records
+      .filter(r => r.family === 4 || r.family === 6)
+      .map(r => ({ address: r.address, family: r.family as 4 | 6 }));
+  });
+
+  const addrs = await withDeadline(
+    resolver(host),
+    options.remainingMs,
+    `目标域名解析超时（>${options.requestTimeoutMs}ms）`,
+  );
+  if (!addrs.length) {
+    throw new PushRelayError(400, '无法解析目标服务域名', 'PUSH_DNS_FAILED');
+  }
+  for (const addr of addrs) {
+    if (!isPublicIpAddress(addr.address)) {
+      throw new PushRelayError(400, '目标域名解析到本机或内网地址，已拦截', 'PUSH_SSRF_BLOCKED');
+    }
+  }
+  return addrs[0];
 }
 
 export class PushRelayService {

@@ -18,13 +18,12 @@ import {
   resolveProcessSettings,
   writeProcessPrefs,
 } from '../src/task-center/local-processes.ts';
-import { listDescendantPids, processAlive } from '../src/core/process-identity.ts';
+import { listDescendantPids, processAlive } from '../src/task-center/process-identity.ts';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { AttachmentStore } from '../src/task-center/attachments.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
@@ -92,7 +91,6 @@ async function createGovHarness(t, localOverrides = {}) {
   const store = new TaskStore(db);
   const tokens = new AdminTokenStore(db);
   const token = tokens.issue();
-  const ledger = new UsageLedger(db);
   const attachments = new AttachmentStore(dataDir);
 
   const env = {
@@ -130,7 +128,7 @@ async function createGovHarness(t, localOverrides = {}) {
   });
 
   const server = createTaskCenterServer({
-    store, tokens, projects: config.projects, ledger, attachments,
+    store, tokens, projects: config.projects, attachments,
     controls: scheduler,
     liveInput: local,
     cockpit: { executor: local, projectId: 'p-gov', agents: config.agents, dataDir },

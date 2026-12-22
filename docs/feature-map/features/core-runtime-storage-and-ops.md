@@ -9,6 +9,7 @@ owns:
   - src/task-center/main.ts
   - src/task-center/db.ts
   - src/task-center/store.ts
+  - src/task-center/agents.ts
   - src/task-center/scheduler.ts
   - src/task-center/executor.ts
   - src/task-center/templates.ts
@@ -17,6 +18,9 @@ owns:
   - src/task-center/setup-overrides.ts
   - src/task-center/core-lock.ts
   - src/task-center/core-runtime.ts
+  - src/task-center/process-identity.ts
+  - src/task-center/stage-logs.ts
+  - src/task-center/stage-control.ts
   - src/task-center/http.ts
   - src/task-center/api-contract.ts
   - src/task-center/retention.ts
@@ -27,6 +31,7 @@ owns:
   - desktop/src/live-board.ts
   - desktop/src/core-sync.ts
   - desktop/src/types.ts
+  - scripts/ops/shared.ts
   - scripts/ops/backup.ts
   - scripts/ops/health.ts
   - scripts/ops/migrate.ts
@@ -65,7 +70,7 @@ specs:
   - **桌面端通讯客户端**：`desktop/src/api.ts`（`CoreClient` Bearer 请求）、`sse.ts`（fetch 读 SSE + `Last-Event-ID` 补发）、`live-board.ts`（断线退避重连）、`types.ts`（公共前端协议类型）。
   - **标准部署、自动发版、保留清理与防漂移校验**：`pnpm app:deploy` 本地签名部署、`pnpm release <patch|minor|major|X.Y.Z> [--push]` + `.github/workflows/release.yml` 自动构建发布 GitHub Release（`Armil-<ver>-arm64.dmg` + `Armil-darwin-arm64.zip` + `latest.json` + `SHA256SUMS`）、`center:{health,backup,migrate}`、`RetentionService` 分级清理与 `pnpm map:check` 架构防漂移检查。
 - **明确不管（Non-goals）**：
-  - 工厂流水线/门禁/容器 Worker/总协调的专用业务实现虽仍在 `main.ts / http.ts / store.ts` 挂载接线，但其专属模块归 [deprecated-factory-and-coordination.md](./deprecated-factory-and-coordination.md) 并受依赖棘轮约束。
+  - 不再维护已移除的历史工厂容器流水线、GitHub/GitLab PR 门禁、双代理模型计费与旧飞书多 Bot 链路；`db.ts` 仅保留历史表迁移以兼容存量 SQLite 数据库无损升级。
 
 ## 2. 架构不变量与防漂移红线（Architecture Invariants）
 
@@ -73,7 +78,7 @@ specs:
 2. **单核心锁按进程身份防误抢**：`core-lock.ts` 记录启动身份（Linux 开机 id + 启动时刻，macOS `ps` 启动时间），仅确认旧进程退出后接管，绝不因心跳过期误抢活进程。
 3. **凭证与监听安全红线**：非本机监听必须配 TLS；`desktop-setup.json`（0600 原子写入）托管的 Key 绝不回显、绝不注入进程环境、`/api/v1/setup` 异常日志绝不打印请求体。
 4. **重启控制面安全边界**：`POST /api/v1/core/restart` 限桌面管理员（移动端 `403 DESKTOP_ONLY`、`manual` 模式 `409 CORE_MANUAL_MANAGED`、有运行中会话未带 `force` 返回 `409 ACTIVE_SESSIONS_RUNNING`），优雅退出释放锁并保留 detached `relay.cjs`。
-5. **共享 Hub 保持薄接线**：`http.ts` / `store.ts` / `api-contract.ts` / `main.ts` 仅作协议注册、事务存储与依赖装配，不得再向这四个文件塞入新的复杂业务编排，且严禁新增对 `deprecated-*` 域的 `import`。
+5. **共享 Hub 保持薄接线**：`http.ts` / `store.ts` / `api-contract.ts` / `main.ts` 仅作协议注册、事务存储与依赖装配，不得再向这四个文件塞入新的复杂业务编排。
 6. **防漂移门禁常驻测试**：`tests/feature-map.test.mjs` 随 `pnpm test` 执行，守护零死链、受管源码 100% 归属、Hub 锚点、隔离棘轮与上下文体积上限。
 
 ## 3. 端到端代码导航（Code Map）
@@ -108,6 +113,8 @@ specs:
 - **全量回归**：改动调度器、执行器接口或 `store.ts` / `http.ts` 共享底座后，必须跑完整 `pnpm test` 防止假执行器或跨模块连带失败。
 
 ## 6. 活坑记录（Gotchas）
+
+- **增量编译残留** → `tsc` 不会删除已移除模块的 JS。Sidecar 只打包当前 `src` 对应产物；运行 `pnpm desktop:bundle-core` 后再跑 `tests/sidecar-core-bootstrap.test.mjs`，核验清单、冷启动与真实 PTY。
 
 - **调度器未 `start()` 却自动跑完阶段，或接口新增方法击穿测试假执行器** → `controlWorkItem` 末尾无条件调用 `fill()` 且测试假执行器未同步补方法 → 立即补位只在 `start()` 后（`timer` 已设）才触发；新增执行器方法须同步补齐测试假执行器并跑完整 `tests/*.test.mjs`。
 - **Node 测试运行器偶发整个文件卡死不输出** → 多个 `t.after` 按注册顺序执行，删临时目录若跑在停进程/关服务前会报 `ENOTEMPTY` 导致后续收尾跳过、留活定时器/子进程 → 测试收尾集中在一个 `t.after` 内**倒序**清理（先停进程、再关服务、最后带重试删目录），单项失败继续执行；排查卡死用 `process.getActiveResourcesInfo()` 并校验无残留 `relay`/CLI PID。

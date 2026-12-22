@@ -5,7 +5,7 @@ import { JSDOM } from 'jsdom';
 import { encodeQrMatrix, renderQrSvg } from '../desktop/src/qr.ts';
 import { DesktopActivityHeartbeat } from '../desktop/src/desktop-activity.ts';
 import { parseTaskLink } from '../desktop/src/deep-link.ts';
-import { buildTimeline, formatMobileActor, hasMobileActor } from '../desktop/src/timeline.ts';
+import { formatMobileActor } from '../desktop/src/actor-format.ts';
 import { CoreClient } from '../desktop/src/api.ts';
 import { MobileSettingsController } from '../desktop/src/ui/mobile-settings.ts';
 
@@ -134,30 +134,11 @@ test('parseTaskLink accepts both legacy agent-os:// and new armil:// deep links'
   assert.equal(parseTaskLink('armil://task/bad id!'), undefined);
 });
 
-test('timeline maps mobile:<deviceId> actors to paired device names with short-id fallback', () => {
+test('actor-format maps mobile:<deviceId> actors to paired device names with short-id fallback', () => {
   const names = new Map([['dev_8f3a1c2b', 'iPhone 16 Pro']]);
   assert.equal(formatMobileActor('mobile:dev_8f3a1c2b', names), '来自 iPhone 16 Pro');
   assert.equal(formatMobileActor('mobile:dev_unknown_1234567890', names), 'mobile:dev_unknown_…');
   assert.equal(formatMobileActor('admin', names), 'admin');
-
-  const events = [
-    {
-      seq: 1,
-      createdAt: '2026-12-08T00:00:00.000Z',
-      type: 'stage_task.input',
-      payload: { workItemId: 'w1', stageId: 's1', attempt: 1, body: '继续修复', actor: 'mobile:dev_8f3a1c2b' },
-    },
-    {
-      seq: 2,
-      createdAt: '2026-12-08T00:01:00.000Z',
-      type: 'stage_task.approval',
-      payload: { workItemId: 'w1', stageId: 's1', attempt: 1, tool: 'Bash', detail: 'pnpm test', allowed: true, actor: 'mobile:dev_missing' },
-    },
-  ];
-  assert.equal(hasMobileActor(events), true);
-  const entries = buildTimeline(events, { deviceNames: names });
-  assert.equal(entries[0].actor, '来自 iPhone 16 Pro');
-  assert.equal(entries[1].actor, 'mobile:dev_missing');
 });
 
 test('CoreClient mobile/host/push APIs handle 401/409/429 error codes cleanly', async () => {

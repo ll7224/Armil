@@ -11,7 +11,7 @@ import { AgentRegistry } from '../src/task-center/agents.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
-import { stageLogPath } from '../src/task-center/docker-executor.ts';
+import { stageLogPath } from '../src/task-center/stage-logs.ts';
 import { AttemptInbox } from '../src/task-center/live-input.ts';
 import { SessionSchema } from '../src/task-center/api-contract.ts';
 import {

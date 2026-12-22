@@ -2264,6 +2264,8 @@ button.session-switch-chip:focus-visible { outline: 2px solid var(--accent); out
 .cockpit-confirm-dialog.is-wide,
 .cockpit-confirm-dialog:has(.cockpit-cleanup-card) { width: min(600px, calc(100vw - 32px)); }
 .cockpit-confirm-dialog:has(.proc-dialog-card) { width: min(700px, calc(100vw - 32px)); }
+.cockpit-confirm-dialog:has(.wt-dialog-card) { width: min(820px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow: auto; }
+.wt-dialog-card { gap: var(--space-5); padding: var(--space-6); }
 .cockpit-confirm-dialog::backdrop { background: var(--scrim); }
 .cockpit-confirm-card { display: grid; gap: var(--space-6); padding: var(--space-9); }
 .cockpit-confirm-card h2 { margin: 0; font: 600 18px/1.35 var(--ui); color: var(--text-primary); }
@@ -7096,6 +7098,120 @@ button.session-user-fault-dot:disabled { opacity: 0.45; cursor: default; }
 .wb-dlg-main:has(.cv-nav) [data-wb-dlg-approvals-slot] { max-height: 45%; overflow-y: auto; }
 .wb-dlg-main:has(.cv-nav) [data-wb-dlg-head-slot] { flex: none; max-height: 35%; overflow-y: auto; }
 .cv-nav, .cv-options { flex-wrap: wrap; }
+
+/* 自主协作 v4：全流程弹性闭环进度条、风险门控审批卡与右侧方案视图（严守 DESIGN.md 90/10 中性灰与 4px 栅格） */
+.cv-lifecycle-strip { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 16px; border-radius: var(--radius-md); background: var(--surface); border: 1px solid var(--border); font-size: 13px; color: var(--text-secondary); }
+.cv-lifecycle-strip.is-needs-me { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.cv-lc-steps { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.cv-lc-step { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.cv-lc-step.is-active { color: var(--text-primary); font-weight: 500; }
+.cv-lc-step.is-done { color: var(--text-primary); }
+.cv-lc-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--border); flex: none; }
+.cv-lc-step.is-active .cv-lc-dot { background: var(--accent); }
+.cv-lc-step.is-done .cv-lc-dot { background: var(--text-primary); }
+.cv-lc-sep { color: var(--text-secondary); opacity: 0.5; }
+.cv-lc-right { display: inline-flex; align-items: center; gap: 8px; flex: none; }
+.cv-lc-scope, .cv-lc-branch { font-size: 12px; color: var(--text-secondary); padding: 2px 8px; border-radius: var(--radius-sm); background: var(--canvas); }
+.cv-lc-open-btn { border: 0; background: transparent; color: var(--accent); font: inherit; font-weight: 500; padding: 4px 8px; border-radius: var(--radius-sm); cursor: pointer; }
+.cv-lc-open-btn:hover { background: var(--surface-hover); }
+
+.cv-plan-card { display: grid; gap: 16px; padding: 24px; border-radius: var(--radius-lg); background: var(--canvas); border: 1px solid var(--border); color: var(--text-primary); font-size: 14px; line-height: 1.6; }
+.cv-plan-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.cv-plan-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.cv-plan-title-row strong { font-size: 18px; font-weight: 600; line-height: 1.35; }
+.cv-plan-risk { font-size: 12px; font-weight: 500; padding: 2px 8px; border-radius: var(--radius-sm); background: var(--surface); color: var(--text-secondary); }
+.cv-plan-risk.is-high { color: var(--text-primary); background: var(--surface-hover); }
+.cv-plan-ver { font-size: 12px; color: var(--text-secondary); }
+.cv-plan-reasons { margin: 0; padding: 0 0 0 16px; color: var(--text-secondary); display: grid; gap: 4px; }
+.cv-plan-goal { margin: 0; color: var(--text-primary); font-weight: 500; }
+.cv-plan-areas { display: flex; flex-wrap: wrap; gap: 8px; }
+.cv-plan-area { font-family: var(--font-mono); font-size: 12px; padding: 2px 8px; border-radius: var(--radius-sm); background: var(--surface); color: var(--text-secondary); }
+.cv-plan-more { font-size: 12px; color: var(--text-secondary); align-self: center; }
+.cv-plan-subtasks { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
+.cv-plan-subtasks li { display: flex; align-items: baseline; gap: 8px; }
+.cv-plan-sub-id { font-family: var(--font-mono); font-size: 12px; color: var(--text-secondary); min-width: 28px; }
+.cv-plan-challenge { display: grid; gap: 4px; padding-top: 12px; border-top: 1px solid var(--border); }
+.cv-plan-challenge p { margin: 0; color: var(--text-secondary); }
+.cv-plan-label { font-size: 12px; font-weight: 500; color: var(--text-secondary); }
+.cv-plan-link { justify-self: start; border: 0; background: transparent; color: var(--accent); padding: 4px 0; font: inherit; font-size: 13px; cursor: pointer; }
+.cv-plan-questions { display: grid; gap: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+.cv-plan-q { display: grid; gap: 8px; }
+.cv-plan-q-text { font-weight: 500; color: var(--text-primary); }
+.cv-plan-q-rec { font-weight: 400; color: var(--text-secondary); font-size: 13px; }
+.cv-plan-q-opts { display: flex; flex-wrap: wrap; gap: 8px; }
+.cv-plan-opt { border: 1px solid var(--border); background: var(--surface); color: var(--text-primary); border-radius: var(--radius-sm); padding: 6px 12px; font: inherit; font-size: 13px; cursor: pointer; }
+.cv-plan-opt.is-selected { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.cv-plan-q-input, .cv-plan-note { width: 100%; box-sizing: border-box; padding: 12px 16px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--canvas); color: var(--text-primary); font: inherit; }
+.cv-plan-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.cv-plan-btn { border: 0; border-radius: var(--radius-sm); padding: 10px 20px; font: inherit; font-weight: 500; cursor: pointer; }
+.cv-plan-btn.is-primary { background: var(--accent); color: var(--on-accent); }
+.cv-plan-btn.is-subtle { background: var(--surface); color: var(--text-primary); }
+.cv-plan-btn.is-ghost { background: transparent; color: var(--text-secondary); padding: 10px 12px; }
+.cv-plan-btn.is-subtle:hover, .cv-plan-btn.is-ghost:hover { background: var(--surface-hover); color: var(--text-primary); }
+.cv-plan-btn:disabled { opacity: 0.45; cursor: default; }
+
+.wb-lc-panel { display: grid; gap: 16px; padding: 20px 24px; border-bottom: 1px solid var(--border); font-size: 14px; line-height: 1.6; }
+.wb-lc-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.wb-lc-title-row strong { font-size: 16px; font-weight: 600; color: var(--text-primary); }
+.wb-lc-phase { font-size: 12px; font-weight: 500; color: var(--accent); }
+.wb-lc-badge { font-size: 12px; padding: 2px 8px; border-radius: var(--radius-sm); background: var(--surface); color: var(--text-secondary); }
+.wb-lc-goal { margin: 0; font-weight: 500; color: var(--text-primary); }
+.wb-lc-text { margin: 0; color: var(--text-secondary); white-space: pre-wrap; }
+.wb-lc-block { display: grid; gap: 8px; }
+.wb-lc-block-head { display: flex; align-items: center; justify-content: space-between; font-size: 13px; font-weight: 500; color: var(--text-secondary); }
+.wb-lc-subtasks { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
+.wb-lc-sub { display: flex; align-items: flex-start; gap: 8px; }
+.wb-lc-mark { width: 16px; text-align: center; flex: none; color: var(--text-secondary); }
+.wb-lc-sub.is-done .wb-lc-mark { color: var(--text-primary); }
+.wb-lc-sub.is-in_progress .wb-lc-mark { color: var(--accent); }
+.wb-lc-sub-body { display: grid; gap: 2px; min-width: 0; }
+.wb-lc-sub-top { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.wb-lc-sub-meta { font-size: 13px; color: var(--text-secondary); }
+.wb-lc-tests { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; font-size: 13px; }
+.wb-lc-tests li { display: flex; align-items: baseline; gap: 8px; color: var(--text-secondary); }
+.wb-lc-tests code { font-family: var(--font-mono); color: var(--text-primary); background: var(--surface); padding: 2px 6px; border-radius: var(--radius-sm); }
+.wb-lc-branch { font-family: var(--font-mono); font-size: 12px; color: var(--text-secondary); }
+
+/* 支柱 3：值守队列与出站 Webhook 治理弹窗（严守 DESIGN.md 90/10 中性灰与 4px 栅格） */
+.iq-dialog { display: grid; gap: 20px; padding: 8px; color: var(--text-primary); font-size: 14px; line-height: 1.6; }
+.iq-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.iq-head-l, .iq-head-r { display: flex; align-items: center; gap: 12px; }
+.iq-head h3 { margin: 0; font-size: 18px; font-weight: 600; }
+.iq-count { font-size: 13px; color: var(--text-secondary); }
+.iq-tabs { display: flex; gap: 4px; padding: 4px; border-radius: var(--radius-md); background: var(--surface); }
+.iq-tabs button { flex: 1; border: 0; border-radius: var(--radius-sm); padding: 8px 12px; background: transparent; color: var(--text-secondary); font: inherit; font-weight: 500; cursor: pointer; }
+.iq-tabs button[aria-selected="true"] { background: var(--canvas); color: var(--text-primary); }
+.iq-body { display: grid; gap: 16px; max-height: 62vh; overflow-y: auto; }
+.iq-settings-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; padding: 12px 16px; border-radius: var(--radius-md); background: var(--surface); }
+.iq-setting-item { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-secondary); }
+.iq-num { width: 56px; padding: 4px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--canvas); color: var(--text-primary); font: inherit; text-align: right; }
+.iq-form { display: grid; gap: 12px; padding: 16px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--canvas); }
+.iq-form-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.iq-form-row > * { flex: 1 1 140px; }
+.iq-input, .iq-select, .iq-textarea { padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--canvas); color: var(--text-primary); font: inherit; }
+.iq-form-foot { display: flex; justify-content: flex-end; }
+.iq-list { display: grid; gap: 8px; }
+.iq-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 12px 16px; border-radius: var(--radius-md); background: var(--surface); }
+.iq-row-main { display: grid; gap: 4px; min-width: 0; flex: 1; }
+.iq-row-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.iq-row-title { font-weight: 500; color: var(--text-primary); }
+.iq-row-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.iq-status { font-size: 12px; font-weight: 500; padding: 2px 8px; border-radius: var(--radius-sm); background: var(--canvas); color: var(--text-secondary); }
+.iq-status.is-running, .iq-status.is-awaiting_human { color: var(--accent); }
+.iq-status.is-completed { color: var(--text-primary); }
+.iq-meta { font-size: 12px; color: var(--text-secondary); }
+.iq-desc { margin: 0; font-size: 13px; color: var(--text-secondary); }
+.iq-err { margin: 0; font-size: 13px; color: var(--stop); }
+.iq-notice { margin: 0; font-size: 13px; color: var(--accent); }
+.iq-empty { margin: 8px 0; color: var(--text-secondary); }
+.iq-code { font-family: var(--font-mono); font-size: 12px; padding: 2px 6px; border-radius: var(--radius-sm); background: var(--canvas); color: var(--text-primary); }
+.iq-inline-route { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.iq-btn { border: 0; border-radius: var(--radius-sm); padding: 8px 14px; background: var(--canvas); color: var(--text-primary); font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; }
+.iq-btn.is-primary { background: var(--accent); color: var(--on-accent); }
+.iq-btn.is-ghost { background: transparent; color: var(--text-secondary); }
+.iq-btn.is-ghost:hover { background: var(--surface-hover); color: var(--text-primary); }
+.iq-btn:disabled { opacity: 0.45; cursor: default; }
+.iq-deliveries h4 { margin: 8px 0; font-size: 14px; font-weight: 600; color: var(--text-secondary); }
 .cv-nav button { white-space: nowrap; }
 .wb-dlg-head:has(.cv-nav) { overflow-wrap: anywhere; }
 .wb-dlg-head:has(.cv-nav) .cv-line > span { flex: none; }
@@ -7194,7 +7310,7 @@ button.session-user-fault-dot:disabled { opacity: 0.45; cursor: default; }
 }
 .followup-row-text {
   flex: 1 1 auto;
-  min-width: 120px;
+  min-width: 0;
   font-size: 14px;
   font-weight: 400;
   line-height: 1.4;

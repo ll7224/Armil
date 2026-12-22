@@ -8,7 +8,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { classifySessionFault, redactSessionErrorDetail, type ClassifiedSessionFault } from './session.js';
 export { classifySessionFault, type ClassifiedSessionFault };
-import { listDescendantPids, processAlive, processStartedAt, type ProcessDescendant } from '../core/process-identity.js';
+import { listDescendantPids, processAlive, processStartedAt, type ProcessDescendant } from './process-identity.js';
 import { readCodexBinaryVersion, resolveCodexBinary, resolveCodexCommand } from './codex-bin.js';
 import {
   activeAgyProbeHomeNames,

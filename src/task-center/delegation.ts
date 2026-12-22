@@ -5,6 +5,14 @@
  */
 import type { ChainExecutionSummary, CollaborationSettings, CollaborationTask, CollaborationUsageSummary } from './collaboration-v3.js';
 export type { ChainExecutionSummary, CollaborationUsageSummary };
+import {
+  normalizeDeliveryAction,
+  normalizeHighRiskTriggers,
+  normalizeLifecycleMode,
+  normalizePlanApprovalPolicy,
+  type CollaborationLifecycleMode,
+  type CollaborationLifecycleState,
+} from './collaboration-v4.js';
 import type { UnifiedCockpitPermissionMode } from './permission.js';
 import type { ApprovalQuestion } from './live-input.js';
 import type { SafetyRedlineHit } from './delegation-safety.js';
@@ -22,6 +30,8 @@ export type CollaborationStrategyScope = (typeof COLLABORATION_STRATEGY_SCOPES)[
 export interface CollaborationReturnTarget {
   reviewers?: CollaborationReviewerSpec[];
   strategyScope?: CollaborationStrategyScope;
+  lifecycleMode?: CollaborationLifecycleMode;
+  lifecycleScope?: CollaborationStrategyScope;
   enabled: boolean;
   strategy: CollaborationStrategy;
 }
@@ -129,7 +139,14 @@ function normalizeCollaborationReturnTarget(
   opts: { defaultStrategyScope?: CollaborationStrategyScope } = {},
 ): CollaborationReturnTarget | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
-  const obj = raw as { enabled?: unknown; strategy?: unknown; strategyScope?: unknown; reviewers?: unknown };
+  const obj = raw as {
+    enabled?: unknown;
+    strategy?: unknown;
+    strategyScope?: unknown;
+    reviewers?: unknown;
+    lifecycleMode?: unknown;
+    lifecycleScope?: unknown;
+  };
   const enabled = Boolean(obj.enabled);
   const rawStrategy = enabled ? normalizeCollaborationStrategy(obj.strategy) : 'auto';
   const targetScope = rawStrategy !== 'auto'
@@ -140,11 +157,17 @@ function normalizeCollaborationReturnTarget(
   const reviewers = strategy !== 'auto'
     ? normalizeCollaborationReviewers(obj.reviewers as CollaborationReviewerSpec[] | undefined)
     : undefined;
+  const rawLifecycleMode = enabled ? normalizeLifecycleMode(obj.lifecycleMode) : 'standard';
+  const rawLifecycleScope = rawLifecycleMode === 'full_cycle'
+    ? normalizeCollaborationStrategyScope(obj.lifecycleScope, opts.defaultStrategyScope ?? 'session')
+    : undefined;
+  const lifecycleMode = rawLifecycleMode === 'full_cycle' && rawLifecycleScope === 'session' ? 'full_cycle' : undefined;
   return {
     enabled,
     strategy,
     ...(strategy !== 'auto' ? { strategyScope: 'session' as const } : {}),
     ...(reviewers ? { reviewers } : {}),
+    ...(lifecycleMode ? { lifecycleMode, lifecycleScope: 'session' as const } : {}),
   };
 }
 
@@ -200,6 +223,12 @@ export function collaborationPolicySignature(policy: SessionCollaborationPolicy)
     policy.strategyScope ?? '',
     policy.reviewers ?? [],
     policy.allowedAgentIds ?? [],
+    policy.lifecycleMode ?? 'standard',
+    policy.lifecycleScope ?? '',
+    policy.planApprovalPolicy ?? 'auto_unless_high_risk',
+    policy.planChallengeRequired ?? true,
+    policy.deliveryAction ?? 'ready_for_review',
+    policy.allowPlanWriteDelegation ?? false,
   ]);
 }
 
@@ -220,23 +249,44 @@ export function normalizeCollaborationPolicy(
     ? [...new Set(raw!.allowedAgentIds.map(id => String(id).trim()).filter(Boolean))]
     : undefined;
   const v3 = raw?.version === 3;
+  const lifecycleMode = raw?.lifecycleMode !== undefined ? normalizeLifecycleMode(raw.lifecycleMode) : undefined;
+  const isFullCycle = lifecycleMode === 'full_cycle';
   const strategy = normalizeCollaborationStrategy(raw?.strategy);
-  const processEnabled = raw?.processEnabled ?? (Boolean(raw?.enabled) && strategy === 'auto');
-  const enabled = v3 ? processEnabled || strategy !== 'auto' : Boolean(raw?.enabled);
+  const processEnabled = isFullCycle
+    ? true
+    : (raw?.processEnabled ?? (Boolean(raw?.enabled) && strategy === 'auto'));
+  const enabled = isFullCycle ? true : (v3 ? processEnabled || strategy !== 'auto' : Boolean(raw?.enabled));
   const hasScopedStrategy = enabled && strategy !== 'auto';
   const strategyScope = hasScopedStrategy
     ? normalizeCollaborationStrategyScope(raw?.strategyScope, opts.defaultStrategyScope ?? 'session')
     : undefined;
-  const returnAfterTurn = hasScopedStrategy && strategyScope === 'turn'
+  const lifecycleScope = isFullCycle
+    ? normalizeCollaborationStrategyScope(raw?.lifecycleScope, opts.defaultStrategyScope ?? 'turn')
+    : undefined;
+  const needsTurnReturn = (hasScopedStrategy && strategyScope === 'turn') || (isFullCycle && lifecycleScope === 'turn');
+  const returnAfterTurn = needsTurnReturn
     ? (normalizeCollaborationReturnTarget(raw?.returnAfterTurn, opts) ?? { enabled: v3 ? processEnabled : true, strategy: 'auto' as const })
     : undefined;
-  const turnBinding = hasScopedStrategy && strategyScope === 'turn'
+  const turnBinding = needsTurnReturn
     ? normalizeCollaborationTurnBinding(raw?.turnBinding)
     : undefined;
   const reviewers = normalizeCollaborationReviewers(raw?.reviewers);
   const strategyActivatedAt = hasScopedStrategy
     && typeof raw?.strategyActivatedAt === 'string' && raw.strategyActivatedAt.trim()
     ? raw.strategyActivatedAt.trim()
+    : undefined;
+  const planApprovalPolicy = raw?.planApprovalPolicy !== undefined
+    ? normalizePlanApprovalPolicy(raw.planApprovalPolicy)
+    : undefined;
+  const planChallengeRequired = typeof raw?.planChallengeRequired === 'boolean'
+    ? raw.planChallengeRequired
+    : undefined;
+  const highRiskTriggers = normalizeHighRiskTriggers(raw?.highRiskTriggers);
+  const deliveryAction = raw?.deliveryAction !== undefined
+    ? normalizeDeliveryAction(raw.deliveryAction)
+    : undefined;
+  const allowPlanWriteDelegation = typeof raw?.allowPlanWriteDelegation === 'boolean'
+    ? raw.allowPlanWriteDelegation
     : undefined;
   return {
     enabled,
@@ -246,6 +296,13 @@ export function normalizeCollaborationPolicy(
     ...(turnBinding ? { turnBinding } : {}),
     ...(reviewers ? { reviewers } : {}),
     ...(strategyActivatedAt ? { strategyActivatedAt } : {}),
+    ...(lifecycleMode ? { lifecycleMode } : {}),
+    ...(lifecycleScope ? { lifecycleScope } : {}),
+    ...(planApprovalPolicy ? { planApprovalPolicy } : {}),
+    ...(planChallengeRequired !== undefined ? { planChallengeRequired } : {}),
+    ...(highRiskTriggers !== undefined ? { highRiskTriggers } : {}),
+    ...(deliveryAction ? { deliveryAction } : {}),
+    ...(allowPlanWriteDelegation !== undefined ? { allowPlanWriteDelegation } : {}),
     ...(v3 ? {
       version: 3 as const, processEnabled, revision: raw.revision ?? 1,
       excludedAgentIds: raw.excludedAgentIds ?? [], allowedRoutes: raw.allowedRoutes ?? {}, preferredRoutes: raw.preferredRoutes ?? {},
@@ -390,6 +447,8 @@ export interface SessionCollaborationState {
   blockedDelegationIds?: string[];
   pendingApprovals?: DelegationPendingApproval[];
   delegations: DelegationRecord[];
+  /** v4 全流程弹性闭环的当前链阶段、方案、子任务进度与交付报告 */
+  lifecycle?: CollaborationLifecycleState;
   /** 当前存活父进程是否已注入协作环境（true=本轮已就绪，false=需等当前轮结束下轮生效） */
   envReady?: boolean;
   /** 运行中首次开启协作但当前轮尚未结束时，提示下一轮生效 */
@@ -427,7 +486,7 @@ export function capDelegationPermission(
  * 仅允许严格的单条 `yanshi-collab` 调用，彻底拒绝一切 shell 串联、管道、命令替换、重定向、换行或后台符。
  */
 const FORBIDDEN_SHELL_META = /[;&|`$<>()\r\n\\]/;
-const ALLOWED_SUBCOMMANDS = new Set(['delegate', 'agents', 'status', 'receipt']);
+const ALLOWED_SUBCOMMANDS = new Set(['delegate', 'agents', 'status', 'receipt', 'plan', 'plan-step', 'deliver']);
 
 export function isSafeYanshiCollabCommand(commandLine: string | undefined): boolean {
   if (typeof commandLine !== 'string') return false;

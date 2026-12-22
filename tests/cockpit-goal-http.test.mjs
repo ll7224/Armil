@@ -10,7 +10,6 @@ import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { AttachmentStore } from '../src/task-center/attachments.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
@@ -130,7 +129,6 @@ rl.on('line', line => {
   const store = new TaskStore(db);
   const tokens = new AdminTokenStore(db);
   const token = tokens.issue();
-  const ledger = new UsageLedger(db);
   const attachments = new AttachmentStore(dataDir);
   const local = new LocalStageExecutor({
     dataDir,
@@ -152,7 +150,6 @@ rl.on('line', line => {
   const server = createTaskCenterServer({
     store,
     tokens,
-    ledger,
     projects: config.projects,
     attachments,
     controls: scheduler,

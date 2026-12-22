@@ -242,16 +242,6 @@ Armil/
 | [docs/deployment.md](docs/deployment.md) | 部署到常开服务器、运维命令与跨主机迁移 / 回退 |
 | [ll7224/armil-ios](https://github.com/ll7224/armil-ios) | 独立开源 iOS 伴侣端（SwiftUI、Protocol Contract、XcodeGen 自签） |
 
-**归档（Deprecated 隔离区，仅维护历史功能时参考）**
-
-| 文档 | 内容说明 |
-| :--- | :--- |
-| [docs/agent-connections.md](docs/agent-connections.md) | 工厂 Agent 的模型连接、API Key / 中转与定价接入 |
-| [docs/remote-workers.md](docs/remote-workers.md) | Docker 容器与远端 Worker 机器配置 |
-| [docs/approval-policies.md](docs/approval-policies.md) | 工厂门禁审批规则与总管代办边界 |
-| [docs/personal-coordination.md](docs/personal-coordination.md) | 总协调对话、运行中纠正与跨项目任务关系 |
-| [docs/legacy-feishu.md](docs/legacy-feishu.md) | 旧独立飞书机器人模式完整中英文指南 |
-
 ---
 
 ## English Overview
@@ -261,7 +251,7 @@ Armil/
 - **Armil for macOS (`desktop/`, Tauri 2)**: Your primary local cockpit and root of trust. An Agent Access Center to scan, install and upgrade agent CLIs with isolated multi-account pools; local/worktree sessions with turn-by-turn diffs; a Follow-Up Dock to queue or steer messages while an agent is running; a split workbench with file tree, editor and diff; Goal Mode; in-place agent handoff; **Autonomous Collaboration 3.0** (delegated sub-sessions over a File-Box CLI or local MCP, independent delivery review, delivery receipts that name unresolved findings, and hard safety guardrails that hold even under `bypassPermissions`); and **Multi-Host Switching & Cross-Mac Remote Cockpit** — manage multiple Macs from one host switcher with live latency & attention counts, pair another Mac over Tailscale Serve HTTPS via 2-minute `armil-pair:v1:...` bundles (`remote_desktop` scope with server-side SSE projection, `403 HOST_ADMIN_ONLY` isolation, optional remote project root allowlists & permission caps, and `hostId`-aware deep links & native notifications). Plus mobile pairing, keep-awake and push relay settings.
 - **Armil for iOS ([`ll7224/armil-ios`](https://github.com/ll7224/armil-ios), SwiftUI iOS 17+)**: An open-source remote companion that connects directly to your Mac Core over **Tailscale Serve HTTPS** — no third-party cloud relay. Built around a **Focus Stack** workflow with center-origin slide-to-confirm rails, structured question cards, live model/effort/agent switching, diff review, per-device revocable Keychain tokens (`mobile:<deviceId>`) with server-side SSE filtering, and redacted Push Relay notifications (`ntfy` / `Bark` / Webhook, carrying `&host=<hostId>` deep links).
 
-The former factory pipeline (Docker / remote workers, PR / CI gates), the coordination lobby and the legacy Feishu bots are **deprecated** and scheduled for removal; the local cockpit needs no Docker, GitHub App or model proxy. Release notes and Apple Silicon (`arm64`, ad-hoc signed) `.dmg` builds live on [GitHub Releases](https://github.com/ll7224/Armil/releases); 1.0.0 is the first stable release.
+The local cockpit runs natively on your Mac with no Docker, GitHub App or model proxy required. Release notes and Apple Silicon (`arm64`, ad-hoc signed) `.dmg` builds live on [GitHub Releases](https://github.com/ll7224/Armil/releases); 1.0.0 is the first stable release.
 
 ### Quick Start (macOS Local Cockpit)
 

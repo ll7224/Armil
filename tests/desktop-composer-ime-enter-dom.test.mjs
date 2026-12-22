@@ -504,7 +504,7 @@ test('CockpitApp DOM: Enter/Shift+Enter/Option+Enter, IME guards, paste/attachme
   await new Promise(resolve => setTimeout(resolve, 25));
   assert.equal(readComposerValue(replyEditor), '继续排查');
   assert.equal(sentInputs.length, 2);
-  assert.match(root.querySelector('[data-session-primary]').title, /↩ 发送 · ⇧↩ 换行/);
+  assert.match(root.querySelector('[data-session-primary]').title, /↩ 排队 · ⌥↩ 立即引导 · ⇧↩ 换行/);
 
   replyEditor.dispatchEvent(keyEvent(dom.window, 'Enter', { keyCode: 13 }));
   await until(() => sentInputs.length === 3 && replyEditor.getAttribute('aria-disabled') === 'false');

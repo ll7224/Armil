@@ -13,8 +13,8 @@ import { chmodSync, createReadStream, existsSync, mkdirSync, readdirSync, readFi
 import { hostname } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { processAlive } from '../../src/core/process-identity.js';
-import { loadConfig, openReadOnly, parseFlags } from '../acceptance/shared.js';
+import { processAlive } from '../../src/task-center/process-identity.js';
+import { loadConfig, openReadOnly, parseFlags } from './shared.js';
 
 const sha256 = (path: string) => new Promise<string>((ok, fail) => {
   const hash = createHash('sha256');

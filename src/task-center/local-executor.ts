@@ -9,8 +9,8 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
-import { listDescendantPids, processAlive, processStartedAt, type ProcessDescendant } from '../core/process-identity.js';
-import { stageLogPath } from './docker-executor.js';
+import { listDescendantPids, processAlive, processStartedAt, type ProcessDescendant } from './process-identity.js';
+import { stageLogPath } from './stage-logs.js';
 import { isShutdown, stagePrompt, type InterruptedAttempt, type SessionSwitch, type StageExecution, type StageExecutor, type StageResult } from './executor.js';
 import { approvalDetail, AttemptInbox, claudeApprovalLine, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, CLAUDE_SERVICE_TIER_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeFastModeStatus, claudeInitializeCommands, claudeInitializeModels, claudeInitModel, claudeInitSkillsAndCommands, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeServiceTierLine, claudeServiceTierResponse, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, checkAnswers, questionsOf, type ApprovalAnswers, type ApprovalView, type InboxEntry } from './live-input.js';
 import { acpSetModelLine, acpStateFileForEngine, agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, AGY_GOAL_CANCEL_PROMPT, agyTranscriptLastStep, agyTranscriptPath, createAcpReplayParser, createAgyReplayParser, parseAgyGoalPrompt, parseAgyTranscriptContextUsage, parseAgyTranscriptRounds, parseAgyTranscriptTurnMetrics, readAcpState, settleAgyIdleWakeupRound, UniversalAcpDriver, type AcpState, type AgyTranscriptTurnMetrics } from './agy-live.js';
@@ -592,6 +592,13 @@ function estimateSingleRoundBytes(round: SessionRound): number {
   return total;
 }
 
+function lastExecutedRound(rounds: readonly SessionRound[]): SessionRound | undefined {
+  for (let i = rounds.length - 1; i >= 0; i--) {
+    if (!rounds[i].undeliveredOnly) return rounds[i];
+  }
+  return undefined;
+}
+
 function estimateSessionRoundBytes(rounds: readonly SessionRound[]): number {
   let total = 0;
   for (const round of rounds) {
@@ -823,7 +830,7 @@ interface ActiveLocalRun {
 }
 export interface LocalRoundDiffSummary { attempt: number; round: number; base: string; head: string; tree?: string; files: LocalDiffFile[]; recordedAt: string; error?: string }
 export interface LocalRoundDiff extends LocalRoundDiffSummary { scope: 'total' | 'round'; stat: string; patch: string; truncated?: boolean; selectedFile?: string; fromArchive?: boolean }
-const snapshots = createRequire(import.meta.url)('../../docker/worker/local-snapshots.cjs') as {
+const snapshots = createRequire(import.meta.url)('../../scripts/cockpit/local-snapshots.cjs') as {
   captureTree(worktree: string, dir: string, ref?: string): { tree: string; head: string };
   diffFiles(worktree: string, base: string, tree: string): LocalDiffFile[];
   refreshLastRound(dir: string, worktree: string, offset: number): boolean;
@@ -3390,8 +3397,8 @@ export class LocalStageExecutor implements StageExecutor {
       }
       // 使用仓库同一份 relay，按本次尝试留存 .cjs 副本，脱离 ESM 包规则和之后的代码升级。
       const relay = join(dir, 'relay.cjs');
-      copyFileSync(fileURLToPath(new URL('../../docker/worker/agent-os-relay', import.meta.url)), relay);
-      copyFileSync(fileURLToPath(new URL('../../docker/worker/local-snapshots.cjs', import.meta.url)), join(dir, 'local-snapshots.cjs'));
+      copyFileSync(fileURLToPath(new URL('../../scripts/cockpit/agent-os-relay', import.meta.url)), relay);
+      copyFileSync(fileURLToPath(new URL('../../scripts/cockpit/local-snapshots.cjs', import.meta.url)), join(dir, 'local-snapshots.cjs'));
       const logPath = stageLogPath(this.options.dataDir, stage.id, stage.attempts);
       mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 });
       stdout = openSync(logPath, 'a', 0o600);
@@ -4648,7 +4655,7 @@ export class LocalStageExecutor implements StageExecutor {
         // 上游响应流静默/断连看门狗：运行中且无本机工具在跑、无待审批时，超时自动断开僵死连接并触发重连/重试
         const stallTimeoutMs = resolveStreamStallTimeoutMs(this.options.streamStallTimeoutMs);
         const stallCheckIntervalMs = stallTimeoutMs > 0 ? Math.min(1_000, Math.max(50, Math.floor(stallTimeoutMs / 4))) : 1_000;
-        if (initialReplayDone && stallTimeoutMs > 0 && Date.now() - lastStreamStallCheckedAt >= stallCheckIntervalMs) {
+        if (initialReplayDone && !record.switchedAt && stallTimeoutMs > 0 && Date.now() - lastStreamStallCheckedAt >= stallCheckIntervalMs) {
           const nowMs = Date.now();
           lastStreamStallCheckedAt = nowMs;
           const curView = this.session(stage);
@@ -6389,6 +6396,7 @@ export class LocalStageExecutor implements StageExecutor {
           };
           orderedRounds.push({
             number: 0,
+            undeliveredOnly: true,
             inputs: [orphan.input],
             steps: [],
             state: 'interrupted',
@@ -6797,10 +6805,12 @@ export class LocalStageExecutor implements StageExecutor {
       ...(record?.appliedToHead ? { appliedToHead: record.appliedToHead } : {}),
       ...(record?.hookError ? { hookError: record.hookError } : {}),
     };
+    // 失败重放把未送达输入显示成可重试轮次，只跨过这些占位轮，绝不跳过执行过但缺快照的轮次。
+    const snapshotRound = lastExecutedRound(rounds);
     const handoffReason = !isGitRepo ? '非 Git 目录暂不支持带快照转交'
       : handedOff ? '会话在别处继续，请先接回来'
       : state === 'running' || (state !== 'interrupted' && pendingInputs.length) || approvals.some(item => item.status === 'pending')
-        ? '请等当前轮结束并处理完待定输入或审批' : !last?.diff || last.diff.error ? last?.diff?.error ?? '最新轮次没有完整快照，无法安全转交' : undefined;
+        ? '请等当前轮结束并处理完待定输入或审批' : !snapshotRound?.diff || snapshotRound.diff.error ? snapshotRound?.diff?.error ?? '最新轮次没有完整快照，无法安全转交' : undefined;
     // 合并最新尝试上的 Codex 实时目标状态、待落定解除动作与长时提醒时间戳
     const codexGoalOptimisticPending = Boolean(
       record?.engine === 'codex'
@@ -6900,7 +6910,7 @@ export class LocalStageExecutor implements StageExecutor {
         ...(goalState ? { goal: goalState } : {}),
         ...(fault ? { fault } : {}),
         ...(nativeSubagents.length ? { nativeSubagents } : {}),
-        handoffReady: handoffReason ? { available: false, reason: handoffReason } : { available: true, round: last!.number },
+        handoffReady: handoffReason ? { available: false, reason: handoffReason } : { available: true, round: snapshotRound!.number },
         ...(totalFiles ? { changes: { files: totalFiles.length, additions: totalFiles.reduce((sum, file) => sum + file.additions, 0), deletions: totalFiles.reduce((sum, file) => sum + file.deletions, 0) } } : {}),
         ...(record ? { ...((record.sessionId ?? agyState?.sessionId ?? piState?.sessionId) ? { sessionId: record.sessionId ?? agyState?.sessionId ?? piState?.sessionId } : {}), worktree: record.worktree, ...(record.branch ? { branch: record.branch } : {}) } : {}),
         workspace,
@@ -7861,8 +7871,10 @@ export class LocalStageExecutor implements StageExecutor {
     } else if (!view.handoffReady.available) {
       throw new Error(view.handoffReady.reason ?? '当前会话不能转交');
     }
-    const last = view.rounds.at(-1)!;
-    if (last.number !== round) throw new Error('来源已经有新一轮结果，请先查看最新结果再转交');
+    const last = isLocalToWorktree ? view.rounds.at(-1) : lastExecutedRound(view.rounds);
+    if (!last || last.number !== round) throw new Error('来源已经有新一轮结果，请先查看最新结果再转交');
+    const history = view.rounds.slice(0, last.number);
+    const pendingInputs = [...view.rounds.slice(last.number).flatMap(r => r.inputs), ...view.pendingInputs];
     if (record.isGitRepo === false || (!isLocalToWorktree && !record.base)) throw new Error('非 Git 目录或尚无提交基线，无法创建快照转交');
     this.assertWorktree(record, { projectWorkspaceDir: project.workspaceDir });
     const commonDir = (cwd: string) => { const dir = git(cwd, 'rev-parse', '--git-common-dir'); return realpathSync(isAbsolute(dir) ? dir : join(cwd, dir)); };
@@ -7919,7 +7931,7 @@ export class LocalStageExecutor implements StageExecutor {
     const sourceState = handoffStateLabel(last.state);
     const sourceRole = options?.sourceAgent?.role ?? stage.agentId ?? item.requestedAgents?.develop ?? '源 Agent';
     const sourceRoleLine = `${sourceRole}${options?.sourceAgent?.engine ? `（${options.sourceAgent.engine}）` : ''}`;
-    const attachments = collectHandoffAttachments(this.attachments, view.rounds, view.pendingInputs, item.attachments);
+    const attachments = collectHandoffAttachments(this.attachments, history, pendingInputs, item.attachments);
     const defaultInstruction = isLocalToWorktree
       ? '在独立 Worktree 中基于源本地会话的讨论结论继续实现并验证。'
       : last.state === 'review'
@@ -7944,7 +7956,7 @@ export class LocalStageExecutor implements StageExecutor {
         ...this.formatGoalHandoffSections(view.goal),
         ...(this.delegationHooks?.formatDelegationHandoffSections?.(item.id) ?? []),
       ],
-      rounds: view.rounds, pendingInputs: view.pendingInputs,
+      rounds: history, pendingInputs,
       speaker: () => sourceRole,
       handedOffIds: new Set(attachments.map(att => att.id)),
       conversationTitle: '最近对话记录',

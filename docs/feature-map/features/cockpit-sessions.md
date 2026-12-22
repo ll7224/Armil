@@ -17,7 +17,7 @@ owns:
   - src/task-center/agy-live.ts
   - src/task-center/live-input.ts
   - src/task-center/permission.ts
-  - docker/worker/agent-os-relay
+  - scripts/cockpit/agent-os-relay
   - desktop/src/cockpit.ts
   - desktop/src/ui/cockpit.ts
   - desktop/src/ui/followup-dock.ts
@@ -83,11 +83,11 @@ specs:
 
 1. **巨型 Hub 防膨胀**：`src/task-center/local-executor.ts`（10k+ 行）与 `desktop/src/ui/cockpit.ts`（18k+ 行）只做薄编排与装配；新域逻辑必须抽到独立模块。
 2. **权限隔离**：`bypassPermissions` 仅限本机 `executor: local` 可信仓库，无人值守容器严禁跳过权限。
-3. **Relay 独立存活**：所有本机引擎经 detached `docker/worker/agent-os-relay` + `control/<尝试>/{inbox,receipts}` 原子通信；核心重启不拖垮 CLI。
+3. **Relay 独立存活**：所有本机引擎经 detached `scripts/cockpit/agent-os-relay` + `control/<尝试>/{inbox,receipts}` 原子通信；核心重启不拖垮 CLI。
 4. **SSE 容错**：`http.ts` 会话流定时器/轮询/订阅回调一律走 `guard`，单流异常只关该流，绝不击穿核心进程。
 5. **模型诚实投影**：ACP 会话模型只认 `configOptions` 上报（`source: acp`），未报告时不猜测；切模记 `stage_task.model` 不计入人工介入。
 6. **协议隔离**：`questionsOf` 只认 Codex `item/tool/requestUserInput`，按字段形状判断协议前先验引擎来源。
-7. **防误删资产**：`docker/worker/agent-os-relay` 为本域核心运行时，删工厂容器前必须保留迁出。
+7. **运行时核心资产**：`scripts/cockpit/agent-os-relay` 为本域核心运行时并随 Sidecar 一起打包。
 
 ## 3. 端到端代码导航（Code Map）
 
@@ -111,7 +111,9 @@ specs:
 - **隔离真 CLI 探针（不调真实付费模型，CLI 升级必重跑）**：`claude-local-commands.mjs`（先 `pnpm build`）、`claude-permissions.mjs`、`codex-session.mjs --check-parser`、`agy-fake-smoke.mjs`、`agy-acp-controls.mjs`、`session-models.mjs`。
 - **界面验收**：涉及排版/按钮/审批卡须按 [desktop-shell-and-ux.md](./desktop-shell-and-ux.md) 在真实浏览器或 WKWebView 测亮暗模式与 600px 窄窗。
 
-## 6. 活坑记录（Gotchas）
+## 6. 活坑记录
+
+- **运行中追加消息** → POST 在途保留乐观气泡，收到排队确认或 SSE 同一 `clientMessageId` 后移交引导条。斜杠菜单打开时 ⌥↩ 只换行。（Gotchas）
 
 - **Claude `AskUserQuestion` 误渲染成 Codex 表单** → 均含 `input.questions` → `questionsOf` 只认 `method === 'item/tool/requestUserInput'`（`tests/codex-cockpit.test.mjs`）。
 - **SSE 流偶发异常拖垮核心 / 长输出卡顿** → 流回调须走 `guard`、`codexRolloutPath` stat 不抛出；补丁走增量、已结束尝试只做一次 `finalReconciled`、rollout 遍历缓存 10s（`tests/cockpit-session-stream.test.mjs`）。

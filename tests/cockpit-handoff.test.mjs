@@ -12,7 +12,6 @@ import { AgentRegistry } from '../src/task-center/agents.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { AttachmentStore, publicAttachment } from '../src/task-center/attachments.ts';
 import { CockpitSchema, SessionHandoffResponseSchema } from '../src/task-center/api-contract.ts';
@@ -42,7 +41,7 @@ async function harness(t, goal = '准备完成后交给其他 Agent', options = 
   const agents = new AgentRegistry(config.agents, config.projects, [], {}, true);
   const scheduler = new TaskScheduler(store, local, config.projects, { owner: 'handoff-core', agents, leaseMs: 30_000, pollIntervalMs: 20, globalConcurrency: 3 });
   const tokens = new AdminTokenStore(db); const token = tokens.issue();
-  const server = createTaskCenterServer({ store, tokens, projects: config.projects, ledger: new UsageLedger(db), controls: scheduler, liveInput: local, attachments,
+  const server = createTaskCenterServer({ store, tokens, projects: config.projects, controls: scheduler, liveInput: local, attachments,
     cockpit: { executor: local, projectId: 'p', agents: config.agents }, engineOf: id => config.agents.find(agent => agent.id === id)?.engine });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const initialAttachments = options.attachments ? options.attachments(attachments) : [];
@@ -232,13 +231,14 @@ test('handoff carries multi-round dialogue with speaker roles, failed-round user
 
 test('interrupted handoff also carries unconsumed pending inputs and their attachments', async t => {
   const h = await harness(t, '第1轮已完成');
-  await until(() => h.session().canAccept);
+  await until(() => h.session().canAccept && h.session().handoffReady.available);
   await h.scheduler.stop();
   await h.local.ensureStopped(h.stage());
   h.db.prepare("UPDATE stage_tasks SET status = 'needs_attention' WHERE id = ?").run(h.stageId);
   const queued = h.attachments.save('queued.png', 'image/png', PNG);
   const inbox = new AttemptInbox(join(h.config.dataDir, 'control', `${h.stageId}-a1`));
   inbox.send(claudeUserLine('中断前刚发出的请求'), { text: '中断前刚发出的请求', actor: 'admin', attachments: [publicAttachment(queued)] });
+  assert.deepEqual(h.session().handoffReady, { available: true, round: 1 });
 
   const reply = await h.handoff({ requestId: randomUUID(), agentId: 'codex', round: 1 });
   assert.equal(reply.status, 201, JSON.stringify(reply.body));

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
-import { stageLogPath } from '../src/task-center/docker-executor.ts';
+import { stageLogPath } from '../src/task-center/stage-logs.ts';
 import { AttemptInbox, claudeUserLine } from '../src/task-center/live-input.ts';
 import { agyPromptLine } from '../src/task-center/agy-live.ts';
 

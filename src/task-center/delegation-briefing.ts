@@ -7,6 +7,7 @@
  * - 子 → 父汇总本批所有已终态子任务结论（上限 8,000 字/条，超长截断并附完整日志路径指针）、write 改动 stat 与 readonly 越权告警。
  */
 import type { BriefingFile } from './handoff-briefing.js';
+import { buildFullCycleParentHint } from './collaboration-v4.js';
 import type { DelegationMode, DelegationRecord, SessionCollaborationPolicy } from './delegation.js';
 
 export const DELEGATION_CALLBACK_CONCLUSION_MAX_CHARS = 8_000;
@@ -275,28 +276,36 @@ export function buildParentCollaborationHint(
     );
   }
 
+  if (policy.lifecycleMode === 'full_cycle') {
+    lines.push('', buildFullCycleParentHint(policy, availableAgents));
+  }
+
   lines.push(
     '- 调用 `yanshi-collab delegate` 成功后，若本轮不再并发派发其他子任务，请直接简要说明并结束本轮，等待底座自动把子任务结果回传给你。',
   );
   return lines.join('\n');
 }
 
-/** 轻量单轮协作策略指令（用于 verify / dual_review 本轮提醒，区分「仅本轮显式指定」与「持续每轮锁定」，不污染用户可见正文） */
+/** 轻量单轮协作策略指令（用于 verify / dual_review / full_cycle 本轮提醒，区分「仅本轮显式指定」与「持续每轮锁定」，不污染用户可见正文） */
 export function buildTurnCollaborationDirective(
   policy: SessionCollaborationPolicy,
   availableAgents: ReadonlyArray<{ id: string; name: string; engine: string; model?: string }>,
 ): string | undefined {
   if (!policy.enabled) return undefined;
+  const parts: string[] = [];
+  if (policy.lifecycleMode === 'full_cycle') {
+    parts.push(buildFullCycleParentHint(policy, availableAgents));
+  }
   const isTurnScoped = policy.strategyScope === 'turn';
   if (policy.strategy === 'verify') {
     const primary = policy.reviewers?.[0];
     const targetInfo = primary ? formatReviewerFlagHints(primary, availableAgents) : undefined;
     if (isTurnScoped) {
-      return `【本轮显式指定：兜底校验（仅本轮）】用户为本轮指定了兜底校验，完成实现或方案并自测后，请务必调用 \`yanshi-collab delegate ${targetInfo ? targetInfo.cmdFlags : '--to <异构目标>'} --mode readonly --title "..." --task "..."\` 发起只读兜底校验并等待回传闭环（本轮结束后将自动恢复默认协作状态）。`;
+      parts.push(`【本轮显式指定：兜底校验（仅本轮）】用户为本轮指定了兜底校验，完成实现或方案并自测后，请务必调用 \`yanshi-collab delegate ${targetInfo ? targetInfo.cmdFlags : '--to <异构目标>'} --mode readonly --title "..." --task "..."\` 发起只读兜底校验并等待回传闭环（本轮结束后将自动恢复默认协作状态）。`);
+    } else {
+      parts.push(`【持续协作工序：兜底校验】本轮如涉及实质代码修改、重要方案或核心诊断结论，完成后请调用 \`yanshi-collab delegate ${targetInfo ? targetInfo.cmdFlags : '--to <异构目标>'} --mode readonly --title "..." --task "..."\` 做只读兜底校验并等待回传（小范围显而易见微调与纯问答可直接闭环跳过）。`);
     }
-    return `【持续协作工序：兜底校验】本轮如涉及实质代码修改、重要方案或核心诊断结论，完成后请调用 \`yanshi-collab delegate ${targetInfo ? targetInfo.cmdFlags : '--to <异构目标>'} --mode readonly --title "..." --task "..."\` 做只读兜底校验并等待回传（小范围显而易见微调与纯问答可直接闭环跳过）。`;
-  }
-  if (policy.strategy === 'dual_review') {
+  } else if (policy.strategy === 'dual_review') {
     const r1 = policy.reviewers?.[0];
     const r2 = policy.reviewers?.[1];
     const t1 = r1 ? formatReviewerFlagHints(r1, availableAgents) : undefined;
@@ -304,9 +313,10 @@ export function buildTurnCollaborationDirective(
     const f1 = r1?.focus || '边界正确性与回归风险';
     const f2 = r2?.focus || '架构设计与可维护性';
     if (isTurnScoped) {
-      return `【本轮显式指定：双引擎并行复核（仅本轮）】用户为本轮指定了双引擎并行复核，完成后请同轮并发派发 2 个只读复核：1) \`${t1 ? t1.cmdFlags : '--to <目标A>'}\`（${f1}）；2) \`${t2 ? t2.cmdFlags : '--to <目标B>'}\`（${f2}），派发完毕即停轮等汇总回传（本轮结束后将自动恢复默认协作状态）。`;
+      parts.push(`【本轮显式指定：双引擎并行复核（仅本轮）】用户为本轮指定了双引擎并行复核，完成后请同轮并发派发 2 个只读复核：1) \`${t1 ? t1.cmdFlags : '--to <目标A>'}\`（${f1}）；2) \`${t2 ? t2.cmdFlags : '--to <目标B>'}\`（${f2}），派发完毕即停轮等汇总回传（本轮结束后将自动恢复默认协作状态）。`);
+    } else {
+      parts.push(`【持续协作工序：双引擎并行复核】本轮如涉及实质代码修改或重要方案，完成后请同轮并发派发 2 个只读复核：1) \`${t1 ? t1.cmdFlags : '--to <目标A>'}\`（${f1}）；2) \`${t2 ? t2.cmdFlags : '--to <目标B>'}\`（${f2}），派发完毕即停轮等汇总回传（小范围微调与纯问答可直接闭环跳过）。`);
     }
-    return `【持续协作工序：双引擎并行复核】本轮如涉及实质代码修改或重要方案，完成后请同轮并发派发 2 个只读复核：1) \`${t1 ? t1.cmdFlags : '--to <目标A>'}\`（${f1}）；2) \`${t2 ? t2.cmdFlags : '--to <目标B>'}\`（${f2}），派发完毕即停轮等汇总回传（小范围微调与纯问答可直接闭环跳过）。`;
   }
-  return undefined;
+  return parts.length > 0 ? parts.join('\n\n') : undefined;
 }

@@ -13,7 +13,6 @@ import { createMockExecutor } from '../src/task-center/executor.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { WorkItemDetailSchema, SnapshotSchema, TaskEventSchema, ResetEventSchema } from '../src/task-center/api-contract.ts';
 
 const project = { id: 'sandbox-a', name: '沙箱 A', workspaceDir: process.cwd(), maxConcurrency: 1 };
@@ -47,8 +46,7 @@ function serve(t, db, options = {}) {
   const store = new TaskStore(db);
   const tokens = new AdminTokenStore(db);
   const token = tokens.issue();
-  const ledger = new UsageLedger(db);
-  const server = createTaskCenterServer({ store, tokens, projects: [project], ledger, ...options });
+  const server = createTaskCenterServer({ store, tokens, projects: [project], ...options });
   t.after(() => { server.closeAllConnections(); server.close(); });
   return { store, tokens, token, server };
 }
@@ -260,9 +258,9 @@ test('v22 ledger migration preserves costs and blocks without inventing provider
   legacy.close();
   const {db,backupPath}=openDatabase(path);t.after(()=>db.close());
   const backup=new DatabaseSync(backupPath);assert.equal(backup.prepare('PRAGMA user_version').get().user_version,22);backup.close();
-  const ledger=new UsageLedger(db);
-  assert.equal(ledger.summary('sandbox-a').costUsd,0.000123);
-  assert.equal(ledger.summary('sandbox-a').recent[0].connectionId,undefined);
+  const usageRow = db.prepare('SELECT cost_micros, connection_id FROM model_usage WHERE project_id = ?').get('sandbox-a');
+  assert.equal(usageRow.cost_micros, 123);
+  assert.equal(usageRow.connection_id, null);
   assert.equal(db.prepare('SELECT reason FROM model_blocks').get().reason,'paused','old blocks are kept for audit');
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
 });
@@ -360,7 +358,7 @@ test('HTTP API publishes a work item and still reports the real state after a co
   const tokens = new AdminTokenStore(db);
   assert.equal(tokens.verify(token), true, 'token survives a restart');
   store = new TaskStore(db);
-  server = createTaskCenterServer({ store, tokens, projects: [project], ledger: new UsageLedger(db) });
+  server = createTaskCenterServer({ store, tokens, projects: [project] });
   t.after(() => server.close());
   base = await listen(server);
 
@@ -915,7 +913,7 @@ test('v20 and v21 upgrades preserve escalation references, ledger and pre-migrat
   assert.equal(db.prepare('PRAGMA user_version').get().user_version,LATEST_SCHEMA_VERSION);
   const escalation=db.prepare('SELECT * FROM escalations WHERE id=?').get('e');assert.equal(escalation.work_item_id,'w');assert.equal(escalation.stage_id,'s');assert.equal(escalation.status,'pending');assert.equal(escalation.detail,'detail');
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);assert.deepEqual(new Set(db.prepare('PRAGMA foreign_key_list(escalations)').all().map(row=>row.table)),new Set(['work_items','stage_tasks']));
-  const ledger=new UsageLedger(db);assert.equal(ledger.summary('sandbox-a').costUsd,0.000123);assert.equal(db.prepare('SELECT reason FROM model_blocks').get().reason,'paused');
-  const [usage]=ledger.summary('sandbox-a').recent;assert.equal(usage.connectionId,undefined);assert.equal(usage.attempt,undefined);assert.equal(usage.workItemId,'w');assert.equal(usage.stageId,'s');
+  const usage=db.prepare('SELECT cost_micros, connection_id, attempt, work_item_id, stage_id FROM model_usage WHERE project_id = ?').get('sandbox-a');assert.equal(usage.cost_micros,123);assert.equal(db.prepare('SELECT reason FROM model_blocks').get().reason,'paused');
+  assert.equal(usage.connection_id,null);assert.equal(usage.attempt,null);assert.equal(usage.work_item_id,'w');assert.equal(usage.stage_id,'s');
  }
 });

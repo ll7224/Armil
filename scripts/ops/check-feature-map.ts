@@ -464,7 +464,7 @@ export function collectManagedSourceFiles(rootDir: string): string[] {
   addWalk('scripts/cockpit', (f) => f.endsWith('.cjs'));
   addWalk('scripts/ops', (f) => f.endsWith('.ts') || f.endsWith('.sh'));
 
-  for (const exact of ['docker/worker/agent-os-relay', 'docker/worker/local-snapshots.cjs']) {
+  for (const exact of ['scripts/cockpit/agent-os-relay']) {
     if (existsSync(join(rootDir, exact))) result.add(exact);
   }
 

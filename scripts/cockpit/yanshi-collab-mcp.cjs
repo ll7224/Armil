@@ -42,6 +42,7 @@ const TOOLS = [
         effort: { type: 'string', description: '可选指定推理强度' },
         files: { type: 'array', items: { type: 'string' }, description: '相关文件路径提示' },
         includeContext: { type: 'boolean', description: '是否附带父会话最近上下文摘要' },
+        subtaskId: { type: 'string', description: '全流程闭环下关联的已批准方案子任务 ID（可选）' },
       },
       required: ['to', 'task'],
       additionalProperties: false,
@@ -82,6 +83,103 @@ const TOOLS = [
         findings: { type: 'array', minItems: 1, items: { type: 'object', additionalProperties: false,
           required: ['decision', 'evidence', 'reason'], properties: { decision: { type: 'string', enum: ['adopted', 'rejected', 'pending'] },
             evidence: { type: 'string', description: '证据位置；改写已有条目须与原记录逐字相同' }, reason: { type: 'string' }, verification: { type: 'string' } } } },
+      },
+    },
+  },
+  {
+    name: 'collab_plan',
+    description: '全流程闭环 Phase 1：提交或修订结构化拆解方案与风险评估。核心会自动校验跨引擎方案质疑并运行风险门控；若返回 awaiting_user_approval，请立即向用户汇报并结束本轮等待批准。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['goalSummary', 'subtasks', 'riskLevel'],
+      properties: {
+        goalSummary: { type: 'string' },
+        architectureSummary: { type: 'string' },
+        subtasks: {
+          type: 'array',
+          minItems: 1,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['id', 'title'],
+            properties: {
+              id: { type: 'string' },
+              title: { type: 'string' },
+              owner: { type: 'string' },
+              files: { type: 'array', items: { type: 'string' } },
+              verification: { type: 'string' },
+            },
+          },
+        },
+        affectedAreas: { type: 'array', items: { type: 'string' } },
+        riskLevel: { type: 'string', enum: ['low', 'medium', 'high'] },
+        riskFactors: { type: 'array', items: { type: 'string' } },
+        triggeredHighRisks: {
+          type: 'array',
+          items: { type: 'string', enum: ['db_migration', 'breaking_api', 'auth_security', 'destructive_change', 'wide_refactor'] },
+        },
+        openQuestions: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['id', 'question'],
+            properties: {
+              id: { type: 'string' },
+              question: { type: 'string' },
+              options: { type: 'array', items: { type: 'string' } },
+              recommendation: { type: 'string' },
+            },
+          },
+        },
+        challengeDelegationId: { type: 'string' },
+        challengeVerdict: { type: 'string', enum: ['approved', 'concerns_resolved', 'blocking_objection'] },
+        challengeSummary: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'collab_plan_step',
+    description: '全流程闭环 Phase 2：更新已批准方案中指定子任务的执行状态与验证说明；全部子任务 done 后自动进入独立验收阶段。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['subtaskId', 'status'],
+      properties: {
+        subtaskId: { type: 'string' },
+        status: { type: 'string', enum: ['pending', 'in_progress', 'done', 'blocked'] },
+        verification: { type: 'string' },
+        delegationId: { type: 'string' },
+        note: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'collab_deliver',
+    description: '全流程闭环 Phase 3：全部子任务、验证测试与必需独立复核完成后，提交结构化交付报告完成本轮闭环（绝不自动 push）。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['summary'],
+      properties: {
+        summary: { type: 'string' },
+        testCommands: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['command', 'passed'],
+            properties: {
+              command: { type: 'string' },
+              passed: { type: 'boolean' },
+              summary: { type: 'string' },
+            },
+          },
+        },
+        verificationWaiverReason: { type: 'string', description: '若无可执行测试命令，必须写明免测试验证依据（如纯文档变更）' },
+        branchSlug: { type: 'string' },
+        commitMessage: { type: 'string' },
       },
     },
   },
@@ -163,6 +261,18 @@ async function handleToolCall(name, args) {
     const res = await sendFileBox(collabDir, nonce, stageId, 'receipt', input, timeoutMs);
     return toolResult(res, !res.ok);
   }
+  if (name === 'collab_plan') {
+    const res = await sendFileBox(collabDir, nonce, stageId, 'plan', input, timeoutMs);
+    return toolResult(res, !res.ok);
+  }
+  if (name === 'collab_plan_step') {
+    const res = await sendFileBox(collabDir, nonce, stageId, 'plan_step', input, timeoutMs);
+    return toolResult(res, !res.ok);
+  }
+  if (name === 'collab_deliver') {
+    const res = await sendFileBox(collabDir, nonce, stageId, 'deliver', input, timeoutMs);
+    return toolResult(res, !res.ok);
+  }
   if (name === 'collab_delegate') {
     const to = typeof input.to === 'string' ? input.to.trim() : '';
     const task = typeof input.task === 'string' ? input.task.trim() : '';
@@ -182,6 +292,7 @@ async function handleToolCall(name, args) {
       ...(typeof input.effort === 'string' && input.effort.trim() ? { effort: input.effort.trim() } : {}),
       ...(Array.isArray(input.files) ? { files: input.files.map(String).filter(Boolean) } : {}),
       ...(input.includeContext === true ? { includeContext: true } : {}),
+      ...(typeof input.subtaskId === 'string' && input.subtaskId.trim() ? { subtaskId: input.subtaskId.trim() } : {}),
     };
     const res = await sendFileBox(collabDir, nonce, stageId, 'delegate', params, timeoutMs);
     return toolResult(res, !res.ok);

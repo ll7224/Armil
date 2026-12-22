@@ -11,13 +11,12 @@ import { TaskStore } from '../src/task-center/store.ts';
 import { AgentRegistry } from '../src/task-center/agents.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
-import { stageLogPath } from '../src/task-center/docker-executor.ts';
+import { stageLogPath } from '../src/task-center/stage-logs.ts';
 import { AttemptInbox, claudeUserLine } from '../src/task-center/live-input.ts';
 import { agyPromptLine } from '../src/task-center/agy-live.ts';
 import { codexSendText } from '../src/task-center/codex-live.ts';
 import { AttachmentStore, MAX_IMAGE_BYTES, attachmentNote, sanitizeAttachmentName, sniffImageType } from '../src/task-center/attachments.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { CockpitSchema, buildOpenApiDocument } from '../src/task-center/api-contract.ts';
 
@@ -135,7 +134,7 @@ test('a Claude session delivers goal and message attachments through the real re
   const scheduler = new TaskScheduler(store, local, config.projects, { owner: 'attach-core', agents: new AgentRegistry(config.agents, config.projects, [], {}, true), leaseMs: 1000, pollIntervalMs: 50, globalConcurrency: 2 });
   const attachments = new AttachmentStore(config.dataDir);
   const tokens = new AdminTokenStore(db); const token = tokens.issue();
-  const server = createTaskCenterServer({ store, tokens, projects: config.projects, ledger: new UsageLedger(db), controls: scheduler, liveInput: local, attachments,
+  const server = createTaskCenterServer({ store, tokens, projects: config.projects, controls: scheduler, liveInput: local, attachments,
     cockpit: { executor: local, projectId: 'p', agents: config.agents } });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
@@ -237,7 +236,7 @@ test('Codex and agy sessions deliver goal and message attachments through the re
   const scheduler = new TaskScheduler(store, local, config.projects, { owner: 'attach-engines', agents: new AgentRegistry(config.agents, config.projects, [], {}, true), leaseMs: 1000, pollIntervalMs: 50, globalConcurrency: 2 });
   const attachments = new AttachmentStore(config.dataDir);
   const tokens = new AdminTokenStore(db); const token = tokens.issue();
-  const server = createTaskCenterServer({ store, tokens, projects: config.projects, ledger: new UsageLedger(db), controls: scheduler, liveInput: local, attachments,
+  const server = createTaskCenterServer({ store, tokens, projects: config.projects, controls: scheduler, liveInput: local, attachments,
     cockpit: { executor: local, projectId: 'p', agents: config.agents }, engineOf: id => config.agents.find(agent => agent.id === id)?.engine });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {

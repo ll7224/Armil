@@ -13,9 +13,9 @@ import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Agent, request } from 'node:https';
 import { request as httpRequest } from 'node:http';
-import { processAlive } from '../../src/core/process-identity.js';
+import { processAlive } from '../../src/task-center/process-identity.js';
 import { SNAPSHOT_PATTERN } from '../../src/task-center/retention.js';
-import { loadConfig, openReadOnly, parseFlags } from '../acceptance/shared.js';
+import { loadConfig, openReadOnly, parseFlags } from './shared.js';
 
 interface Check { area: '核心健康' | '任务进展' | '待人工决定'; level: 'ok' | 'warn' | 'error' | 'info'; name: string; detail: string }
 

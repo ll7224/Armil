@@ -12,7 +12,6 @@ import { AgentRegistry } from '../src/task-center/agents.ts';
 import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
-import { UsageLedger } from '../src/task-center/usage-ledger.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { AttachmentStore } from '../src/task-center/attachments.ts';
 import { SessionSchema, SessionSwitchResultSchema } from '../src/task-center/api-contract.ts';
@@ -53,7 +52,7 @@ async function harness(t, options = {}) {
   const agents = new AgentRegistry(config.agents, config.projects, [], {}, true);
   const scheduler = new TaskScheduler(store, local, config.projects, { owner: 'switch-core', agents, leaseMs: 30_000, pollIntervalMs: 20, globalConcurrency: 3 });
   const tokens = new AdminTokenStore(db); const token = tokens.issue();
-  const server = createTaskCenterServer({ store, tokens, projects: config.projects, ledger: new UsageLedger(db), controls: scheduler, liveInput: local, attachments,
+  const server = createTaskCenterServer({ store, tokens, projects: config.projects, controls: scheduler, liveInput: local, attachments,
     cockpit: { executor: local, projectId: 'p', agents: config.agents, ...(options.modelCatalog ? { modelCatalog: options.modelCatalog } : {}) }, engineOf: id => config.agents.find(agent => agent.id === id)?.engine });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const item = store.createWorkItem({ projectId: 'p', template: 'session', title: '本会话交接', goal: '先做第一步，之后换人接着做', requestedAgents: { develop: 'claude' } });

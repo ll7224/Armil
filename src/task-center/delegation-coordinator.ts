@@ -10,7 +10,20 @@
  * 6. 维护非阻塞唤醒屏障与核心重启幂等恢复（按 delivered_to_parent=0 原子认领，防丢回调、防重复唤醒）。
  */
 import { RECEIPT_OVERWRITE_RULE, assessDelivery, evaluateDelivery, pendingUserRequest, reviewEvidence, reviewSlotKey, unresolvedFindings } from './collaboration-delivery.js';
-import { allowedAgent, choices, matchesLocks, confirmRoute, affected, decideRelay, handled, summarizeChainExecution, type ChainExecutionSummary, type TaskCommand, type CollaborationTask, type Route, type RouteLock } from './collaboration-v3.js';
+import { allowedAgent, allowedRoute, choices, matchesLocks, confirmRoute, affected, decideRelay, handled, summarizeChainExecution, type ChainExecutionSummary, type TaskCommand, type CollaborationTask, type Route, type RouteLock } from './collaboration-v3.js';
+import {
+  buildCollaborationPlanRecord,
+  buildPlanDecisionWakeupMessage,
+  DeliverIpcSchema,
+  evaluatePlanRiskGate,
+  PlanStepIpcSchema,
+  PlanSubmitIpcSchema,
+  sanitizeDeliveryBranchName,
+  validatePlanChallengeEvidence,
+  type CollaborationDeliveryReport,
+  type CollaborationLifecycleState,
+  type PlanDecisionInput,
+} from './collaboration-v4.js';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import {
@@ -47,7 +60,7 @@ import { childFailure, type ChildTurnSettlement } from './delegation-outcome.js'
 export type { ChildTurnSettlement } from './delegation-outcome.js';
 import type { UnifiedCockpitPermissionMode } from './permission.js';
 import type { TaskStore, WorkItem } from './store.js';
-import { WorkItemControlError } from './work-item-control.js';
+import { WorkItemControlError } from './stage-control.js';
 
 export interface DelegationTargetAgent {
   id: string;
@@ -113,6 +126,13 @@ export interface DelegationRuntimeAdapter {
   captureChildExecution?(delegation: DelegationRecord): DelegationExecution | undefined;
   /** 可选：检查子会话在核心重启后当前最新状态 */
   inspectChildAfterRestart?(delegation: DelegationRecord): Promise<{ alive: boolean; settled?: ChildTurnSettlement }> | { alive: boolean; settled?: ChildTurnSettlement };
+  /** 可选（v4）：将已验证改动整理提交到本地独立分支（严禁执行 git push 或任何远端操作） */
+  commitDeliveryToLocalBranch?(
+    worktree: string,
+    branchName: string,
+    commitMessage: string,
+    parent: WorkItem,
+  ): { branchName: string; commitSha?: string; note: string };
   /** 通知 SSE / 前端刷新父会话快照 */
   notifyParentChanged(parentWorkItemId: string, parentStageId: string): void;
   /** 全局进程治理里的子任务长时运行提醒阈值（分钟） */
@@ -294,10 +314,13 @@ function computeCollaborationBlockState(input: {
   return {};
 }
 
+type ParentWakeupGuard = (id: string, deliver: () => Promise<void>) => Promise<boolean>;
+
 export class DelegationCoordinator {
   private readonly attached = new Map<string, AttachedParent>();
   private readonly activeChains = new Map<string, string>();
   private readonly wakingParents = new Set<string>();
+  private wakeupGuard?: ParentWakeupGuard;
   /** 等待停止收据时，CLI 可能先送来 turn/completed(interrupted)，由发起停止的路径统一结算。 */
   private readonly stoppingChildren = new Set<string>();
   /** 红线 6：同链重复/循环委派触发的熔断提示（用户解除或新链开始时清除提示） */
@@ -316,6 +339,11 @@ export class DelegationCoordinator {
     private readonly dataDir: string,
     private readonly now: () => number = Date.now,
   ) {}
+
+  /** 返回 false 时保留待投递批次，由值守调度器拿到执行槽后再次调用 maybeWakeParent。 */
+  setWakeupGuard(guard: ParentWakeupGuard): void {
+    this.wakeupGuard = guard;
+  }
 
   /** 启动后台长时运行软提醒巡检（只提醒不硬杀，Q14） */
   startBackgroundSweep(intervalMs = 30_000): void {
@@ -523,8 +551,12 @@ export class DelegationCoordinator {
     if (p.version !== 3) return;
     const chain = this.store.getLatestDelegationChain(id);
     const records = this.store.listDelegationsForParent(id);
+    const lifecycle = chain ? this.store.getCollaborationLifecycle(chain.chainId) : undefined;
     const ctx = checkTree && this.runtime.getParentContext(id);
-    return evaluateDelivery(p, chain, records, checkTree ? { tree: ctx ? this.runtime.captureWorktreeTree(ctx.worktree) : undefined } : undefined);
+    return evaluateDelivery(p, chain, records, {
+      ...(checkTree ? { tree: ctx ? this.runtime.captureWorktreeTree(ctx.worktree) : undefined } : {}),
+      ...(lifecycle ? { lifecycle } : {}),
+    });
   }
 
   private async replaceAttempt(d: DelegationRecord, route: Route, cmd: TaskCommand, automatic: boolean, reason: string): Promise<DelegationRecord> {
@@ -692,8 +724,10 @@ export class DelegationCoordinator {
       const previous = this.store.getLatestDelegationChain(parentWorkItemId);
       if (previous && !directive?.requested) {
         const records = this.store.listDelegationsForParent(parentWorkItemId);
-        if (policy.turnBinding || pendingUserRequest(previous, records)
-          || (!directive?.substantive && evaluateDelivery(policy, previous, records))) {
+        const prevLifecycle = this.store.getCollaborationLifecycle(previous.chainId);
+        const activeFullCycle = prevLifecycle && prevLifecycle.phase !== 'delivered';
+        if (policy.turnBinding || pendingUserRequest(previous, records) || activeFullCycle
+          || (!directive?.substantive && evaluateDelivery(policy, previous, records, prevLifecycle ? { lifecycle: prevLifecycle } : undefined))) {
           if (binding) this.store.bindCollaborationTurn(parentWorkItemId, binding);
           this.activeChains.set(parentWorkItemId, previous.chainId);
           return previous.chainId;
@@ -702,6 +736,13 @@ export class DelegationCoordinator {
     }
     const chainId = `ch_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`;
     this.store.ensureDelegationChain(chainId, parentWorkItemId, policy.maxDelegationsPerChain, directive, binding);
+    if (policy.lifecycleMode === 'full_cycle') {
+      this.store.upsertCollaborationLifecycle(parentWorkItemId, {
+        chainId,
+        phase: 'analyze',
+        updatedAt: new Date(this.now()).toISOString(),
+      }, 'core');
+    }
     this.store.archiveStaleFailedDelegationsForNewChain(parentWorkItemId, chainId);
     this.activeChains.set(parentWorkItemId, chainId);
     this.loopBlockedByParent.delete(parentWorkItemId);
@@ -832,9 +873,12 @@ export class DelegationCoordinator {
       const params = req.params as DelegationIpcStatusParams | undefined;
       const list = this.store.listDelegationsForParent(parentWorkItemId);
       const filtered = params?.delegationId ? list.filter(d => d.id === params.delegationId) : list;
+      const currentChain = this.activeChains.get(parentWorkItemId) ?? this.store.getLatestDelegationChain(parentWorkItemId)?.chainId;
+      const lifecycle = currentChain ? this.store.getCollaborationLifecycle(currentChain) : undefined;
       return {
         ok: true,
         data: {
+          ...(lifecycle ? { lifecycle } : {}),
           delegations: filtered.map(d => ({
             id: d.id,
             targetAgentId: d.targetAgentId,
@@ -857,12 +901,380 @@ export class DelegationCoordinator {
       };
     }
 
+    if (req.action === 'plan') {
+      return this.handlePlanIpc(parent, policy, req.params);
+    }
+
+    if (req.action === 'plan_step') {
+      return this.handlePlanStepIpc(parent, policy, req.params);
+    }
+
+    if (req.action === 'deliver') {
+      return this.handleDeliverIpc(parent, policy, req.params);
+    }
+
     if (req.action === 'delegate') {
       try { return await this.handleDelegateIpc(parent, policy, req.requestId, (req.params ?? {}) as DelegationIpcDelegateParams); }
       catch (error) { return this.formatStoreError(error); }
     }
 
     return { ok: false, code: 'UNKNOWN_ACTION', error: `不支持的协作动作：${String(req.action)}` };
+  }
+
+  private handlePlanIpc(
+    parent: WorkItem,
+    policy: SessionCollaborationPolicy,
+    rawParams: unknown,
+  ): Omit<DelegationIpcResponse, 'requestId'> {
+    if (policy.lifecycleMode !== 'full_cycle') {
+      return { ok: false, code: 'LIFECYCLE_NOT_ENABLED', error: '当前会话未开启全流程闭环（lifecycleMode: full_cycle），无需提交结构化方案' };
+    }
+    const parsed = PlanSubmitIpcSchema.safeParse(rawParams);
+    if (!parsed.success) {
+      return { ok: false, code: 'INVALID_PLAN', error: `方案结构校验失败：${parsed.error.issues[0]?.message ?? '请提供 goalSummary、subtasks 与 riskLevel'}` };
+    }
+    const ctx = this.runtime.getParentContext(parent.id);
+    if (!ctx) return { ok: false, code: 'PARENT_CONTEXT_UNAVAILABLE', error: '无法获取父会话当前执行上下文' };
+    const chainId = this.currentChainId(parent.id);
+    const existing = this.store.getCollaborationLifecycle(chainId);
+    if (existing?.phase === 'delivered') {
+      return { ok: false, code: 'ALREADY_DELIVERED', error: '本轮全流程闭环已完成交付' };
+    }
+    const records = this.store.listDelegationsForParent(parent.id);
+    const routes = this.routesForParent(parent.id).filter(r => !r.unavailable && allowedRoute(policy, r));
+    const allowedAgents = this.resolveAllowedAgents(parent.id);
+    const availableEngines = routes.length > 0 ? routes.map(r => r.engine) : allowedAgents.map(a => a.engine);
+    const parentAgent = this.runtime.listAgents(parent.projectId).find(a => a.id === ctx.parentAgentId);
+    const challengeCheck = validatePlanChallengeEvidence({
+      policy,
+      chainId,
+      delegations: records,
+      parentEngine: parentAgent?.engine,
+      availableEngines,
+      requestedChallengeDelegationId: parsed.data.challengeDelegationId,
+      requestedVerdict: parsed.data.challengeVerdict,
+    });
+    if (!challengeCheck.ok) {
+      return {
+        ok: false,
+        code: challengeCheck.code ?? 'PLAN_CHALLENGE_REQUIRED',
+        error: challengeCheck.error ?? '缺少有效的跨引擎只读方案质疑',
+        ...(challengeCheck.hint ? { data: { hint: challengeCheck.hint } } : {}),
+      };
+    }
+    const gate = evaluatePlanRiskGate({
+      policy,
+      params: parsed.data,
+      challengeVerdict: challengeCheck.challengeVerdict,
+    });
+    const nowIso = new Date(this.now()).toISOString();
+    const plan = buildCollaborationPlanRecord({
+      previousPlan: existing?.plan,
+      params: parsed.data,
+      challengeDelegationId: challengeCheck.challengeDelegationId,
+      challengeVerdict: challengeCheck.challengeVerdict,
+      gate,
+      nowIso,
+    });
+    const saved = this.store.upsertCollaborationLifecycle(parent.id, {
+      chainId,
+      phase: gate.nextPhase,
+      plan,
+      updatedAt: nowIso,
+    }, `agent:${ctx.parentAgentId}`);
+    this.runtime.notifyParentChanged(parent.id, ctx.parentStageId);
+    const isPendingUser = gate.approvalStatus === 'pending_user';
+    return {
+      ok: true,
+      data: {
+        chainId,
+        phase: saved.phase,
+        planVersion: plan.version,
+        gate: isPendingUser ? 'awaiting_user_approval' : 'auto_approved',
+        approvalStatus: plan.approvalStatus,
+        challengeVerdict: plan.challengeVerdict,
+        escalationReasons: plan.escalationReasons,
+        subtasksCount: plan.subtasks.length,
+        nextAction: isPendingUser
+          ? '方案触发风险门控或存在待决问题，已暂停等待用户审批。请向用户简洁汇报方案摘要与待确认问题，然后直接结束本轮，等待用户拍板后自动唤醒你进入执行阶段。'
+          : '方案风险可控且无待决问题，已自动放行进入阶段 2「执行落地」。请按子任务清单逐步落地，并用 yanshi-collab plan-step 实时更新进度。',
+      },
+    };
+  }
+
+  private handlePlanStepIpc(
+    parent: WorkItem,
+    policy: SessionCollaborationPolicy,
+    rawParams: unknown,
+  ): Omit<DelegationIpcResponse, 'requestId'> {
+    if (policy.lifecycleMode !== 'full_cycle') {
+      return { ok: false, code: 'LIFECYCLE_NOT_ENABLED', error: '当前会话未开启全流程闭环' };
+    }
+    const parsed = PlanStepIpcSchema.safeParse(rawParams);
+    if (!parsed.success) {
+      return { ok: false, code: 'INVALID_PLAN_STEP', error: `子任务进度参数无效：${parsed.error.issues[0]?.message ?? '请提供 subtaskId 与 status'}` };
+    }
+    const ctx = this.runtime.getParentContext(parent.id);
+    if (!ctx) return { ok: false, code: 'PARENT_CONTEXT_UNAVAILABLE', error: '无法获取父会话当前执行上下文' };
+    const chainId = this.currentChainId(parent.id);
+    const existing = this.store.getCollaborationLifecycle(chainId);
+    if (!existing?.plan) {
+      return { ok: false, code: 'PLAN_REQUIRED', error: '尚未提交执行方案，请先调用 yanshi-collab plan 提交方案' };
+    }
+    if (existing.phase === 'delivered') {
+      return { ok: false, code: 'ALREADY_DELIVERED', error: '本轮全流程闭环已完成交付' };
+    }
+    const isApproved = existing.plan.approvalStatus === 'auto_approved' || existing.plan.approvalStatus === 'approved_by_user';
+    if (!isApproved || (existing.phase !== 'execute' && existing.phase !== 'verify')) {
+      return { ok: false, code: 'PLAN_NOT_APPROVED', error: '当前方案尚未获得批准（或已被要求修订），请先重新提交方案并通过风险门控后再推进执行' };
+    }
+    const idx = existing.plan.subtasks.findIndex(s => s.id === parsed.data.subtaskId);
+    if (idx < 0) {
+      return {
+        ok: false,
+        code: 'SUBTASK_NOT_FOUND',
+        error: `未找到方案子任务 ${parsed.data.subtaskId}（有效列表：${existing.plan.subtasks.map(s => s.id).join(', ')}）`,
+      };
+    }
+    const nowIso = new Date(this.now()).toISOString();
+    const nextSubtasks = existing.plan.subtasks.map((s, i) => i === idx ? {
+      ...s,
+      status: parsed.data.status,
+      ...(parsed.data.verification !== undefined ? { verification: parsed.data.verification } : {}),
+      ...(parsed.data.delegationId !== undefined ? { delegationId: parsed.data.delegationId } : {}),
+      ...(parsed.data.note !== undefined ? { note: parsed.data.note } : {}),
+      updatedAt: nowIso,
+    } : s);
+    const doneCount = nextSubtasks.filter(s => s.status === 'done').length;
+    const allDone = doneCount === nextSubtasks.length;
+    const nextPhase = allDone ? 'verify' : 'execute';
+    const nextPlan = { ...existing.plan, subtasks: nextSubtasks, updatedAt: nowIso };
+    const saved = this.store.upsertCollaborationLifecycle(parent.id, {
+      ...existing,
+      phase: nextPhase,
+      plan: nextPlan,
+      updatedAt: nowIso,
+    }, `agent:${ctx.parentAgentId}`);
+    this.runtime.notifyParentChanged(parent.id, ctx.parentStageId);
+    return {
+      ok: true,
+      data: {
+        chainId,
+        phase: saved.phase,
+        subtaskId: parsed.data.subtaskId,
+        status: parsed.data.status,
+        doneCount,
+        totalCount: nextSubtasks.length,
+        nextAction: allDone
+          ? '全部子任务已完成，已进入阶段 3「独立验收与交付」。请运行验证命令、完成必需的独立只读复核并处理所有发现回执后，调用 yanshi-collab deliver 提交最终交付报告。'
+          : `子任务进度已更新（${doneCount}/${nextSubtasks.length} 已完成），请继续推进剩余子任务。`,
+      },
+    };
+  }
+
+  private handleDeliverIpc(
+    parent: WorkItem,
+    policy: SessionCollaborationPolicy,
+    rawParams: unknown,
+  ): Omit<DelegationIpcResponse, 'requestId'> {
+    if (policy.lifecycleMode !== 'full_cycle') {
+      return { ok: false, code: 'LIFECYCLE_NOT_ENABLED', error: '当前会话未开启全流程闭环' };
+    }
+    const parsed = DeliverIpcSchema.safeParse(rawParams);
+    if (!parsed.success) {
+      return { ok: false, code: 'INVALID_DELIVERY', error: `交付报告参数无效：${parsed.error.issues[0]?.message ?? '请提供 summary'}` };
+    }
+    const ctx = this.runtime.getParentContext(parent.id);
+    if (!ctx) return { ok: false, code: 'PARENT_CONTEXT_UNAVAILABLE', error: '无法获取父会话当前执行上下文' };
+    const chainId = this.currentChainId(parent.id);
+    const existing = this.store.getCollaborationLifecycle(chainId);
+    if (!existing?.plan) {
+      return { ok: false, code: 'PLAN_REQUIRED', error: '尚未提交执行方案，请先完成分析与执行阶段' };
+    }
+    if (existing.phase === 'delivered') {
+      return { ok: false, code: 'ALREADY_DELIVERED', error: '本轮全流程闭环已完成交付' };
+    }
+    const isApproved = existing.plan.approvalStatus === 'auto_approved' || existing.plan.approvalStatus === 'approved_by_user';
+    if (!isApproved || (existing.phase !== 'execute' && existing.phase !== 'verify')) {
+      return { ok: false, code: 'PLAN_NOT_APPROVED', error: '执行方案尚未获批（或已被要求修订），请先重新提交方案并完成执行阶段后再交付' };
+    }
+    const unfinished = existing.plan.subtasks.filter(s => s.status !== 'done');
+    if (unfinished.length > 0) {
+      return {
+        ok: false,
+        code: 'SUBTASKS_INCOMPLETE',
+        error: `尚有 ${unfinished.length} 项子任务未完成（${unfinished.map(s => `${s.id}:${s.status}`).join('、')}），请先完成并用 plan-step 标为 done`,
+      };
+    }
+    const testCommands = parsed.data.testCommands ?? [];
+    const verificationWaiverReason = parsed.data.verificationWaiverReason?.trim() || undefined;
+    if (testCommands.length === 0 && !verificationWaiverReason) {
+      return {
+        ok: false,
+        code: 'VERIFICATION_REQUIRED',
+        error: '提交交付报告必须提供至少一条通过的测试/构建命令实证（testCommands），或显式填写免测试依据（verificationWaiverReason）',
+      };
+    }
+    const failedTests = testCommands.filter(t => !t.passed);
+    if (failedTests.length > 0) {
+      return {
+        ok: false,
+        code: 'TESTS_FAILED',
+        error: `存在未通过的验证命令（${failedTests.map(t => t.command).join('、')}），修复通过前不可交付`,
+      };
+    }
+    const chain = this.store.getDelegationChain(chainId);
+    const records = this.store.listDelegationsForParent(parent.id);
+    const tree = this.runtime.captureWorktreeTree(ctx.worktree);
+    const v3Assessment = assessDelivery(policy, chain, records, { tree });
+    if (v3Assessment.gap) {
+      return {
+        ok: false,
+        code: 'DELIVERY_BLOCKED',
+        error: v3Assessment.gap,
+        ...(v3Assessment.delegationIds?.length ? { data: { delegationIds: v3Assessment.delegationIds } } : {}),
+      };
+    }
+    const changedFilesCount = ctx.baseRef && tree
+      ? this.runtime.diffWorktreeFiles(ctx.worktree, ctx.baseRef, tree).length
+      : undefined;
+    const reviewDelegationIds = records
+      .filter(d => d.chainId === chainId && d.mode === 'readonly' && d.status === 'completed' && d.deliveredToParent && !d.task?.waived
+        && (d.task?.origin === 'review' || d.task?.intent === '验证'))
+      .map(d => d.id);
+    let commitResult: { branchName: string; commitSha?: string; note: string } | undefined;
+    if (policy.deliveryAction === 'commit_branch') {
+      const targetBranch = sanitizeDeliveryBranchName(parsed.data.branchSlug, parent.title);
+      const commitMsg = parsed.data.commitMessage ?? `chore(armil): ${existing.plan.goalSummary.slice(0, 72)}`;
+      try {
+        if (!this.runtime.commitDeliveryToLocalBranch) throw new Error('当前执行器不支持隔离分支提交');
+        commitResult = this.runtime.commitDeliveryToLocalBranch(ctx.worktree, targetBranch, commitMsg, parent);
+      } catch (error) {
+        return {
+          ok: false,
+          code: 'LOCAL_COMMIT_FAILED',
+          error: `整理本地交付分支失败：${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+    }
+    const nowIso = new Date(this.now()).toISOString();
+    const deliveryReport: CollaborationDeliveryReport = {
+      summary: parsed.data.summary,
+      testCommands,
+      ...(verificationWaiverReason ? { verificationWaiverReason } : {}),
+      reviewDelegationIds,
+      ...(changedFilesCount !== undefined ? { changedFilesCount } : {}),
+      ...(commitResult?.branchName ? { branchName: commitResult.branchName } : {}),
+      ...(commitResult?.commitSha ? { commitSha: commitResult.commitSha } : {}),
+      ...(commitResult?.note ? { commitNote: commitResult.note } : {}),
+      readyForAccept: true,
+      deliveredAt: nowIso,
+    };
+    const saved = this.store.upsertCollaborationLifecycle(parent.id, {
+      ...existing,
+      phase: 'delivered',
+      deliveryReport,
+      updatedAt: nowIso,
+    }, `agent:${ctx.parentAgentId}`);
+    // P2-3：交付完成后即时尝试回收单轮全流程策略（运行中轮次安全跳过，待停轮 onParentRoundSettled 兜底回收）
+    this.maybeRevertTurnScopedStrategy(parent.id);
+    this.runtime.notifyParentChanged(parent.id, ctx.parentStageId);
+    return {
+      ok: true,
+      data: {
+        chainId,
+        phase: saved.phase,
+        deliveryReport,
+        nextAction: '全流程闭环交付报告已确认并落盘（未执行任何 git push）。请向用户呈现清晰的交付总结与验收要点。',
+      },
+    };
+  }
+
+  /** 用户审批、要求修改或拒绝处于风险门控暂停态的执行方案（桌面 / iOS 伴侣 / 远端桌面通用） */
+  async decidePlan(
+    parentWorkItemId: string,
+    input: PlanDecisionInput,
+    actor = 'admin',
+  ): Promise<SessionCollaborationState> {
+    // 读当前链、核对卡片、写决定与唤醒批次共用一个 BEGIN IMMEDIATE；提交后才通知运行时。
+    this.store.runInTransaction(() => this.recordPlanDecision(parentWorkItemId, input, actor));
+    const ctx = this.runtime.getParentContext(parentWorkItemId);
+    if (ctx) {
+      this.runtime.notifyParentChanged(parentWorkItemId, ctx.parentStageId);
+      if ((input.action === 'approve' || input.action === 'request_changes') && !ctx.isRunningTurn) {
+        try {
+          await this.maybeWakeParent(parentWorkItemId);
+        } catch {
+          // 瞬态唤醒失败保留待投递批次，待下次停轮或重启对账重试
+        }
+      }
+    }
+    return this.buildCollaborationState(parentWorkItemId);
+  }
+
+  private recordPlanDecision(parentWorkItemId: string, input: PlanDecisionInput, actor: string): void {
+    const parent = this.store.getWorkItem(parentWorkItemId);
+    if (!parent || parent.archivedAt || parent.parentWorkItemId) {
+      throw new WorkItemControlError(409, '父会话不可用');
+    }
+    const current = this.store.getLatestDelegationChain(parentWorkItemId);
+    if (!current || current.chainId !== input.chainId) {
+      throw new WorkItemControlError(409, '协作链已变化，请刷新后再审批');
+    }
+    const lifecycle = this.store.getCollaborationLifecycle(current.chainId);
+    if (!lifecycle?.plan || lifecycle.phase !== 'awaiting_plan_approval' || lifecycle.plan.approvalStatus !== 'pending_user') {
+      throw new WorkItemControlError(409, '当前没有等待你审批的执行方案');
+    }
+    if (input.planVersion !== lifecycle.plan.version) {
+      throw new WorkItemControlError(409, '方案版本已变化，请刷新后再审批');
+    }
+    const nowIso = new Date(this.now()).toISOString();
+    const answers = input.answers ?? {};
+    const updatedQuestions = lifecycle.plan.openQuestions.map(q => {
+      const provided = typeof answers[q.id] === 'string' ? answers[q.id].trim() : '';
+      return provided ? { ...q, answer: provided } : q;
+    });
+    const note = input.note?.trim() || undefined;
+    let nextPhase: CollaborationLifecycleState['phase'];
+    let nextPlan = { ...lifecycle.plan, openQuestions: updatedQuestions, updatedAt: nowIso, ...(note ? { userNote: note } : {}) };
+    if (input.action === 'approve') {
+      nextPhase = 'execute';
+      nextPlan = {
+        ...nextPlan,
+        approvalStatus: 'approved_by_user',
+        escalationReasons: [],
+        approvedBy: actor,
+        approvedAt: nowIso,
+      };
+    } else if (input.action === 'request_changes') {
+      nextPhase = 'analyze';
+      nextPlan = {
+        ...nextPlan,
+        approvalStatus: 'changes_requested',
+      };
+    } else {
+      nextPhase = 'analyze';
+      nextPlan = {
+        ...nextPlan,
+        approvalStatus: 'rejected_by_user',
+      };
+    }
+    this.store.upsertCollaborationLifecycle(parentWorkItemId, {
+      ...lifecycle,
+      phase: nextPhase,
+      plan: nextPlan,
+      updatedAt: nowIso,
+    }, actor);
+    if (input.action !== 'reject') {
+      const parentStageId = this.store.listStageTasks(parentWorkItemId)[0]?.id;
+      if (!parentStageId) throw new WorkItemControlError(409, '父会话阶段不可用');
+      this.store.enqueuePendingParentWakeup({
+        batchKey: `plan_decision:${lifecycle.chainId}:v${nextPlan.version}:${input.action}`,
+        parentWorkItemId,
+        parentStageId,
+        callbackMessage: buildPlanDecisionWakeupMessage({ action: input.action, plan: nextPlan, answers, note }),
+      });
+    }
   }
 
   private async handleDelegateIpc(
@@ -1021,8 +1433,24 @@ export class DelegationCoordinator {
       return { ok: false, code: 'LOOP_DETECTED', error: detail };
     }
 
-    // 红线 6：自主发起的可写委派（mode === 'write'）启动前强制挂起，经用户确认后再拉起子会话
-    const requireStartApproval = mode === 'write' || !!managed?.hold;
+    // 红线 6：自主发起的可写委派（mode === 'write'）启动前默认强制挂起，经用户确认后再拉起子会话；
+    // 全流程闭环下若方案等待审批禁止发起写委派；仅当用户显式开启 allowPlanWriteDelegation 且绑定已批准方案子任务 ID 时放行启动前审批（安全红线永不降级）。
+    const activeLifecycle = policy.lifecycleMode === 'full_cycle'
+      ? this.store.getCollaborationLifecycle(chainId)
+      : undefined;
+    if (mode === 'write' && activeLifecycle?.phase === 'awaiting_plan_approval') {
+      return { ok: false, code: 'PLAN_NOT_APPROVED', error: '当前执行方案正在等待用户审批，批准前禁止发起可写委派' };
+    }
+    const planWriteAuthorized = Boolean(
+      mode === 'write'
+      && policy.lifecycleMode === 'full_cycle'
+      && policy.allowPlanWriteDelegation
+      && activeLifecycle?.phase === 'execute'
+      && (activeLifecycle.plan?.approvalStatus === 'auto_approved' || activeLifecycle.plan?.approvalStatus === 'approved_by_user')
+      && params.subtaskId
+      && activeLifecycle.plan?.subtasks.some(s => s.id === params.subtaskId),
+    );
+    const requireStartApproval = (mode === 'write' && !planWriteAuthorized) || !!managed?.hold;
     const beforeTree = this.runtime.captureWorktreeTree(ctx.worktree);
     if (managed) {
       const records = this.store.listDelegationsForParent(parent.id).filter(d => d.chainId === chainId && d.task && !d.task.waived);
@@ -1378,7 +1806,9 @@ export class DelegationCoordinator {
     opts?: { forceStaleBefore?: { attempt: number; roundNumber: number } },
   ): boolean {
     const policy = this.effectivePolicy(parentWorkItemId);
-    if (!policy.enabled || policy.strategy === 'auto' || policy.strategyScope !== 'turn' || !policy.turnBinding) {
+    const hasTurnStrategy = policy.enabled && policy.strategy !== 'auto' && policy.strategyScope === 'turn';
+    const hasTurnLifecycle = policy.enabled && policy.lifecycleMode === 'full_cycle' && policy.lifecycleScope === 'turn';
+    if ((!hasTurnStrategy && !hasTurnLifecycle) || !policy.turnBinding) {
       return false;
     }
     if (this.store.listActiveDelegations(parentWorkItemId).length > 0) return false;
@@ -1399,9 +1829,10 @@ export class DelegationCoordinator {
 
     if (policy.version === 3) {
       const chain = this.store.getLatestDelegationChain(parentWorkItemId);
+      const lifecycle = chain ? this.store.getCollaborationLifecycle(chain.chainId) : undefined;
       const tree = ctx && this.runtime.captureWorktreeTree(ctx.worktree);
-      if (evaluateDelivery(policy, chain, this.store.listDelegationsForParent(parentWorkItemId), { tree })) return false;
-      if (chain) this.store.setChainDirective(chain.chainId, { ...chain.directive, reviewedTree: tree, reviewers: policy.reviewers,
+      if (evaluateDelivery(policy, chain, this.store.listDelegationsForParent(parentWorkItemId), { tree, ...(lifecycle ? { lifecycle } : {}) })) return false;
+      if (chain && hasTurnStrategy) this.store.setChainDirective(chain.chainId, { ...chain.directive, reviewedTree: tree, reviewers: policy.reviewers,
         reviewCount: policy.strategy === 'dual_review' ? 2 : 1 });
     }
     const res = this.store.revertCollaborationAfterTurn(parentWorkItemId, 'core', { onlyIfBound: true });
@@ -1419,6 +1850,24 @@ export class DelegationCoordinator {
     }
   }
 
+  private async deliverParentBatch(
+    parentId: string,
+    stageId: string,
+    batch: { batchKey: string; callbackMessage: string; delegationIds: readonly string[] },
+  ): Promise<boolean> {
+    const deliver = async () => {
+      await this.runtime.wakeParentSession(parentId, stageId, batch.callbackMessage, batch.delegationIds, batch.batchKey);
+    };
+    if (this.wakeupGuard) {
+      if (!await this.wakeupGuard(parentId, deliver)) return false;
+    } else {
+      await deliver();
+    }
+    this.store.confirmDelegationDeliveryBatch(batch.batchKey);
+    this.runtime.notifyParentChanged(parentId, stageId);
+    return true;
+  }
+
   /**
    * 非阻塞唤醒屏障（核心不变量）：
    * 1. 父会话当前不能正处于活跃运行轮中（避免撞轮）；
@@ -1433,54 +1882,65 @@ export class DelegationCoordinator {
       const ctx = this.runtime.getParentContext(parentWorkItemId);
       if (!ctx || ctx.isRunningTurn) return false;
 
-      const undeliveredAll = this.store.listUndeliveredDelegations(parentWorkItemId)
-        .filter(d => !d.task?.waived);
-      if (undeliveredAll.some(d => d.task && (d.task.owner === 'user' || d.task.hold || d.task.stopping))) return false;
-      // 先补投核心重启前已持久化但尚未确认送达的待投递批次（以稳定 batchKey 做父 inbox 幂等去重）
+      // 1. 先补投已持久化待投递批次（含核心重启前已认领的子任务回传与方案审批唤醒），
+      //    绝不因其他历史链残留的 hold 记录阻断已确认待投递消息（Bug-CB1 / P1-05）。
       let deliveredAny = false;
       const pendingBatches = this.store.listPendingDelegationDeliveries(parentWorkItemId);
       for (const batch of pendingBatches) {
-        await this.runtime.wakeParentSession(
-          batch.parentWorkItemId,
-          ctx.parentStageId,
-          batch.callbackMessage,
-          batch.delegationIds,
-          batch.batchKey,
-        );
-        this.store.confirmDelegationDeliveryBatch(batch.batchKey);
-        this.runtime.notifyParentChanged(parentWorkItemId, ctx.parentStageId);
+        if (!await this.deliverParentBatch(parentWorkItemId, ctx.parentStageId, batch)) return deliveredAny;
         deliveredAny = true;
       }
 
+      // 2. 按协作链隔离挂起/活跃/暂停/连败拦截（Bug-CB1）：
+      //    同一链内任一子任务被 hold / user 接管 / 正在运行 / 暂停续跑 / 连败阻塞时，仅暂缓该链，
+      //    绝不允许旧链残留的失败 hold 跨链锁死新链已完成子任务的自动回传。
+      const undeliveredAll = this.store.listUndeliveredDelegations(parentWorkItemId)
+        .filter(d => !d.task?.waived);
       const active = this.store.listActiveDelegations(parentWorkItemId);
-      if (active.length > 0) return deliveredAny;
-
-      const undelivered = undeliveredAll
-        .filter(d => isTerminalDelegationStatus(d.status));
-      if (undelivered.length === 0) return deliveredAny;
-
-      const chainIdsToCheck = new Set<string>(undelivered.map(d => d.chainId));
-      const latestChain = this.store.getLatestDelegationChain(parentWorkItemId);
-      if (latestChain) chainIdsToCheck.add(latestChain.chainId);
-      const cachedActiveChain = this.activeChains.get(parentWorkItemId);
-      if (cachedActiveChain) chainIdsToCheck.add(cachedActiveChain);
-      for (const cid of chainIdsToCheck) {
-        if (this.store.getDelegationChain(cid)?.autoResumePaused) return deliveredAny;
+      const blockedChainIds = new Set<string>();
+      for (const d of undeliveredAll) {
+        if (d.task && (d.task.owner === 'user' || d.task.hold || d.task.stopping)) {
+          blockedChainIds.add(d.chainId);
+        }
+      }
+      for (const d of active) {
+        blockedChainIds.add(d.chainId);
       }
 
-      // Q14：若存在仍需人工介入的连败 >= 2 记录，停止自动续跑进入「等我」；
-      // v3 自主只读无副作用任务已熔断停止重试，直接放行回传「未完成」给主 Agent 独立继续（3.0 Spec §5.1）。
-      if (undelivered.some(isBlockingRepeatedFailure)) {
+      const terminalByChain = new Map<string, DelegationRecord[]>();
+      for (const d of undeliveredAll) {
+        if (!isTerminalDelegationStatus(d.status)) continue;
+        if (blockedChainIds.has(d.chainId)) continue;
+        const arr = terminalByChain.get(d.chainId) ?? [];
+        arr.push(d);
+        terminalByChain.set(d.chainId, arr);
+      }
+      if (terminalByChain.size === 0) return deliveredAny;
+
+      const deliverable: DelegationRecord[] = [];
+      let notifiedRepeatedFailure = false;
+
+      for (const [cid, chainRecords] of terminalByChain.entries()) {
+        if (this.store.getDelegationChain(cid)?.autoResumePaused) continue;
+        // Q14：若该链存在仍需人工介入的连败 >= 2 记录，停止该链自动续跑进入「等我」
+        if (chainRecords.some(isBlockingRepeatedFailure)) {
+          notifiedRepeatedFailure = true;
+          continue;
+        }
+        // 若该链全部待回传子任务均为手动取消，认领后把控制权留给人
+        if (chainRecords.every(d => d.status === 'cancelled')) {
+          this.store.claimUndeliveredDelegationsForWakeup(parentWorkItemId, chainRecords.map(d => d.id));
+          this.runtime.notifyParentChanged(parentWorkItemId, ctx.parentStageId);
+          continue;
+        }
+        deliverable.push(...chainRecords);
+      }
+
+      if (notifiedRepeatedFailure) {
         this.runtime.notifyParentChanged(parentWorkItemId, ctx.parentStageId);
-        return deliveredAny;
       }
-
-      // 若全部待回传子任务均为手动取消，不再自动唤醒父会话（把控制权留给人）
-      if (undelivered.every(d => d.status === 'cancelled')) {
-        this.store.claimUndeliveredDelegationsForWakeup(parentWorkItemId, undelivered.map(d => d.id));
-        this.runtime.notifyParentChanged(parentWorkItemId, ctx.parentStageId);
-        return deliveredAny;
-      }
+      if (deliverable.length === 0) return deliveredAny;
+      const undelivered = deliverable;
 
       const agents = this.runtime.listAgents(this.store.getWorkItem(parentWorkItemId)?.projectId ?? '');
       const agentNameById = new Map(agents.map(a => [a.id, a.name]));
@@ -1507,16 +1967,7 @@ export class DelegationCoordinator {
         return true;
       }
 
-      await this.runtime.wakeParentSession(
-        parentWorkItemId,
-        ctx.parentStageId,
-        batch.callbackMessage,
-        batch.delegationIds,
-        batch.batchKey,
-      );
-      this.store.confirmDelegationDeliveryBatch(batch.batchKey);
-      this.runtime.notifyParentChanged(parentWorkItemId, ctx.parentStageId);
-      return true;
+      return await this.deliverParentBatch(parentWorkItemId, ctx.parentStageId, batch) || deliveredAny;
     } finally {
       this.wakingParents.delete(parentWorkItemId);
     }
@@ -2055,17 +2506,25 @@ export class DelegationCoordinator {
       if (!woke && input.resumeParent === true && dismissedTitles.length > 0) {
         const names = dismissedTitles.slice(0, 3).map(t => `「${t}」`).join('、');
         const suffix = dismissedTitles.length > 3 ? ` 等 ${dismissedTitles.length} 项` : '';
-        await this.runtime.wakeParentSession(
+        await this.resumeWithMessage(
           parentWorkItemId,
           ctx.parentStageId,
           `[协作已放弃] 用户已放弃异常终止的子任务${names}${suffix}，请直接独立继续，切勿宣称已完成这些未通过的校验。`,
-          [],
-          `dismiss:${parentWorkItemId}:${Date.now()}:${randomBytes(3).toString('hex')}`,
         );
       }
     }
 
     return this.buildCollaborationState(parentWorkItemId);
+  }
+
+  /** 控制动作产生的补充提醒也走持久化回传，不能绕过暂停或并发上限。 */
+  private async resumeWithMessage(parentWorkItemId: string, parentStageId: string, callbackMessage: string): Promise<void> {
+    if (this.store.listPendingDelegationDeliveries(parentWorkItemId).length) return;
+    this.store.enqueuePendingParentWakeup({
+      batchKey: `resume:${parentWorkItemId}:${this.now()}:${randomBytes(3).toString('hex')}`,
+      parentWorkItemId, parentStageId, callbackMessage,
+    });
+    await this.maybeWakeParent(parentWorkItemId);
   }
 
   /**
@@ -2093,7 +2552,7 @@ export class DelegationCoordinator {
         const message = released.kind === 'continue'
           ? `[循环熔断已解除] 用户已放行子任务「${released.title}」再复检一轮（仅此一次，之后再超限仍会熔断），请按原计划继续；若决定不再复检，请先用 receipt 按原 evidence 收口该任务的待处理发现。`
           : `[循环熔断已解除] 用户已放行重复派发「${released.title}」一次，请按原计划继续。`;
-        await this.runtime.wakeParentSession(parentWorkItemId, ctx.parentStageId, message, []);
+        await this.resumeWithMessage(parentWorkItemId, ctx.parentStageId, message);
       }
     }
     return this.buildCollaborationState(parentWorkItemId);
@@ -2109,11 +2568,10 @@ export class DelegationCoordinator {
       if (resumeNow && !ctx.isRunningTurn && this.store.listActiveDelegations(parentWorkItemId).length === 0) {
         const wokePending = await this.maybeWakeParent(parentWorkItemId);
         if (!wokePending) {
-          await this.runtime.wakeParentSession(
+          await this.resumeWithMessage(
             parentWorkItemId,
             ctx.parentStageId,
             `[协作额度已追加] 用户已将本次协作上限提升至 ${updatedChain.maxLimit} 次（当前已用 ${updatedChain.usedCount} 次），请继续推进未完成的协作与任务。`,
-            [],
           );
         }
       }
@@ -2287,6 +2745,7 @@ export class DelegationCoordinator {
     delegations?: DelegationRecord[];
     latestChain?: DelegationChainState;
     chainsById?: ReadonlyMap<string, DelegationChainState>;
+    lifecyclesByChainId?: ReadonlyMap<string, CollaborationLifecycleState>;
   }): SessionCollaborationState {
     const policy = preloaded?.workItem
       ? normalizeCollaborationPolicy(preloaded.workItem.collaboration)
@@ -2302,6 +2761,11 @@ export class DelegationCoordinator {
       return this.store.getDelegationChain(cid);
     };
     const chain = activeChainId ? lookupChain(activeChainId) : latestChain;
+    const lifecycle = chain
+      ? (preloaded?.lifecyclesByChainId
+        ? preloaded.lifecyclesByChainId.get(chain.chainId)
+        : this.store.getCollaborationLifecycle(chain.chainId))
+      : undefined;
     const activeDelegations = delegations.filter(d => isActiveDelegationStatus(d.status));
     const undeliveredTerminal = delegations.filter(d => !d.deliveredToParent && isTerminalDelegationStatus(d.status) && !d.task?.waived);
     const anyUndeliveredPaused = undeliveredTerminal.some(d => lookupChain(d.chainId)?.autoResumePaused);
@@ -2328,7 +2792,7 @@ export class DelegationCoordinator {
     const activeChainSummary = summaryChainId
       ? this.buildChainSummary(parentWorkItemId, summaryChainId, { chain: summaryChainId === chain?.chainId ? chain : lookupChain(summaryChainId), delegations })
       : undefined;
-    const delivery = assessDelivery(policy, chain, delegations);
+    const delivery = assessDelivery(policy, chain, delegations, lifecycle ? { lifecycle } : undefined);
 
     return {
       policy,
@@ -2342,6 +2806,7 @@ export class DelegationCoordinator {
       ...(block.blockedDelegationIds?.length ? { blockedDelegationIds: block.blockedDelegationIds } : {}),
       ...(pendingApprovals.length > 0 ? { pendingApprovals } : {}),
       delegations: compactDelegations,
+      ...(lifecycle ? { lifecycle } : {}),
       deliveryGap: delivery.gap,
       ...(delivery.delegationIds?.length ? { deliveryGapDelegationIds: delivery.delegationIds } : {}),
     };
@@ -2359,9 +2824,12 @@ export class DelegationCoordinator {
     const eligibleIds = eligible.map(w => w.id);
     const latestChains = this.store.listLatestDelegationChainsByParentIds(eligibleIds);
     const extraChainIds: string[] = [];
+    const lifecycleChainIds: string[] = [];
     for (const w of eligible) {
       const latest = latestChains.get(w.id);
       const activeCid = this.activeChains.get(w.id);
+      const effectiveCid = activeCid ?? latest?.chainId;
+      if (effectiveCid) lifecycleChainIds.push(effectiveCid);
       if (activeCid && activeCid !== latest?.chainId) extraChainIds.push(activeCid);
       const list = delegationsByParent.get(w.id) ?? [];
       for (const d of list) {
@@ -2374,12 +2842,16 @@ export class DelegationCoordinator {
       if (summaryCid && summaryCid !== latest?.chainId) extraChainIds.push(summaryCid);
     }
     const extraChains = extraChainIds.length ? this.store.listDelegationChainsByIds(extraChainIds) : undefined;
+    const lifecyclesByChainId = lifecycleChainIds.length
+      ? this.store.listCollaborationLifecyclesByChainIds(lifecycleChainIds)
+      : new Map<string, CollaborationLifecycleState>();
     for (const w of eligible) {
       result.set(w.id, this.buildCollaborationSummary(w.id, {
         workItem: w,
         delegations: delegationsByParent.get(w.id) ?? [],
         latestChain: latestChains.get(w.id),
         chainsById: extraChains,
+        lifecyclesByChainId,
       }));
     }
     return result;
@@ -2446,7 +2918,8 @@ export class DelegationCoordinator {
     const activeChainSummary = summaryChainId
       ? this.buildChainSummary(parentWorkItemId, summaryChainId, { chain: summaryChainId === chain?.chainId ? chain : undefined, delegations })
       : undefined;
-    const delivery = assessDelivery(policy, chain, delegations);
+    const lifecycle = chain ? this.store.getCollaborationLifecycle(chain.chainId) : undefined;
+    const delivery = assessDelivery(policy, chain, delegations, lifecycle ? { lifecycle } : undefined);
 
     return {
       policy,
@@ -2460,6 +2933,7 @@ export class DelegationCoordinator {
       ...(block.blockedDelegationIds?.length ? { blockedDelegationIds: block.blockedDelegationIds } : {}),
       ...(pendingApprovals.length > 0 ? { pendingApprovals } : {}),
       delegations: enrichedDelegations,
+      ...(lifecycle ? { lifecycle } : {}),
       deliveryGap: delivery.gap,
       ...(delivery.delegationIds?.length ? { deliveryGapDelegationIds: delivery.delegationIds } : {}),
       ...(ctx?.envReady !== undefined ? { envReady: ctx.envReady } : {}),

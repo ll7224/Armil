@@ -42,7 +42,6 @@ tests:
   - tests/sidecar-core-bootstrap.test.mjs
   - tests/desktop-cockpit-markdown-c.test.mjs
   - tests/desktop-popover-positioning-dom.test.mjs
-  - tests/desktop-ui.test.mjs
 specs:
   - desktop/DESIGN.md
   - desktop/PRODUCT.md
@@ -60,7 +59,6 @@ specs:
   - **全局视觉系统与资产**：严格遵守 [DESIGN.md](../../../desktop/DESIGN.md)（苹果极简、90/10 中性色、Geist 本地字体、4px 硬栅格、Reicon 18/1.5/24、Markdown 方案 C「对话」排版与代码块复制）。
 - **明确不管（Non-goals）**：
   - 各具体业务视图的领域状态机归对应驾驶舱切片。
-  - 工厂大厅 `desktop/src/ui/app.ts` 归 [deprecated-factory-and-coordination.md](./deprecated-factory-and-coordination.md)（仅在 `main.ts` 保留切换接线）。
 
 ## 2. 架构不变量与防漂移红线（Architecture Invariants）
 
@@ -91,7 +89,7 @@ specs:
 
 - **前端底座与守卫单测**：
   ```bash
-  npx tsx --test tests/desktop-native-dialogs.test.mjs tests/desktop-session-log-scroll.test.mjs tests/desktop-core-switch-dom.test.mjs tests/desktop-cockpit-markdown-c.test.mjs tests/desktop-popover-positioning-dom.test.mjs tests/desktop-ui.test.mjs
+  npx tsx --test tests/desktop-native-dialogs.test.mjs tests/desktop-session-log-scroll.test.mjs tests/desktop-core-switch-dom.test.mjs tests/desktop-cockpit-markdown-c.test.mjs tests/desktop-popover-positioning-dom.test.mjs
   ```
 - **前端类型与打包检查**：`pnpm --filter agent-os-desktop build`。
 - **Rust 单测（有 Rust 工具链时）**：在 `desktop/src-tauri` 执行 `cargo test`。

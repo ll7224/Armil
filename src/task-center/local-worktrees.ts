@@ -585,7 +585,7 @@ function parseMergeTreeConflictFiles(stdout: string): string[] {
   }
   return files;
 }
-const snapshots = createRequire(import.meta.url)('../../docker/worker/local-snapshots.cjs') as {
+const snapshots = createRequire(import.meta.url)('../../scripts/cockpit/local-snapshots.cjs') as {
   captureTree(worktree: string, dir: string, ref?: string): { tree: string; head: string };
   diffFiles(worktree: string, base: string, tree: string): Array<{ status: string; path: string; additions: number; deletions: number; binary?: boolean }>;
 };
@@ -1148,6 +1148,24 @@ export class LocalWorktreeManager {
     delete next.archiveDirtyFiles;
     delete next.archiveUnmergedCommits;
     return next;
+  }
+
+  /** 分支前缀不代表所有权。提交前同时核对会话记录、托管路径和项目 Git 身份。 */
+  assertDeliveryWorktree(item: WorkItem, record: LocalWorkspaceRecord, projectDir: string): void {
+    if (item.workspaceMode === 'local' || record.workspaceMode !== 'worktree' || record.worktreeState === 'unloaded') {
+      throw new Error('自动提交仅支持当前会话的隔离 Worktree');
+    }
+    const path = realpathSync(record.worktree);
+    if (path !== this.layeredPath(item.projectId, item.id) && path !== this.legacyFlatPath(item.id)) {
+      throw new Error('工作区路径不属于当前会话');
+    }
+    this.assertMountedWorktree(record);
+    const common = this.gitCommonDir(path);
+    const gitDir = git(path, 'rev-parse', '--absolute-git-dir');
+    if (!common || realpathSync(gitDir) === common || common !== this.gitCommonDir(projectDir)
+      || path === realpathSync(this.gitRepoRoot(projectDir))) {
+      throw new Error('工作区不是当前项目的独立 Git Worktree');
+    }
   }
 
   /** 核验续接/交接前工作目录完好：Local 模式校验项目主目录，Worktree 模式校验托管目录与分支 */

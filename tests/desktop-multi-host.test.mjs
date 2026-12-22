@@ -34,7 +34,7 @@ import { LiveBoard } from '../desktop/src/live-board.ts';
 import { scopedOpener } from '../desktop/src/native-open.ts';
 import { scopedSessionTerminal } from '../desktop/src/session-terminal.ts';
 import { restartAndWaitForCore } from '../desktop/src/core-sync.ts';
-import { formatMobileActor, hasMobileActor } from '../desktop/src/timeline.ts';
+import { formatMobileActor } from '../desktop/src/actor-format.ts';
 import { parseTaskLink, parseTaskLinkTarget } from '../desktop/src/deep-link.ts';
 import {
   CockpitNotificationTracker,
@@ -414,7 +414,6 @@ test('MH-DESK-03: dual-layer local-shell guards (scopedOpener, scopedSessionTerm
   const names = new Map([['desktop:mac1', '公司 Mac'], ['mobile:ios1', 'iPhone 16']]);
   assert.equal(formatMobileActor('desktop:mac1', names), '来自 公司 Mac');
   assert.equal(formatMobileActor('mobile:ios1', names), '来自 iPhone 16');
-  assert.equal(hasMobileActor([{ seq: 1, type: 'stage_task.input', createdAt: '2026-12-18T00:00:00Z', payload: { actor: 'desktop:mac1' } }]), true);
 });
 
 test('MH-DESK-02 & MH-DESK-03: HostSwitcher, AddRemoteHostDialog, MobileSettingsController & Remote CockpitApp enforce scope isolation', async t => {
@@ -617,7 +616,7 @@ test('MH-DESK-02 & MH-DESK-03: HostSwitcher, AddRemoteHostDialog, MobileSettings
 
   assert.equal(fetched.some(f => f.includes('/api/v1/snapshot')), false, 'remote CockpitApp must never request /snapshot');
   assert.equal(fetched.some(f => f.includes('/api/v1/auth/devices')), false, 'remote CockpitApp must never request /auth/devices');
-  assert.equal(root.querySelector('[data-factory]')?.hidden, true, 'factory button hidden for remote_desktop');
+  assert.equal(root.querySelector('[data-factory]'), null, 'factory button removed');
   assert.equal(root.querySelector('[data-add-project]'), null, 'add project button hidden when remoteProjectAddAllowed=false');
 
   // Focus existing session -> renders desktop:* actorLabels & hides escape

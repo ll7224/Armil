@@ -475,11 +475,3 @@ test('cockpit DOM: on a remote core the menu hides Finder / Terminal and relocat
   assert.deepEqual(requests.find(r => r.method === 'PATCH').body, { workspaceDir: '/srv/p2' });
   assert.equal(requests.some(r => r.path === '/api/v1/cockpit/projects'), false, 'relocation never adds a new project');
 });
-
-test('factory settings: local cockpit projects read 本机项目 instead of 尚未配置仓库', async () => {
-  const { projectSummary } = await import('../desktop/src/ui/setup.ts');
-  assert.equal(projectSummary({ id: 'web', name: 'web', workspaceDir: '/Users/a/web', origin: 'cockpit', detectedRemote: 'github.com/acme/web', issuesEnabled: false, repository: null }), '本机项目 · github.com/acme/web');
-  assert.equal(projectSummary({ id: 'docs', name: 'docs', workspaceDir: '/Users/a/docs', origin: 'cockpit', issuesEnabled: false, repository: null }), '本机项目 · /Users/a/docs');
-  assert.equal(projectSummary({ id: 'n', name: 'n', workspaceDir: '', issuesEnabled: false, repository: null }), '尚未配置仓库');
-  assert.equal(projectSummary({ id: 'g', name: 'g', workspaceDir: '/x', issuesEnabled: false, repository: { owner: 'a', repo: 'b', baseBranch: 'main' } }), 'a/b', 'a configured repository still wins');
-});
