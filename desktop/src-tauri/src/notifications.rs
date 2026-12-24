@@ -89,7 +89,7 @@ fn handle_notification_click(raw_id: &str, raw_host_id: Option<&str>, raw_delega
             }
         });
         if LISTENER_READY.load(Ordering::Acquire) {
-            let _ = app.emit(CLICKED_EVENT, &target);
+            let _ = app.emit_to("main", CLICKED_EVENT, &target);
             return;
         }
     }

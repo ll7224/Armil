@@ -1,49 +1,197 @@
-//! 把链接与 worktree 里的文件交给系统打开（偃师驾驶舱里点回复中的网址 / 文件路径时）。
-//!
-//! - 网址只认 http / https / mailto，交给默认浏览器 / 邮件应用；其他协议一律拒绝。
-//! - 文件必须落在会话 worktree 里（按真实路径判断，符号链接逃逸也拒绝）；
-//!   可能会被执行的文件（可执行位、App 包、.command 等）不直接打开，改为在 Finder 中显示。
+//! 系统打开的统一入口：真实路径边界 → 目标风险 → 应用身份 → 独立 argv。
+//! 发现结果只用于菜单；不接受前端提供的程序、Bundle ID、CLI 参数或 Shell 片段。
+mod discovery;
+
+use crate::session_terminal::TerminalApp;
+pub(crate) use discovery::VerifiedApp;
+use serde::Serialize;
+use std::ffi::OsString;
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
-/// 交给 `open` 会被执行、安装或转去打开别处的类型：一律改为在 Finder 中显示
-const RUNNABLE_EXTENSIONS: &[&str] = &[
-    "app", "command", "tool", "terminal", "workflow", "action", "jar", "pkg", "mpkg", "dmg", "prefpane", "mobileconfig",
-    "webloc", "inetloc", "fileloc", "url", "shortcut", "scpt", "scptd", "applescript", "osax", "kext", "plugin", "bundle",
-    "service", "saver", "qlgenerator", "mdimporter", "appex", "framework", "dylib", "so",
-    // 装了 Python Launcher / 改过默认打开方式时，脚本会被直接运行
-    "sh", "zsh", "bash", "csh", "ksh", "py",
-];
-
-/// 安装包或可执行 Bundle：即使指定用编辑器打开也改为在 Finder 中显示，避免误触发系统行为
-const BUNDLE_OR_INSTALLER_EXTENSIONS: &[&str] = &[
-    "app", "pkg", "mpkg", "dmg", "prefpane", "mobileconfig", "command", "terminal", "workflow", "action",
-];
-
-/// 允许从工作台「打开 ⌄」菜单唤起的外部应用白名单（绝不接受自由命令或任意应用名）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExternalApp {
-    Finder,
+pub(crate) enum Adapter {
+    Reveal,
+    FinderOpen,
     Default,
-    VsCode,
-    Cursor,
+    Code,
+    PathLine,
+    JetBrains,
+    Xcode,
+    Terminal(TerminalApp),
+    Git,
 }
 
-pub fn parse_external_app(raw: &str) -> Result<ExternalApp, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "finder" => Ok(ExternalApp::Finder),
-        "default" => Ok(ExternalApp::Default),
-        "vscode" => Ok(ExternalApp::VsCode),
-        "cursor" => Ok(ExternalApp::Cursor),
-        _ => Err("不支持的外部应用：仅允许 Finder、默认应用、VS Code 或 Cursor".into()),
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Category {
+    Filesystem,
+    Editor,
+    Terminal,
+    Git,
+}
+
+#[derive(Debug)]
+pub(crate) struct TrustedAppSpec {
+    pub(crate) id: &'static str,
+    label: &'static str,
+    category: Category,
+    pub(crate) adapter: Adapter,
+    bundle_ids: &'static [&'static str],
+    app_names: &'static [&'static str],
+    cli_paths: &'static [&'static str],
+}
+
+const fn app(
+    id: &'static str,
+    label: &'static str,
+    adapter: Adapter,
+    bundle_ids: &'static [&'static str],
+    app_names: &'static [&'static str],
+    cli_paths: &'static [&'static str],
+) -> TrustedAppSpec {
+    let category = match adapter {
+        Adapter::Reveal | Adapter::FinderOpen | Adapter::Default => Category::Filesystem,
+        Adapter::Code | Adapter::PathLine | Adapter::JetBrains | Adapter::Xcode => Category::Editor,
+        Adapter::Terminal(_) => Category::Terminal,
+        Adapter::Git => Category::Git,
+    };
+    TrustedAppSpec { id, label, category, adapter, bundle_ids, app_names, cli_paths }
+}
+
+// 每项的标识、候选安装名和允许直调的 Bundle 内路径均为编译期常量。
+#[rustfmt::skip]
+static TRUSTED_APPS: &[TrustedAppSpec] = &[
+    app("finder", "Finder", Adapter::Reveal, &[], &[], &[]),
+    app("finder-reveal", "在 Finder 中显示", Adapter::Reveal, &[], &[], &[]),
+    app("finder-open", "在 Finder 中打开", Adapter::FinderOpen, &[], &[], &[]),
+    app("default", "默认应用", Adapter::Default, &[], &[], &[]),
+
+    app("vscode", "Visual Studio Code", Adapter::Code, &["com.microsoft.VSCode"],
+        &["Visual Studio Code.app"], &["Contents/Resources/app/bin/code"]),
+    app("cursor", "Cursor", Adapter::Code, &["com.todesktop.230313mzl4w4u92"],
+        &["Cursor.app"], &["Contents/Resources/app/bin/cursor", "Contents/Resources/app/bin/code"]),
+    app("vscode-insiders", "Visual Studio Code Insiders", Adapter::Code, &["com.microsoft.VSCodeInsiders"],
+        &["Visual Studio Code - Insiders.app"], &["Contents/Resources/app/bin/code-insiders"]),
+    app("zed", "Zed", Adapter::PathLine, &["dev.zed.Zed"],
+        &["Zed.app"], &["Contents/MacOS/cli"]),
+    app("windsurf", "Windsurf", Adapter::Code, &["com.exafunction.windsurf"],
+        &["Windsurf.app"], &["Contents/Resources/app/bin/windsurf"]),
+    app("antigravity", "Antigravity", Adapter::Code, &["com.google.antigravity-ide", "com.google.antigravity"],
+        &["Antigravity IDE.app", "Antigravity.app"], &["Contents/Resources/app/bin/antigravity-ide", "Contents/Resources/app/bin/antigravity"]),
+    app("xcode", "Xcode", Adapter::Xcode, &["com.apple.dt.Xcode"], &["Xcode.app"], &[]),
+    app("sublime", "Sublime Text", Adapter::PathLine, &["com.sublimetext.4", "com.sublimetext.3"],
+        &["Sublime Text.app"], &["Contents/SharedSupport/bin/subl"]),
+    app("webstorm", "WebStorm", Adapter::JetBrains, &["com.jetbrains.WebStorm"],
+        &["WebStorm.app"], &["Contents/MacOS/webstorm"]),
+    app("intellij", "IntelliJ IDEA", Adapter::JetBrains, &["com.jetbrains.intellij", "com.jetbrains.intellij.ce"],
+        &["IntelliJ IDEA.app", "IntelliJ IDEA CE.app"], &["Contents/MacOS/idea"]),
+    app("pycharm", "PyCharm", Adapter::JetBrains, &["com.jetbrains.pycharm", "com.jetbrains.pycharm.ce"],
+        &["PyCharm.app", "PyCharm CE.app"], &["Contents/MacOS/pycharm"]),
+    app("goland", "GoLand", Adapter::JetBrains, &["com.jetbrains.goland"],
+        &["GoLand.app"], &["Contents/MacOS/goland"]),
+    app("rustrover", "RustRover", Adapter::JetBrains, &["com.jetbrains.rustrover"],
+        &["RustRover.app"], &["Contents/MacOS/rustrover"]),
+
+    app("terminal", "Terminal", Adapter::Terminal(TerminalApp::Terminal),
+        &["com.apple.Terminal"], &["Terminal.app"], &[]),
+    app("ghostty", "Ghostty", Adapter::Terminal(TerminalApp::Ghostty),
+        &["com.mitchellh.ghostty"], &["Ghostty.app"], &[]),
+    app("iterm", "iTerm2", Adapter::Terminal(TerminalApp::Iterm),
+        &["com.googlecode.iterm2"], &["iTerm.app", "iTerm2.app"], &[]),
+    app("warp", "Warp", Adapter::Terminal(TerminalApp::Warp),
+        &["dev.warp.Warp-Stable"], &["Warp.app"], &[]),
+    app("wezterm", "WezTerm", Adapter::Terminal(TerminalApp::Wezterm),
+        &["com.github.wez.wezterm"], &["WezTerm.app"], &["Contents/MacOS/wezterm"]),
+    app("kitty", "kitty", Adapter::Terminal(TerminalApp::Kitty),
+        &["net.kovidgoyal.kitty"], &["kitty.app"], &["Contents/MacOS/kitty"]),
+    app("alacritty", "Alacritty", Adapter::Terminal(TerminalApp::Alacritty),
+        &["org.alacritty"], &["Alacritty.app"], &["Contents/MacOS/alacritty"]),
+
+    app("fork", "Fork", Adapter::Git, &["com.DanPristupov.Fork"], &["Fork.app"], &[]),
+    app("tower", "Tower", Adapter::Git, &["com.fournova.Tower3"], &["Tower.app"], &[]),
+    app("github-desktop", "GitHub Desktop", Adapter::Git, &["com.github.GitHubClient"], &["GitHub Desktop.app"], &[]),
+    app("sourcetree", "Sourcetree", Adapter::Git, &["com.torusknot.SourceTreeNotMAS", "com.torusknot.SourceTree"],
+        &["Sourcetree.app", "SourceTree.app"], &[]),
+];
+
+pub(crate) fn parse_external_app(raw: &str) -> Result<&'static TrustedAppSpec, String> {
+    TRUSTED_APPS.iter().find(|app| app.id.eq_ignore_ascii_case(raw.trim())).ok_or_else(|| "不支持的外部应用".into())
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalAppDescriptor {
+    id: &'static str,
+    label: &'static str,
+    category: Category,
+    open_file: bool,
+    open_directory: bool,
+    goto_line: bool,
+    goto_column: bool,
+    native_resume: bool,
+    copy_only: bool,
+    git_root_only: bool,
+}
+
+impl TrustedAppSpec {
+    fn descriptor(&self, has_cli: bool, registered: bool) -> ExternalAppDescriptor {
+        let native_resume = registered && matches!(self.adapter, Adapter::Terminal(app) if app.native_resume());
+        let goto_line = self.category == Category::Editor && has_cli;
+        ExternalAppDescriptor {
+            id: self.id,
+            label: self.label,
+            category: self.category,
+            open_file: matches!(self.adapter, Adapter::Reveal | Adapter::Default) || self.category == Category::Editor,
+            open_directory: true,
+            goto_line,
+            goto_column: goto_line && self.adapter != Adapter::Xcode,
+            native_resume,
+            copy_only: self.category == Category::Terminal && !native_resume,
+            git_root_only: self.adapter == Adapter::Git,
+        }
+    }
+
+    pub(crate) fn verify(&self) -> Result<VerifiedApp, String> {
+        discovery::system().verify(self)
     }
 }
 
-fn is_bundle_or_installer(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .as_deref()
-        .is_some_and(|e| BUNDLE_OR_INSTALLER_EXTENSIONS.contains(&e))
+/// 旧菜单只理解四个 ID。新版列表另行报告真实可用的行列和续接能力。
+fn legacy_apps(resolver: &discovery::Resolver<'_>) -> Vec<&'static str> {
+    TRUSTED_APPS
+        .iter()
+        .filter(|app| matches!(app.id, "finder" | "default" | "vscode" | "cursor") && resolver.detected(app))
+        .map(|app| app.id)
+        .collect()
+}
+
+pub fn available_external_apps() -> Vec<&'static str> {
+    legacy_apps(&discovery::system())
+}
+
+fn descriptors(resolver: &discovery::Resolver<'_>) -> Vec<ExternalAppDescriptor> {
+    TRUSTED_APPS
+        .iter()
+        .filter_map(|spec| {
+            if spec.category == Category::Filesystem {
+                return Some(spec.descriptor(false, false));
+            }
+            let verified = resolver.verify(spec).ok()?;
+            let has_cli = if spec.adapter == Adapter::Xcode {
+                system_xed().is_ok_and(|path| path.is_some())
+            } else {
+                verified.cli.is_some()
+            };
+            Some(spec.descriptor(has_cli, verified.registered))
+        })
+        .collect()
+}
+
+pub fn list_external_apps() -> Vec<ExternalAppDescriptor> {
+    descriptors(&discovery::system())
 }
 
 pub fn check_url(url: &str) -> Result<(), String> {
@@ -51,152 +199,47 @@ pub fn check_url(url: &str) -> Result<(), String> {
         return Err("链接无效".into());
     }
     let lower = url.to_ascii_lowercase();
-    let web = (lower.starts_with("https://") || lower.starts_with("http://")) && url.split("://").nth(1).is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'));
-    if web || (lower.starts_with("mailto:") && url.len() > 7) { Ok(()) } else { Err("只能打开 http、https 与 mailto 链接".into()) }
+    let web = (lower.starts_with("https://") || lower.starts_with("http://"))
+        && url.split("://").nth(1).is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'));
+    if web || (lower.starts_with("mailto:") && url.len() > 7) {
+        Ok(())
+    } else {
+        Err("只能打开 http、https 与 mailto 链接".into())
+    }
 }
 
-/// 解析目录根内的路径：相对路径按 root 解析，绝对路径须落在 root（或其真实路径）内
-fn resolve_in_root(root_dir: &str, path: &str, missing_root_msg: &str, escape_msg: &str) -> Result<PathBuf, String> {
+/// 保留路径中的空格（包括首尾空格）。"." 是显式选择根目录，空字符串不是。
+fn resolve_in_root(root_dir: &str, path: &str, missing: &str, escape: &str) -> Result<(PathBuf, PathBuf), String> {
+    if path.is_empty() || path.contains('\0') || root_dir.contains('\0') {
+        return Err("路径无效".into());
+    }
     let root = Path::new(root_dir);
     if !root.is_absolute() {
         return Err("目录路径必须为绝对路径".into());
     }
-    if !root.exists() {
-        return Err(missing_root_msg.into());
-    }
+    let root = root.canonicalize().map_err(|_| missing)?;
     if !root.is_dir() {
         return Err("目标路径不是有效目录".into());
     }
-    let real_root = root.canonicalize().map_err(|e| format!("无法读取目录：{e}"))?;
-    if path.contains('\0') { return Err("路径无效".into()); }
-    let requested = Path::new(path.trim());
-    let candidate = if requested.is_absolute() { requested.to_path_buf() } else { root.join(requested) };
-    let real = candidate.canonicalize().map_err(|_| format!("找不到文件：{path}"))?;
-    if !real.starts_with(&real_root) {
-        return Err(escape_msg.into());
+    // join 对绝对路径保留原义，仍按最终的 realpath 做根边界校验。
+    let real = root.join(path).canonicalize().map_err(|_| format!("找不到文件：{path}"))?;
+    if !real.starts_with(&root) {
+        return Err(escape.into());
     }
-    Ok(real)
+    Ok((root, real))
 }
 
-/// 解析 worktree 里的路径：相对路径按 worktree 根解析，绝对路径须在 worktree（或其真实路径）下
-pub fn resolve(worktree: &str, path: &str) -> Result<PathBuf, String> {
-    let missing_msg = if path.trim() == "." {
+fn worktree_target(worktree: &str, path: &str) -> Result<(PathBuf, PathBuf), String> {
+    let missing = if path == "." {
         "目录尚未创建或不存在于本机（首次创建 Worktree 会话后会自动生成；若连接的是远程核心，则无法直接打开本机 Finder）"
     } else {
         "本机找不到会话的 worktree，请确认核心与 Armil 在同一台电脑上"
     };
-    resolve_in_root(
-        worktree,
-        path,
-        missing_msg,
-        "只能打开这次会话 worktree 里的文件",
-    )
+    resolve_in_root(worktree, path, missing, "只能打开这次会话 worktree 里的文件")
 }
 
-fn runnable(path: &Path) -> bool {
-    let extension = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
-    if extension.as_deref().is_some_and(|e| RUNNABLE_EXTENSIONS.contains(&e)) { return true; }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if path.is_file() && std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0) { return true; }
-    }
-    false
-}
-
-/// 决定实际执行的 `open` 参数；返回 (参数, 是否改成了在 Finder 中显示)
-pub fn open_arguments(real: &Path, reveal: bool) -> (Vec<String>, bool) {
-    let path = real.to_string_lossy().into_owned();
-    if reveal || runnable(real) { (vec!["-R".into(), path], true) } else { (vec![path], false) }
-}
-
-/// 按白名单应用决定 `open` 参数；返回 (参数, 是否改成了在 Finder 中显示)
-pub fn open_app_arguments(real: &Path, app: ExternalApp) -> (Vec<String>, bool) {
-    let path = real.to_string_lossy().into_owned();
-    match app {
-        ExternalApp::Finder => (vec!["-R".into(), path], true),
-        ExternalApp::Default => open_arguments(real, false),
-        ExternalApp::VsCode => {
-            if is_bundle_or_installer(real) {
-                (vec!["-R".into(), path], true)
-            } else {
-                (vec!["-a".into(), "Visual Studio Code".into(), path], false)
-            }
-        }
-        ExternalApp::Cursor => {
-            if is_bundle_or_installer(real) {
-                (vec!["-R".into(), path], true)
-            } else {
-                (vec!["-a".into(), "Cursor".into(), path], false)
-            }
-        }
-    }
-}
-
-fn run_open(arguments: &[String]) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        let output = std::process::Command::new("/usr/bin/open").args(arguments).output().map_err(|e| format!("无法调用系统打开：{e}"))?;
-        if output.status.success() { return Ok(()); }
-        Err(format!("系统没能打开：{}", String::from_utf8_lossy(&output.stderr).trim()))
-    }
-    #[cfg(not(target_os = "macos"))]
-    { let _ = arguments; Err("打开链接与文件目前仅支持 macOS".into()) }
-}
-
-pub fn open_url(url: &str) -> Result<(), String> {
-    check_url(url)?;
-    run_open(&[url.to_string()])
-}
-
-pub fn open_path(worktree: &str, path: &str, reveal: bool) -> Result<&'static str, String> {
-    let real = resolve(worktree, path)?;
-    let (arguments, revealed) = open_arguments(&real, reveal);
-    run_open(&arguments)?;
-    Ok(if revealed { "revealed" } else { "opened" })
-}
-
-/// 按白名单应用打开会话 worktree 里的文件或目录（严格路径边界 + 符号链接防逃逸 + 白名单应用校验）
-pub fn open_path_with_app(worktree: &str, path: &str, app: &str) -> Result<&'static str, String> {
-    let parsed = parse_external_app(app)?;
-    let real = resolve(worktree, path)?;
-    let (arguments, revealed) = open_app_arguments(&real, parsed);
-    run_open(&arguments).map_err(|err| match parsed {
-        ExternalApp::VsCode if err.contains("Unable to find application") => "本机未安装 Visual Studio Code，无法打开该文件".into(),
-        ExternalApp::Cursor if err.contains("Unable to find application") => "本机未安装 Cursor，无法打开该文件".into(),
-        _ => err,
-    })?;
-    Ok(if revealed { "revealed" } else { "opened" })
-}
-
-/// 在给定 Applications 目录列表中探测已安装的受支持编辑器；只读 `Path::exists()`，不执行外部进程
-pub fn detect_external_apps_in(app_dirs: &[PathBuf]) -> Vec<&'static str> {
-    let mut apps = vec!["finder", "default"];
-    if app_dirs.iter().any(|dir| dir.join("Visual Studio Code.app").exists()) {
-        apps.push("vscode");
-    }
-    if app_dirs.iter().any(|dir| dir.join("Cursor.app").exists()) {
-        apps.push("cursor");
-    }
-    apps
-}
-
-/// 探测本机可用的外部打开目标（固定含 finder / default，按本机安装情况附带 vscode / cursor）
-pub fn available_external_apps() -> Vec<&'static str> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut dirs = vec![PathBuf::from("/Applications")];
-        if let Ok(home) = std::env::var("HOME") {
-            if !home.is_empty() {
-                dirs.push(PathBuf::from(home).join("Applications"));
-            }
-        }
-        detect_external_apps_in(&dirs)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        vec!["finder", "default"]
-    }
+pub fn resolve(worktree: &str, path: &str) -> Result<PathBuf, String> {
+    worktree_target(worktree, path).map(|(_, real)| real)
 }
 
 /// 校验并解析一个已存在的本机项目目录（绝对路径、无 NUL、存在且为目录）
@@ -221,175 +264,378 @@ pub fn resolve_project_dir(workspace_dir: &str) -> Result<PathBuf, String> {
     Ok(real)
 }
 
-/// 决定在 Finder 中打开项目目录的参数；普通目录直接进入窗口，`.app` 等可执行包改为 `-R` 高亮以防误启动
-pub fn open_project_finder_arguments(real: &Path) -> Vec<String> {
-    let path = real.to_string_lossy().into_owned();
-    if runnable(real) { vec!["-R".into(), path] } else { vec![path] }
+// 安装包、可执行 Bundle、系统动作和外部跳转文件即使指定编辑器也只允许 Finder 定位。
+const REVEAL_ONLY: &[&str] = &[
+    "app",
+    "command",
+    "tool",
+    "terminal",
+    "workflow",
+    "action",
+    "jar",
+    "pkg",
+    "mpkg",
+    "dmg",
+    "prefpane",
+    "mobileconfig",
+    "webloc",
+    "inetloc",
+    "fileloc",
+    "url",
+    "shortcut",
+    "scpt",
+    "scptd",
+    "applescript",
+    "osax",
+    "kext",
+    "plugin",
+    "bundle",
+    "service",
+    "saver",
+    "qlgenerator",
+    "mdimporter",
+    "appex",
+    "framework",
+    "dylib",
+    "so",
+    "exe",
+    "msi",
+    "com",
+    "appinstaller",
+];
+const SOURCE_SCRIPTS: &[&str] = &[
+    "sh",
+    "zsh",
+    "bash",
+    "csh",
+    "tcsh",
+    "ksh",
+    "fish",
+    "py",
+    "pyw",
+    "rb",
+    "pl",
+    "php",
+    "lua",
+    "js",
+    "mjs",
+    "cjs",
+    "jxa",
+    "tcl",
+    "ps1",
+    "bat",
+    "cmd",
+    "vbs",
+    "wsh",
+    "osascript",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+enum Risk {
+    Ordinary,
+    SourceScript,
+    RevealOnly,
 }
 
-/// 在 Finder 中打开本地项目目录
-pub fn open_project_in_finder(workspace_dir: &str) -> Result<(), String> {
+fn classify(real: &Path) -> Risk {
+    let ext = real
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.rsplit_once('.'))
+        .map(|(_, ext)| ext.trim_end().to_ascii_lowercase())
+        .unwrap_or_default();
+    if REVEAL_ONLY.contains(&ext.as_str()) {
+        return Risk::RevealOnly;
+    }
+    if real.is_dir() {
+        return Risk::Ordinary;
+    }
+    if !real.is_file() {
+        return Risk::RevealOnly;
+    }
+
+    // 同时识别无扩展名的 shebang 和伪装成脚本的二进制程序。读不到时保守地仅定位。
+    let mut header = [0; 512];
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let Ok(n) = options.open(real).and_then(|mut f| f.read(&mut header)) else {
+        return Risk::RevealOnly;
+    };
+    let head = &header[..n];
+    let script = SOURCE_SCRIPTS.contains(&ext.as_str()) || head.starts_with(b"#!");
+    if script || discovery::is_executable(real) {
+        if head.contains(&0) {
+            Risk::RevealOnly
+        } else {
+            Risk::SourceScript
+        }
+    } else {
+        Risk::Ordinary
+    }
+}
+
+pub(crate) fn check_terminal_dir(dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() || classify(dir) != Risk::Ordinary {
+        return Err("只能在普通目录中打开终端".into());
+    }
+    Ok(())
+}
+
+/// 有 .git 不一定是仓库；用 Git 确认真实顶层目录，不能把祖先仓库、裸库或无效 gitfile 当成目标。
+fn is_git_root(dir: &Path) -> bool {
+    if !dir.is_dir() || !dir.join(".git").symlink_metadata().is_ok_and(|m| m.is_dir() || m.is_file()) {
+        return false;
+    }
+    let Ok(output) = git_in(dir).args(["rev-parse", "--is-inside-work-tree", "--show-toplevel"]).output() else {
+        return false;
+    };
+    output.status.success()
+        && output.stdout.strip_prefix(b"true\n").and_then(|s| s.strip_suffix(b"\n"))
+            == Some(dir.as_os_str().as_encoded_bytes())
+}
+
+fn git_in(dir: &Path) -> Command {
+    // 不继承 GIT_DIR、GIT_WORK_TREE、命令行配置等能改写仓库归属的环境变量。
+    let mut git = Command::new("/usr/bin/git");
+    git.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("TMPDIR", std::env::temp_dir())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["--no-optional-locks", "-C"])
+        .arg(dir);
+    git
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Position {
+    line: u32,
+    column: Option<u32>,
+}
+
+fn position(line: Option<u32>, column: Option<u32>) -> Result<Option<Position>, String> {
+    const MAX: u32 = 10_000_000;
+    if line.into_iter().chain(column).any(|n| !(1..=MAX).contains(&n)) {
+        return Err(format!("行号与列号必须在 1 到 {MAX} 之间"));
+    }
+    if column.is_some() && line.is_none() {
+        return Err("指定列号时必须同时指定行号".into());
+    }
+    Ok(line.map(|line| Position { line, column }))
+}
+
+fn goto_arguments(adapter: Adapter, root: Option<&Path>, path: &Path, pos: Position) -> Vec<OsString> {
+    let mut args = Vec::new();
+    match adapter {
+        Adapter::Code | Adapter::PathLine => {
+            if adapter == Adapter::Code {
+                if let Some(root) = root {
+                    args.push(root.into());
+                }
+                args.push("--goto".into());
+            }
+            let mut target = path.as_os_str().to_owned();
+            target.push(format!(":{}", pos.line));
+            if let Some(column) = pos.column {
+                target.push(format!(":{column}"));
+            }
+            args.push(target);
+        }
+        Adapter::JetBrains | Adapter::Xcode => {
+            args.push("--line".into());
+            args.push(pos.line.to_string().into());
+            if let (Adapter::JetBrains, Some(column)) = (adapter, pos.column) {
+                args.push("--column".into());
+                args.push(column.to_string().into());
+            }
+            args.push(path.into());
+        }
+        _ => unreachable!("只有编辑器可请求行列跳转"),
+    }
+    args
+}
+
+fn system_xed() -> Result<Option<PathBuf>, String> {
+    let xed = Path::new("/usr/bin/xed");
+    match xed.symlink_metadata() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(_) if xed.canonicalize().is_ok_and(|p| p.starts_with("/usr/bin") && discovery::is_executable(&p)) => {
+            Ok(Some(xed.to_owned()))
+        }
+        _ => Err("系统 xed 路径校验失败".into()),
+    }
+}
+
+/// open 是短命的系统派发器；编辑器/终端 CLI 可能本身就是 GUI 主进程。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Launch {
+    Open(Vec<OsString>),
+    Cli(PathBuf, Vec<OsString>),
+}
+
+impl VerifiedApp {
+    pub(crate) fn open_bundle(&self, path: &Path) -> Launch {
+        Launch::Open(vec!["-a".into(), self.bundle.as_os_str().into(), path.into()])
+    }
+}
+
+impl Launch {
+    pub(crate) fn dispatch(self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            match self {
+                Self::Open(args) => {
+                    let status = Command::new("/usr/bin/open")
+                        .args(args)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .map_err(|e| format!("无法调用系统打开：{e}"))?;
+                    if !status.success() {
+                        return Err(format!("系统未能打开目标（{status}）"));
+                    }
+                }
+                Self::Cli(program, args) => {
+                    let mut child = Command::new(program)
+                        .args(args)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .map_err(|e| format!("无法启动外部应用：{e}"))?;
+                    // 只派发一次。回收常驻子进程不占用 Tauri IPC 线程，也不因结果不确定重开窗口。
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err("外部打开目前仅支持 macOS".into())
+        }
+    }
+}
+
+pub fn open_url(url: &str) -> Result<(), String> {
+    check_url(url)?;
+    Launch::Open(vec![url.into()]).dispatch()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct OpenPlan {
+    launch: Launch,
+    revealed: bool,
+}
+
+impl OpenPlan {
+    fn reveal(real: &Path) -> Self {
+        Self { launch: Launch::Open(vec!["-R".into(), real.into()]), revealed: true }
+    }
+
+    fn dispatch(self) -> Result<&'static str, String> {
+        self.launch.dispatch()?;
+        Ok(if self.revealed { "revealed" } else { "opened" })
+    }
+}
+
+fn plan(
+    resolver: &discovery::Resolver<'_>,
+    spec: &TrustedAppSpec,
+    root: Option<&Path>,
+    real: &Path,
+    pos: Option<Position>,
+) -> Result<OpenPlan, String> {
+    let launch = match spec.adapter {
+        Adapter::Reveal => return Ok(OpenPlan::reveal(real)),
+        Adapter::FinderOpen => {
+            if !real.is_dir() || classify(real) != Risk::Ordinary {
+                return Ok(OpenPlan::reveal(real));
+            }
+            Launch::Open(vec!["-b".into(), "com.apple.finder".into(), real.into()])
+        }
+        Adapter::Default => {
+            if classify(real) != Risk::Ordinary {
+                return Ok(OpenPlan::reveal(real));
+            }
+            Launch::Open(vec![real.into()])
+        }
+        Adapter::Terminal(terminal) => {
+            check_terminal_dir(real)?;
+            terminal.directory_launch(&resolver.verify(spec)?, real)
+        }
+        Adapter::Git => {
+            if !real.is_dir() || classify(real) != Risk::Ordinary || !is_git_root(real) {
+                return Err("只能在有效的 Git 工作区根目录中打开 Git 客户端".into());
+            }
+            resolver.verify(spec)?.open_bundle(real)
+        }
+        editor => {
+            if classify(real) == Risk::RevealOnly {
+                return Ok(OpenPlan::reveal(real));
+            }
+            let app = resolver.verify(spec)?;
+            match pos.filter(|_| real.is_file()) {
+                Some(pos) => {
+                    let cli = if editor == Adapter::Xcode { system_xed()? } else { app.cli.clone() };
+                    match cli {
+                        Some(cli) => Launch::Cli(cli, goto_arguments(editor, root, real, pos)),
+                        None => app.open_bundle(real),
+                    }
+                }
+                None => app.open_bundle(real),
+            }
+        }
+    };
+    Ok(OpenPlan { launch, revealed: false })
+}
+
+pub fn open_worktree_target(
+    worktree: &str,
+    path: &str,
+    app: &str,
+    line: Option<u32>,
+    column: Option<u32>,
+) -> Result<&'static str, String> {
+    let spec = parse_external_app(app)?;
+    let pos = position(line, column)?;
+    let (root, real) = worktree_target(worktree, path)?;
+    plan(&discovery::system(), spec, Some(&root), &real, pos)?.dispatch()
+}
+
+pub fn open_project_with_app(workspace_dir: &str, app: &str) -> Result<&'static str, String> {
+    let spec = parse_external_app(app)?;
     let real = resolve_project_dir(workspace_dir)?;
-    let arguments = open_project_finder_arguments(&real);
-    run_open(&arguments)
+    plan(&discovery::system(), spec, None, &real, None)?.dispatch()
 }
 
-/// 仅在 Finder 中显示 Skill 目录或文件（始终 `-R`，绝不直接执行任何文件）
+pub fn open_path(worktree: &str, path: &str, reveal: bool) -> Result<&'static str, String> {
+    open_path_with_app(worktree, path, if reveal { "finder" } else { "default" })
+}
+
+pub fn open_path_with_app(worktree: &str, path: &str, app: &str) -> Result<&'static str, String> {
+    open_worktree_target(worktree, path, app, None, None)
+}
+
+pub fn open_project_in_finder(workspace_dir: &str) -> Result<(), String> {
+    open_project_with_app(workspace_dir, "finder-open").map(|_| ())
+}
+
 pub fn reveal_skill_path(root: &str, path: &str) -> Result<&'static str, String> {
-    let real = resolve_in_root(
+    let (_, real) = resolve_in_root(
         root,
         path,
         "本机找不到该技能目录，请确认核心与 Armil 在同一台电脑上",
         "路径超出该技能目录范围，已拒绝在 Finder 中显示",
     )?;
-    let (arguments, _) = open_arguments(&real, true);
-    run_open(&arguments)?;
-    Ok("revealed")
+    OpenPlan::reveal(&real).dispatch()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_web_and_mail_links_are_accepted() {
-        for ok in ["https://example.com/a?b=1#c", "http://127.0.0.1:1420/", "mailto:someone@example.com"] { assert!(check_url(ok).is_ok(), "{ok}"); }
-        for bad in ["javascript:alert(1)", "file:///etc/passwd", "vscode://file/x", "https://", "https:///etc", "https://a b", "-a Calculator", "smb://host/share", "mailto:"] {
-            assert!(check_url(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn paths_stay_inside_the_worktree_and_runnable_files_are_only_revealed() {
-        let root = std::env::temp_dir().join(format!("agent-os-open-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let worktree = root.join("work tree");
-        std::fs::create_dir_all(worktree.join("src")).unwrap();
-        std::fs::write(worktree.join("src/a.md"), "x").unwrap();
-        std::fs::write(worktree.join("run.command"), "x").unwrap();
-        std::fs::write(worktree.join("tool"), "x").unwrap();
-        std::fs::write(root.join("outside.md"), "x").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(worktree.join("tool"), std::fs::Permissions::from_mode(0o755)).unwrap();
-            std::os::unix::fs::symlink(root.join("outside.md"), worktree.join("escape.md")).unwrap();
-        }
-        let base = worktree.to_str().unwrap();
-        let real = resolve(base, "src/a.md").unwrap();
-        assert_eq!(open_arguments(&real, false), (vec![real.to_string_lossy().into_owned()], false));
-        assert!(open_arguments(&real, true).1);
-        let absolute = worktree.join("src/a.md");
-        assert!(resolve(base, absolute.to_str().unwrap()).is_ok());
-        assert!(open_arguments(&resolve(base, "run.command").unwrap(), false).1, ".command 只在 Finder 中显示");
-        #[cfg(unix)]
-        {
-            assert!(open_arguments(&resolve(base, "tool").unwrap(), false).1, "可执行文件只在 Finder 中显示");
-            assert!(resolve(base, "escape.md").is_err(), "符号链接逃逸被拒绝");
-        }
-        assert!(resolve(base, "../outside.md").is_err());
-        assert!(resolve(base, root.join("outside.md").to_str().unwrap()).is_err());
-        assert!(resolve(base, "missing.md").is_err());
-        assert!(resolve("relative", "src/a.md").is_err());
-        let missing_root = root.join("not-yet-created");
-        let missing_root_err = resolve(missing_root.to_str().unwrap(), ".").unwrap_err();
-        assert!(missing_root_err.contains("目录尚未创建"), "got: {missing_root_err}");
-        assert!(!missing_root.exists(), "must not mkdir missing worktree root");
-        let file_as_root_err = resolve(root.join("outside.md").to_str().unwrap(), ".").unwrap_err();
-        assert!(file_as_root_err.contains("不是有效目录"), "got: {file_as_root_err}");
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn project_finder_validates_directory_boundaries_and_does_not_launch_app_bundles() {
-        let root = std::env::temp_dir().join(format!("agent-os-project-finder-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let project = root.join("my project 中文");
-        let app_bundle = root.join("Fake.app");
-        let file = root.join("plain.txt");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(&app_bundle).unwrap();
-        std::fs::write(&file, "x").unwrap();
-
-        let real_project = resolve_project_dir(project.to_str().unwrap()).unwrap();
-        assert_eq!(real_project, project.canonicalize().unwrap());
-        assert_eq!(open_project_finder_arguments(&real_project), vec![real_project.to_string_lossy().into_owned()]);
-
-        let real_bundle = resolve_project_dir(app_bundle.to_str().unwrap()).unwrap();
-        assert_eq!(open_project_finder_arguments(&real_bundle), vec!["-R".to_string(), real_bundle.to_string_lossy().into_owned()]);
-
-        #[cfg(unix)]
-        {
-            let dir_link = root.join("project-link");
-            let file_link = root.join("file-link");
-            std::os::unix::fs::symlink(&project, &dir_link).unwrap();
-            std::os::unix::fs::symlink(&file, &file_link).unwrap();
-            assert_eq!(resolve_project_dir(dir_link.to_str().unwrap()).unwrap(), real_project);
-            assert!(resolve_project_dir(file_link.to_str().unwrap()).is_err(), "指向文件的软链接应被拒绝");
-        }
-
-        assert!(resolve_project_dir("").is_err());
-        assert!(resolve_project_dir("relative/path").is_err());
-        assert!(resolve_project_dir(&format!("{}\0tail", project.to_str().unwrap())).is_err());
-        assert!(resolve_project_dir(file.to_str().unwrap()).unwrap_err().contains("不是有效目录"));
-        let missing = root.join("missing-project");
-        assert!(resolve_project_dir(missing.to_str().unwrap()).unwrap_err().contains("找不到该项目目录"));
-        assert!(!missing.exists(), "校验不得创建缺失目录");
-
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn whitelisted_external_apps_enforce_app_and_path_boundaries() {
-        assert_eq!(parse_external_app("finder").unwrap(), ExternalApp::Finder);
-        assert_eq!(parse_external_app("DEFAULT").unwrap(), ExternalApp::Default);
-        assert_eq!(parse_external_app("vscode").unwrap(), ExternalApp::VsCode);
-        assert_eq!(parse_external_app("cursor").unwrap(), ExternalApp::Cursor);
-        for bad in ["", "terminal", "Safari", "-a Calculator", "vscode;rm -rf /", "sh"] {
-            assert!(parse_external_app(bad).is_err(), "should reject app: {bad}");
-        }
-
-        let root = std::env::temp_dir().join(format!("agent-os-ext-apps-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let worktree = root.join("wt");
-        let apps_dir = root.join("Apps");
-        std::fs::create_dir_all(worktree.join("src")).unwrap();
-        std::fs::create_dir_all(apps_dir.join("Cursor.app")).unwrap();
-        std::fs::write(worktree.join("src/index.ts"), "export {};").unwrap();
-        std::fs::write(worktree.join("deploy.sh"), "#!/bin/sh\necho hi").unwrap();
-        std::fs::write(worktree.join("installer.dmg"), "dmg").unwrap();
-        std::fs::write(root.join("outside.ts"), "secret").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(worktree.join("deploy.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
-            std::os::unix::fs::symlink(root.join("outside.ts"), worktree.join("escape.ts")).unwrap();
-        }
-
-        let ts_file = resolve(worktree.to_str().unwrap(), "src/index.ts").unwrap();
-        let sh_file = resolve(worktree.to_str().unwrap(), "deploy.sh").unwrap();
-        let dmg_file = resolve(worktree.to_str().unwrap(), "installer.dmg").unwrap();
-
-        assert_eq!(open_app_arguments(&ts_file, ExternalApp::Finder), (vec!["-R".into(), ts_file.to_string_lossy().into_owned()], true));
-        assert_eq!(open_app_arguments(&ts_file, ExternalApp::VsCode), (vec!["-a".into(), "Visual Studio Code".into(), ts_file.to_string_lossy().into_owned()], false));
-        assert_eq!(open_app_arguments(&ts_file, ExternalApp::Cursor), (vec!["-a".into(), "Cursor".into(), ts_file.to_string_lossy().into_owned()], false));
-        // 可执行脚本：默认打开仍只 reveal，但在编辑器中打开源代码是安全的
-        assert!(open_app_arguments(&sh_file, ExternalApp::Default).1);
-        assert!(!open_app_arguments(&sh_file, ExternalApp::VsCode).1);
-        // 安装包 / Bundle 即使指定编辑器也降级为 Finder reveal
-        assert!(open_app_arguments(&dmg_file, ExternalApp::VsCode).1);
-        assert!(open_app_arguments(&dmg_file, ExternalApp::Cursor).1);
-
-        // 未知应用与越界路径在调用 /usr/bin/open 前即被拒绝
-        assert!(open_path_with_app(worktree.to_str().unwrap(), "src/index.ts", "Calculator").is_err());
-        assert!(open_path_with_app(worktree.to_str().unwrap(), "../outside.ts", "vscode").is_err());
-        #[cfg(unix)]
-        assert!(open_path_with_app(worktree.to_str().unwrap(), "escape.ts", "cursor").is_err());
-
-        assert_eq!(detect_external_apps_in(&[apps_dir.clone()]), vec!["finder", "default", "cursor"]);
-        std::fs::create_dir_all(apps_dir.join("Visual Studio Code.app")).unwrap();
-        assert_eq!(detect_external_apps_in(&[apps_dir]), vec!["finder", "default", "vscode", "cursor"]);
-
-        std::fs::remove_dir_all(root).unwrap();
-    }
-}
+mod tests;

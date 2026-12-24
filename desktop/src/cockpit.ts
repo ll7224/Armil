@@ -1106,6 +1106,8 @@ export interface Session {
   queuePausedReason?: SessionQueuePausedReason;
   midTurnInputCapability?: MidTurnInputCapability;
   sessionId?: string; worktree?: string; branch?: string; workspace?: SessionWorkspace; waitingSince?: string; lastActivityAt?: string; permissionMode: PermissionMode; canAccept: boolean; approvals: StageApproval[];
+  /** 仅在会话 cwd 为 worktree 严格子目录时返回；根目录和旧核心均省略。 */
+  cwdRelativeToWorktree?: string;
   model?: SessionModelState;
   effort?: SessionEffortState;
   serviceTier?: SessionServiceTierState;

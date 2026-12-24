@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "主窗口只需要核心事件、窗口基础能力、通知和读取 agent-os:// 深链接；钥匙串读写走本应用自定义命令",
-  "windows": ["main"],
+  "description": "仅主 WebView 使用核心事件、窗口基础能力、通知和读取深链接；自定义命令见 main-commands。",
+  "webviews": ["main"],
   "permissions": ["core:default", "deep-link:default", "notification:default"]
 }

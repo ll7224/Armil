@@ -807,6 +807,7 @@ export function createDesktopRuntime(
         if (generation !== openGeneration || nav !== navigation) return;
         const hostContext: CockpitHostContext = {
           profile,
+          connectionGeneration: generation,
           authKind: activeAuthKind,
           remoteProjectAddAllowed: whoami?.remoteProjectAddAllowed,
           registry: hostRegistry,

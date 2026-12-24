@@ -52,6 +52,28 @@ export const CODE_BLOCK_ICONS = {
   check: goalIcon('<path d="m3.75 9.5 3.5 3.5 7-7.5"/>', 18),
 } as const;
 
+/** 桌面菜单与会话移交入口，复用 Reicon 的 18px 线描与 24px 点击框。 */
+export const OPEN_ICONS = {
+  external: goalIcon('<path d="M10 2.75h5.25V8m0-5.25-7 7"/><path d="M7.25 4H4a1.5 1.5 0 0 0-1.5 1.5V14A1.5 1.5 0 0 0 4 15.5h8.5A1.5 1.5 0 0 0 14 14v-3.25"/>', 18),
+  preview: goalIcon('<rect x="1.75" y="2.75" width="14.5" height="12.5" rx="2.25"/><path d="M2 6.75h14M5 4.75h.01M7.5 4.75h.01"/>', 18),
+  camera: goalIcon('<path d="M3.75 5.25H5.5l1.4-2h4.2l1.4 2h1.75a2 2 0 0 1 2 2V13a2 2 0 0 1-2 2H3.75a2 2 0 0 1-2-2V7.25a2 2 0 0 1 2-2Z"/><circle cx="9" cy="9.75" r="2.75"/>', 18),
+  back: goalIcon('<path d="M15 9H3m5-5L3 9l5 5"/>', 18),
+  forward: goalIcon('<path d="M3 9h12m-5-5 5 5-5 5"/>', 18),
+  reload: goalIcon('<path d="M15.25 6.75a6.5 6.5 0 1 0 0 4.5M15.25 2.75v4h-4"/>', 18),
+  pin: goalIcon('<path d="m10.5 2 5.5 5.5m-1.25-1.25-4 4 .25 3.25-6.5-6.5 3.25.25 4-4M8 10l-5.75 5.75"/>', 18),
+  focus: goalIcon('<path d="M2.5 6V3.5a1 1 0 0 1 1-1H6m6 0h2.5a1 1 0 0 1 1 1V6m0 6v2.5a1 1 0 0 1-1 1H12m-6 0H3.5a1 1 0 0 1-1-1V12"/><circle cx="9" cy="9" r="2.5"/>', 18),
+  close: goalIcon('<path d="m4 4 10 10M4 14 14 4"/>', 18),
+  lock: goalIcon('<rect x="3" y="7.5" width="12" height="8.5" rx="2"/><path d="M5.5 7.5V5a3.5 3.5 0 0 1 7 0v2.5M9 11v1.5"/>', 18),
+  unlock: goalIcon('<rect x="3" y="7.5" width="12" height="8.5" rx="2"/><path d="M5.5 7.5V5a3.5 3.5 0 0 1 7 0M9 11v1.5"/>', 18),
+  folder: goalIcon('<path d="M1.75 5a1.75 1.75 0 0 1 1.75-1.75H7l1.75 2H14.5A1.75 1.75 0 0 1 16.25 7v6a1.75 1.75 0 0 1-1.75 1.75h-11A1.75 1.75 0 0 1 1.75 13Z"/>', 18),
+  editor: goalIcon('<path d="m5.25 5-4 4 4 4m7.5-8 4 4-4 4m-2-10-3.5 12"/>', 18),
+  terminal: goalIcon('<rect x="1.75" y="2.75" width="14.5" height="12.5" rx="2.25"/><path d="m5 6.5 2.5 2.5L5 11.5m4.5 0h3.25"/>', 18),
+  git: goalIcon('<circle cx="4.5" cy="4" r="1.75"/><circle cx="4.5" cy="14" r="1.75"/><circle cx="13.5" cy="4" r="1.75"/><path d="M4.5 5.75v6.5m9-6.5c0 7-9 2-9 6.5"/>', 18),
+  down: goalIcon('<path d="m4.5 7 4.5 4.5L13.5 7"/>', 18),
+  right: goalIcon('<path d="m7 4.5 4.5 4.5L7 13.5"/>', 18),
+  ...CODE_BLOCK_ICONS,
+} as const;
+
 import { renderBrandIcon, resolveBrandIconKey } from './brand-icons.js';
 
 /**

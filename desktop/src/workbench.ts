@@ -131,7 +131,13 @@ export interface WorkbenchNativeSubagentTab {
   title: string;
 }
 
-export type WorkbenchTab = WorkbenchDiffTab | WorkbenchFileTab | WorkbenchDelegationTab | WorkbenchCollabTimelineTab | WorkbenchNativeSubagentTab;
+/** 只占工作台槽位。地址与原生窗口句柄不随 Tab、会话缓存或草稿存储。 */
+export interface WorkbenchPreviewTab {
+  kind: 'preview';
+  id: string;
+}
+
+export type WorkbenchTab = WorkbenchDiffTab | WorkbenchFileTab | WorkbenchDelegationTab | WorkbenchCollabTimelineTab | WorkbenchNativeSubagentTab | WorkbenchPreviewTab;
 
 export interface WorkbenchState {
   open: boolean;
@@ -160,6 +166,10 @@ export function collabTimelineTabId(): string {
   return 'collab:timeline';
 }
 
+export function previewTabId(): string {
+  return 'preview';
+}
+
 export function nativeSubagentTabId(subagentId: string): string {
   return `native-subagent:${subagentId}`;
 }
@@ -169,6 +179,7 @@ export function fileTabId(path: string): string {
 }
 
 export function workbenchTabLabel(tab: WorkbenchTab): string {
+  if (tab.kind === 'preview') return '预览';
   if (tab.kind === 'diff') {
     if (tab.delegationId) return tab.delegationTitle ? `改动 · ${tab.delegationTitle.slice(0, 14)}` : '子任务改动';
     return tab.round === undefined ? '改动' : `第 ${tab.round} 轮改动`;
@@ -193,6 +204,7 @@ export function workbenchTabLabel(tab: WorkbenchTab): string {
 }
 
 export function workbenchTabTitle(tab: WorkbenchTab): string {
+  if (tab.kind === 'preview') return '预览控制';
   if (tab.kind === 'diff') {
     if (tab.delegationId) return `子任务「${tab.delegationTitle ?? tab.delegationId}」工作区增量改动`;
     return tab.round === undefined ? '起点至当前的改动' : `第 ${tab.round} 轮的改动`;

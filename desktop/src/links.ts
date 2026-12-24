@@ -9,7 +9,7 @@
  */
 import { esc } from './ui/dom.js';
 
-export interface FileRef { path: string; line?: number; endLine?: number }
+export interface FileRef { path: string; line?: number; column?: number; endLine?: number }
 export type LinkTarget = { kind: 'web'; url: string } | ({ kind: 'file' } & FileRef) | { kind: 'none' };
 
 /** 不带斜杠时，只有这些扩展名的行内代码才当作文件（如 `README.md`、`package.json`） */
@@ -32,18 +32,27 @@ export function splitUrlTail(text: string): [string, string] {
   return [url, text.slice(url.length)];
 }
 
-/** 去掉行号后缀，得到路径与行号；没有路径时返回 undefined */
+/** 与原生 position() 同界；列号和范围终点均不能脱离起始行。 */
+export function filePosition(line?: number, column?: number, endLine?: number): Omit<FileRef, 'path'> {
+  const valid = (n?: number): n is number => n !== undefined && Number.isInteger(n) && n >= 1 && n <= 10_000_000;
+  if (!valid(line)) return {};
+  return { line, ...(valid(column) ? { column } : {}), ...(valid(endLine) && endLine > line ? { endLine } : {}) };
+}
+
+/** 只解析消息里的文本引用。文件树、Diff 和文件接口给出的真实路径可能本就以 :数字 结尾。 */
 export function parseFileRef(raw: string): FileRef | undefined {
-  let text = raw.trim();
-  let line: number | undefined; let endLine: number | undefined;
-  const hash = /#L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/.exec(text);
-  if (hash) { line = Number(hash[1]); endLine = hash[2] ? Number(hash[2]) : undefined; text = text.slice(0, hash.index); }
-  else {
-    const colon = /:(\d+)(?::\d+)?(?:-(\d+))?$/.exec(text);
-    if (colon) { line = Number(colon[1]); endLine = colon[2] ? Number(colon[2]) : undefined; text = text.slice(0, colon.index); }
-  }
-  if (!text || text === '#') return undefined;
-  return { path: text, ...(line ? { line } : {}), ...(endLine && line && endLine > line ? { endLine } : {}) };
+  const text = raw.trim();
+  const match = /#L(\d+)(?:C(\d+))?(?:-L?(\d+)(?:C\d+)?)?$/.exec(text)
+    ?? /:(\d+)(?::(\d+))?(?:-(\d+))?$/.exec(text);
+  const path = match ? text.slice(0, match.index) : text;
+  if (!path || path === '#') return undefined;
+  return match ? { path, ...filePosition(Number(match[1]), Number(match[2]), Number(match[3])) } : { path };
+}
+
+export function fileLinkRef(link: HTMLAnchorElement): FileRef | undefined {
+  const { linkKind, filePath, fileLine, fileColumn, fileEndLine, fileEnd } = link.dataset;
+  if (linkKind !== 'file' || !filePath) return undefined;
+  return { path: filePath, ...filePosition(Number(fileLine), Number(fileColumn), Number(fileEndLine ?? fileEnd)) };
 }
 
 function decodePath(value: string): string {
@@ -55,7 +64,11 @@ export function classifyHref(href: string): LinkTarget {
   const value = href.trim();
   if (!value || value.startsWith('#')) return { kind: 'none' };
   if (/^(https?:\/\/|mailto:)/i.test(value)) {
-    try { const url = new URL(value); return url.protocol === 'mailto:' || url.host ? { kind: 'web', url: url.href } : { kind: 'none' }; }
+    try {
+      const url = new URL(value);
+      if (url.username || url.password || /^https?:\/\/[^/?#]*@/i.test(value)) return { kind: 'none' };
+      return url.protocol === 'mailto:' || url.host ? { kind: 'web', url: url.href } : { kind: 'none' };
+    }
     catch { return { kind: 'none' }; }
   }
   if (/^file:\/\//i.test(value)) {

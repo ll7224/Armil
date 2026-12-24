@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createRequire } from 'node:module';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -664,6 +664,15 @@ export interface LocalSessionWorkspace {
   changeStatus?: WorktreeChangeStatus;
   hookError?: string;
 }
+/** 记录中的目录已由 LocalWorktreeManager 解析。这里只投影相对路径，打开前由本机再做 realpath 校验。 */
+function sessionDirectories({ worktree, sessionCwd }: LocalRecord): { worktree: string; cwdRelativeToWorktree?: string } {
+  if (!sessionCwd || !worktree || !isAbsolute(worktree) || !isAbsolute(sessionCwd)
+    || worktree.includes('\0') || sessionCwd.includes('\0')) return { worktree };
+  const subdir = relative(worktree, sessionCwd);
+  if (!subdir || subdir === '..' || subdir.startsWith(`..${sep}`) || isAbsolute(subdir)) return { worktree };
+  return { worktree, cwdRelativeToWorktree: subdir.split(sep).join('/') };
+}
+
 interface LocalCockpitSession {
   stageId: string;
   attempt: number;
@@ -679,6 +688,7 @@ interface LocalCockpitSession {
   handoffReady: { available: boolean; round?: number; reason?: string };
   sessionId?: string;
   worktree?: string;
+  cwdRelativeToWorktree?: string;
   branch?: string;
   workspace?: LocalSessionWorkspace;
   resumedFrom?: number;
@@ -5128,7 +5138,7 @@ export class LocalStageExecutor implements StageExecutor {
       pendingInputs: [],
       ...(goal ? { goal } : {}),
       ...(record?.sessionId ? { sessionId: record.sessionId } : {}),
-      ...(record?.worktree ? { worktree: record.worktree } : {}),
+      ...(record?.worktree ? sessionDirectories(record) : {}),
       ...(record?.branch ? { branch: record.branch } : {}),
       workspace,
       ...(record?.resumedFrom !== undefined ? { resumedFrom: record.resumedFrom } : {}),
@@ -6912,7 +6922,11 @@ export class LocalStageExecutor implements StageExecutor {
         ...(nativeSubagents.length ? { nativeSubagents } : {}),
         handoffReady: handoffReason ? { available: false, reason: handoffReason } : { available: true, round: snapshotRound!.number },
         ...(totalFiles ? { changes: { files: totalFiles.length, additions: totalFiles.reduce((sum, file) => sum + file.additions, 0), deletions: totalFiles.reduce((sum, file) => sum + file.deletions, 0) } } : {}),
-        ...(record ? { ...((record.sessionId ?? agyState?.sessionId ?? piState?.sessionId) ? { sessionId: record.sessionId ?? agyState?.sessionId ?? piState?.sessionId } : {}), worktree: record.worktree, ...(record.branch ? { branch: record.branch } : {}) } : {}),
+        ...(record ? {
+          ...((record.sessionId ?? agyState?.sessionId ?? piState?.sessionId) ? { sessionId: record.sessionId ?? agyState?.sessionId ?? piState?.sessionId } : {}),
+          ...sessionDirectories(record),
+          ...(record.branch ? { branch: record.branch } : {}),
+        } : {}),
         workspace,
         ...(stage.resumedFrom ? { resumedFrom: stage.resumedFrom } : {}),
         ...(handedOff && record ? { handoff: { at: record.handedOffAt!, mode: record.handoffMode!, command: record.handoffCommand ?? this.handoffCommand(record) } } : {}),

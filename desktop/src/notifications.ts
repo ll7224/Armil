@@ -371,7 +371,7 @@ export async function listenCockpitNotificationActions(
     if (hasInvalidNotificationHostId(raw)) return;
     const id = notificationTaskId(raw);
     if (id) onTask(id, notificationDelegationId(raw), notificationHostId(raw));
-  });
+  }, { target: 'main' });
   const pending = await invoke<string | { workItemId?: string; delegationId?: string; hostId?: string } | null>('take_pending_notification_task');
   const pendingObj = typeof pending === 'string' ? { workItemId: pending } : (pending ?? undefined);
   if (!hasInvalidNotificationHostId(pendingObj)) {

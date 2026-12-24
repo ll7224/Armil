@@ -40,7 +40,23 @@ export function hostMetadataStorage(): ScopedMetadataStorage | null {
  * 非机密的界面偏好（最近用过的斜杠命令、最近用过的模型、驾驶舱里手动忽略的系统事件）：只能读写这些具名的键，调用方不能传任意键，
  * 令牌因此不可能经这里落进浏览器存储。键名沿用原来 slash.ts 与 ui/cockpit.ts 的，已有记录照常保留。
  */
-const PREFERENCE_KEYS = { collaborationDefaults: 'yanshi.cockpit.collaborationDefaults.v3', recentSlash: 'yanshi.cockpit.recentSlash.v1', recentModels: 'yanshi.cockpit.recentModels.v1', dismissedSystemEvents: 'yanshi:dismissed-system-events', workspaceModes: 'yanshi.cockpit.workspaceModes.v1', newSessionProject: 'yanshi.cockpit.newSessionProject.v1', collapsedProjects: 'yanshi.cockpit.collapsedProjects.v1', cockpitNavWidthPx: 'yanshi.cockpit.navWidthPx.v1', workbenchWidthPct: 'yanshi.cockpit.workbenchWidthPct.v1', workbenchAutoSave: 'yanshi.cockpit.workbenchAutoSave.v1', workbenchTreeOpen: 'yanshi.cockpit.workbenchTreeOpen.v1' } as const;
+const PREFERENCE_KEYS = {
+  collaborationDefaults: 'yanshi.cockpit.collaborationDefaults.v3',
+  recentSlash: 'yanshi.cockpit.recentSlash.v1',
+  recentModels: 'yanshi.cockpit.recentModels.v1',
+  dismissedSystemEvents: 'yanshi:dismissed-system-events',
+  workspaceModes: 'yanshi.cockpit.workspaceModes.v1',
+  newSessionProject: 'yanshi.cockpit.newSessionProject.v1',
+  collapsedProjects: 'yanshi.cockpit.collapsedProjects.v1',
+  cockpitNavWidthPx: 'yanshi.cockpit.navWidthPx.v1',
+  workbenchWidthPct: 'yanshi.cockpit.workbenchWidthPct.v1',
+  workbenchAutoSave: 'yanshi.cockpit.workbenchAutoSave.v1',
+  workbenchTreeOpen: 'yanshi.cockpit.workbenchTreeOpen.v1',
+  preview: 'yanshi.cockpit.preview.v1',
+  preferredEditorApp: 'yanshi.cockpit.preferredEditorApp.v1',
+  preferredTerminalApp: 'yanshi.cockpit.preferredTerminalApp.v1',
+  preferredDirectoryApp: 'yanshi.cockpit.preferredDirectoryApp.v1',
+} as const;
 export type PreferenceName = keyof typeof PREFERENCE_KEYS;
 
 /** 按主机分桶存储的业务状态（不同 Mac 的项目/会话上下文互不污染）；其余为跨机全局 UI 偏好 */
@@ -48,6 +64,7 @@ const HOST_SCOPED_PREFERENCES = new Set<PreferenceName>([
   'newSessionProject',
   'collapsedProjects',
   'workspaceModes',
+  'preview',
   'dismissedSystemEvents',
 ]);
 
