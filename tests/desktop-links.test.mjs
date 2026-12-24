@@ -5,10 +5,16 @@ import { classifyHref, isImagePath, linkifyText, looksLikeFilePath, parseFileRef
 test('file references carry optional line ranges in the common CLI spellings', () => {
   assert.deepEqual(parseFileRef('src/a.ts'), { path: 'src/a.ts' });
   assert.deepEqual(parseFileRef('src/a.ts:12'), { path: 'src/a.ts', line: 12 });
-  assert.deepEqual(parseFileRef('src/a.ts:12:3'), { path: 'src/a.ts', line: 12 });
+  assert.deepEqual(parseFileRef('src/a.ts:12:3'), { path: 'src/a.ts', line: 12, column: 3 });
   assert.deepEqual(parseFileRef('src/a.ts:12-20'), { path: 'src/a.ts', line: 12, endLine: 20 });
   assert.deepEqual(parseFileRef('src/a.ts#L12-L20'), { path: 'src/a.ts', line: 12, endLine: 20 });
-  assert.deepEqual(parseFileRef('src/a.ts#L5C2'), { path: 'src/a.ts', line: 5 });
+  assert.deepEqual(parseFileRef('src/a.ts#L5C2'), { path: 'src/a.ts', line: 5, column: 2 });
+  assert.deepEqual(parseFileRef('src/a.ts#L5C2-L10C7'), { path: 'src/a.ts', line: 5, column: 2, endLine: 10 });
+  assert.deepEqual(parseFileRef('a.ts:0:3'), { path: 'a.ts' });
+  assert.deepEqual(parseFileRef('a.ts:4:0'), { path: 'a.ts', line: 4 });
+  assert.deepEqual(parseFileRef('a.ts#L10000001C2'), { path: 'a.ts' });
+  assert.deepEqual(parseFileRef('a.ts#L1C10000001'), { path: 'a.ts', line: 1 });
+  assert.equal(parseFileRef('a.ts#C2').column, undefined);
   assert.equal(parseFileRef(''), undefined);
   assert.equal(parseFileRef(':12'), undefined);
 });
@@ -19,6 +25,9 @@ test('links are split into web pages, worktree files, and nothing', () => {
   assert.deepEqual(classifyHref('src/%E4%B8%AD%E6%96%87.md'), { kind: 'file', path: 'src/中文.md' });
   assert.deepEqual(classifyHref('/Users/me/wt/src/a.ts:42'), { kind: 'file', path: '/Users/me/wt/src/a.ts', line: 42 });
   assert.deepEqual(classifyHref('file:///Users/me/wt/a.ts#L3'), { kind: 'file', path: '/Users/me/wt/a.ts', line: 3 });
+  assert.deepEqual(classifyHref('file:///wt/a.ts#L3C8'), { kind: 'file', path: '/wt/a.ts', line: 3, column: 8 });
+  assert.deepEqual(classifyHref('http://user@localhost:3000/'), { kind: 'none' });
+  assert.equal(classifyHref('https://example.com/@armil').kind, 'web');
   assert.deepEqual(classifyHref('README.md:7'), { kind: 'file', path: 'README.md', line: 7 }, 'a line suffix is not a URL scheme');
   for (const none of ['javascript:alert(1)', 'vscode://file/a.ts', 'data:text/html,x', '#heading', '', 'http://', 'smb://host/x']) assert.deepEqual(classifyHref(none), { kind: 'none' }, none);
 });

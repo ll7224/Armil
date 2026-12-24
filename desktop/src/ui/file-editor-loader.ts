@@ -11,6 +11,7 @@ export interface FileEditorMountOptions {
   readOnly: boolean;
   lineWrap?: boolean;
   targetLine?: number;
+  targetColumn?: number;
   targetEndLine?: number;
   flashLines?: number[];
   originalDoc?: string;
@@ -24,12 +25,14 @@ export interface FileEditorMountOptions {
 export interface FileEditorHostInstance {
   update(patch: Partial<FileEditorMountOptions>): void;
   getDoc(): string;
+  /** 修改侧的真实光标；静态预览和懒加载占位阶段没有光标。 */
+  getCaret?(): { line: number; column?: number } | null;
   openSearch(): void;
   undo(): boolean;
   redo(): boolean;
   canUndo(): boolean;
   canRedo(): boolean;
-  scrollToLine(line: number, endLine?: number): void;
+  scrollToLine(line: number, endLine?: number, column?: number): void;
   destroy(): void;
 }
 
@@ -163,6 +166,7 @@ export function createStaticEditorHost(container: HTMLElement, initial: FileEdit
     getDoc() {
       return opts.doc;
     },
+    getCaret: () => null,
     openSearch() {
       if (destroyed) return;
       searchOpen = true;
@@ -214,7 +218,7 @@ function createLazyCodeMirrorEditorHost(container: HTMLElement, initial: FileEdi
   let opts: FileEditorMountOptions = { ...initial };
   let destroyed = false;
   let pendingSearch = false;
-  let pendingScroll: { line: number; endLine?: number } | null = null;
+  let pendingScroll: { line: number; endLine?: number; column?: number } | null = null;
   let realHost: FileEditorHostInstance | null = null;
   let fallbackHost: FileEditorHostInstance | null = createStaticEditorHost(container, { ...initial, readOnly: true });
 
@@ -225,7 +229,7 @@ function createLazyCodeMirrorEditorHost(container: HTMLElement, initial: FileEdi
     const host = mod.createCodeMirrorEditorHost(container, opts);
     realHost = host;
     if (pendingScroll) {
-      host.scrollToLine(pendingScroll.line, pendingScroll.endLine);
+      host.scrollToLine(pendingScroll.line, pendingScroll.endLine, pendingScroll.column);
       pendingScroll = null;
     }
     if (pendingSearch) {
@@ -248,6 +252,7 @@ function createLazyCodeMirrorEditorHost(container: HTMLElement, initial: FileEdi
     getDoc() {
       return realHost ? realHost.getDoc() : opts.doc;
     },
+    getCaret: () => realHost?.getCaret?.() ?? null,
     openSearch() {
       if (destroyed) return;
       if (realHost) realHost.openSearch();
@@ -265,12 +270,12 @@ function createLazyCodeMirrorEditorHost(container: HTMLElement, initial: FileEdi
     canRedo() {
       return realHost ? realHost.canRedo() : false;
     },
-    scrollToLine(line, endLine) {
+    scrollToLine(line, endLine, column) {
       if (destroyed) return;
-      opts = { ...opts, targetLine: line, targetEndLine: endLine };
-      if (realHost) realHost.scrollToLine(line, endLine);
+      opts = { ...opts, targetLine: line, targetEndLine: endLine, targetColumn: column };
+      if (realHost) realHost.scrollToLine(line, endLine, column);
       else {
-        pendingScroll = { line, endLine };
+        pendingScroll = { line, endLine, column };
         fallbackHost?.scrollToLine(line, endLine);
       }
     },

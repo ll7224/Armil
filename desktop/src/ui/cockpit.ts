@@ -25,7 +25,10 @@ import { deleteToken, loadPreference, rememberTheme, savePreference, savedTheme 
 import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { AuthError, StreamGoneError, StreamUnsupportedError, streamSessionEvents } from '../sse.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
-import { desktopSessionTerminal, scopedSessionTerminal, type SessionTerminal, type TerminalSession } from '../session-terminal.js';
+import { desktopSessionTerminal, scopedSessionTerminal, type SessionTerminal, type TerminalResult } from '../session-terminal.js';
+import { terminalEngine } from '../external-apps.js';
+import { diffPathData, SessionOpenController } from './session-open.js';
+import { menuIcon } from './context-menu.js';
 import { adaptEffortForModel, adaptServiceTierForModel, agentDisplayName, agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitEngineId, type CockpitProjectAccountPolicy, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatServiceTierCopy, formatServiceTierDisabledReason, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveModelServiceTierMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ProcessInventoryResponse, type ResolvedEffortMeta, type ResolvedServiceTierMeta, type SessionAttachment, type SessionDeletePreview, type SessionEffortState, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionModelState, type SessionNativeAgentInfo, type SessionRound, type SessionServiceTierState, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, type WorktreeTreeResponse, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
 import type { EnginesAccountsController } from './engines-accounts-controller.js';
 import { formatGoalElapsed, formatGoalTokenProgress, goalStatusLabel, mergeSessionRoundsByNumber, parseTokenBudgetInput, protocolDisplayLabel, safetyTierLabel, supportsGoalMode, supportsNativeResume, delegationStatusLabel, formatDelegationElapsed, isActiveDelegationStatus, isCollabCallbackText, normalizeCollaborationStrategyScopeUi, normalizeCollaborationStrategyUi, parseCollabCallbackSummary, partitionSessionDelegations, partitionSystemEvents, resolveEffectiveReviewers, reviewerEffortOptions, type CollaborationPresetRecord, type DelegationRecord, type SessionCollaborationState, type StageCollaborationPatch } from '../cockpit.js';
@@ -78,8 +81,8 @@ import {
   type HandoffMode,
 } from '../session-switch.js';
 import { ComposerAttachments, composerAttachmentsHtml, inputAttachmentsHtml, transferFiles, type ComposerAttachment } from '../attachments.js';
-import { classifyHref, fileSizeLabel, isImagePath, linkifyText, looksLikeFilePath, parseFileRef, pathCrumbs, resolveRelativePath, splitUrlTail, stepFilePaths, type FileRef } from '../links.js';
-import { desktopOpener, isLoopbackCoreUrl, scopedOpener, type ExternalFileApp, type NativeOpener } from '../native-open.js';
+import { classifyHref, fileLinkRef, fileSizeLabel, isImagePath, linkifyText, looksLikeFilePath, parseFileRef, pathCrumbs, resolveRelativePath, splitUrlTail, stepFilePaths, type FileRef } from '../links.js';
+import { desktopOpener, isLoopbackCoreUrl, scopedOpener, type NativeOpener, type TerminalAppId } from '../native-open.js';
 import {
   activeWorkbenchTab,
   buildWorkbenchTree,
@@ -102,6 +105,7 @@ import {
   loadWorkbenchWidthPct,
   nativeSubagentTabId,
   parseUnifiedPatch,
+  previewTabId,
   readOnlyReasonMessage,
   reconstructOriginalFromPatch,
   saveWorkbenchAutoSave,
@@ -311,9 +315,10 @@ function fileLinkIcon(path: string): string {
 function markFileLink(link: HTMLAnchorElement, ref: FileRef, withIcon = true): void {
   link.dataset.linkKind = 'file'; link.dataset.filePath = ref.path;
   if (ref.line) link.dataset.fileLine = String(ref.line);
-  if (ref.endLine) link.dataset.fileEnd = String(ref.endLine);
+  if (ref.line && ref.column) link.dataset.fileColumn = String(ref.column);
+  if (ref.endLine) link.dataset.fileEndLine = link.dataset.fileEnd = String(ref.endLine);
   link.classList.add('session-file-link');
-  link.title = `在 Armil 里查看 ${ref.path}${ref.line ? `:${ref.line}${ref.endLine ? `-${ref.endLine}` : ''}` : ''}`;
+  link.title = `在 Armil 里查看 ${ref.path}${ref.line ? `:${ref.line}${ref.column ? `:${ref.column}` : ''}${ref.endLine ? `-${ref.endLine}` : ''}` : ''}`;
   if (withIcon && !link.querySelector('.session-file-link-icon')) {
     const iconSpan = document.createElement('span');
     iconSpan.className = 'session-file-link-icon';
@@ -488,6 +493,8 @@ function renderSingleMarkdownBlockFragment(
   const baseCfg = {
     USE_PROFILES: { html: true },
     FORBID_TAGS: ['video', 'audio', 'iframe', 'style', 'form', 'input', 'button'],
+    // 路径与动作 dataset 只能由净化后的渲染器生成；正文不能借下载链接绕开主机检查。
+    ALLOW_DATA_ATTR: false, ADD_ATTR: ['data-md-image'], FORBID_ATTR: ['download', 'ping'],
     ALLOWED_URI_REGEXP: SESSION_MD_URI_REGEXP,
   };
   const sanitized = purifier.sanitize(rawHtml, {
@@ -1090,7 +1097,7 @@ function sessionRoundDiffHtml(
         const nums = file.binary
           ? '<span class="session-diff-file-nums is-binary">二进制</span>'
           : `<span class="session-diff-file-nums n"><span class="is-add">+${file.additions}</span><span class="is-del">−${file.deletions}</span></span>`;
-        return `<button type="button" class="session-diff-file-row" data-session-diff-round="${round.number}" data-session-diff-round-file="${esc(file.path)}" title="${esc(file.path)}"><span class="session-diff-file-path">${dir ? `<span class="session-diff-dir">${esc(dir)}</span>` : ''}<span class="session-diff-name">${esc(name)}</span>${badge ? `<span class="session-diff-badge">${esc(badge)}</span>` : ''}</span>${nums}</button>`;
+        return `<button type="button" class="session-diff-file-row" data-session-diff-round="${round.number}" data-session-diff-round-file="${esc(file.path)}" ${diffPathData(file)} title="${esc(file.path)}"><span class="session-diff-file-path">${dir ? `<span class="session-diff-dir">${esc(dir)}</span>` : ''}<span class="session-diff-name">${esc(name)}</span>${badge ? `<span class="session-diff-badge">${esc(badge)}</span>` : ''}</span>${nums}</button>`;
       }).join('')}</div>${moreBtn}${truncatedHint}`
     : '';
   return `<section class="session-diff-card${collapsedClass}" data-diff-card="${round.number}" aria-label="本轮文件变更"><div class="session-diff-card-head"><span class="session-diff-card-icon" aria-hidden="true">${FLOW_ICONS.diff}</span><div class="session-diff-card-meta"><span class="session-diff-card-title">已编辑 ${diff.files} 个文件</span><span class="session-diff-stats n"><span class="is-add">+${diff.additions}</span><span class="is-del">−${diff.deletions}</span></span></div><div class="session-diff-card-actions">${toggleBtn}<button type="button" class="session-diff-open-btn" data-session-diff-round="${round.number}">查看变更</button></div></div>${rowsHtml}</section>`;
@@ -1742,6 +1749,7 @@ function estimateClientRoundBytes(round: SessionRound): number {
 /** 多主机上下文：由 main.ts 注入，用于远端 Mac 权限/本机外壳收口、主机切换与单主机 401 恢复 */
 export interface CockpitHostContext {
   profile?: SavedHostProfile;
+  connectionGeneration?: number;
   authKind?: 'admin' | 'device';
   remoteProjectAddAllowed?: boolean;
   registry?: HostRegistry;
@@ -1920,7 +1928,8 @@ export class CockpitApp {
   /** 交接请求的幂等键：网络失败后重试沿用同一个 requestId */
   private switchRequest?: { key: string; requestId: string };
   private escapeOptions = false;
-  private readonly pendingTerminalEscapes = new Map<string, number>();
+  private readonly pendingTerminalEscapes = new Map<string, { stageId: string; attempt: number; terminalApp?: TerminalAppId }>();
+  private readonly terminalCopies = new Map<string, Extract<TerminalResult, { status: 'copyOnly' }>>();
   private readonly openedTerminals = new Set<string>();
   private readonly terminalErrors = new Map<string, string>();
   private openingTerminal?: string;
@@ -1973,7 +1982,7 @@ export class CockpitApp {
   private projectInspectTimer?: ReturnType<typeof setTimeout>;
   private contextMenu: { workItemId: string; x: number; y: number } | null = null;
   private contextMenuKey = '';
-  private projectMenu: { projectId: string; projectName: string; x: number; y: number } | null = null;
+  private projectMenu: { projectId: string; projectName: string; workspaceDir?: string; x: number; y: number } | null = null;
   private projectMenuKey = '';
   private confirmDialog:
     | null
@@ -2063,9 +2072,7 @@ export class CockpitApp {
   private wbHotReloadSig = '';
   private wbHotReloadRequest = 0;
   private navAutoCollapsedByWorkbench = false;
-  private wbOpenMenuOpen = false;
-  private availableExternalApps: ExternalFileApp[] = ['finder', 'default'];
-  private externalAppsLoaded = false;
+  private readonly sessionOpen: SessionOpenController;
   private editorHost: FileEditorHostInstance | null = null;
   private editorHostKey = '';
   private diffHost: PatchDiffHostInstance | null = null;
@@ -2195,10 +2202,31 @@ export class CockpitApp {
     opener?: NativeOpener,
     private readonly editorHostFactory: FileEditorHostFactory = defaultFileEditorHostFactory(),
     private readonly hostContext?: CockpitHostContext) {
-    const scopeLocalShell = Boolean(hostContext) || opener === undefined;
-    this.opener = scopeLocalShell ? scopedOpener(opener ?? desktopOpener(), () => this.isLocalCore()) : opener;
-    const scopeLocalTerminal = Boolean(hostContext) || terminal === undefined;
-    this.terminal = scopeLocalTerminal ? scopedSessionTerminal(terminal ?? desktopSessionTerminal(), () => this.isLocalCore()) : terminal;
+    const isLocal = () => isLocalHostContext(hostContext?.profile ?? client.baseUrl, { kind: this.authKind });
+    // 无主机上下文时，旧的显式注入桥保留原契约；真实壳及新桥一律按当前连接收口。
+    const scopeLocalShell = hostContext || !opener || opener.availableApps || opener.listExternalApps
+      || opener.openWorktreeTarget || opener.openWorktreeInTerminal || opener.openProjectWithApp;
+    this.opener = scopeLocalShell ? scopedOpener(opener ?? desktopOpener(), isLocal) : opener;
+    this.terminal = scopedSessionTerminal(terminal ?? desktopSessionTerminal(), isLocal);
+    this.attachments = new ComposerAttachments((file, name) => this.client.uploadAttachment(file, name), scope => {
+      this.renderComposerAttachments(scope);
+      if (scope !== 'new' && scope === this.selected) this.syncPrimaryButton();
+    });
+    this.sessionOpen = new SessionOpenController({
+      root, opener: this.opener, isLocal, attachments: this.attachments,
+      online: () => this.online && this.activeView === 'sessions' && !this.lifetime.signal.aborted,
+      openPreviewTab: () => this.setWorkbenchState(upsertWorkbenchTab(this.workbench, { kind: 'preview', id: previewTabId() })),
+      connection: () => ({
+        hostId: this.hostPrefScope ?? client.baseUrl, connectionGeneration: hostContext?.connectionGeneration ?? 0, coreUrl: client.baseUrl,
+      }),
+      current: () => this.current,
+      file: id => {
+        const tab = id === undefined ? activeWorkbenchTab(this.workbench) : this.workbench.tabs.find(candidate => candidate.id === id);
+        return tab?.kind === 'file' ? tab : undefined;
+      },
+      caret: () => this.editorHost?.getCaret?.() ?? null,
+      view: (ref, trigger) => { void this.openFile(ref, trigger); },
+    });
     this.data = initial;
     this.mergeActorLabels(initial?.actorLabels);
     this.collabDefaults = new CollaborationDefaultsSync({
@@ -2236,10 +2264,6 @@ export class CockpitApp {
     this.newProjectId = loadPreference<string>('newSessionProject', '', this.hostPrefScope) || '';
     for (const id of CockpitApp.loadCollapsedProjects(client.baseUrl, this.hostPrefScope)) this.collapsedProjects.add(id);
     this.dismissedSystemEvents = CockpitApp.loadDismissedSystemEvents(this.hostPrefScope);
-    this.attachments = new ComposerAttachments((file, name) => this.client.uploadAttachment(file, name), scope => {
-      this.renderComposerAttachments(scope);
-      if (scope !== 'new' && scope === this.selected) this.syncPrimaryButton();
-    });
     this.notificationTracker = notificationTracker ?? new CockpitNotificationTracker(client.baseUrl, undefined, hostContext?.profile?.hostId);
     if (initial) this.notificationTracker.seed(initial);
     this.slashCtrl = new SlashController({
@@ -2335,6 +2359,7 @@ export class CockpitApp {
 
   private setActiveView(view: 'sessions' | 'skills' | 'engines'): void {
     const prev = this.activeView;
+    if (prev === 'sessions' && view !== 'sessions') this.sessionOpen.reset();
     this.activeView = view;
     if (prev === 'engines' && view !== 'engines') {
       this.enginesCtrl?.deactivate();
@@ -2691,6 +2716,7 @@ export class CockpitApp {
       onState: state => {
         const prevKind = this.state.kind;
         this.state = state;
+        if (prevKind === 'live' && state.kind !== 'live') this.sessionOpen.reset(true);
         if (state.kind !== 'connecting' && resolveInitialLive) {
           const done = resolveInitialLive;
           resolveInitialLive = undefined;
@@ -2725,6 +2751,7 @@ export class CockpitApp {
     }
   }
   stop(): void {
+    this.sessionOpen.reset(true);
     this.cancelActiveEffortDrag();
     this.cancelWorkbenchResize();
     this.cancelNavResize();
@@ -4031,6 +4058,7 @@ export class CockpitApp {
     if (!this.selected) { this.stopRunningClockTimer(); this.renderNew(); }
     else if (this.current) this.renderSession(this.current);
     else {
+      this.sessionOpen.reset();
       this.stopRunningClockTimer();
       this.sessionRefs = undefined;
       (shell?.content ?? this.root.querySelector<HTMLElement>('[data-cockpit-content]'))!.innerHTML = '<div class="cockpit-new"><h1>找不到这个会话</h1><button class="btn-line" data-new-session>新建会话</button></div>';
@@ -7208,6 +7236,7 @@ export class CockpitApp {
     }
     const { session } = item;
     const head = (refs?.head ?? content.querySelector<HTMLElement>('[data-session-head]'))!;
+    const openKey = this.sessionOpen.sync(item);
     const bannersEl = refs?.banners ?? content.querySelector<HTMLElement>('[data-session-banners]');
     if (this.headerCustomModel.workItemId !== item.workItem.id) {
       this.headerCustomModel = { workItemId: item.workItem.id, open: false, draft: '' };
@@ -7221,11 +7250,15 @@ export class CockpitApp {
     const hasSessionId = Boolean(session.sessionId);
     const escapeDisabled = this.online && !this.busy && hasSessionId ? '' : ' disabled';
     const escapeTitle = hasSessionId ? '' : ' title="会话尚未建立 session id，暂时无法在别处打开"';
-    const escapeMenuItems = !this.isLocalCore() || archived || session.state === 'elsewhere' || session.state === 'accepted'
+    const escapeApp = this.sessionMoreMenuOpen && this.terminal.available && this.terminal.openWithResult
+      ? this.sessionOpen.apps.preferred('terminal') : undefined;
+    const escapeLabel = escapeApp?.copyOnly ? `交出到 ${esc(escapeApp.label)}（需复制命令）` : '在别处打开';
+    const escapeMenuItems = !this.sessionOpen.local || !terminalEngine(this.data, item) || !session.worktree || isWorktreeUnloaded(item)
+      || archived || session.state === 'elsewhere' || session.state === 'accepted'
       || (session.state === 'interrupted' && !hasSessionId) ? '' : session.state === 'running' ? (this.escapeOptions
       ? `<button type="button" class="cockpit-menu-row session-more-item" role="menuitem" data-session-escape-mode="wait"${escapeDisabled}${escapeTitle}>${HEAD_ICONS.external}<span>等这一轮结束后交出</span></button><button type="button" class="cockpit-menu-row session-more-item" role="menuitem" data-session-escape-mode="interrupt"${escapeDisabled}${escapeTitle}>${HEAD_ICONS.external}<span>打断并交出</span></button>`
-      : `<button type="button" class="cockpit-menu-row session-more-item" role="menuitem" data-session-escape${escapeDisabled}${escapeTitle}>${HEAD_ICONS.external}<span>在别处打开</span></button>`)
-      : `<button type="button" class="cockpit-menu-row session-more-item" role="menuitem" data-session-escape-mode="now"${escapeDisabled}${escapeTitle}>${HEAD_ICONS.external}<span>在别处打开</span></button>`;
+      : `<button type="button" class="cockpit-menu-row session-more-item" role="menuitem" data-session-escape${escapeDisabled}${escapeTitle}>${HEAD_ICONS.external}<span>${escapeLabel}</span></button>`)
+      : `<button type="button" class="cockpit-menu-row session-more-item" role="menuitem" data-session-escape-mode="now"${escapeDisabled}${escapeTitle}>${HEAD_ICONS.external}<span>${escapeLabel}</span></button>`;
     const origin = item.workItem.sessionSource;
     const originExists = Boolean(origin && this.data?.items.some(candidate => candidate.workItem.id === origin.workItemId));
     const originHtml = origin
@@ -7268,7 +7301,7 @@ export class CockpitApp {
     const nativeSubHeaderSig = session.nativeSubagents?.length
       ? session.nativeSubagents.map(s => [s.id, s.status, s.role, s.liveActivity ?? '', s.toolCallCount ?? 0, s.completedAt ?? ''])
       : null;
-    const headerKey = JSON.stringify([this.supportsCollaborationV3(), item.workItem.title, archived, origin, originExists, session.state, session.rounds.length, session.pendingInputs.length, session.approvals.some(a => a.status === 'pending'), wsMode, isGitRepo, unloaded, pinned, changeStatus, session.workspace?.appliedAt, session.workspace?.hasArchivedSnapshot, session.workspace?.archiveDirty, session.workspace?.archiveUnmergedCommits, noticeText, hookError, displayBranch, session.worktree, hasSessionId, session.canAccept, session.resume, session.restart, session.handoff, session.hibernated, session.fault, session.retireAfterTurn, session.account, session.rotationNotice, engineAccountsPreview, activeSessionAccountId, projectPolicy, item.workItem.accountPinned, session.changes, resume, this.online, this.busy, this.escapeOptions, this.sessionMoreMenuOpen, this.sessionOverviewOpen, wbDiffOpen, wbFileOpen, wbCollabOpen, collabHeaderSig, nativeSubHeaderSig, item.stage.status, item.stage.attempts, sessionLabel(item)]);
+    const headerKey = JSON.stringify([openKey, Boolean(escapeMenuItems), escapeLabel, this.supportsCollaborationV3(), item.workItem.title, archived, origin, originExists, session.state, session.rounds.length, session.pendingInputs.length, session.approvals.some(a => a.status === 'pending'), wsMode, isGitRepo, unloaded, pinned, changeStatus, session.workspace?.appliedAt, session.workspace?.hasArchivedSnapshot, session.workspace?.archiveDirty, session.workspace?.archiveUnmergedCommits, noticeText, hookError, displayBranch, session.worktree, hasSessionId, session.canAccept, session.resume, session.restart, session.handoff, session.hibernated, session.fault, session.retireAfterTurn, session.account, session.rotationNotice, engineAccountsPreview, activeSessionAccountId, projectPolicy, item.workItem.accountPinned, session.changes, resume, this.online, this.busy, this.escapeOptions, this.sessionMoreMenuOpen, this.sessionOverviewOpen, wbDiffOpen, wbFileOpen, wbCollabOpen, collabHeaderSig, nativeSubHeaderSig, item.stage.status, item.stage.attempts, sessionLabel(item)]);
     if (head.dataset.headerKey !== headerKey) {
       head.dataset.headerKey = headerKey;
       const wsBadge = wsMode === 'local'
@@ -7350,7 +7383,7 @@ export class CockpitApp {
             || (projectPolicy && projectPolicy.mode !== 'inherit' && !projectPolicy.allowedAccountIds.includes(acc.id));
           return `<option value="${esc(acc.id)}"${selected}${forbidden ? ' disabled' : ''}>${esc(acc.label + tag)}</option>`;
         }).join('');
-        accountBadgeHtml = `<select class="session-account-select" data-session-account-select="${esc(item.stage.id)}" aria-label="当前会话账号" title="在当前对话内原地切换账号（不新开会话）"${this.online && !this.busy ? '' : ' disabled'}>${opts}</select><label class="cockpit-policy-check"><input type="checkbox" data-session-account-pin="${esc(item.stage.id)}"${item.workItem.accountPinned ? ' checked' : ''}${this.online && !this.busy ? '' : ' disabled'}>锁定账号</label>`;
+        accountBadgeHtml = `<select class="session-account-select" data-session-account-select="${esc(item.stage.id)}" aria-label="当前会话账号" title="在当前对话内原地切换账号（不新开会话）"${this.online && !this.busy ? '' : ' disabled'}>${opts}</select><label class="cockpit-policy-check" title="锁定账号"><input type="checkbox" aria-label="锁定账号" data-session-account-pin="${esc(item.stage.id)}"${item.workItem.accountPinned ? ' checked' : ''}${this.online && !this.busy ? '' : ' disabled'}><span>锁定账号</span>${menuIcon(item.workItem.accountPinned ? 'lock' : 'unlock')}</label>`;
       } else if (session.account?.label || engineStatus?.accountLabel) {
         accountBadgeHtml = `<span class="session-account-pill" data-session-account-pill title="当前会话账号">${esc(session.account?.label ?? engineStatus?.accountLabel ?? '')}</span>`;
       }
@@ -7379,7 +7412,7 @@ export class CockpitApp {
       });
       const settings = this.supportsCollaborationV3() && !item.workItem.parentWorkItemId && !archived && session.state !== 'accepted'
         ? `<button type="button" class="session-head-icon-btn" data-cv-open="all" aria-label="协作设置" title="协作设置">${ICONS.collab}</button>` : '';
-      head.innerHTML = `<div class="session-title-row"><h1 class="session-head-title" title="${esc(item.workItem.title)}">${esc(item.workItem.title)}</h1><span class="session-head-actions">${overviewAnchorHtml}${settings}${accountBadgeHtml}${acceptButton}${moreMenuHtml}${filesButton}</span></div>`;
+      head.innerHTML = `<div class="session-title-row"><h1 class="session-head-title" title="${esc(item.workItem.title)}">${esc(item.workItem.title)}</h1><span class="session-head-actions">${overviewAnchorHtml}${settings}${accountBadgeHtml}${acceptButton}${this.sessionOpen.header(item)}${moreMenuHtml}${filesButton}</span></div>`;
       if (bannersEl) {
         const bannersHtml = `${originHtml}${rotationBannerHtml}${noticeHtml}${hookErrorHtml}${unloadedBanner}${resume}`;
         bannersEl.innerHTML = bannersHtml;
@@ -9323,18 +9356,38 @@ export class CockpitApp {
     if (session.state !== 'elsewhere') return '';
     const key = this.terminalKey(item);
     const opened = this.openedTerminals.has(key);
-    const terminalLabel = this.openingTerminal === key ? '正在打开终端…' : opened ? '终端已打开'
+    const copy = this.terminalCopies.get(key);
+    const terminalLabel = this.openingTerminal === key ? '正在打开终端…' : copy ? '已请求打开目录' : opened ? '终端已打开'
       : this.pendingTerminalEscapes.has(item.workItem.id) ? '等待核心确认…' : '打开终端';
     const error = this.terminalErrors.get(key);
-    return `<div class="session-recovery" role="status"><strong>${item.workItem.archivedAt ? '已归档 · 在别处继续中' : '在别处继续中'}</strong><span>驾驶舱已交出进程；可在原 worktree 的终端里继续：</span><code class="session-handoff-command">${esc(session.handoff?.command ?? resumeCommand)}</code><div class="session-actions">${item.workItem.archivedAt ? `<button class="btn-line" type="button" data-session-unarchive${enabled ? '' : ' disabled'}>取消归档</button>` : ''}${this.terminal.available ? `<button class="btn-line" data-session-terminal${enabled && session.resume?.available && !opened ? '' : ' disabled'}>${terminalLabel}</button>` : ''}${session.resume?.available ? `<button class="btn-ink" data-session-resume${enabled ? '' : ' disabled'}>接回来</button>` : ''}</div>${!session.resume?.available && session.resume?.reason ? `<span>${esc(session.resume.reason)}</span>` : ''}${error ? `<p class="session-interrupted" role="alert">${esc(error)}</p>` : ''}</div>`;
+    const canLaunch = this.terminal.available && !unloaded && terminalEngine(this.data, item);
+    return `<div class="session-recovery" role="status">
+      <strong>${item.workItem.archivedAt ? '已归档 · 在别处继续中' : '在别处继续中'}</strong>
+      <span>${esc(copy?.message ?? '驾驶舱已交出进程；可在原 worktree 的终端里继续：')}</span>
+      <code class="session-handoff-command">${esc(copy?.command ?? session.handoff?.command ?? resumeCommand)}</code>
+      <div class="session-actions">
+        ${item.workItem.archivedAt ? `<button class="btn-line" type="button" data-session-unarchive${enabled ? '' : ' disabled'}>取消归档</button>` : ''}
+        ${canLaunch ? `<button class="btn-line" data-session-terminal${enabled && session.resume?.available && !opened ? '' : ' disabled'}>${terminalLabel}</button>` : ''}
+        <button class="btn-line" type="button" data-session-copy-command>复制续接命令</button>
+        ${session.resume?.available ? `<button class="btn-ink" data-session-resume${enabled ? '' : ' disabled'}>接回来</button>` : ''}
+      </div>${!session.resume?.available && session.resume?.reason ? `<span>${esc(session.resume.reason)}</span>` : ''}
+      ${error ? `<p class="session-interrupted" role="alert">${esc(error)}</p>` : ''}</div>`;
   }
 
   private async escapeToTerminal(item: CockpitItem, mode: 'now' | 'wait' | 'interrupt', stopActiveDelegations = false): Promise<void> {
-    if (!this.isLocalCore()) return;
+    if (!this.sessionOpen.local) return;
     this.escapeOptions = false;
     await this.runGuardedLifecycleAction(item.workItem.id, '交出到终端', async stop => {
+      if (!terminalEngine(this.data, item) || !item.session.sessionId || !item.session.worktree || isWorktreeUnloaded(item)) {
+        throw new Error('当前会话无法在终端中续接。');
+      }
+      const terminalApp = this.terminal.available && this.terminal.openWithResult ? await this.sessionOpen.apps.resumeApp() : undefined;
+      const current = this.current;
+      if (this.lifetime.signal.aborted || !this.sessionOpen.local || current?.stage.id !== item.stage.id
+        || current.stage.attempts !== item.stage.attempts || current.session.sessionId !== item.session.sessionId
+        || current.session.worktree !== item.session.worktree || !terminalEngine(this.data, current) || isWorktreeUnloaded(current)) return;
       // Retain intent on a lost response: a fresh snapshot will prove whether the core handed off.
-      if (this.terminal.available) this.pendingTerminalEscapes.set(item.workItem.id, item.stage.attempts);
+      if (this.terminal.available) this.pendingTerminalEscapes.set(item.workItem.id, { stageId: item.stage.id, attempt: item.stage.attempts, terminalApp });
       try { await this.client.escapeSession(item.stage.id, item.stage.attempts, mode, stop ? { stopActiveDelegations: true } : undefined); }
       catch (error) {
         const status = (error as { status?: number }).status;
@@ -9386,17 +9439,21 @@ export class CockpitApp {
 
   private openPendingTerminal(): void {
     if (this.busy || !this.online || this.lifetime.signal.aborted || !this.terminal.available) return;
-    for (const [id, attempt] of this.pendingTerminalEscapes) {
+    for (const [id, { stageId, attempt, terminalApp }] of this.pendingTerminalEscapes) {
       const item = this.data?.items.find(candidate => candidate.workItem.id === id);
-      if (!item || item.stage.attempts !== attempt || item.session.state === 'accepted') { this.pendingTerminalEscapes.delete(id); continue; }
+      if (!item || item.stage.id !== stageId || item.stage.attempts !== attempt || item.session.state === 'accepted' || isWorktreeUnloaded(item)) {
+        this.pendingTerminalEscapes.delete(id); continue;
+      }
       if (item.session.state !== 'elsewhere' || item.stage.status === 'claimed') continue;
-      if (item.session.resume?.available) { this.pendingTerminalEscapes.delete(id); void this.openTerminal(item); return; }
+      if (item.session.resume?.available) { this.pendingTerminalEscapes.delete(id); void this.openTerminal(item, terminalApp); return; }
     }
   }
 
-  private async openTerminal(item: CockpitItem): Promise<void> {
+  private async openTerminal(item: CockpitItem, requested?: TerminalAppId): Promise<void> {
     if (!this.terminal.available || this.openedTerminals.has(this.terminalKey(item))) return;
     await this.action(async () => {
+      const terminalApp = this.terminal.openWithResult ? await this.sessionOpen.apps.resumeApp(requested) : undefined;
+      if (this.lifetime.signal.aborted) return;
       // A manual reopen also checks the core again; a stale banner cannot launch a resumed session.
       const data = await this.client.cockpit(this.lifetime.signal, {
         history: 'summary',
@@ -9411,13 +9468,18 @@ export class CockpitApp {
       this.syncSkillCatalog(data.engines);
       if (!fresh || this.terminalKey(fresh) !== this.terminalKey(item) || fresh.session.state !== 'elsewhere' || !fresh.session.resume?.available)
         throw new Error(fresh?.session.resume?.reason ?? '会话状态已变化，请刷新后重试');
-      const engine = data.agents.find(agent => agent.id === (fresh.stage.agentId ?? fresh.workItem.requestedAgents?.develop))?.engine;
-      if (!engine || !['claude-code', 'codex', 'agy'].includes(engine) || !fresh.session.worktree || !fresh.session.sessionId)
+      const engine = terminalEngine(data, fresh);
+      if (!engine || !fresh.session.worktree || !fresh.session.sessionId || isWorktreeUnloaded(fresh) || fresh.stage.status === 'claimed')
         throw new Error('会话缺少终端续接信息，请复制命令手动运行');
       const key = this.terminalKey(fresh);
       this.terminalErrors.delete(key); this.openingTerminal = key; this.render();
       try {
-        await this.terminal.open({ engine: engine as TerminalSession['engine'], worktree: fresh.session.worktree, sessionId: fresh.session.sessionId });
+        const session = { engine, worktree: fresh.session.worktree, sessionId: fresh.session.sessionId,
+          ...(fresh.session.cwdRelativeToWorktree ? { cwdRelative: fresh.session.cwdRelativeToWorktree } : {}) };
+        if (this.terminal.openWithResult) {
+          const result = await this.terminal.openWithResult({ ...session, terminalApp });
+          if (result.status === 'copyOnly') this.terminalCopies.set(key, result);
+        } else await this.terminal.open(session);
         this.openedTerminals.add(key);
       } catch (error) {
         this.terminalErrors.set(key, `未能打开终端：${String((error as Error)?.message ?? error)}。可重试或复制上方命令。`);
@@ -10716,6 +10778,10 @@ export class CockpitApp {
   private setWorkbenchState(next: WorkbenchState): void {
     const wasOpen = this.workbench.open;
     const previous = activeWorkbenchTab(this.workbench);
+    // 同时覆盖显式关闭、关闭全部和 12 Tab 上限导致的后台淘汰。
+    if (this.workbench.tabs.some(tab => tab.kind === 'preview') && !next.tabs.some(tab => tab.kind === 'preview')) {
+      this.sessionOpen.previewHost.closeTab();
+    }
     if (previous?.kind === 'delegation' && next.activeTabId !== previous.id && this.collabIntervention?.id === previous.delegationId) this.collabIntervention = undefined;
     this.workbench = next;
     this.syncWorkbenchResponsiveNav(wasOpen, next.open);
@@ -10746,6 +10812,7 @@ export class CockpitApp {
   }
 
   private resetWorkbench(): void {
+    this.sessionOpen.reset();
     const wasOpen = this.workbench.open;
     this.cancelWorkbenchResize();
     this.cancelDelegationWorkbenchRender();
@@ -10769,7 +10836,6 @@ export class CockpitApp {
     this.diffTrigger = undefined;
     this.file = undefined;
     this.fileTrigger = undefined;
-    this.wbOpenMenuOpen = false;
     this.wbTreeQuery = '';
     this.wbTreeOnlyChanged = false;
     this.wbTreeLoading = false;
@@ -10781,12 +10847,12 @@ export class CockpitApp {
   }
 
   private ensureExternalApps(): void {
-    if (!this.isLocalCore() || this.externalAppsLoaded || !this.opener.canOpenPaths || typeof this.opener.availableApps !== 'function') return;
-    this.externalAppsLoaded = true;
-    void this.opener.availableApps().then(apps => {
-      if (this.lifetime.signal.aborted || !Array.isArray(apps) || !apps.length) return;
-      this.availableExternalApps = apps;
+    if (!this.opener.canOpenPaths || this.sessionOpen.apps.ready) return;
+    void this.sessionOpen.apps.load().then(() => {
+      if (this.lifetime.signal.aborted) return;
       if (activeWorkbenchTab(this.workbench)?.kind === 'file') this.renderFile();
+      if (this.projectMenu) this.renderProjectMenu();
+      if (this.sessionMoreMenuOpen && this.current) this.renderSession(this.current);
     }).catch(() => undefined);
   }
 
@@ -10903,7 +10969,8 @@ export class CockpitApp {
                   ? ICONS.collab
                   : tab.kind === 'diff'
                     ? WB_ICONS.diff
-                    : tab.result?.kind === 'directory' ? WB_ICONS.folder : WB_ICONS.file;
+                    : tab.kind === 'preview' ? menuIcon('preview')
+                      : tab.result?.kind === 'directory' ? WB_ICONS.folder : WB_ICONS.file;
             const label = workbenchTabLabel(tab);
             const title = workbenchTabTitle(tab);
             const dirtyDot = isFileTabDirty(tab)
@@ -10920,7 +10987,8 @@ export class CockpitApp {
 
     this.renderWorkbenchTree();
 
-    if (!isOpen || !activeAfterSync) {
+    this.sessionOpen.previewHost.mount(activeAfterSync?.kind === 'preview' ? fileDrawer.parentElement! : undefined);
+    if (!isOpen || !activeAfterSync || activeAfterSync.kind === 'preview') {
       this.destroyEditorHost();
       this.destroyDiffHost();
       this.stopChildDelegationStream();
@@ -10931,7 +10999,6 @@ export class CockpitApp {
       this.diffRound = undefined;
       this.diffExpanded = false;
       this.file = undefined;
-      this.wbOpenMenuOpen = false;
       if (this.collabPopoverScope) this.positionCollabPopover(this.collabPopoverScope);
       return;
     }
@@ -10944,7 +11011,6 @@ export class CockpitApp {
       this.diffRound = activeTab.round;
       this.diffExpanded = activeTab.expanded;
       this.file = undefined;
-      this.wbOpenMenuOpen = false;
       fileDrawer.hidden = true;
       if (delegationDrawer) delegationDrawer.hidden = true;
       diffDrawer.hidden = false;
@@ -10953,7 +11019,6 @@ export class CockpitApp {
       this.destroyEditorHost();
       this.destroyDiffHost();
       this.file = undefined;
-      this.wbOpenMenuOpen = false;
       diffDrawer.hidden = true;
       fileDrawer.hidden = true;
       if (delegationDrawer) {
@@ -10966,7 +11031,6 @@ export class CockpitApp {
       this.destroyDiffHost();
       this.stopChildDelegationStream();
       this.file = undefined;
-      this.wbOpenMenuOpen = false;
       diffDrawer.hidden = true;
       fileDrawer.hidden = true;
       if (delegationDrawer) {
@@ -10979,7 +11043,6 @@ export class CockpitApp {
       this.destroyDiffHost();
       this.stopChildDelegationStream();
       this.file = undefined;
-      this.wbOpenMenuOpen = false;
       diffDrawer.hidden = true;
       fileDrawer.hidden = true;
       if (delegationDrawer) {
@@ -11055,10 +11118,10 @@ export class CockpitApp {
     const active = activeWorkbenchTab(this.workbench);
     const isOpen = Boolean(this.workbench.open && active);
     const isDelegationTab = active?.kind === 'delegation';
-    const isTimelineTab = active?.kind === 'collab_timeline';
+    const hideTree = active?.kind === 'collab_timeline' || active?.kind === 'preview';
     const showingSplitDiff = (active?.kind === 'file' && (active.diffMode === 'split' || Boolean(active.conflict && active.conflictViewingDiff)))
       || (active?.kind === 'diff' && active.viewMode === 'split');
-    const showTree = isOpen && !isDelegationTab && !isTimelineTab && this.wbTreeOpen && !showingSplitDiff;
+    const showTree = isOpen && !isDelegationTab && !hideTree && this.wbTreeOpen && !showingSplitDiff;
     if (toggleBtn) {
       if (isDelegationTab) {
         toggleBtn.hidden = false;
@@ -11071,7 +11134,7 @@ export class CockpitApp {
           toggleBtn.dataset.btnMode = 'outline';
           toggleBtn.innerHTML = `${WB_ICONS.tree}<span class="wb-outline-btn-label">大纲</span>`;
         }
-      } else if (isTimelineTab) {
+      } else if (hideTree) {
         toggleBtn.hidden = true;
       } else {
         toggleBtn.hidden = false;
@@ -11157,17 +11220,16 @@ export class CockpitApp {
       if (node.type === 'directory') {
         const expanded = forceExpand || !this.wbTreeCollapsedDirs.has(node.path);
         const dot = node.changedInside ? '<span class="wb-tree-changed-dot" aria-hidden="true"></span>' : '';
-        return `<li role="treeitem" aria-expanded="${expanded ? 'true' : 'false'}"><button type="button" class="wb-tree-row is-dir${expanded ? ' is-open' : ''}" style="padding-left:${indent}px" data-wb-tree-dir="${esc(node.path)}" title="${esc(node.path)}"><span class="wb-tree-chevron">${WB_ICONS.chevronRight}</span><span class="wb-tree-icon">${WB_ICONS.folder}</span><span class="wb-tree-name">${esc(node.name)}</span>${dot}</button></li>`;
+        return `<li role="treeitem" aria-expanded="${expanded ? 'true' : 'false'}"><button type="button" class="wb-tree-row is-dir${expanded ? ' is-open' : ''}" style="padding-left:${indent}px" data-wb-tree-dir="${esc(node.path)}"${this.wbTreeData?.fromArchive ? ' data-path-copy-only' : ''} title="${esc(node.path)}"><span class="wb-tree-chevron">${WB_ICONS.chevronRight}</span><span class="wb-tree-icon">${WB_ICONS.folder}</span><span class="wb-tree-name">${esc(node.name)}</span>${dot}</button></li>`;
       }
       const isCurrent = node.path === activeFilePath;
       const badge = node.gitStatus ? `<span class="wb-git-badge is-${esc(node.gitStatus === '?' ? 'U' : node.gitStatus)}" data-wb-git-status="${esc(node.gitStatus)}">${esc(node.gitStatus)}</span>` : '';
-      return `<li role="treeitem" aria-selected="${isCurrent ? 'true' : 'false'}"><button type="button" class="wb-tree-row is-file${isCurrent ? ' is-active' : ''}" style="padding-left:${indent + 12}px" data-wb-tree-file="${esc(node.path)}" title="${esc(node.path)}"><span class="wb-tree-icon">${WB_ICONS.file}</span><span class="wb-tree-name">${esc(node.name)}</span>${badge}</button></li>`;
+      return `<li role="treeitem" aria-selected="${isCurrent ? 'true' : 'false'}"><button type="button" class="wb-tree-row is-file${isCurrent ? ' is-active' : ''}" style="padding-left:${indent + 12}px" data-wb-tree-file="${esc(node.path)}"${node.gitStatus === 'D' || this.wbTreeData?.fromArchive ? ' data-path-copy-only' : ''} title="${esc(node.path)}"><span class="wb-tree-icon">${WB_ICONS.file}</span><span class="wb-tree-name">${esc(node.name)}</span>${badge}</button></li>`;
     }).join('')}</ul>`;
   }
 
   private activateWorkbenchTab(tabId: string): void {
     if (!this.workbench.tabs.some(tab => tab.id === tabId)) return;
-    this.wbOpenMenuOpen = false;
     this.setWorkbenchState({ ...this.workbench, open: true, activeTabId: tabId });
   }
 
@@ -11178,12 +11240,12 @@ export class CockpitApp {
     this.wbSavingPromises.delete(tabId);
     if (target.kind === 'diff') this.diffRequest++;
     else if (target.kind === 'delegation') this.delegationRequest++;
-    else { this.fileRequest++; this.fileDiffRequest++; }
-    this.wbOpenMenuOpen = false;
+    else if (target.kind !== 'preview') { this.fileRequest++; this.fileDiffRequest++; }
     const next = closeWorkbenchTab(this.workbench, tabId);
     this.setWorkbenchState(next);
     if (!next.open) {
       if (target.kind === 'file' && this.fileTrigger?.isConnected) this.fileTrigger.focus();
+      else if (target.kind === 'preview') this.root.querySelector<HTMLElement>('[data-session-preview]')?.focus();
       else if (target.kind === 'diff') {
         (this.diffTrigger?.isConnected ? this.diffTrigger : this.root.querySelector<HTMLElement>('[data-session-overview-toggle]'))?.focus();
       }
@@ -11208,7 +11270,6 @@ export class CockpitApp {
     this.delegationRequest++;
     this.fileRequest++;
     this.fileDiffRequest++;
-    this.wbOpenMenuOpen = false;
     this.setWorkbenchState(createWorkbenchState());
     if (active?.kind === 'file' && this.fileTrigger?.isConnected) this.fileTrigger.focus();
     else if (active?.kind === 'diff') {
@@ -11441,9 +11502,11 @@ export class CockpitApp {
     const viewMode: PatchDiffViewMode = activeTab?.viewMode ?? 'unified';
     const filesCollapsed = Boolean(activeTab?.filesCollapsed);
     const patch = current ? (this.diffExpanded ? current.patch : current.patch.slice(0, DIFF_PREVIEW_LENGTH)) : '';
-    const binary = Boolean(current?.files.find(file => file.path === current.selectedFile)?.binary);
+    const selectedMeta = current?.files.find(file => file.path === current.selectedFile);
+    const binary = Boolean(selectedMeta?.binary);
     const parsed = current && !binary && patch ? parseUnifiedPatch(patch) : undefined;
     const useCmDiff = Boolean(!isJsdomEnvironment() && parsed?.hasHunks);
+    const newLine = parsed?.lines.find(line => line.kind === 'add')?.newLine;
     const key = JSON.stringify([
       activeTab?.delegationId,
       activeTab?.delegationTitle,
@@ -11451,6 +11514,7 @@ export class CockpitApp {
       current?.round,
       current?.scope,
       current?.selectedFile,
+      selectedMeta?.status, binary, newLine,
       current?.truncated,
       current?.fromArchive,
       this.diff?.reason,
@@ -11499,10 +11563,9 @@ export class CockpitApp {
       const numsHtml = file.binary
         ? '<span class="is-zero">二进制</span>'
         : `${file.additions > 0 ? `<span class="is-add">+${file.additions}</span>` : ''}${file.deletions > 0 ? `<span class="is-del">−${file.deletions}</span>` : ''}${file.additions === 0 && file.deletions === 0 ? '<span class="is-zero">0</span>' : ''}`;
-      return `<button class="session-diff-file-btn" type="button" data-session-diff-file="${index}" aria-pressed="${file.path === current.selectedFile}" title="${esc(file.path)}"${this.online && !this.busy ? '' : ' disabled'}><span class="session-diff-file-top"><span class="wb-git-badge is-${esc(badgeClass)}">${esc(file.status)}</span><span class="session-diff-fname">${esc(name)}</span><span class="session-diff-fnums n">${numsHtml}</span></span>${dir ? `<span class="session-diff-fdir">${esc(dir)}</span>` : ''}</button>`;
+      return `<button class="session-diff-file-btn" type="button" data-session-diff-file="${index}" ${diffPathData(file, current, newLine)} aria-pressed="${file.path === current.selectedFile}" title="${esc(file.path)}"${this.online && !this.busy ? '' : ' disabled'}><span class="session-diff-file-top"><span class="wb-git-badge is-${esc(badgeClass)}">${esc(file.status)}</span><span class="session-diff-fname">${esc(name)}</span><span class="session-diff-fnums n">${numsHtml}</span></span>${dir ? `<span class="session-diff-fdir">${esc(dir)}</span>` : ''}</button>`;
     }).join('') || '<p class="setup-note wb-tree-note">没有文件改动</p>';
 
-    const selectedMeta = current.files.find(file => file.path === current.selectedFile);
     const selectedStats = selectedMeta && !selectedMeta.binary
       ? `<span class="session-diff-bar-stats n">${selectedMeta.additions > 0 ? `<span class="is-add">+${selectedMeta.additions}</span>` : ''}${selectedMeta.deletions > 0 ? `<span class="is-del">−${selectedMeta.deletions}</span>` : ''}</span>`
       : '';
@@ -11510,7 +11573,7 @@ export class CockpitApp {
       ? `<span class="wb-diff-seg" role="group" aria-label="对比布局"><button type="button" class="wb-seg-btn${viewMode === 'unified' ? ' is-active' : ''}" data-session-diff-view="unified" aria-pressed="${viewMode === 'unified' ? 'true' : 'false'}">行内</button><button type="button" class="wb-seg-btn${viewMode === 'split' ? ' is-active' : ''}" data-session-diff-view="split" aria-pressed="${viewMode === 'split' ? 'true' : 'false'}">分栏</button></span>`
       : '';
     const readerHeadHtml = current.selectedFile !== undefined
-      ? `<div class="session-diff-reader-head"><span class="session-diff-reader-path" title="${esc(current.selectedFile)}"><code>${esc(current.selectedFile)}</code>${selectedStats}</span><span class="session-diff-reader-actions">${viewSegHtml}<button class="btn-line wb-tool-btn" type="button" data-file-open-path="${esc(current.selectedFile)}">打开文件</button></span></div>`
+      ? `<div class="session-diff-reader-head" ${selectedMeta ? diffPathData(selectedMeta, current, newLine) : ''}><span class="session-diff-reader-path" title="${esc(current.selectedFile)}"><code>${esc(current.selectedFile)}</code>${selectedStats}</span><span class="session-diff-reader-actions">${viewSegHtml}<button class="btn-line wb-tool-btn" type="button" data-file-open-path="${esc(current.selectedFile)}">打开文件</button></span></div>`
       : '';
     const highlighted = useCmDiff
       ? ''
@@ -13547,8 +13610,17 @@ export class CockpitApp {
     };
     confirmDialogEl?.addEventListener('pointerdown', trackConfirmBackdrop, { signal });
     confirmDialogEl?.addEventListener('mousedown', trackConfirmBackdrop, { signal });
+    this.root.addEventListener('auxclick', event => {
+      const link = (event.target as Element).closest?.<HTMLAnchorElement>('a[data-link-kind]');
+      // 文件引用只能由工作台处理；浏览器会把 // 开头的路径当作网络地址。
+      if (link && (link.dataset.linkKind === 'file' || this.sessionOpen.preview.copyOnly(link.href))) event.preventDefault();
+    }, { signal });
     this.root.addEventListener('contextmenu', event => {
       if (this.projectMenu) this.closeProjectMenu();
+      if (this.activeView === 'sessions' && this.sessionOpen.context(event)) {
+        if (this.contextMenu) this.closeContextMenu();
+        return;
+      }
       const button = (event.target as Element).closest?.<HTMLElement>('[data-cockpit-nav] [data-session]');
       if (!button) {
         if (this.contextMenu) this.closeContextMenu();
@@ -13619,10 +13691,6 @@ export class CockpitApp {
         this.sessionOverviewOpen = false;
         this.render();
       }
-      if (this.wbOpenMenuOpen && !(event.target as Element).closest?.('.wb-open-anchor')) {
-        this.wbOpenMenuOpen = false;
-        this.renderFile();
-      }
       if (this.collabPopoverScope && !(event.target as Element).closest?.('[data-collab-control]')) {
         const prev = this.collabPopoverScope;
         this.collabPopoverScope = null;
@@ -13656,6 +13724,7 @@ export class CockpitApp {
       }
       if (anchor && !anchor.hasAttribute('download')) { event.preventDefault(); this.openLink(anchor); return; }
       if (!target || target.hasAttribute('disabled')) return;
+      if (this.activeView === 'sessions' && this.sessionOpen.click(target)) return;
       if (target.hasAttribute('data-code-copy')) { void this.copyCodeBlock(target as HTMLButtonElement); return; }
       if (target.dataset.slashIdx !== undefined) {
         this.slashCtrl.executeRow(Number(target.dataset.slashIdx), 'enter');
@@ -13772,6 +13841,8 @@ export class CockpitApp {
       }
       if (target.hasAttribute('data-session-more-toggle')) {
         this.sessionMoreMenuOpen = !this.sessionMoreMenuOpen;
+        if (this.sessionMoreMenuOpen && this.terminal.available && this.terminal.openWithResult
+          && this.current && !isWorktreeUnloaded(this.current) && terminalEngine(this.data, this.current)) this.ensureExternalApps();
         if (!this.sessionMoreMenuOpen) this.escapeOptions = false;
         this.sessionOverviewOpen = false;
         this.contextPopoverOpen = false;
@@ -14188,20 +14259,8 @@ export class CockpitApp {
       if (target.hasAttribute('data-wb-toggle-diff')) { void this.toggleFileDiffMode(); return; }
       if (target.dataset.wbDiffMode === 'unified' || target.dataset.wbDiffMode === 'split') { this.setFileDiffMode(target.dataset.wbDiffMode); return; }
       if (target.hasAttribute('data-wb-find')) { this.editorHost?.openSearch(); return; }
-      if (target.hasAttribute('data-wb-open-menu-toggle')) {
-        this.wbOpenMenuOpen = !this.wbOpenMenuOpen;
-        if (this.wbOpenMenuOpen) this.ensureExternalApps();
-        this.renderFile();
-        return;
-      }
-      if (target.dataset.wbOpenApp) {
-        const app = target.dataset.wbOpenApp as ExternalFileApp;
-        void this.openFileWithApp(app);
-        return;
-      }
       if (target.dataset.fileOpenPath !== undefined) { void this.openFile({ path: target.dataset.fileOpenPath }, target); return; }
       if (target.hasAttribute('data-file-close')) { this.closeFile(); return; }
-      if (target.dataset.fileNative) { void this.openFileWithApp(target.dataset.fileNative === 'reveal' ? 'finder' : 'default'); return; }
       if (target.hasAttribute('data-file-rendered')) {
         const rendered = target.dataset.fileRendered === 'true';
         this.updateActiveFileTab(tab => ({ ...tab, rendered }));
@@ -14268,17 +14327,25 @@ export class CockpitApp {
         }
         this.closeContextMenu();
         const rect = target.getBoundingClientRect();
-        this.projectMenu = { projectId, projectName, x: Math.round(rect.left), y: Math.round(rect.bottom + 4) };
+        const workspaceDir = cockpitProjects(this.data).find(p => p.id === projectId)?.workspaceDir;
+        this.projectMenu = { projectId, projectName, workspaceDir, x: Math.round(rect.left), y: Math.round(rect.bottom + 4) };
+        if (this.isLocalCore()) this.ensureExternalApps();
         this.projectMenuKey = '';
         this.renderProjectMenu();
         return;
       }
+      if (target.hasAttribute('data-project-copy-path')) {
+        const path = this.projectMenu?.workspaceDir;
+        this.closeProjectMenu();
+        if (path) this.sessionOpen.copy(path, '已复制项目路径');
+        return;
+      }
       if (target.dataset.projectMenuAction) {
         const menuState = this.projectMenu;
-        const action = target.dataset.projectMenuAction as 'new-session' | 'cleanup-worktrees' | 'relocate' | 'reveal' | 'terminal' | 'rename' | 'settings' | 'remove';
+        const action = target.dataset.projectMenuAction as 'new-session' | 'cleanup-worktrees' | 'relocate' | 'reveal' | 'editor' | 'terminal' | 'rename' | 'settings' | 'remove';
         this.closeProjectMenu();
         if (menuState && action !== 'new-session' && action !== 'cleanup-worktrees') {
-          this.runProjectMenuAction(action, menuState.projectId, menuState.projectName);
+          this.runProjectMenuAction(action, menuState.projectId, menuState.projectName, menuState.workspaceDir);
           return;
         }
         if (!menuState) return;
@@ -14767,6 +14834,11 @@ export class CockpitApp {
       if (target.hasAttribute('data-session-escape') && this.current) { if (!this.isLocalCore()) return; this.escapeOptions = true; this.render(); }
       if (target.hasAttribute('data-session-escape-mode') && this.current) { if (!this.isLocalCore()) return; this.sessionMoreMenuOpen = false; this.escapeOptions = false; void this.escapeToTerminal(this.current, target.dataset.sessionEscapeMode as 'now' | 'wait' | 'interrupt'); }
       if (target.hasAttribute('data-session-terminal') && this.current) void this.openTerminal(this.current);
+      if (target.hasAttribute('data-session-copy-command')) {
+        const command = target.closest('.session-recovery')?.querySelector('.session-handoff-command')?.textContent;
+        if (command) this.sessionOpen.copy(command, '已复制续接命令');
+        return;
+      }
       if (target.hasAttribute('data-session-resume') && this.current) { const item = this.current; void this.action(async () => { await this.client.resumeSession(item.workItem.id, item.stage.id, item.stage.attempts); }); }
       if (target.hasAttribute('data-session-restart') && this.current) { const item = this.current; void this.action(async () => { await this.client.restartSession(item.workItem.id, item.stage.id, item.stage.attempts); }); }
       if ((target.hasAttribute('data-round-retry') || target.dataset.roundRetrySwitch) && this.current) {
@@ -16479,6 +16551,7 @@ export class CockpitApp {
     }, { signal });
     document.addEventListener('keydown', event => {
       const targetEl = eventTargetElement(event.target);
+      if (this.activeView === 'sessions' && !this.confirmDialog && this.sessionOpen.shortcut(event)) return;
       if (targetEl?.matches?.('[data-session-palette] input')) {
         if (consumeImeKeyEvent(event, { target: targetEl })) return;
         if (event.key === 'Enter') {
@@ -16625,9 +16698,9 @@ export class CockpitApp {
           this.headerCustomModel.open = false;
           this.render();
         }
-        if (this.wbOpenMenuOpen) { this.wbOpenMenuOpen = false; this.renderFile(); return; }
         if (!event.defaultPrevented && !(event.target as Element | null)?.closest?.('.cm-search')) {
-          if (!this.closeFile() && !this.closeDelegationWorkbench()) this.closeDiff();
+          if (activeWorkbenchTab(this.workbench)?.kind === 'preview') this.closeWorkbenchTabById(previewTabId());
+          else if (!this.closeFile() && !this.closeDelegationWorkbench()) this.closeDiff();
         }
         if (this.disarmSwitch()) return;
       }
@@ -16802,12 +16875,13 @@ export class CockpitApp {
 
   /** 点了回复里的链接：网页交给系统浏览器，文件在查看框里打开，回复里的图片直接放大 */
   private openLink(anchor: HTMLAnchorElement): void {
-    const kind = anchor.dataset.linkKind;
-    const target = kind === 'file' && anchor.dataset.filePath !== undefined
-      ? { kind: 'file' as const, path: anchor.dataset.filePath, ...(anchor.dataset.fileLine ? { line: Number(anchor.dataset.fileLine) } : {}), ...(anchor.dataset.fileEnd ? { endLine: Number(anchor.dataset.fileEnd) } : {}) }
-      : classifyHref(anchor.getAttribute('href') ?? '');
+    const ref = fileLinkRef(anchor);
+    const target = ref ? { kind: 'file' as const, ...ref } : classifyHref(anchor.getAttribute('href') ?? '');
     if (target.kind === 'web') {
-      void this.opener.url(target.url).catch(error => { this.error = `打开链接失败：${(error as Error).message ?? error}`; this.render(); });
+      void this.sessionOpen.preview.openLink(target.url, url => this.opener.url(url)).catch(error => {
+        if (this.lifetime.signal.aborted) return;
+        this.error = `打开链接失败：${(error as Error).message ?? error}`; this.render();
+      });
       return;
     }
     if (target.kind !== 'file') return;
@@ -17228,8 +17302,7 @@ export class CockpitApp {
     this.fileDiffRequest++;
     const fromFileView = Boolean(trigger?.closest('[data-session-file]'));
     if (trigger && !fromFileView) this.fileTrigger = trigger;
-    this.ensureExternalApps();
-    this.wbOpenMenuOpen = false;
+    if (!isWorktreeUnloaded(item)) this.ensureExternalApps();
 
     const initialId = fileTabId(ref.path);
     const existingDirty = this.workbench.tabs.find(
@@ -17238,7 +17311,7 @@ export class CockpitApp {
     if (existingDirty) {
       const updated: WorkbenchFileTab = { ...existingDirty, ref, ...(ref.line ? { rendered: false } : {}) };
       this.setWorkbenchState(upsertWorkbenchTab(this.workbench, updated));
-      if (ref.line) this.editorHost?.scrollToLine(ref.line, ref.endLine);
+      if (ref.line) this.editorHost?.scrollToLine(ref.line, ref.endLine, ref.column);
       this.root.querySelector<HTMLElement>('[data-session-file]:not([hidden])')?.focus({ preventScroll: true });
       return;
     }
@@ -17299,7 +17372,7 @@ export class CockpitApp {
     target.hidden = false;
 
     if (!target.querySelector('[data-wb-file-chrome]')) {
-      target.innerHTML = `<div class="wb-file-chrome" data-wb-file-chrome></div><div class="session-file-body" data-wb-file-body><div class="wb-file-static" data-wb-file-static></div><div class="wb-editor-host" data-wb-editor-host hidden></div><div class="wb-quote-bar" data-wb-quote-bar hidden></div><div class="wb-undo-capsule" data-wb-undo-capsule hidden><button type="button" class="wb-capsule-btn" data-wb-undo aria-label="撤销" title="撤销（⌘Z）">${WB_ICONS.undo}</button><button type="button" class="wb-capsule-btn" data-wb-redo aria-label="重做" title="重做（⇧⌘Z）">${WB_ICONS.redo}</button></div></div>`;
+      target.innerHTML = `<div class="wb-file-chrome" data-wb-file-chrome></div><div class="desktop-context-menu" role="menu" data-wb-open-menu hidden></div><div class="session-file-body" data-wb-file-body><div class="wb-file-static" data-wb-file-static></div><div class="wb-editor-host" data-wb-editor-host hidden></div><div class="wb-quote-bar" data-wb-quote-bar hidden></div><div class="wb-undo-capsule" data-wb-undo-capsule hidden><button type="button" class="wb-capsule-btn" data-wb-undo aria-label="撤销" title="撤销（⌘Z）">${WB_ICONS.undo}</button><button type="button" class="wb-capsule-btn" data-wb-redo aria-label="重做" title="重做（⇧⌘Z）">${WB_ICONS.redo}</button></div></div>`;
     }
     const chromeEl = target.querySelector<HTMLElement>('[data-wb-file-chrome]')!;
     const staticEl = target.querySelector<HTMLElement>('[data-wb-file-static]')!;
@@ -17316,7 +17389,10 @@ export class CockpitApp {
     const markdown = result?.kind === 'text' && /\.(md|markdown|mdx)$/i.test(result.path);
     const useEditor = Boolean(!state.error && result && result.kind === 'text' && !(markdown && state.rendered));
     const canOpenNative = Boolean(this.opener.canOpenPaths && this.current?.session.worktree && !unloaded && result);
-    const { editable, readOnlyReason } = this.canEditFileTab(state);
+    const { editable, readOnlyReason: reason } = this.canEditFileTab(state);
+    const previewControl = this.sessionOpen.previewHost.fileControl(state);
+    const staticPreview = previewControl?.html ?? '';
+    const readOnlyReason = previewControl?.disabledReason ?? reason;
 
     const toggleMd = markdown
       ? `<button class="btn-line wb-tool-btn" type="button" data-file-rendered="${state.rendered ? 'false' : 'true'}">${state.rendered ? '看源码' : '看排版'}</button>`
@@ -17334,8 +17410,8 @@ export class CockpitApp {
     const findBtn = useEditor
       ? `<button class="wb-icon-btn" type="button" data-wb-find aria-label="在文件中查找" title="在文件中查找（⌘F）">${WB_ICONS.search}</button>`
       : '';
-    const openMenu = canOpenNative
-      ? `<span class="wb-open-anchor"><button class="btn-line wb-tool-btn wb-open-trigger${this.wbOpenMenuOpen ? ' is-open' : ''}" type="button" data-wb-open-menu-toggle aria-expanded="${this.wbOpenMenuOpen ? 'true' : 'false'}" aria-haspopup="menu">打开 ${WB_ICONS.chevronDown}</button><div class="wb-open-menu" data-wb-open-menu role="menu"${this.wbOpenMenuOpen ? '' : ' hidden'}><button class="wb-open-menu-item" type="button" role="menuitem" data-file-native="reveal" data-wb-open-app="finder">在 Finder 中显示</button>${directory ? '' : '<button class="wb-open-menu-item" type="button" role="menuitem" data-file-native="open" data-wb-open-app="default">用默认应用打开</button>'}${this.availableExternalApps.includes('vscode') ? '<button class="wb-open-menu-item" type="button" role="menuitem" data-wb-open-app="vscode">在 VS Code 中打开</button>' : ''}${this.availableExternalApps.includes('cursor') ? '<button class="wb-open-menu-item" type="button" role="menuitem" data-wb-open-app="cursor">在 Cursor 中打开</button>' : ''}</div></span>`
+    const openMenu = result || ref.path
+      ? `<button class="btn-line wb-tool-btn wb-open-trigger" type="button" data-wb-open-menu-toggle aria-expanded="false" aria-haspopup="menu">${canOpenNative ? '打开' : '复制路径'}${menuIcon('down')}</button>`
       : '';
     const closeBtn = `<button class="wb-icon-btn" type="button" data-file-close aria-label="关闭文件" title="关闭当前标签页">${WB_ICONS.close}</button>`;
 
@@ -17359,17 +17435,18 @@ export class CockpitApp {
       state.id, result?.path ?? ref.path, result?.kind ?? '',
       result?.kind === 'directory' ? result.entries.length : result?.size ?? 0,
       result?.kind === 'text' ? Boolean(result.truncated) : false,
-      ref.line ?? 0, ref.endLine ?? 0,
+      ref.line ?? 0, ref.column ?? 0, ref.endLine ?? 0,
       state.rendered, state.diffMode, Boolean(state.diffLoading),
       Boolean(state.dirty), Boolean(state.saving), this.wbAutoSave,
       editable, readOnlyReason ?? '',
       Boolean(state.conflict), Boolean(state.conflictViewingDiff), Boolean(state.externalUpdatePending),
       state.saveError ?? '', state.note ?? '', state.diffNote ?? '',
-      canOpenNative, this.wbOpenMenuOpen, this.availableExternalApps, unloaded, isGitRepo,
+      canOpenNative, this.sessionOpen.apps.ready, unloaded, isGitRepo, Boolean(staticPreview),
     ]);
     if (chromeEl.dataset.chromeKey !== chromeKey) {
       chromeEl.dataset.chromeKey = chromeKey;
-      chromeEl.innerHTML = `<div class="wb-crumb-row">${title}<span class="wb-crumb-right">${meta ? `<span class="wb-crumb-meta n">${esc(meta)}</span>` : ''}${closeBtn}</span></div><div class="wb-file-toolbar"><span class="session-file-actions">${toggleMd}${saveControls}${diffToggle}${diffModeSeg}<span class="wb-actions-spacer"></span>${findBtn}${openMenu}</span></div>${statusNote ? `<p class="setup-note wb-meta-line" role="status">${esc(statusNote)}</p>` : ''}${readOnlyBanner}${conflictBanner}${externalBanner}`;
+      this.sessionOpen.prepareToolbar(target.querySelector<HTMLElement>('[data-wb-open-menu]')!, this.current!, state);
+      chromeEl.innerHTML = `<div class="wb-crumb-row">${title}<span class="wb-crumb-right">${meta ? `<span class="wb-crumb-meta n">${esc(meta)}</span>` : ''}${closeBtn}</span></div><div class="wb-file-toolbar"><span class="session-file-actions">${toggleMd}${saveControls}${diffToggle}${diffModeSeg}<span class="wb-file-tools">${staticPreview}${findBtn}${openMenu}</span></span></div>${statusNote ? `<p class="setup-note wb-meta-line" role="status">${esc(statusNote)}</p>` : ''}${readOnlyBanner}${conflictBanner}${externalBanner}`;
     }
 
     if (useEditor && result?.kind === 'text') {
@@ -17390,6 +17467,7 @@ export class CockpitApp {
         readOnly: !editable,
         lineWrap: true,
         targetLine: ref.line,
+        targetColumn: ref.column,
         targetEndLine: ref.endLine,
         flashLines: state.flashChangedLines,
         originalDoc: effectiveOriginal,
@@ -17403,6 +17481,7 @@ export class CockpitApp {
         hostKey,
         editable,
         ref.line ?? 0,
+        ref.column ?? 0,
         ref.endLine ?? 0,
         effectiveDiffMode,
         effectiveOriginal?.length ?? -1,
@@ -17528,47 +17607,6 @@ export class CockpitApp {
     const active = activeWorkbenchTab(this.workbench);
     if (active?.kind !== 'file' || active.originalContent === undefined) return;
     this.updateActiveFileTab(tab => ({ ...tab, diffMode: mode }));
-  }
-
-  /** 在 Finder 中显示，或用默认应用 / VS Code / Cursor 打开（可执行文件由 Rust 降级为在 Finder 中显示） */
-  private async openFileWithApp(app: ExternalFileApp): Promise<void> {
-    const active = activeWorkbenchTab(this.workbench);
-    const worktree = this.current?.session.worktree;
-    this.wbOpenMenuOpen = false;
-    if (active?.kind !== 'file' || !active.result || !worktree) {
-      this.renderFile();
-      return;
-    }
-    if (!this.opener.canOpenPaths) {
-      this.updateActiveFileTab(tab => ({ ...tab, note: '远端主机不支持直接调用本机外部应用。' }));
-      return;
-    }
-    const tabId = active.id;
-    const targetPath = active.result.path;
-    let note: string;
-    try {
-      const outcome = (app === 'finder' || app === 'default')
-        ? await this.opener.path(worktree, targetPath, app === 'finder')
-        : this.opener.openWithApp
-          ? await this.opener.openWithApp(worktree, targetPath, app)
-          : await this.opener.path(worktree, targetPath, false);
-      note = outcome === 'revealed' && app !== 'finder' ? '这个文件可能会被执行，已改为在 Finder 中显示。' : '';
-    } catch (error) {
-      note = `打开失败：${(error as Error).message ?? error}`;
-    }
-    const currentTab = this.workbench.tabs.find(tab => tab.kind === 'file' && tab.id === tabId);
-    if (!currentTab) return;
-    this.workbench = {
-      ...this.workbench,
-      tabs: this.workbench.tabs.map(tab => {
-        if (tab.kind !== 'file' || tab.id !== tabId) return tab;
-        const next: WorkbenchFileTab = { ...tab };
-        if (note) next.note = note;
-        else delete next.note;
-        return next;
-      }),
-    };
-    this.renderWorkbench();
   }
 
   /** worktree 里一张图片的 blob: 预览地址（LRU 限容并释放旧 URL） */
@@ -17814,7 +17852,8 @@ export class CockpitApp {
     const project = cockpitProjects(this.data).find(candidate => candidate.id === projectId);
     const legacyCount = project?.legacyCleanupCount ?? 0;
     const missing = project?.pathExists === false;
-    const native = this.canOpenProjectNatively();
+    const native = this.opener.canOpenPaths && this.isLocalCore() && this.projectMenu.workspaceDir
+      ? this.sessionOpen.apps.projectChoices() : undefined;
     const hasHooks = Boolean(project?.worktree?.setupCommand?.trim() || project?.worktree?.cleanupCommand?.trim());
     const canRelocate = this.canAddRemoteProjects && !(this.isRemoteDevice && hasHooks);
     const nextKey = JSON.stringify([projectId, projectName, legacyCount, missing, native, canRelocate, x, y, this.online, this.busy]);
@@ -17829,8 +17868,10 @@ export class CockpitApp {
       missing ? relocate : '',
       row('new-session', '在此项目新建会话', '', missing),
       missing ? '' : relocate,
-      native ? row('reveal', '在 Finder 中显示', '', missing) : '',
-      native ? row('terminal', '在终端中打开', '', missing) : '',
+      native?.reveal ? row('reveal', '在访达中显示', '', missing) : '',
+      native?.editor ? row('editor', `用 ${esc(native.editor.label)} 打开`, '', missing) : '',
+      native?.terminal || native?.legacyTerminal ? row('terminal', native.terminal ? `在 ${esc(native.terminal.label)} 中打开` : '在终端中打开', '', missing) : '',
+      this.projectMenu.workspaceDir ? '<button type="button" class="cockpit-menu-row cockpit-context-item" role="menuitem" data-project-copy-path>复制项目路径</button>' : '',
       row('rename', '重命名…'),
       row('settings', '项目设置…'),
       row('cleanup-worktrees', '清理本项目 Worktree 与遗留分支…', countTag),
@@ -18049,21 +18090,15 @@ export class CockpitApp {
     this.syncProjectAddPathControls();
   }
 
-  /** 能在本机打开项目目录（Finder / 终端）：偃师 App 里、同机核心且外壳提供了这些命令 */
-  private canOpenProjectNatively(): boolean {
-    return this.opener.canOpenPaths && this.isLocalCore()
-      && typeof this.opener.openProjectInFinder === 'function' && typeof this.opener.openProjectInTerminal === 'function';
-  }
-
   /** 项目 ⋯ 菜单里除「新建会话」「清理」以外的动作 */
-  private runProjectMenuAction(action: 'relocate' | 'reveal' | 'terminal' | 'rename' | 'settings' | 'remove', projectId: string, projectName: string): void {
+  private runProjectMenuAction(action: 'relocate' | 'reveal' | 'editor' | 'terminal' | 'rename' | 'settings' | 'remove', projectId: string, projectName: string, workspaceDir?: string): void {
     const project = cockpitProjects(this.data).find(candidate => candidate.id === projectId);
     if (!project || !this.online || this.busy) return;
-    if (action === 'reveal' || action === 'terminal') {
-      if (!project.workspaceDir || project.pathExists === false) return;
-      const open = action === 'reveal' ? this.opener.openProjectInFinder : this.opener.openProjectInTerminal;
-      void open?.call(this.opener, project.workspaceDir).catch(error => {
-        this.showProjectNotice(`${action === 'reveal' ? '没有在 Finder 中打开' : '没有在终端中打开'}：${(error as Error).message}`, 'error');
+    if (action === 'reveal' || action === 'terminal' || action === 'editor') {
+      if (!this.isLocalCore() || !workspaceDir || workspaceDir !== project.workspaceDir || project.pathExists === false) return;
+      void this.sessionOpen.apps.openProject(workspaceDir, action).catch(error => {
+        if (this.lifetime.signal.aborted) return;
+        this.showProjectNotice(`${action === 'terminal' ? '没有在终端中打开' : '无法打开项目'}：${(error as Error).message}`, 'error');
       });
       return;
     }

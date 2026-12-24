@@ -17,9 +17,55 @@ const LAUNCHD_CORE_LABEL: &str = "local.agent-os.core";
 mod app_updater;
 mod core_supervisor;
 mod local_cli;
+mod local_ports;
 mod notifications;
 mod open_external;
+mod preview_webview;
 mod session_terminal;
+
+use preview_webview::{Freeze, PreviewRegistry};
+
+/// 只信任主界面的实际来源。名单中的开发端口不能泛化为其他本机服务。
+fn is_trusted_main_caller(label: &str, url: &str, dev_mode: bool) -> bool {
+    if label != "main" || url.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(origin) = tauri::Url::parse(url) else {
+        return false;
+    };
+    if !origin.username().is_empty() || origin.password().is_some() || url.trim() != url {
+        return false;
+    }
+    match (origin.scheme(), origin.host_str(), origin.port()) {
+        ("tauri", Some("localhost"), None) => true,
+        #[cfg(any(target_os = "windows", target_os = "android"))]
+        ("http" | "https", Some("tauri.localhost"), None) => true,
+        ("http", Some("localhost" | "127.0.0.1"), Some(1420)) => dev_mode,
+        _ => false,
+    }
+}
+
+fn require_trusted_main_webview(webview: &tauri::Webview) -> Result<(), &'static str> {
+    const DENIED: &str = "UNTRUSTED_WEBVIEW: 仅可信主界面可调用本机命令";
+    let url = webview.url().map_err(|_| DENIED)?;
+    let dev = cfg!(debug_assertions) && tauri::is_dev();
+    is_trusted_main_caller(webview.label(), url.as_str(), dev)
+        .then_some(())
+        .ok_or(DENIED)
+}
+
+/// 在解析任何自定义命令参数之前统一拦截；调用者来自 IPC 消息，不接受 JS 自报的标签或 URL。
+fn trusted_main_handler(
+    handler: impl Fn(tauri::ipc::Invoke) -> bool,
+) -> impl Fn(tauri::ipc::Invoke) -> bool {
+    move |invoke| {
+        if let Err(error) = require_trusted_main_webview(invoke.message.webview_ref()) {
+            invoke.resolver.reject(error);
+            return true;
+        }
+        handler(invoke)
+    }
+}
 
 /// 解析文件夹选择器默认打开目录：仅采纳绝对路径且存在的目录（缺失时退回其存在的父目录，便于失联目录重定位）
 fn resolve_picker_default_dir(default_path: Option<&str>) -> Option<PathBuf> {
@@ -102,18 +148,52 @@ async fn open_project_in_finder(workspace_dir: String) -> Result<(), String> {
         .await.map_err(|_| "打开 Finder 已中断".to_string())?
 }
 
-/// 在系统终端中打开并切换到本地项目目录
 #[tauri::command]
-async fn open_project_in_terminal(workspace_dir: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || session_terminal::open_project(&workspace_dir))
+async fn open_project_with_app(workspace_dir: String, app: String) -> Result<&'static str, String> {
+    tauri::async_runtime::spawn_blocking(move || open_external::open_project_with_app(&workspace_dir, &app))
+        .await.map_err(|_| "打开项目已中断".to_string())?
+}
+
+/// 目录打开不交出会话，也不需要 AppleEvents 自动化权限。
+#[tauri::command]
+async fn open_project_in_terminal(workspace_dir: String, terminal_app: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || session_terminal::open_project(&workspace_dir, terminal_app.as_deref()))
         .await.map_err(|_| "打开终端已中断".to_string())?
 }
 
-/// The core has already handed off its processes; only the three supported resume commands are allowed.
 #[tauri::command]
-async fn open_session_terminal(engine: String, worktree: String, session_id: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || session_terminal::open(&engine, &worktree, &session_id))
-        .await.map_err(|_| "打开终端已中断，可复制续接命令手动运行。".to_string())?
+async fn open_worktree_in_terminal(
+    worktree: String,
+    relative_path: Option<String>,
+    terminal_app: Option<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        session_terminal::open_worktree(&worktree, relative_path.as_deref(), terminal_app.as_deref())
+    })
+    .await
+    .map_err(|_| "打开终端已中断".to_string())?
+}
+
+/// 核心已确认交出后才能请求续接。未指定终端和 cwd 时保持旧的 Terminal + worktree 行为。
+#[tauri::command]
+async fn open_session_terminal(
+    engine: String,
+    worktree: String,
+    session_id: String,
+    cwd_relative: Option<String>,
+    terminal_app: Option<String>,
+) -> Result<session_terminal::TerminalResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        session_terminal::open(
+            &engine,
+            &worktree,
+            &session_id,
+            cwd_relative.as_deref(),
+            terminal_app.as_deref(),
+        )
+    })
+    .await
+    .map_err(|_| "打开终端已中断，可复制续接命令手动运行。".to_string())?
 }
 
 /// 用默认浏览器 / 邮件应用打开网址；只认 http、https、mailto（见 open_external.rs）
@@ -128,17 +208,39 @@ async fn open_worktree_path(worktree: String, path: String, reveal: bool) -> Res
     tauri::async_runtime::spawn_blocking(move || open_external::open_path(&worktree, &path, reveal)).await.map_err(|_| "打开文件已中断".to_string())?
 }
 
-/// 按白名单外部应用（finder / default / vscode / cursor）打开会话 worktree 里的文件或目录
+/// 兼容旧版工作台的无行列号入口。
 #[tauri::command]
 async fn open_worktree_path_with_app(worktree: String, path: String, app: String) -> Result<&'static str, String> {
     tauri::async_runtime::spawn_blocking(move || open_external::open_path_with_app(&worktree, &path, &app))
         .await.map_err(|_| "打开文件已中断".to_string())?
 }
 
-/// 探测本机可用的外部应用列表（固定含 finder / default，按需包含 vscode / cursor）
 #[tauri::command]
+async fn open_worktree_target(
+    worktree: String,
+    path: String,
+    app: String,
+    line: Option<u32>,
+    column: Option<u32>,
+) -> Result<&'static str, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        open_external::open_worktree_target(&worktree, &path, &app, line, column)
+    })
+    .await
+    .map_err(|_| "打开目标已中断".to_string())?
+}
+
+/// 兼容旧菜单的四个应用 ID。
+#[tauri::command(async)]
 fn available_external_apps() -> Vec<&'static str> {
     open_external::available_external_apps()
+}
+
+#[tauri::command]
+async fn list_external_apps() -> Result<Vec<open_external::ExternalAppDescriptor>, String> {
+    tauri::async_runtime::spawn_blocking(open_external::list_external_apps)
+        .await
+        .map_err(|_| "探测外部应用已中断，请重试".to_string())
 }
 
 /// 仅在 Finder 中显示 Skill 目录或 SKILL.md（始终 `-R`，绝不直接执行）
@@ -371,6 +473,21 @@ async fn apply_app_update_and_relaunch(
     updater: tauri::State<'_, app_updater::AppUpdater>,
     supervisor: tauri::State<'_, core_supervisor::CoreSupervisor>,
 ) -> Result<(), String> {
+    preview_webview::on_main(app.clone(), |app, registry| {
+        registry.freeze_and_close_all(app, Freeze::Update)
+    }).await?;
+    let result = swap_and_relaunch(app.clone(), updater, supervisor).await;
+    if result.is_err() {
+        app.state::<PreviewRegistry>().update_failed();
+    }
+    result
+}
+
+async fn swap_and_relaunch(
+    app: tauri::AppHandle,
+    updater: tauri::State<'_, app_updater::AppUpdater>,
+    supervisor: tauri::State<'_, core_supervisor::CoreSupervisor>,
+) -> Result<(), String> {
     let up = updater.inner().clone();
     let sup = supervisor.inner().clone();
     let bundle = tauri::async_runtime::spawn_blocking(move || up.apply_staged_and_prepare_relaunch())
@@ -399,10 +516,25 @@ pub fn run() {
     let supervisor_for_setup = supervisor.clone();
     let supervisor_for_exit = supervisor.clone();
     let updater = app_updater::AppUpdater::new();
+    let preview_registry = PreviewRegistry::default();
 
     let builder = tauri::Builder::default()
         .manage(supervisor)
         .manage(updater)
+        .manage(local_ports::LocalPorts::default())
+        .manage(preview_registry)
+        .on_window_event(|window, event| {
+            let app = window.app_handle();
+            match event {
+                tauri::WindowEvent::CloseRequested { .. } if window.label() == "main" => {
+                    let _ = app.state::<PreviewRegistry>().freeze_and_close_all(app, Freeze::Exit);
+                }
+                tauri::WindowEvent::Destroyed if window.label().starts_with("preview-") => {
+                    app.state::<PreviewRegistry>().destroyed(app, window.label());
+                }
+                _ => {}
+            }
+        })
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
@@ -414,19 +546,36 @@ pub fn run() {
     #[cfg(not(target_os = "macos"))]
     let builder = builder.plugin(tauri_plugin_notification::init());
     let app = builder
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(trusted_main_handler(tauri::generate_handler![
             save_token,
             load_token,
             delete_token,
             detect_local_cli,
             pick_local_folders,
             open_project_in_finder,
+            open_project_with_app,
             open_project_in_terminal,
+            open_worktree_in_terminal,
             open_session_terminal,
             open_external_url,
             open_worktree_path,
             open_worktree_path_with_app,
+            open_worktree_target,
             available_external_apps,
+            list_external_apps,
+            local_ports::list_local_ports,
+            preview_webview::preview_open,
+            preview_webview::preview_open_static_html,
+            preview_webview::preview_capture_screenshot,
+            preview_webview::preview_navigate,
+            preview_webview::preview_go_back,
+            preview_webview::preview_go_forward,
+            preview_webview::preview_reload,
+            preview_webview::preview_set_viewport,
+            preview_webview::preview_set_always_on_top,
+            preview_webview::preview_focus,
+            preview_webview::preview_close,
+            preview_webview::preview_status,
             reveal_skill_path,
             restart_local_launchd_core,
             sidecar_core_status,
@@ -443,12 +592,13 @@ pub fn run() {
             notifications::request_notification_permission,
             notifications::send_native_notification,
             notifications::take_pending_notification_task,
-        ])
+        ]))
         .build(tauri::generate_context!())
         .expect("构建 Agent OS 指挥台失败");
 
-    app.run(move |_handle, event| {
+    app.run(move |handle, event| {
         if let tauri::RunEvent::Exit = event {
+            let _ = handle.state::<PreviewRegistry>().freeze_and_close_all(handle, Freeze::Exit);
             supervisor_for_exit.shutdown_permanently();
         }
     });
@@ -457,6 +607,50 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_manifest_handler_and_main_only_acl_match() {
+        let handler = include_str!("lib.rs")
+            .split_once("trusted_main_handler(tauri::generate_handler![").unwrap().1
+            .split_once(']').unwrap().0;
+        let commands: Vec<_> = handler.split(',').map(str::trim).filter(|s| !s.is_empty())
+            .map(|s| s.rsplit("::").next().unwrap()).collect();
+        let manifest: Vec<_> = include_str!("../build.rs")
+            .split_once("AppManifest::new().commands(&[").unwrap().1.split_once(']').unwrap().0
+            .split(',').map(|s| s.trim().trim_matches('"')).filter(|s| !s.is_empty()).collect();
+        assert_eq!(commands, manifest);
+        assert_eq!(commands.iter().collect::<HashSet<_>>().len(), commands.len());
+        let acl: serde_json::Value = serde_json::from_str(include_str!("../capabilities/main-commands.json")).unwrap();
+        assert_eq!(acl["webviews"], serde_json::json!(["main"]));
+        assert!(acl.get("remote").is_none() && acl.get("windows").is_none());
+        let permissions: Vec<_> = commands.iter().map(|s| format!("allow-{}", s.replace('_', "-"))).collect();
+        assert_eq!(acl["permissions"], serde_json::json!(permissions));
+    }
+
+    #[test]
+    fn only_main_on_the_app_origin_or_explicit_dev_server_can_invoke_commands() {
+        for dev in [true, false] {
+            assert!(is_trusted_main_caller("main", "tauri://localhost/index.html?x=1#session", dev));
+            for label in ["preview-1", "", "Main", "main-child"] {
+                assert!(!is_trusted_main_caller(label, "tauri://localhost/", dev));
+                assert!(!is_trusted_main_caller(label, "http://localhost:1420/", dev));
+            }
+            for url in ["http://localhost:1420", "http://127.0.0.1:1420/app"] {
+                assert_eq!(is_trusted_main_caller("main", url, dev), dev);
+            }
+            for url in [
+                "tauri://localhost.evil/", "tauri://external/", "tauri://localhost:1420/",
+                " tauri://localhost/", "tauri://local\nhost/", "https://tauri.localhost.evil/",
+                "tauri://user@localhost/", "http://localhost:1420@evil.example/",
+                "http://evil@localhost:1420/", "http://localhost.evil:1420/",
+                "http://localhost:14200/", "http://127.0.0.1:7420/", "http://[::1]:1420/",
+                "https://localhost:1420/", "https://example.org/tauri://localhost/",
+                "file:///index.html", "ipc://localhost/", "about:blank", "not a URL",
+            ] {
+                assert!(!is_trusted_main_caller("main", url, dev), "{url}");
+            }
+        }
+    }
 
     /// 真实读写 macOS 钥匙串：保存后能读回、能被系统 security 命令查到，删除后读不到
     #[test]

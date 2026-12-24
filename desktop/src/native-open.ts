@@ -17,6 +17,26 @@ export interface PickFoldersOptions {
 }
 
 export type ExternalFileApp = 'finder' | 'default' | 'vscode' | 'cursor';
+export type TerminalAppId = 'terminal' | 'ghostty' | 'iterm' | 'warp' | 'wezterm' | 'kitty' | 'alacritty';
+export type ExternalAppId = ExternalFileApp | 'finder-reveal' | 'finder-open'
+  | 'vscode-insiders' | 'zed' | 'windsurf' | 'antigravity' | 'xcode' | 'sublime'
+  | 'webstorm' | 'intellij' | 'pycharm' | 'goland' | 'rustrover'
+  | TerminalAppId | 'fork' | 'tower' | 'github-desktop' | 'sourcetree';
+
+export interface ExternalAppDescriptor {
+  id: ExternalAppId;
+  label: string;
+  category: 'filesystem' | 'editor' | 'terminal' | 'git';
+  openFile: boolean;
+  openDirectory: boolean;
+  gotoLine: boolean;
+  gotoColumn: boolean;
+  nativeResume: boolean;
+  copyOnly: boolean;
+  gitRootOnly: boolean;
+}
+
+export type OpenResult = 'opened' | 'revealed';
 
 export interface NativeOpener {
   /** 能否打开本机文件（只有偃师 App 里可以；浏览器调试时只能看预览） */
@@ -28,6 +48,9 @@ export interface NativeOpener {
   openWithApp?(worktree: string, path: string, app: ExternalFileApp): Promise<'opened' | 'revealed'>;
   /** 探测本机可用的外部应用白名单列表 */
   availableApps?(): Promise<ExternalFileApp[]>;
+  listExternalApps?(): Promise<ExternalAppDescriptor[]>;
+  openWorktreeTarget?(worktree: string, path: string, app: ExternalAppId, line?: number, column?: number): Promise<OpenResult>;
+  openProjectWithApp?(workspaceDir: string, app: ExternalAppId): Promise<OpenResult>;
   /** 仅在 Finder 中显示 Skill 根目录内的文件（始终 `-R`） */
   revealSkillPath?(root: string, path: string): Promise<'revealed'>;
   /** 打开系统原生文件夹选择器（支持多选；取消时返回空数组） */
@@ -35,7 +58,9 @@ export interface NativeOpener {
   /** 在 Finder 中打开本地项目目录 */
   openProjectInFinder?(workspaceDir: string): Promise<void>;
   /** 在系统终端中打开并切换到本地项目目录 */
-  openProjectInTerminal?(workspaceDir: string): Promise<void>;
+  openProjectInTerminal?(workspaceDir: string, terminalApp?: TerminalAppId): Promise<void>;
+  /** 只打开目录；会话交出后的续接由 SessionTerminal 独立处理。 */
+  openWorktreeInTerminal?(worktree: string, relativePath?: string, terminalApp?: TerminalAppId): Promise<void>;
 }
 
 /**
@@ -59,10 +84,25 @@ export function scopedOpener(base: NativeOpener, isLocal: () => boolean): Native
       if (!base.openWithApp) throw new Error('当前环境不支持用外部应用打开本机文件');
       return base.openWithApp(worktree, path, app);
     },
-    async availableApps() {
-      if (!isLocal() || !base.availableApps) return [];
-      return base.availableApps();
-    },
+    availableApps: base.availableApps && (async () => {
+      if (!isLocal()) return [];
+      const apps = await base.availableApps!();
+      return isLocal() ? apps : [];
+    }),
+    // 保留旧桥的能力形状，让调用方能区分「没有新命令」与「探测失败」。
+    listExternalApps: base.listExternalApps && (async () => {
+      if (!isLocal() || !base.canOpenPaths) return [];
+      const apps = await base.listExternalApps!();
+      return isLocal() ? apps : [];
+    }),
+    openWorktreeTarget: base.openWorktreeTarget && (async (worktree, path, app, line, column) => {
+      if (!isLocal()) throw remoteErr('用外部应用打开本机文件');
+      return base.openWorktreeTarget!(worktree, path, app, line, column);
+    }),
+    openProjectWithApp: base.openProjectWithApp && (async (workspaceDir, app) => {
+      if (!isLocal()) throw remoteErr('用外部应用打开项目');
+      return base.openProjectWithApp!(workspaceDir, app);
+    }),
     async revealSkillPath(root, path) {
       if (!isLocal()) throw remoteErr('在 Finder 中显示技能路径');
       if (!base.revealSkillPath) throw new Error('当前环境不支持在 Finder 中显示');
@@ -78,11 +118,17 @@ export function scopedOpener(base: NativeOpener, isLocal: () => boolean): Native
       if (!base.openProjectInFinder) throw new Error('当前环境不支持在 Finder 中打开项目');
       return base.openProjectInFinder(workspaceDir);
     },
-    async openProjectInTerminal(workspaceDir) {
+    async openProjectInTerminal(workspaceDir, terminalApp) {
       if (!isLocal()) throw remoteErr('在终端中打开项目');
       if (!base.openProjectInTerminal) throw new Error('当前环境不支持在终端中打开项目');
-      return base.openProjectInTerminal(workspaceDir);
+      return terminalApp === undefined
+        ? base.openProjectInTerminal(workspaceDir)
+        : base.openProjectInTerminal(workspaceDir, terminalApp);
     },
+    openWorktreeInTerminal: base.openWorktreeInTerminal && (async (worktree, relativePath, terminalApp) => {
+      if (!isLocal()) throw remoteErr('在终端中打开会话目录');
+      return base.openWorktreeInTerminal!(worktree, relativePath, terminalApp);
+    }),
   };
 }
 
@@ -94,13 +140,20 @@ export function desktopOpener(): NativeOpener {
       path: (worktree, path, reveal) => invoke<'opened' | 'revealed'>('open_worktree_path', { worktree, path, reveal }),
       openWithApp: (worktree, path, app) => invoke<'opened' | 'revealed'>('open_worktree_path_with_app', { worktree, path, app }),
       availableApps: () => invoke<ExternalFileApp[]>('available_external_apps'),
+      listExternalApps: () => invoke<ExternalAppDescriptor[]>('list_external_apps'),
+      openWorktreeTarget: (worktree, path, app, line, column) =>
+        invoke<OpenResult>('open_worktree_target', { worktree, path, app, line, column }),
+      openProjectWithApp: (workspaceDir, app) => invoke<OpenResult>('open_project_with_app', { workspaceDir, app }),
       revealSkillPath: (root, path) => invoke<'revealed'>('reveal_skill_path', { root, path }),
       pickFolders: (options = {}) => invoke<string[]>('pick_local_folders', {
         defaultPath: options.defaultPath ?? null,
         multiple: options.multiple ?? true,
       }),
       openProjectInFinder: workspaceDir => invoke<void>('open_project_in_finder', { workspaceDir }),
-      openProjectInTerminal: workspaceDir => invoke<void>('open_project_in_terminal', { workspaceDir }),
+      openProjectInTerminal: (workspaceDir, terminalApp) =>
+        invoke<void>('open_project_in_terminal', terminalApp === undefined ? { workspaceDir } : { workspaceDir, terminalApp }),
+      openWorktreeInTerminal: (worktree, relativePath, terminalApp) =>
+        invoke<void>('open_worktree_in_terminal', { worktree, relativePath, terminalApp }),
     };
   }
   return {
@@ -109,10 +162,14 @@ export function desktopOpener(): NativeOpener {
     path: async () => { throw new Error('只有 Armil App 里才能打开本机文件'); },
     openWithApp: async () => { throw new Error('只有 Armil App 里才能用外部应用打开本机文件'); },
     availableApps: async () => [],
+    listExternalApps: async () => [],
+    openWorktreeTarget: async () => { throw new Error('只有 Armil App 里才能用外部应用打开本机文件'); },
+    openProjectWithApp: async () => { throw new Error('只有 Armil App 里才能用外部应用打开项目'); },
     revealSkillPath: async () => { throw new Error('只有 Armil App 里才能在 Finder 中显示'); },
     pickFolders: async () => { throw new Error('只有 Armil App 里才能调用系统文件夹选择器'); },
     openProjectInFinder: async () => { throw new Error('只有 Armil App 里才能在 Finder 中打开项目'); },
     openProjectInTerminal: async () => { throw new Error('只有 Armil App 里才能在终端中打开项目'); },
+    openWorktreeInTerminal: async () => { throw new Error('只有 Armil App 里才能在终端中打开会话目录'); },
   };
 }
 

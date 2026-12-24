@@ -1,13 +1,69 @@
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=objc/user_notifications.m");
+        println!("cargo:rerun-if-changed=objc/app_discovery.m");
+        println!("cargo:rerun-if-changed=objc/preview_webview.m");
         cc::Build::new()
             .file("objc/user_notifications.m")
+            .file("objc/app_discovery.m")
+            .file("objc/preview_webview.m")
             .flag("-fobjc-arc")
-            .compile("agent_os_notifications");
+            .compile("agent_os_macos");
         println!("cargo:rustc-link-lib=framework=UserNotifications");
         println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=framework=CoreGraphics");
+        println!("cargo:rustc-link-lib=framework=WebKit");
         println!("cargo:rustc-link-lib=framework=Foundation");
     }
-    tauri_build::build();
+    // 开启应用命令 ACL 后只有 capabilities/main-commands.json 授权的 WebView 能调用。
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
+        tauri_build::AppManifest::new().commands(&[
+            "save_token",
+            "load_token",
+            "delete_token",
+            "detect_local_cli",
+            "pick_local_folders",
+            "open_project_in_finder",
+            "open_project_with_app",
+            "open_project_in_terminal",
+            "open_worktree_in_terminal",
+            "open_session_terminal",
+            "open_external_url",
+            "open_worktree_path",
+            "open_worktree_path_with_app",
+            "open_worktree_target",
+            "available_external_apps",
+            "list_external_apps",
+            "list_local_ports",
+            "preview_open",
+            "preview_open_static_html",
+            "preview_capture_screenshot",
+            "preview_navigate",
+            "preview_go_back",
+            "preview_go_forward",
+            "preview_reload",
+            "preview_set_viewport",
+            "preview_set_always_on_top",
+            "preview_focus",
+            "preview_close",
+            "preview_status",
+            "reveal_skill_path",
+            "restart_local_launchd_core",
+            "sidecar_core_status",
+            "ensure_sidecar_core",
+            "stop_sidecar_core",
+            "retry_save_sidecar_token",
+            "clear_sidecar_keychain_token",
+            "app_update_status",
+            "check_app_update",
+            "start_app_update",
+            "cancel_app_update",
+            "apply_app_update_and_relaunch",
+            "notification_permission_state",
+            "request_notification_permission",
+            "send_native_notification",
+            "take_pending_notification_task",
+        ]),
+    ))
+    .expect("构建 Tauri 命令权限清单失败");
 }

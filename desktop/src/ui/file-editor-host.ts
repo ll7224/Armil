@@ -401,7 +401,7 @@ export function createCodeMirrorEditorHost(container: HTMLElement, initial: File
     opts.onSelectLines?.(range);
   };
 
-  const applyTargetHighlight = (view: EditorView, start?: number, end?: number, scroll = false) => {
+  const applyTargetHighlight = (view: EditorView, start?: number, end?: number, column?: number) => {
     if (!start || start < 1 || view.state.doc.lines < 1) {
       view.dispatch({ effects: setTargetRangeEffect.of(null) });
       return;
@@ -409,10 +409,12 @@ export function createCodeMirrorEditorHost(container: HTMLElement, initial: File
     const clampedStart = Math.max(1, Math.min(start, view.state.doc.lines));
     const clampedEnd = Math.max(clampedStart, Math.min(end ?? clampedStart, view.state.doc.lines));
     const lineObj = view.state.doc.line(clampedStart);
+    const anchor = Math.min(lineObj.to, lineObj.from + Math.max(0, (column ?? 1) - 1));
     view.dispatch({
+      selection: { anchor },
       effects: [
         setTargetRangeEffect.of({ start: clampedStart, end: clampedEnd }),
-        ...(scroll ? [EditorView.scrollIntoView(lineObj.from, { y: 'center' })] : []),
+        EditorView.scrollIntoView(anchor, { y: 'center' }),
       ],
     });
   };
@@ -557,7 +559,7 @@ export function createCodeMirrorEditorHost(container: HTMLElement, initial: File
         collapseUnchanged: { margin: 3, minSize: 4 },
       });
       loadLanguageInto(opts.path, [mergeView.a, mergeView.b]);
-      if (opts.targetLine) applyTargetHighlight(mergeView.b, opts.targetLine, opts.targetEndLine, true);
+      if (opts.targetLine) applyTargetHighlight(mergeView.b, opts.targetLine, opts.targetEndLine, opts.targetColumn);
       if (opts.flashLines?.length) applyFlashLines(mergeView.b, opts.flashLines);
     } else {
       singleView = new EditorView({
@@ -577,7 +579,7 @@ export function createCodeMirrorEditorHost(container: HTMLElement, initial: File
         parent: container,
       });
       loadLanguageInto(opts.path, [singleView]);
-      if (opts.targetLine) applyTargetHighlight(singleView, opts.targetLine, opts.targetEndLine, true);
+      if (opts.targetLine) applyTargetHighlight(singleView, opts.targetLine, opts.targetEndLine, opts.targetColumn);
       if (opts.flashLines?.length) applyFlashLines(singleView, opts.flashLines);
     }
   };
@@ -642,12 +644,19 @@ export function createCodeMirrorEditorHost(container: HTMLElement, initial: File
       if (patch.path !== undefined && patch.path !== prev.path) {
         loadLanguageInto(opts.path, mergeView ? [mergeView.a, mergeView.b] : [view]);
       }
-      if (patch.targetLine !== undefined || patch.targetEndLine !== undefined) {
-        applyTargetHighlight(view, opts.targetLine, opts.targetEndLine, true);
+      if (opts.targetLine !== prev.targetLine || opts.targetEndLine !== prev.targetEndLine || opts.targetColumn !== prev.targetColumn) {
+        applyTargetHighlight(view, opts.targetLine, opts.targetEndLine, opts.targetColumn);
       }
     },
     getDoc() {
       return activeView()?.state.doc.toString() ?? opts.doc;
+    },
+    getCaret() {
+      const state = activeView()?.state;
+      if (!state) return null;
+      const head = state.selection.main.head;
+      const line = state.doc.lineAt(head);
+      return { line: line.number, column: head - line.from + 1 };
     },
     openSearch() {
       const view = activeView();
@@ -669,9 +678,9 @@ export function createCodeMirrorEditorHost(container: HTMLElement, initial: File
       const view = activeView();
       return view ? redoDepth(view.state) > 0 : false;
     },
-    scrollToLine(line, endLine) {
+    scrollToLine(line, endLine, column) {
       const view = activeView();
-      if (view) applyTargetHighlight(view, line, endLine, true);
+      if (view) applyTargetHighlight(view, line, endLine, column);
     },
     destroy() {
       if (destroyed) return;

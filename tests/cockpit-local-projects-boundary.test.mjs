@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
 import {
   LocalWorktreeManager,
   expandHomePath,
@@ -127,6 +128,40 @@ test('inspectProjectGit reports pathExists, scrubbed remoteLabel, fallback remot
   git(altRepo, 'remote', 'add', 'upstream', 'git@gitlab.example.com:team/sub/alt.git');
   const altInfo = manager.inspectProjectGit(altRepo);
   assert.equal(altInfo.remoteLabel, 'gitlab.example.com/team/sub/alt');
+});
+
+test('terminal cwd is a normalized strict subdirectory in both cold sidebar and full session views', t => {
+  const root = tempRoot(t);
+  const worktree = join(root, 'mono');
+  const dataDir = join(root, 'data');
+  const local = new LocalStageExecutor({ dataDir, worktreeDir: join(root, 'worktrees'), env: { HOME: root } });
+  mkdirSync(join(worktree, 'packages', 'web 中文 '), { recursive: true });
+  const cases = [
+    [`${worktree}/packages/./web 中文 /`, 'packages/web 中文 '],
+    [worktree, undefined],
+    [`${worktree}/packages/..`, undefined],
+    [undefined, undefined],
+    [join(root, 'mono-other', 'web'), undefined],
+    [root, undefined],
+    ['packages/web', undefined],
+    [`${worktree}/bad\0path`, undefined],
+  ];
+  for (const [index, [sessionCwd, expected]] of cases.entries()) {
+    const stage = { id: `terminal-cwd-${index}`, attempts: 1, status: 'claimed', updatedAt: '2026-12-23T10:00:00Z' };
+    const controlDir = join(dataDir, 'control', `${stage.id}-a1`);
+    mkdirSync(controlDir, { recursive: true });
+    writeFileSync(join(controlDir, 'local.json'), JSON.stringify({
+      engine: 'claude-code', controlDir, worktree, sessionCwd, startedAt: stage.updatedAt,
+      // Local 模式可保留仓库内的 relativeSubdir；不能拿它替代实际 cwd。
+      relativeSubdir: 'ignored/project/path', workspaceMode: sessionCwd === worktree ? 'local' : 'worktree',
+    }));
+    for (const view of [local.sessionSidebarSummary(stage), local.session(stage), local.sessionSidebarSummary(stage)]) {
+      assert.equal(view.worktree, worktree);
+      assert.equal(view.cwdRelativeToWorktree, expected, `case ${index}`);
+      assert.equal(Object.hasOwn(view, 'cwdRelativeToWorktree'), expected !== undefined);
+      assert.equal(Object.hasOwn(view, 'sessionCwd'), false);
+    }
+  }
 });
 
 test('Monorepo subdirectory project supports Local cwd, Worktree checkout with relative sessionCwd, hook env, unload/rehydrate, and applyToLocal', async t => {
