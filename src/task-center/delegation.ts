@@ -334,6 +334,8 @@ export interface DelegationExecution {
 
 export interface DelegationRecord {
   task?: CollaborationTask;
+  /** 兼容无 v3 任务单的委派。只持久化宿主的启动依据，不改变旧控制接口。 */
+  legacyStart?: Pick<CollaborationTask, 'writePlan' | 'waitingForWritePermission'>;
   id: string;
   parentWorkItemId: string;
   parentStageId: string;

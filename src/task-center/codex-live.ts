@@ -259,11 +259,15 @@ export function codexServerRequest(line: string, fileChanges: ReadonlyMap<string
   const tool = APPROVAL_METHODS[message.method];
   if (!tool) return { id, rpcId: message.id, method: message.method, tool: message.method, input: {}, unsupported: true, ...turn };
   const reason = typeof params.reason === 'string' ? { reason: params.reason } : {};
+  if (message.method === 'item/fileChange/requestApproval') {
+    // file_path 仅供卡片展示，授权使用未拼接的原始路径（文件名本身也可能包含顿号）。
+    const filePaths = fileChanges.get(String(params.itemId)) ?? [];
+    const file_path = filePaths.join('、') || String(params.grantRoot ?? '（未给出文件）');
+    return { id, rpcId: message.id, method: message.method, tool, input: { file_path, filePaths, ...reason }, ...turn };
+  }
   const input = message.method === 'item/commandExecution/requestApproval'
     ? { command: typeof params.command === 'string' ? params.command : '', ...(typeof params.cwd === 'string' ? { cwd: params.cwd } : {}), ...reason }
-    : message.method === 'item/fileChange/requestApproval'
-      ? { file_path: (fileChanges.get(String(params.itemId)) ?? []).join('、') || String(params.grantRoot ?? '（未给出文件）'), ...reason }
-      : { permissions: params.permissions ?? {}, ...reason };
+    : { permissions: params.permissions ?? {}, ...reason };
   return { id, rpcId: message.id, method: message.method, tool, input, ...turn };
 }
 

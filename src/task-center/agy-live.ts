@@ -836,7 +836,8 @@ export function agyPermissionRequest(line: string): Omit<ApprovalRequest, 'at'> 
   const rawInput = toolCall.rawInput ?? toolCall.input;
   const input = rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput) ? rawInput as Record<string, unknown> : {};
   const options = Array.isArray(params.options) ? params.options : [];
-  return { id, rpcId: message.id, method: message.method, tool: String(toolCall.title ?? toolCall.kind ?? '工具调用'), input, options };
+  return { id, rpcId: message.id, method: message.method, tool: String(toolCall.title ?? toolCall.kind ?? '工具调用'),
+    ...(typeof toolCall.kind === 'string' ? { toolKind: toolCall.kind } : {}), input, options };
 }
 
 /** ACP has no free-form denial message field; the option itself remains one-shot. */

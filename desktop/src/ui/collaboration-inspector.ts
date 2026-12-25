@@ -1,5 +1,5 @@
 import { choices, groupRoutes, handled, faultNames, resolveGroupActiveRoute, routeGroupKey, type AttemptRecord, type ChainExecutionSummary, type CollaborationUsageSummary, type Route, type TaskCommand } from '../../../src/task-center/collaboration-v3.js';
-import { delegationStatusLabel, formatContextTokens, isActiveDelegationStatus, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, type DelegationRecord } from '../cockpit.js';
+import { delegationStatusLabel, permissionModeLabel, formatContextTokens, isActiveDelegationStatus, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, type DelegationRecord } from '../cockpit.js';
 import type { WorkbenchDelegationTab } from '../workbench.js';
 import type { SessionCollaborationPolicyInput } from '../types.js';
 import { clock, esc } from './dom.js';
@@ -155,7 +155,7 @@ function basis(tab: WorkbenchDelegationTab, d: DelegationRecord, policy: Session
   const reason = d.triggerReason || d.instruction;
   const locked = Object.entries(t.locks).filter(([,v]) => !!v).map(([k,v]) => k === 'accountId' ? t.route.accountLabel : v);
   const items = [['为什么协作',reason],['结束条件',t.expected],['选择依据',`${authors[t.origin]} · ${routeText(t.route)}`],
-    ['权限',`${d.mode === 'write' ? '可写，启动前确认' : '只读'} · L${t.route.tier} ${layers[t.route.tier]}`],
+    ['权限',`${d.mode === 'write' ? '可写' : '只读'} · 跟随主会话（${permissionModeLabel[d.effectivePermissionMode]}） · L${t.route.tier} ${layers[t.route.tier]}`],
     ['本次锁定',locked.join(' · ') || '未点名，在授权范围内选择'],['故障接力',t.relayStopped ? '已手动停止' : relayLabel(policy)]];
   const log = (tab.controls ?? []).map(({ actor, at, command }) => `<p>${esc(clock(at))}　${esc(actor === 'core' ? '核心' : actor.startsWith('agent:') ? '主 Agent' : actor.startsWith('mobile:') ? '你（移动端）' : '你')} · ${esc(cmdLabels[command.action])}${command.reason ? ' · '+esc(command.reason) : ''}${command.findings?.map(f => ` · ${esc(f.evidence)}：${esc(f.reason)}`).join('') ?? ''}</p>`).join('');
   return `<div class="cv-story">${items.map(([label,detail])=>`<strong>${label}</strong><p>${esc(detail)}</p>`).join('')}${log ? `<strong>操作记录</strong>${log}` : ''}</div>`;
@@ -191,7 +191,7 @@ function tools(d: DelegationRecord, options: InspectorOptions, busy: boolean) {
       const picked = selectedGroup === g && selected ? selected : resolveGroupActiveRoute(options.policy, g);
       return `<option value="${esc(picked.id)}"${selectedGroup === g ? ' selected' : ''}>${esc(routeGroupText(g))}</option>`;
     }).join('')}</select></label>${replaceCaliper}</div>
-      ${selected ? `<p>${esc(routeText(selected))} · L${selected.tier} ${layers[selected.tier]}。${pending ? '原请求未启动。' : '先停原执行，再以摘要接续。'}${d.mode === 'write' ? '可写任务需重新批准。' : ''}</p>${btn('reassign')}` : '<p>暂无符合授权与保护等级的组合。</p>'}` : ''}
+      ${selected ? `<p>${esc(routeText(selected))} · L${selected.tier} ${layers[selected.tier]}。${pending ? '原请求未启动。' : '先停原执行，再以摘要接续。'}${d.mode === 'write' ? '写入按主会话当前权限和授权范围重新检查。' : ''}</p>${btn('reassign')}` : '<p>暂无符合授权与保护等级的组合。</p>'}` : ''}
     ${options.error ? `<p role="alert">${esc(options.error)}</p>` : ''}
     ${!terminal && !t.relayStopped ? btn('stop-relay') : ''}${!terminal && !t.stopping ? btn('cancel') : ''}
     ${canWaive ? `<label class="cv-slot">撤销原因<input data-cv-reason maxlength="500" required placeholder="撤销不代表通过"></label>${btn('waive')}` : ''}

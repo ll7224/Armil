@@ -145,6 +145,10 @@ export interface CollaborationTask {
   findings?: Finding[];
   supplements?: { id: string; text: string; at: string }[];
   approvedRevision?: number;
+  /** 宿主签发的方案内写委派绑定；不能由续接指令重新指定。 */
+  writePlan?: { chainId: string; version: number; subtaskId: string };
+  /** 只有这一种待启动状态可随主会话切到全量自动解除；显式预确认（含已消费的 next）不可解除。 */
+  waitingForWritePermission?: boolean;
   /** 安全证据来自执行器，不能由 IPC 客户端声明。 */
   safeToRepeat?: boolean;
   /** 等待确认的自动恢复次数先占位；用户拒绝时释放，允许后才算本轮消耗。 */
