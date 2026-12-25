@@ -106,25 +106,25 @@ specs:
 
 # 跨会话转交、本会话交接与自主协作（v1～v4）
 
-## 1. 功能边界（What Exists & Non-goals）
+## 1. 功能边界
 
 - **当前提供**：
-  - **跨会话快照转交**：将稳定轮次 tree 封为私有快照，在新 Agent 独立 worktree 开工（含 Local → Worktree），未送达占位轮连同附件按待处理输入转交。
-  - **本会话原地交接**：同 worktree 换 Agent，优先原生续接，不支持时降级 16K `handoff-briefing`，交接前经 `handoff-preflight` 预检能力落差。
-  - **自主协作（v1～v3）**：零网络 File-Box CLI（`yanshi-collab.cjs`）与 stdio MCP（`yanshi-collab-mcp.cjs`）委派隐藏子会话（只读并发 3 / 可写互斥 / `--continue` 复检 / 非阻塞唤醒屏障）；过程自主与交付复核正交，三层记账（`delegationId / runNo / attemptNo`）。
-  - **全流程（v4）**：默认 `standard`；`full_cycle` 可仅本轮或持续生效。跨引擎只读质疑与风险门控 → 单工作区串行执行、`plan-step` → 测试与独立复核、`deliver`。桌面、移动端共用 `POST /api/v1/stages/:id/collaboration/plan-decision` 和 Push Relay。
-- **明确不管**：不做固定岗位、递归多层委派、默认群聊投票或第 4 栏；工作台容器归 [cockpit-workbench-and-inputs.md](./cockpit-workbench-and-inputs.md)；引擎底层归 [cockpit-engines-and-accounts.md](./cockpit-engines-and-accounts.md)。
+  - **跨会话快照转交**：稳定轮次 tree 封为私有快照，在新 Agent 独立 worktree 开工（含 Local → Worktree），未送达占位轮连附件转交。
+  - **本会话原地交接**：同 worktree 换 Agent，优先原生续接，不支持时降级 16K `handoff-briefing`，先经 `handoff-preflight` 预检落差。
+  - **自主协作（v1～v3）**：零网络 File-Box CLI（`yanshi-collab.cjs`）与 stdio MCP（`yanshi-collab-mcp.cjs`）委派隐藏子会话（只读并发 3 / 可写互斥 / `--continue` 复检 / 非阻塞唤醒）；过程与交付正交，三层记账（`delegationId / runNo / attemptNo`）。
+  - **全流程（v4）**：默认 `standard`；`full_cycle` 可仅本轮或持续生效。跨引擎只读质疑与风险门控 → 单工作区串行执行、`plan-step` → 测试与独立复核、`deliver`。桌面、移动端共用 `POST /api/v1/stages/:id/collaboration/plan-decision` 与 Push Relay。
+- **明确不管**：不做固定岗位、递归多层委派、默认群聊投票或第 4 栏；工作台归 [cockpit-workbench-and-inputs.md](./cockpit-workbench-and-inputs.md)；引擎归 [cockpit-engines-and-accounts.md](./cockpit-engines-and-accounts.md)。
 
 ## 2. 架构不变量与防漂移红线
 
 1. **深度 = 1**：子会话不注入 `YANSHI_COLLAB_*` 或协作 MCP，权限跟随主会话实时切档。
-2. **全量放开**：标准流程普通写免启动确认；全流程须开启 `allowPlanWriteDelegation` 并绑定已批子任务，复用限同链同版同范围。显式预确认、接管、只读、破坏/越界/凭据红线与循环熔断仍生效。
-3. **诚实保护分级（L1/L2/L3）**：Codex 沙箱 / Claude 禁写 L1、ACP 宿主拦截 L2、Pi/OMP 快照审计 L3，故障接力绝不降级保护。
-4. **硬授权求交集**：委派与最新硬授权求交集，排除与点名锁定维度优先。
-5. **单调唤醒与独立记账**：活跃子任务归零后 SQLite 按 `delivered_to_parent=0` 原子唤醒一次；`auto_delegation` 不计入人工介入北极星。
-6. **活跃子任务守卫**：存在活跃子任务时，`accept / archive / escape / switch / handoff / worktree/unload` 返回 `409 ACTIVE_DELEGATIONS`。
-7. **16K 摘要预算**：`buildHandoffBriefing` 总长 ≤ 16k，未送达输入不截断。
-8. **v4 审批与交付**：方案审批必传 `chainId` 和 `planVersion`（缺失 400，过期 409）。决定与唤醒同事务。换版重置进度与证据，交付后不可重开。自动提交仅限当前会话、当前项目的托管隔离 Worktree，不能仅凭 `armil/*` 分支名前缀放行；绝不执行 `git push` 或远端 MR/PR。
+2. **全量放开**：标准流程普通写免启动确认；全流程须开 `allowPlanWriteDelegation` 并绑定已批子任务，复用限同链同版同范围。显式预确认、接管、只读、破坏/越界/凭据红线与循环熔断仍生效。
+3. **诚实保护分级（L1/L2/L3）**：Codex 沙箱 / Claude 禁写 L1、ACP 拦截 L2、Pi/OMP 审计 L3，接力不降级。
+4. **硬授权求交集**：委派与硬授权求交集，排除与点名锁定优先。
+5. **单调唤醒与独立记账**：活跃子任务归零后 SQLite 按 `delivered_to_parent=0` 原子唤醒一次；`auto_delegation` 不计人工介入。
+6. **活跃子任务守卫**：存在活跃子任务时 `accept/archive/escape/switch/handoff/worktree/unload` 返 `409 ACTIVE_DELEGATIONS`。
+7. **16K 预算**：`buildHandoffBriefing` ≤ 16k，未送达输入不截断。
+8. **v4 审批与交付**：审批必传 `chainId`+`planVersion`（缺 400 / 过期 409），决定与唤醒同事务。换版重置进度，交付后不可重开。自动提交仅限托管隔离 Worktree，不可仅凭 `armil/*` 前缀放行，绝不 `git push`。
 
 ## 3. 端到端代码导航
 
@@ -136,7 +136,7 @@ specs:
 
 ## 4. 运行时如何到达
 
-- **入口**：输入框左侧 `(头像) <Agent> │ ⇄ 交接`；点 `⇄ 协作` 弹 `data-collab-control` 配自主协作、全流程闭环与交付复核；高风险方案在主区审批并同步「等我」/ Push Relay；右侧工作台打开协作链路与方案进度。
+- **入口**：输入框左侧 `(头像) <Agent> │ ⇄ 交接`；点 `⇄ 协作` 弹 `data-collab-control` 配自主协作、全流程闭环与复核；高风险方案在主区审批并同步「等我」/ Push Relay；工作台看链路与进度。
 
 ## 5. 如何驱动与验证
 
@@ -157,3 +157,4 @@ pnpm exec tsx --test tests/codex-cockpit.test.mjs tests/cockpit-{handoff,inplace
 - **连败 / 限额悬停与 `waive`** → 仅按当前链算阻塞并跳 `waived`，`waive` 同步置 `delivered_to_parent=1`；`POST /collaboration/dismiss` 禁跳安全红线。
 - **流静默与取消丢用量** → Codex L1 零 diff 认 `effectsClear=true`；取消保留 token 用量，透视页 ≥90s 显静默提示。
 - **旧链 `hold` 跨链阻断新链回传** → `maybeWakeParent` 按 `chainId` 隔离 `hold`/活跃/连败阻塞，并先补投已持久化待投递批次（含 `decidePlan` 唤醒）。
+- **子会话纯用量/耗时指标写 `events` 放大轮询** → 同事务红线受控例外：`onChildExecution` 仅当模型/强度/身份/状态均未变且为纯用量或耗时刷新时传 `emitWorkItemEvent: false`，仍 `notifyParentChanged` 推父 SSE（`tests/cockpit-session-replay-perf.test.mjs`）。

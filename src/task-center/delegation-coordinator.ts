@@ -1647,16 +1647,25 @@ export class DelegationCoordinator {
     if (previousInput(d, execution) || d.task?.stopping || d.task?.stopped) return;
     if (this.store.getStageTask(childStageId)?.attempts !== execution.stageAttempt) return;
     const merged = mergeDelegationExecution(d.execution, execution)!;
+    let metricsOnly = false;
     if (d.execution?.stageAttempt === execution.stageAttempt) {
       // 工作轮内追加的输入不是新调用，不能把原请求或回执挤掉；复检和人工追问会先清空 execution。
       if (d.execution.inputSeq !== execution.inputSeq) return;
-      if (d.execution.reportedModel === merged.reportedModel
+      metricsOnly = d.execution.reportedModel === merged.reportedModel
         && d.execution.reportedEffort === merged.reportedEffort
-        && d.execution.inputTokens === merged.inputTokens
+        && d.execution.requestedModel === merged.requestedModel
+        && d.execution.requestedEffort === merged.requestedEffort
+        && d.execution.accountLabel === merged.accountLabel
+        && d.execution.routeLabel === merged.routeLabel;
+      if (metricsOnly && d.execution.inputTokens === merged.inputTokens
         && d.execution.outputTokens === merged.outputTokens
         && d.execution.durationMs === merged.durationMs) return;
     }
-    this.store.updateDelegation(d.id, { execution: merged, ...(d.task && !d.execution ? { task: { ...d.task, startedCount: d.task.startedCount + 1 } } : {}) });
+    // 纯用量变化仍落库、唤醒父会话增量流，不广播整条 work_item.updated。
+    this.store.updateDelegation(d.id, {
+      execution: merged,
+      ...(d.task && !d.execution ? { task: { ...d.task, startedCount: d.task.startedCount + 1 } } : {}),
+    }, metricsOnly ? { emitWorkItemEvent: false } : undefined);
     this.runtime.notifyParentChanged(d.parentWorkItemId, d.parentStageId);
   }
 

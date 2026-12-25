@@ -8,6 +8,7 @@
 import { existsSync, openSync, readSync, realpathSync, closeSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { AGY_CREATED_RECEIPT_RE, AGY_INVOKE_SUBAGENT_RE } from './session-replay-cache.js';
 import {
   sessionStepKind,
   type NativeSubagentRecord,
@@ -275,7 +276,6 @@ const AGY_STILL_RUNNING_RE = /\b(?:still running|running for longer|heartbeat|in
 const AGY_PROGRESS_PREFIX_RE = /^(?:progress|status|update)\s*[:：]/i;
 const AGY_FAILED_LINE_RE = /^(?:(?:subagent|worker|agent|task)\b.*\b(?:failed|crashed|errored)|failed\b|error\s*[:：]|fatal\s*[:：])|\b(?:failed with error|terminated with error|exited with code [1-9])\b/i;
 const AGY_CANCELLED_RE = /\b(?:canceled|cancelled|aborted|stopped)\b/i;
-const AGY_CREATED_RECEIPT_RE = /^(?:Created At:[^\n]*\n(?:Completed At:[^\n]*\n)?)?Created the following subagent:\s*\{/;
 
 function extractRecordCallId(obj: Record<string, unknown>): string | undefined {
   for (const key of ['tool_call_id', 'toolCallId', 'call_id', 'callId', 'id']) {
@@ -498,7 +498,7 @@ export class AgyNativeSubagentTracker {
       for (const step of round.steps) {
         if (step.status === 'failed') continue;
         const rawOut = typeof step.output === 'string' ? step.output.trimStart() : '';
-        const nameMatches = /^(?:default_api:)?invoke_subagent\b/i.test(step.name.trim());
+        const nameMatches = AGY_INVOKE_SUBAGENT_RE.test(step.name.trim());
         const input = step.input ?? {};
         const receiptMatches = !nameMatches && AGY_CREATED_RECEIPT_RE.test(rawOut)
           && (typeof input.Role === 'string' || typeof input.TypeName === 'string' || typeof input.Prompt === 'string');

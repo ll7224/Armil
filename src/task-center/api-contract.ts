@@ -1245,7 +1245,7 @@ export const SessionRoundSchema = z.object({ number: z.number().int(), inputs: z
   intervention: z.object({ id: z.number().int(), category: InterventionCategorySchema, subtype: z.string(), reason: z.string().optional() }).optional(),
   agent: z.object({ id: z.string(), engine: z.string() }).optional(),
   handoff: z.object({ fromAgentId: z.string().optional(), toAgentId: z.string(), fromAttempt: z.number().int(), model: z.string().optional(), effort: z.string().optional(), note: z.string().optional(), at: z.string(), resumedNative: z.boolean().optional(), fresh: z.boolean().optional().describe('带摘要新开会话：同一个 Agent 换了干净的上下文') }).optional(),
-  steps: z.array(z.object({ kind: z.enum(['text', 'reasoning', 'read', 'search', 'edit', 'command', 'compact', 'goal_check', 'other']), id: z.string(), name: z.string(), text: z.string().optional(), input: z.record(z.string(), z.unknown()).optional(), output: z.string().optional(), status: z.enum(['running', 'ok', 'failed']).optional() })),
+  steps: z.array(z.object({ kind: z.enum(['text', 'reasoning', 'read', 'search', 'edit', 'command', 'compact', 'goal_check', 'other']), id: z.string(), name: z.string(), text: z.string().optional(), input: z.record(z.string(), z.unknown()).optional(), output: z.string().optional(), outputTruncated: z.boolean().optional(), status: z.enum(['running', 'ok', 'failed']).optional() })),
   error: SessionRoundErrorSchema.optional(),
 }).meta({ id: 'SessionRound' });
 export const SessionHistoryPageSchema = z.object({ stageId: z.string(), attempt: z.number().int(), rounds: z.array(SessionRoundSchema), totalRounds: z.number().int(), hasEarlier: z.boolean(), nextBeforeRound: z.number().int().optional() }).meta({ id: 'SessionHistoryPage' });
@@ -1261,6 +1261,7 @@ export const SessionContextUsageSchema = z.object({
   cacheHitRate: z.number().min(0).max(1).optional().describe('cacheReadTokens ÷ inputTokens'),
 }).meta({ id: 'SessionContextUsage' });
 export const SessionSchema = z.object({
+  summaryOnly: z.boolean().optional().describe('侧栏轻量摘要，不代表已采集完整会话'),
   account:sessionAccount.optional(), rotationNotice:rotationNotice.optional(),
   stageId: z.string(), attempt: z.number().int(), state: z.enum(['running', 'question', 'review', 'waiting', 'interrupted', 'elsewhere', 'accepted']),
   sessionId: z.string().optional(), worktree: z.string().optional(), branch: z.string().optional(), workspace: SessionWorkspaceSchema.optional(), waitingSince: z.string().optional(),
@@ -1435,7 +1436,10 @@ export const CockpitProjectRemoveResponseSchema = z.object({
   unloadedWorktrees: z.number().int().nonnegative().optional(),
   projects: z.array(CockpitProjectSchema).optional(),
 }).meta({ id: 'CockpitProjectRemoveResponse' });
+export const CockpitAsOfSchema = z.object({ epoch: z.string(), seq: z.number().int().nonnegative() })
+  .describe('同一服务实例内 HTTP 与会话 SSE 共用的采集时序，仅在 epoch 相同时比较 seq');
 export const CockpitSessionItemSchema = z.object({
+  asOf: CockpitAsOfSchema.optional(),
   workItem: WorkItemSchema,
   stage: StageTaskSchema,
   session: SessionSchema,
@@ -1457,6 +1461,7 @@ export const DelegationActionResponseSchema = z.object({
 }).meta({ id: 'DelegationActionResponse' });
 
 export const CockpitSchema = z.object({
+  asOf: CockpitAsOfSchema.optional(),
   available: z.boolean(), reason: z.string().optional(),
   sessionStream: z.boolean().optional().describe('是否支持按激活会话订阅 SSE 增量流（/api/v1/cockpit/sessions/:stageId/stream）'),
   project: CockpitProjectSchema.optional().describe('默认项目；与 projects 里同 id 的一项相同，保留给只认单项目的旧桌面端'),
@@ -2155,7 +2160,7 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/notifications/push/test': { post: { summary: '发送一条脱敏测试推送以验证 Push Relay 可达性', responses: { 200: { description: '发送结果', ...json('PushRelayTestResult') }, ...errors } } },
       '/api/v1/cockpit': { get: { summary: '本机驾驶舱：全部本机项目（按用户排序）、可用 Agent 及其项目、全部项目的按轮会话；history=summary 时只返回每个会话最近一页', parameters: [{ name: 'history', in: 'query', required: false, schema: { type: 'string', enum: ['summary'] } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: '驾驶舱', ...json('Cockpit') }, 401: errors[401] } } },
       '/api/v1/cockpit/sessions/{id}': { get: { summary: '读取单个驾驶舱会话快照（{id} 同时兼容 stageId 与 workItemId；支持 history=summary&limit=1..50）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'stageId 或 session workItemId' }, { name: 'history', in: 'query', required: false, schema: { type: 'string', enum: ['summary'] } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: '单个会话视图', ...json('CockpitSessionItem') }, ...errors, 404: { description: '阶段或会话不存在', ...json('Error') }, 409: { description: '未启用本机驾驶舱或非驾驶舱会话', ...json('Error') } } } },
-      '/api/v1/cockpit/sessions/{id}/stream': { get: { summary: '按激活会话订阅 SSE 增量流（{id} 同时兼容 stageId 与 workItemId；首帧 session.snapshot，轮内增量 session.patch，结构变化重推 session.snapshot，删除推 session.closed）。session.patch 的 round.steps 只带相对上一帧的变化：same 表示元数据沿用，text / output 给完整值、*Append 只给追加部分（at 为起点）、keep* 表示沿用（见 session-stream.ts）；推送出错时核心关闭这条流，客户端退避重连', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'stageId 或 session workItemId' }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: 'text/event-stream 事件流' }, ...errors, 404: { description: '阶段或会话不存在', ...json('Error') }, 409: { description: '未启用本机驾驶舱或非驾驶舱会话', ...json('Error') } } } },
+      '/api/v1/cockpit/sessions/{id}/stream': { get: { summary: '按激活会话订阅 SSE 增量流（{id} 同时兼容 stageId 与 workItemId；首帧 session.snapshot，轮内增量 session.patch，结构变化重推 session.snapshot，删除推 session.closed）。snapshot 顶层及 item 共享可选 asOf，patch 顶层也带可选 asOf；仅同 epoch 内按 seq 与 HTTP 视图比较新旧。session.patch 的 round.steps 只带相对上一帧的变化：same 表示元数据沿用，text / output 给完整值、*Append 只给追加部分（at 为起点）、keep* 表示沿用（见 session-stream.ts）；推送出错时核心关闭这条流，客户端退避重连', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'stageId 或 session workItemId' }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 } }], responses: { 200: { description: 'text/event-stream 事件流' }, ...errors, 404: { description: '阶段或会话不存在', ...json('Error') }, 409: { description: '未启用本机驾驶舱或非驾驶舱会话', ...json('Error') } } } },
       '/api/v1/cockpit/projects': { post: { summary: '批量或单个热添加本机文件夹为驾驶舱项目（免重启核心；realpath 去重，曾软移除同路径无损恢复）', requestBody: { required: true, ...json('CockpitProjectsAdd') }, responses: { 200: { description: '逐项添加结果与最新项目列表', ...json('CockpitProjectsAddResponse') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
       '/api/v1/cockpit/projects/inspect': { post: { summary: '预检本机/远端核心主机目录路径与只读 Git 概要（供远端核心与浏览器模式路径输入弹层使用）', requestBody: { required: true, ...json('CockpitProjectInspect') }, responses: { 200: { description: '目录预检结果', ...json('CockpitProjectInspectResult') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
       '/api/v1/cockpit/projects/order': { put: { summary: '持久化驾驶舱侧栏项目拖拽排序（免重启核心）', requestBody: { required: true, ...json('CockpitProjectsOrder') }, responses: { 200: { description: '重排后的项目列表', ...json('CockpitProjectsOrderResponse') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },

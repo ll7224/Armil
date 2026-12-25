@@ -230,7 +230,7 @@ export interface NativeSubagentRecord {
 }
 export interface SessionStep {
   kind: 'text' | 'reasoning' | 'read' | 'search' | 'edit' | 'command' | 'compact' | 'goal_check' | 'other'; id: string; name: string;
-  text?: string; input?: Record<string, unknown>; output?: string; status?: 'running' | 'ok' | 'failed';
+  text?: string; input?: Record<string, unknown>; output?: string; outputTruncated?: boolean; status?: 'running' | 'ok' | 'failed';
 }
 export interface SessionRound { number: number; inputs: SessionInput[]; steps: SessionStep[]; state: SessionState; conclusion?: string; durationMs?: number; inputTokens?: number; outputTokens?: number; outputDurationMs?: number; lastRequestOutputTokens?: number; lastRequestDurationMs?: number; thinkingTokens?: number; source?: 'terminal'; goalContinuation?: boolean; goalContinuationIndex?: number; diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; fileList?: LocalDiffFile[]; error?: string }; intervention?: { id: number; category: InterventionCategory; subtype: string; reason?: string }; error?: SessionRoundError;
   reportedModel?: string; reportedEffort?: string; cancelledByUser?: boolean;
@@ -1134,7 +1134,8 @@ export interface Session {
   fault?: SessionFault;
   nativeSubagents?: NativeSubagentRecord[];
 }
-export interface CockpitItem { workItem: WorkItem; stage: StageTask; session: Session; actorLabels?: Record<string, string> }
+export interface SessionAsOf { epoch: string; seq: number }
+export interface CockpitItem { workItem: WorkItem; stage: StageTask; session: Session; actorLabels?: Record<string, string>; asOf?: SessionAsOf }
 export interface SessionArchiveResult {
   workItem: WorkItem;
   changed: boolean;
@@ -1281,11 +1282,14 @@ export interface CockpitSnapshot {
   archivedPagination?: { total: number; loaded: number; hasMore: boolean; nextOffset?: number };
   /** 快照生成时刻的核心全局事件序号，供驾驶舱直接初始化 SSE 游标（免调用 /api/v1/snapshot） */
   latestEventSeq?: number;
+  /** 服务端同步采集时序版本（仅同 epoch 内比较 seq） */
+  asOf?: SessionAsOf;
   /** 轮次输入涉及的远端设备 actor 最小显示名映射（mobile:* / desktop:* -> deviceName） */
   actorLabels?: Record<string, string>;
 }
 export interface SessionStreamSnapshot {
   revision: number;
+  asOf?: SessionAsOf;
   item: CockpitItem;
 }
 /** 流式追加的一段：从 at（上一帧已有的长度）起接上 value */
@@ -1295,13 +1299,14 @@ export interface StreamAppend { at: number; value: string }
  * text / output 给完整值、给 *Append 只接上追加的部分、给 keep* 表示没变；三者都没有表示没有这个字段。
  */
 export interface SessionStepPatch {
-  id: string; same?: true; kind?: SessionStep['kind']; name?: string; input?: Record<string, unknown>; status?: SessionStep['status'];
+  id: string; same?: true; kind?: SessionStep['kind']; name?: string; input?: Record<string, unknown>; outputTruncated?: boolean; status?: SessionStep['status'];
   text?: string; textAppend?: StreamAppend; keepText?: true;
   output?: string; outputAppend?: StreamAppend; keepOutput?: true;
 }
 export type SessionRoundPatch = Omit<SessionRound, 'steps'> & { steps: SessionStepPatch[] };
 export interface SessionStreamPatch {
   revision: number;
+  asOf?: SessionAsOf;
   attempt: number;
   state: SessionState;
   round: SessionRoundPatch;
@@ -1434,7 +1439,7 @@ export function applySessionStreamPatch(item: CockpitItem, patch: SessionStreamP
   // 核心只在有值时才带 waitingSince：没带说明已不在等人（例如又开始运行），清掉上一轮留下的时间
   if (patch.waitingSince !== undefined) nextSession.waitingSince = patch.waitingSince;
   else delete nextSession.waitingSince;
-  return { ...item, session: nextSession };
+  return { ...item, session: nextSession, ...(patch.asOf ? { asOf: patch.asOf } : {}) };
 }
 
 export function goalStatusLabel(status: SessionGoalStatus): string {

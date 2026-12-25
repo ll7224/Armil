@@ -735,6 +735,10 @@ function sseStreams(tokens: Pick<AdminTokenStore, 'verify'>): SseStreams {
 /** 构造管理 API 的请求处理函数（不含监听），便于测试直接挂到任意 server 上 */
 export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListener {
   const { store, tokens, projectRegistry } = deps;
+  // HTTP 与所有会话流共用采集时序。同步签发，不能让异步 gzip / 网络完成顺序决定新旧。
+  const asOfEpoch = randomUUID();
+  let asOfSeq = 0;
+  const nextAsOf = (): { epoch: string; seq: number } => ({ epoch: asOfEpoch, seq: ++asOfSeq });
   const registrySync = deps.cockpit
     ? (deps.cockpit.registrySync ?? new AcpRegistrySyncService({ dataDir: deps.cockpit.dataDir ?? deps.cockpit.executor?.dataDir }))
     : undefined;
@@ -1685,7 +1689,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
 
     if (path === '/api/v1/cockpit' && method === 'GET') {
       const cockpit = deps.cockpit;
-      if (!cockpit) return send(res, 200, { available: false, reason: '当前核心未启用本机执行器，请使用 executor: local 的驾驶舱配置', agents: [], todayInterventions: { called: 0, proactive: 0, acceptance: 0, handoff: 0, escape: 0 }, items: [] });
+      if (!cockpit) return send(res, 200, { available: false, asOf: nextAsOf(), reason: '当前核心未启用本机执行器，请使用 executor: local 的驾驶舱配置', agents: [], todayInterventions: { called: 0, proactive: 0, acceptance: 0, handoff: 0, escape: 0 }, items: [] });
       const summary = url.searchParams.get('history') === 'summary';
       const viewParam = url.searchParams.get('view');
       const sidebarMode = viewParam === 'sidebar';
@@ -1726,9 +1730,9 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           ? [...activeSessionsByAccount.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}=${v}`).join(',')
           : '';
         const accountsSig = accounts.map(a => `${a.id}:${a.updatedAt}:${a.enabled ? 1 : 0}`).join('|');
-        const cacheKey = `${usageDataDir}\0${store.latestEventSeq()}\0${accountsSig}\0${activeSig}`;
+        const cacheKey = `${usageDataDir}\0${accountsSig}\0${activeSig}`;
         const nowMs = Date.now();
-        if (cockpitUsageCache && cockpitUsageCache.key === cacheKey && nowMs - cockpitUsageCache.atMs < 2500) {
+        if (cockpitUsageCache && cockpitUsageCache.key === cacheKey && nowMs - cockpitUsageCache.atMs < 20_000) {
           return cockpitUsageCache.value;
         }
         const value = collectAccountUsageSummaries({
@@ -1797,6 +1801,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const batchedCollabSummaries = lightweightWorkItems.length && delegationCoordinator
         ? delegationCoordinator.buildCollaborationSummariesBatch(lightweightWorkItems)
         : undefined;
+      const asOf = nextAsOf();
       const sessionItems = workItemsToRender.map(workItem => {
         const stage = stageByWorkItemId.get(workItem.id) ?? store.listStageTasks(workItem.id)[0];
         const projectForItem = findAnyProject(workItem.projectId) ?? cockpitProject;
@@ -1817,12 +1822,12 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           workItem,
           sessionForWorkItem(cockpit, workItem, stage, projectForItem, { includeChangeStatus: !mobileMode }),
         );
-        if (!summary) return { workItem, stage, session: decorateSessionInterventions(full, store, workItem.id, stage) };
+        if (!summary) return { workItem, stage, asOf, session: decorateSessionInterventions(full, store, workItem.id, stage) };
         const rounds = full.rounds.slice(-limit);
         const recent = { ...full, rounds,
           history: { totalRounds: full.rounds.length, hasEarlier: rounds.length < full.rounds.length,
             ...(rounds.length < full.rounds.length && rounds[0] ? { nextBeforeRound: rounds[0].number } : {}) } };
-        return { workItem, stage, session: decorateSessionInterventions(recent, store, workItem.id, stage) };
+        return { workItem, stage, asOf, session: decorateSessionInterventions(recent, store, workItem.id, stage) };
       });
       /** 一个驾驶舱项目的完整展示视图（含路径存在性、Git 概要、脱敏 remote、来源、Worktree 钩子与会话计数） */
       const buildProjectView = (
@@ -1879,7 +1884,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const projectViews = getCockpitProjectConfigs().map(project =>
         buildProjectView(project, sessionItems.filter(({ workItem }) => workItem.projectId === project.id), visibleProjects));
       const defaultProjectView = defaultProjectId ? projectViews.find(view => view.id === defaultProjectId) : undefined;
-      return send(res, 200, { available: true,
+      return send(res, 200, { available: true, asOf,
         sessionStream: true,
         latestEventSeq: store.latestEventSeq(),
         // project 保留为默认项目，兼容只认单项目的旧桌面端；0 项目时省略 project 与 defaultProjectId
@@ -2179,6 +2184,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           revision++;
           writeFrame('session.patch', {
             revision,
+            asOf: nextAsOf(),
             attempt: latestStage.attempts,
             state: fastFull.state,
             round: diff.patch,
@@ -2228,7 +2234,9 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           cachedInterventionsSeq = latestSeq;
           cachedInterventionsWorkItemId = latestWorkItem.id;
         }
+        const asOf = nextAsOf();
         const snapshotItem = {
+          asOf,
           workItem: latestWorkItem,
           stage: latestStage,
           session: cachedInterventions.length
@@ -2241,7 +2249,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         const sentTail = snapshotItem.session.rounds.at(-1);
         baseline = sentTail ? roundBaseline(sentTail) : undefined;
         revision++;
-        writeFrame('session.snapshot', { revision, item: snapshotItem }, revision);
+        writeFrame('session.snapshot', { revision, asOf, item: snapshotItem }, revision);
       };
 
       const scheduleEmit = () => {
@@ -2324,8 +2332,9 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const limit = rawLimit === null ? 10 : Number(rawLimit);
       if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new HttpError(400, 'limit 必须是 1 到 50 之间的整数');
       const built = buildCockpitSessionItem(cockpit, workItem, stage, { summary, limit, includeChangeStatus: true });
+      const asOf = nextAsOf();
       const labels = collectDeviceActorLabels([built.item]);
-      return send(res, 200, Object.keys(labels).length > 0 ? { ...built.item, actorLabels: labels } : built.item);
+      return send(res, 200, { ...built.item, asOf, ...(Object.keys(labels).length ? { actorLabels: labels } : {}) });
     }
     /** 构造轻量驾驶舱项目视图（供 /api/v1/cockpit/projects* 写操作后立即返回最新项目列表） */
     const snapshotCockpitProjectViews = (cockpit: NonNullable<TaskCenterApiDeps['cockpit']>) => {
@@ -5060,7 +5069,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       store.recordApproval(stage, { requestId: decided.request.id, tool: decided.request.tool, detail: decided.request.detail, scope: decided.request.scope, allowed, inputSeq: decided.seq }, actor, intervention);
       if (deps.cockpit && item?.parentWorkItemId) {
         const parentStage = store.listStageTasks(item.parentWorkItemId)[0];
-        if (parentStage) deps.cockpit.executor.notifySessionChange(parentStage.id);
+        if (parentStage) deps.cockpit.executor.notifySessionChange(parentStage.id, { immediate: true });
       }
       return send(res, 202, { seq: decided.seq, approval: decided.request });
     }

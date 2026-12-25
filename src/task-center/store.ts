@@ -3352,6 +3352,7 @@ export class TaskStore {
       deliveredToParent: boolean;
       deliveredAt: string | null;
     }>,
+    options?: { emitWorkItemEvent?: boolean },
   ): DelegationRecord | undefined {
     const sets: string[] = [];
     const values: Array<string | number | null> = [];
@@ -3379,7 +3380,7 @@ export class TaskStore {
     this.transaction(() => {
       this.stmt(`UPDATE session_delegations SET ${sets.join(', ')} WHERE id = ?`).run(...values, id);
       updated = this.getDelegation(id);
-      if (updated) {
+      if (updated && options?.emitWorkItemEvent !== false) {
         const parent = this.getWorkItem(updated.parentWorkItemId);
         if (parent) this.appendEvent('work_item.updated', { workItem: parent }, at);
       }

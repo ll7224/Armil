@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { AgentRegistry } from './agents.js';
 import { AdminTokenStore } from './auth.js';
 import { LocalStageExecutor } from './local-executor.js';
+import { StageChangeCoalescer } from './session-replay-cache.js';
 import { LocalModelCatalog, isSessionModelEngine } from './session-model.js';
 import { HostKeepAwakeService } from './host-keep-awake.js';
 import { HostIdentityService } from './host-identity.js';
@@ -425,14 +426,19 @@ const syncIntakeSession = (stageId: string) => {
   intakeQueue.syncSessionState(outcome);
 };
 
-const stopPushSubscription = executor instanceof LocalStageExecutor && nativeLocal
-  ? executor.subscribeAnySession(stageId => {
+const reportStageChangeError = (error: unknown, stageId: string) => {
+  console.error('[task-center] 会话推送或入队状态同步失败', stageId, error);
+};
+const coalescer = new StageChangeCoalescer(stageId => {
+  try {
     const candidate = buildLivePushCandidate(stageId);
-    if (candidate) {
-      void pushRelay.dispatchEvent(candidate).catch(() => {});
-    }
+    if (candidate) void pushRelay.dispatchEvent(candidate).catch(error => reportStageChangeError(error, stageId));
+  } finally {
     syncIntakeSession(stageId);
-  })
+  }
+}, { onError: reportStageChangeError });
+const stopPushSubscription = executor instanceof LocalStageExecutor && nativeLocal
+  ? executor.subscribeAnySession((stageId, options) => coalescer.notify(stageId, options))
   : undefined;
 
 // P1-02 / P1-07：按事件序号增量过滤受影响的 workItemId（O(1)），杜绝全表重扫风暴并实时捕获归档/软删除收口
@@ -614,6 +620,7 @@ async function shutdown(signal: string): Promise<void> {
   skillCatalog?.stop();
   await retention.stop();
   stopPushSubscription?.();
+  coalescer.dispose();
   stopIntakeStoreSub();
   pushRelay.stop();
   hostKeepAwake.stop();
