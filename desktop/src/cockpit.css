@@ -1389,6 +1389,13 @@
 .session-scroll-bottom:hover { background: var(--surface); transform: translateX(-50%) translateY(-1px); }
 .session-scroll-bottom[hidden] { display: none; }
 .session-history-more { display: block; margin: 0 auto var(--space-6); border-radius: var(--radius-max); padding: var(--space-1) var(--space-4); font-size: 14px; }
+/* 会话加载态 / 失败重试态（严格遵循 DESIGN.md：14px Geist 正文、4px 栅格、90/10 中性色、零嵌套框） */
+.session-load-state { max-width: 800px; margin: 0 auto var(--space-6); padding: var(--space-4) 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); font-family: var(--ui); font-size: 14px; font-weight: 400; line-height: 1.6; color: var(--text-secondary); }
+.session-load-state.is-error { color: var(--text-primary); }
+.session-load-retry { flex: none; padding: var(--space-2) var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text-primary); font-family: var(--ui); font-size: 14px; font-weight: 500; line-height: 1.4; cursor: pointer; transition: background-color 140ms var(--ease); }
+.session-load-retry:hover:not(:disabled) { background: var(--surface-hover); }
+.session-load-retry:disabled { opacity: 0.5; cursor: not-allowed; }
+.session-output-truncated-note { margin: var(--space-2) 0 0; font-family: var(--ui); font-size: 14px; line-height: 1.5; color: var(--text-secondary); }
 /* 轮次不用 content-visibility：视口外的轮次按 220px 占位、滚到附近才换成真实高度，会让进入会话停在随机位置、往上滚时内容跳动 */
 .session-round { max-width: 800px; margin: 0 auto; contain: layout style; }
 .session-round + .session-round { margin-top: var(--space-9); }
