@@ -228,6 +228,8 @@ export interface ApprovalRequest {
   rpcId?: string | number;
   method?: string;
   unsupported?: boolean;
+  /** 协议提供的工具类型独立于展示标题，供协作红线判断。 */
+  toolKind?: string;
   /** ACP permission choices; kept opaque so the adapter can answer with the original option id. */
   options?: unknown;
   /** Codex：请求所属的那一轮；这一轮结束时还没回答的请求随之作废 */

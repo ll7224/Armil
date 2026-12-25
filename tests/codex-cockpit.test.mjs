@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { stageLogPath } from '../src/task-center/stage-logs.ts';
 import { processAlive } from '../src/task-center/process-identity.ts';
 import { parseTaskCenterConfig } from '../src/task-center/config.ts';
 import { openDatabase } from '../src/task-center/db.ts';
@@ -336,6 +337,43 @@ test('Codex core restart reattaches the same process and a rejected steer appear
     assert.equal(session.rounds[2].inputs.length, 1);
     assert.equal(session.rounds[2].inputs[0].text, '竞态：上一轮刚结束');
     assert.equal(h.requests().filter(request => request.method === 'initialize').length, 1);
+  } finally { await scheduler.stop(); }
+});
+
+test('Codex 子会话首次追平离线日志：跨块撤回与停轮先于自动应答，只回答仍有效的请求', async t => {
+  const h = harness(t);
+  h.scheduler.start();
+  await until(() => h.session().state === 'review');
+  await h.local.setPermissionMode(h.stage(), 'bypassPermissions', 'admin');
+  await h.scheduler.stop();
+
+  const control = join(h.config.dataDir, 'control', `${h.stageId}-a1`);
+  const path = join(control, 'local.json');
+  const record = JSON.parse(readFileSync(path, 'utf8'));
+  writeFileSync(path, JSON.stringify({ ...record, isDelegationChild: true, delegationMode: 'readonly' }));
+  const question = id => ({ id, method: 'item/tool/requestUserInput',
+    params: { turnId: 'offline', questions: [{ id: 'q', question: '走哪个方向？' }] } });
+  appendFileSync(stageLogPath(h.config.dataDir, h.stageId, 1), lines([
+    question(8701),
+    { id: 8702, method: 'item/commandExecution/requestApproval', params: { turnId: 'stopped', command: 'git status' } },
+    { method: 'log', params: { text: ' '.repeat(270000) } },
+    { method: 'serverRequest/resolved', params: { requestId: 8701 } },
+    { method: 'turn/completed', params: { turn: { id: 'stopped', status: 'interrupted' } } },
+    question(8703),
+  ]) + '\n');
+
+  const local = new LocalStageExecutor(h.options);
+  const scheduler = new TaskScheduler(h.store, local, h.config.projects, {
+    owner: 'codex-core-replay', agents: h.agents, leaseMs: 30_000, pollIntervalMs: 20, globalConcurrency: 1,
+  });
+  const inbox = new AttemptInbox(control);
+  try {
+    scheduler.start();
+    await until(() => inbox.entries().some(e => e.requestId === '8703'));
+    const sent = inbox.entries().filter(e => e.requestId?.startsWith('870'));
+    assert.deepEqual(sent.map(e => [e.requestId, e.allow]), [['8703', false]]);
+    assert.deepEqual(JSON.parse(sent[0].line).result, { answers: {} });
+    assert.deepEqual(inbox.approvals(), []);
   } finally { await scheduler.stop(); }
 });
 

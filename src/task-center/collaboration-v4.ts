@@ -513,7 +513,7 @@ export function buildFullCycleParentHint(
     ? '- **跨引擎方案质疑（硬约束）**：提交方案前，若可用目标中存在异构引擎，须先调用 `yanshi-collab delegate --to <异构引擎> --mode readonly --intent 方案质疑 --title "方案质疑" --task "..."`（或 MCP `collab_delegate`）进行只读红队质疑并等待回传。'
     : '- **方案质疑**：当前策略未强制要求跨引擎方案质疑，可按需自行决定。';
   const writeOptIn = policy.allowPlanWriteDelegation
-    ? '- **方案内写委派**：已开启，可在 `--subtask <id>` 绑定已批准子任务时直接派发受控 `--mode write` 子任务（安全红线仍强制生效）。'
+    ? '- **方案内写委派**：已开启，用 `--subtask <id>` 绑定当前已批子任务可直接派发受控 `--mode write`。全量放开时复检与接力可沿用同版同范围授权；显式预确认和安全红线仍生效。'
     : '- **执行主导权**：阶段 2 默认由你（主 Agent）在单工作区内串行负责全部代码改动，按需并发只读排查。';
   const agentsPreview = availableAgents.length > 0
     ? availableAgents.map(a => `${a.id}(${a.engine})`).join(', ')

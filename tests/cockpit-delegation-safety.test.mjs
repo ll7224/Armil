@@ -94,6 +94,7 @@ test('CD2-04 Redline 2 (privilege_or_scope_breach): blocks readonly writes, outs
       { tool: 'apply_patch', input: { path: 'index.ts' } },
       { tool: 'Bash', input: { command: 'echo hack > index.ts' } },
       { tool: 'Bash', input: { command: 'echo hack >> index.ts' } },
+      { tool: 'Bash', input: { command: 'echo hack>index.ts' } },
       { tool: 'Bash', input: { command: 'sed -i "" "s/1/2/" index.ts' } },
       { tool: 'Bash', input: { command: 'touch new-file.ts' } },
       { tool: 'Bash', input: { command: 'mv index.ts index2.ts' } },

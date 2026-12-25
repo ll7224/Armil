@@ -12,7 +12,7 @@ import { gunzipSync } from 'node:zlib';
 import { listDescendantPids, processAlive, processStartedAt, type ProcessDescendant } from './process-identity.js';
 import { stageLogPath } from './stage-logs.js';
 import { isShutdown, stagePrompt, type InterruptedAttempt, type SessionSwitch, type StageExecution, type StageExecutor, type StageResult } from './executor.js';
-import { approvalDetail, AttemptInbox, claudeApprovalLine, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, CLAUDE_SERVICE_TIER_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeFastModeStatus, claudeInitializeCommands, claudeInitializeModels, claudeInitModel, claudeInitSkillsAndCommands, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeServiceTierLine, claudeServiceTierResponse, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, checkAnswers, questionsOf, type ApprovalAnswers, type ApprovalView, type InboxEntry } from './live-input.js';
+import { approvalDetail, AttemptInbox, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, CLAUDE_SERVICE_TIER_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeFastModeStatus, claudeInitializeCommands, claudeInitializeModels, claudeInitModel, claudeInitSkillsAndCommands, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeServiceTierLine, claudeServiceTierResponse, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, checkAnswers, questionsOf, type ApprovalAnswers, type ApprovalView, type InboxEntry } from './live-input.js';
 import { acpSetModelLine, acpStateFileForEngine, agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, AGY_GOAL_CANCEL_PROMPT, agyTranscriptLastStep, agyTranscriptPath, createAcpReplayParser, createAgyReplayParser, parseAgyGoalPrompt, parseAgyTranscriptContextUsage, parseAgyTranscriptRounds, parseAgyTranscriptTurnMetrics, readAcpState, settleAgyIdleWakeupRound, UniversalAcpDriver, type AcpState, type AgyTranscriptTurnMetrics } from './agy-live.js';
 import {
   DEFAULT_AGENT_CATALOG,
@@ -57,7 +57,6 @@ import {
   type ProcessPolicySettings,
 } from './local-processes.js';
 import {
-  isSafeYanshiCollabCommand,
   type DelegationExecution,
   type DelegationMode,
   type SessionCollaborationState,
@@ -65,7 +64,7 @@ import {
 import { isRelayAccount } from './account-pool.js';
 import type { Route } from './collaboration-v3.js';
 import { childExecution, childTurnOutcome, publicExecutionLabel, type ChildTurnSettlement } from './delegation-outcome.js';
-import { evaluateChildSafetyRedlines } from './delegation-safety.js';
+import { receiveApproval, resolvePendingApprovals, type ApprovalContext, type ChildAuthority, type ProtocolApproval } from './delegation-approvals.js';
 import { buildAcpCollabMcpServerSpec, ensureCollabMcpScript } from './collab-mcp-server.js';
 import { createCodexReplayParser, parseCodexRolloutContextUsage, parseCodexRolloutRounds, type CodexReplayParser } from './codex-session.js';
 import { AgyNativeSubagentTracker, ClaudeNativeSubagentTracker, extractAgyNativeSubagents, extractCodexNativeSubagents, type AgyNativeSubagentsResult } from './native-subagents.js';
@@ -319,6 +318,7 @@ export interface LocalFollowUpHooks {
 }
 
 export interface LocalDelegationHooks {
+  childAuthority?(stageId: string): ChildAuthority | undefined;
   validateChild?(stageId: string, agentId: string): void;
   resolveChildWorkspace(childWorkItem: WorkItem): {
     managed?: boolean;
@@ -362,18 +362,6 @@ export interface LocalDelegationHooks {
   onDispose?(): void;
 }
 
-function isSafeAgyCollabPermission(request: { tool: string; input: Record<string, unknown> }): boolean {
-  const candidates = [
-    request.input.CommandLine,
-    request.input.commandLine,
-    request.input.command,
-    request.input.cmd,
-  ];
-  for (const val of candidates) {
-    if (typeof val === 'string' && isSafeYanshiCollabCommand(val)) return true;
-  }
-  return false;
-}
 export interface LocalExecutorOptions {
   dataDir: string;
   worktreeDir: string;
@@ -2855,14 +2843,6 @@ export class LocalStageExecutor implements StageExecutor {
     inbox.markTakenOver('admin');
     const settingsSource = retryingSwitch || restarting ? priorRestart : previous;
     const sameEngineSettings = settingsSource?.engine === agent.engine;
-    // 协作子会话的权限跟随主会话同步后的 workItem.permissionMode，避免休眠/续接时被旧 attempt 的降级记录覆盖
-    const rawPermissionMode = workItem.parentWorkItemId
-      ? (workItem.permissionMode ?? settingsSource?.permissionMode ?? previous?.permissionMode ?? agent.permissionMode ?? defaultPermissionModeForEngine(agent.engine))
-      : (settingsSource?.permissionMode ?? previous?.permissionMode ?? workItem.permissionMode ?? agent.permissionMode ?? defaultPermissionModeForEngine(agent.engine));
-    // 交接沿用当前权限档位（5A），按目标引擎归一；模型与推理强度用目标 Agent 自己的（接回原会话或重试失败尝试时沿用上次选择）
-    const permissionMode = settingsSource?.permissionMode && sameEngineSettings && (!switching || retryingSwitch)
-      ? coerceStoredPermissionMode(rawPermissionMode)
-      : normalizePermissionMode(agent.engine, rawPermissionMode);
     const priorSwitchModel = normalizeRequestedModel(freshContext ? previous?.requestedModel : native?.record.requestedModel);
     const requestedModel = normalizeRequestedModel(
       retryingSwitch
@@ -2950,7 +2930,6 @@ export class LocalStageExecutor implements StageExecutor {
     const registryCommand = engineKey ? this.options.engineAccounts?.effectiveCommand(engineKey) : undefined;
     const command = this.resolveLaunchCommand(agent.engine, registryCommand, resolveEnv);
 
-    if (isDelegationChild) this.delegationHooks?.validateChild?.(stage.id, agent.id);
     // AP-04：从多账号池选号并准备隔离环境（若配置了 engineAccounts + accountPool）
     let pickedAccount: import('./engine-account-registry.js').LocalAccountRecord | undefined;
     let accountMergedEnv: NodeJS.ProcessEnv = resolveEnv;
@@ -3126,6 +3105,14 @@ export class LocalStageExecutor implements StageExecutor {
               ? { ...cloneSessionGoalState(previous.goal)!, status: 'cancelling', pendingAction: 'clear', updatedAt: nowIso }
               : cloneSessionGoalState(previous.goal))
           : undefined;
+    // 账号准备可能异步等待；在落盘和启动前按当前尝试复核，不沿用调度时的旧权限。
+    if (isDelegationChild) this.delegationHooks?.validateChild?.(stage.id, agent.id);
+    const rawPermissionMode = isDelegationChild
+      ? (this.delegationHooks?.childAuthority?.(stage.id)?.permission ?? workItem.permissionMode ?? settingsSource?.permissionMode ?? previous?.permissionMode ?? agent.permissionMode ?? defaultPermissionModeForEngine(agent.engine))
+      : (settingsSource?.permissionMode ?? previous?.permissionMode ?? workItem.permissionMode ?? agent.permissionMode ?? defaultPermissionModeForEngine(agent.engine));
+    const permissionMode = settingsSource?.permissionMode && sameEngineSettings && (!switching || retryingSwitch)
+      ? coerceStoredPermissionMode(rawPermissionMode)
+      : normalizePermissionMode(agent.engine, rawPermissionMode);
     record = {
       engine: agent.engine,
       protocol: engineProtocol,
@@ -3922,10 +3909,19 @@ export class LocalStageExecutor implements StageExecutor {
       wake();
     };
     const FOLLOW_LOG_CHUNK_BYTES = 256 * 1024;
+    const resolveReplayedApprovals = () => {
+      if (!initialReplayDone && record.isDelegationChild) this.resolvePending(stage, this.record(stage) ?? record, 'core');
+    };
     const readOutput = async () => {
       const totalSize = statSync(logPath).size;
-      if (totalSize <= offset) return;
+      if (totalSize <= offset) return resolveReplayedApprovals();
       let linesProcessed = 0;
+      // 离线日志里请求和撤回可能跨读取块。首次追平后再回答仍有效的请求，避免发出过期决定。
+      const replay = !initialReplayDone && followProto === 'codex-rpc' ? new Map<string, ProtocolApproval>() : undefined;
+      const handleRequest = (request: ProtocolApproval) => {
+        const ctx = this.approvalContext(stage, this.record(stage) ?? record);
+        if (receiveApproval(inbox, request, ctx) && ctx.child) this.delegationHooks?.onChildApprovalChanged(stage.id, true);
+      };
       let turnSettledInBatch = false;
       let modelReceiptInBatch = false;
       let usageReceiptInBatch = false;
@@ -3955,47 +3951,15 @@ export class LocalStageExecutor implements StageExecutor {
                   ? codexServerRequest(line, codexDriver?.fileChanges)
                   : claudeApprovalRequest(line);
         if (request) {
-          const unsupportedCodex = record.engine === 'codex' && 'unsupported' in request && request.unsupported;
-          // 向人提问不是权限问题：全量放开也要等人作答
-          const asksUser = questionsOf(request).length > 0;
-          const activeMode = coerceStoredPermissionMode(this.record(stage)?.permissionMode);
-          const alreadyHandled = inbox.approvals().some(candidate => candidate.id === request.id)
-            || inbox.entries().some(entry => (entry.kind === 'approval' || entry.kind === 'approval_auto') && entry.requestId === request.id);
-          // 核心重启后从日志开头重放：已登记或已回答（含全量放开时的自动允许）的请求一律跳过，
-          // 否则自动允许过的请求会被重新登记成待审批卡片，Codex 不支持的回调还会因重复回答抛错
-          const isAgyAutoCollab = record.engine === 'agy'
-            && Boolean(record.collaborationEnabled)
-            && !record.isDelegationChild
-            && !asksUser
-            && isSafeAgyCollabPermission(request);
-          // CD2-04：协作子任务统一安全红线门禁（1 破坏本地文件/历史、2 权限与目录越权、4 敏感凭据），穿透 bypassPermissions 强制冒泡确认
-          const childSafetyHits = record.isDelegationChild && !alreadyHandled && !unsupportedCodex && !asksUser
-            ? evaluateChildSafetyRedlines(request, {
-                engine: record.engine,
-                mode: record.delegationMode ?? 'readonly',
-                worktree: record.worktree,
-              })
-            : [];
-          const blockedBySafetyRedline = childSafetyHits.length > 0;
-          if (!alreadyHandled && !unsupportedCodex && !asksUser && !blockedBySafetyRedline && (activeMode === 'bypassPermissions' || isAgyAutoCollab) && !inbox.closed()) {
-            const responder = followProto === 'acp'
-              ? agyApprovalLine
-              : followProto === 'pi-rpc'
-                ? piApprovalLine
-                : followProto === 'codex-rpc'
-                  ? codexApprovalLine
-                  : claudeApprovalLine;
-            inbox.send(responder(request, true, ''), {
-              actor: 'core', kind: 'approval_auto', requestId: request.id, allow: true, text: isAgyAutoCollab ? '协作命令自动允许' : '全量放开自动允许',
-            });
-          } else if (!alreadyHandled) {
-            inbox.recordRequest(blockedBySafetyRedline ? { ...request, safetyHits: childSafetyHits } : request);
-            if (unsupportedCodex) inbox.answer(request.id, false, 'core', '驾驶舱暂不支持此 Codex 回调', codexApprovalLine);
-            else if (record.isDelegationChild) this.delegationHooks?.onChildApprovalChanged(stage.id, true);
-          }
+          if (replay) replay.set(request.id, request);
+          else handleRequest(request);
         }
         // Codex 撤回请求或这一轮结束（含被打断）：还没回答的审批 / 提问随之作废，卡片消失，不再挡住验收与休眠
-        const endedRequests = record.engine === 'codex' ? codexEndedRequests(line) : undefined;
+        const endedRequests = followProto === 'codex-rpc' ? codexEndedRequests(line) : undefined;
+        if (replay && endedRequests) {
+          if (endedRequests.requestId) replay.delete(endedRequests.requestId);
+          if (endedRequests.turnId) for (const [id, r] of replay) if (r.turnId === endedRequests.turnId) replay.delete(id);
+        }
         if (endedRequests && inbox.cancelRequests(endedRequests, endedRequests.reason)) {
           this.sessionCache.delete(stage.id);
           if (record.isDelegationChild) {
@@ -4566,6 +4530,9 @@ export class LocalStageExecutor implements StageExecutor {
           }
         }
       } finally { closeSync(fd); }
+      if (replay) for (const request of replay.values()) handleRequest(request);
+      // 先处理重放中的撤回/停轮，再重评仍待决的子会话请求，最后发布状态。
+      resolveReplayedApprovals();
       if (meaningfulProgressInBatch) {
         lastStreamProgressAt = Date.now();
       }
@@ -9840,15 +9807,45 @@ export class LocalStageExecutor implements StageExecutor {
     if (record.parkedAt) return false;
     return this.restartStateCoreSync(stage, resume).available;
   }
+  sessionPermissionMode(stage: StageTask): UnifiedCockpitPermissionMode | undefined {
+    const record = this.effectiveAttempt(stage)?.record;
+    return record && coerceStoredPermissionMode(record.permissionMode);
+  }
+  private approvalContext(stage: StageTask, record: LocalRecord): ApprovalContext {
+    const permission = coerceStoredPermissionMode(record.permissionMode);
+    const authority = record.isDelegationChild ? this.delegationHooks?.childAuthority?.(stage.id) : undefined;
+    return {
+      engine: record.engine, protocol: this.protocolFor(record.engine, record.protocol), worktree: record.worktree, cwd: record.sessionCwd,
+      permission, collaborationEnabled: record.collaborationEnabled,
+      child: record.isDelegationChild ? {
+        mode: record.delegationMode ?? 'readonly',
+        ...(authority ?? { permission, active: !record.managedDelegation, takenOver: false }),
+      } : undefined,
+    };
+  }
+  private resolvePending(stage: StageTask, record: LocalRecord, actor: string): void {
+    if (record.permissionMode !== 'bypassPermissions') return;
+    const inbox = this.inbox(stage);
+    if (!resolvePendingApprovals(inbox, this.approvalContext(stage, record), actor)) return;
+    this.sessionCache.delete(stage.id);
+    if (record.isDelegationChild) this.delegationHooks?.onChildApprovalChanged(stage.id, inbox.approvals().some(a => a.status === 'pending'));
+  }
   async setPermissionMode(stage: StageTask, mode: CockpitPermissionMode, actor: string): Promise<{ from: CockpitPermissionMode; seq?: number }> {
-    const effective = this.effectiveAttempt(stage);
-    const record = effective?.record;
-    const interrupted = this.isInterruptedEditable(stage, record);
+    const interrupted = this.isInterruptedEditable(stage, this.effectiveAttempt(stage)?.record);
     if (!interrupted && !(await this.liveState(stage)).available) throw new Error('本机会话当前不能切换权限模式');
-    if (!record || !effective) throw new Error('本机会话记录不存在');
+    const effective = this.effectiveAttempt(stage);
+    if (!effective) throw new Error('本机会话记录不存在');
+    const record = effective.record;
     const normalized = normalizePermissionMode(record.engine, mode);
     const from = coerceStoredPermissionMode(record.permissionMode ?? defaultPermissionModeForEngine(record.engine));
-    if (from === normalized) return { from };
+    if (record.isDelegationChild) {
+      const authority = this.delegationHooks?.childAuthority?.(stage.id);
+      if (actor === 'core' && authority && authority.permission !== normalized) return { from };
+    }
+    if (from === normalized) {
+      if (record.isDelegationChild && !interrupted) this.resolvePending(stage, record, actor);
+      return { from };
+    }
     if (interrupted) {
       writeJson(join(effective.dir, 'local.json'), { ...record, permissionMode: normalized });
       this.sessionCache.delete(stage.id);
@@ -9881,28 +9878,20 @@ export class LocalStageExecutor implements StageExecutor {
     }
     writeJson(join(this.dir(stage), 'local.json'), { ...record, permissionMode: normalized });
     this.sessionCache.delete(stage.id);
-    if (normalized === 'bypassPermissions') {
-      const responder = permProto === 'acp' ? agyApprovalLine : permProto === 'pi-rpc' ? piApprovalLine : permProto === 'codex-rpc' ? codexApprovalLine : undefined;
-      const inbox = this.inbox(stage);
-      let clearedAny = false;
-      for (const pending of inbox.approvals().filter(item => item.status === 'pending' && questionsOf(item).length === 0 && !(item.safetyHits?.length))) {
-        inbox.answer(pending.id, true, actor, '', responder);
-        clearedAny = true;
-      }
-      if (clearedAny && record.isDelegationChild) {
-        this.delegationHooks?.onChildApprovalChanged(stage.id, inbox.approvals().some(a => a.status === 'pending'));
-      }
-    }
+    this.resolvePending(stage, { ...record, permissionMode: normalized }, actor);
     this.notifySessionChange(stage.id);
     return { from, ...(seq !== undefined ? { seq } : {}) };
   }
   /** 将协作子会话的运行时与磁盘记录权限模式同步为主会话当前权限（兼容运行中、初始化中与已休眠子会话）。 */
   async syncChildPermissionMode(stage: StageTask, mode: UnifiedCockpitPermissionMode, actor: string): Promise<void> {
+    if (!stage.attempts) return;
+    const live = await this.liveState(stage);
     const effective = this.effectiveAttempt(stage);
     const record = effective?.record;
     if (!effective || !record) return;
     const normalized = normalizePermissionMode(record.engine, mode);
-    const live = await this.liveState(stage);
+    const authority = this.delegationHooks?.childAuthority?.(stage.id);
+    if (authority && authority.permission !== normalized) return;
     if (live.available && record.sessionId) {
       await this.setPermissionMode(stage, normalized, actor);
       return;
@@ -9912,19 +9901,7 @@ export class LocalStageExecutor implements StageExecutor {
       writeJson(join(effective.dir, 'local.json'), { ...record, permissionMode: normalized });
       this.sessionCache.delete(stage.id);
     }
-    if (live.available && normalized === 'bypassPermissions') {
-      const childProto = this.protocolFor(record.engine, record.protocol);
-      const responder = childProto === 'acp' ? agyApprovalLine : childProto === 'pi-rpc' ? piApprovalLine : childProto === 'codex-rpc' ? codexApprovalLine : undefined;
-      const inbox = this.inbox(stage);
-      let clearedAny = false;
-      for (const pending of inbox.approvals().filter(item => item.status === 'pending' && questionsOf(item).length === 0 && !(item.safetyHits?.length))) {
-        inbox.answer(pending.id, true, actor, '', responder);
-        clearedAny = true;
-      }
-      if (clearedAny && record.isDelegationChild) {
-        this.delegationHooks?.onChildApprovalChanged(stage.id, inbox.approvals().some(a => a.status === 'pending'));
-      }
-    }
+    if (live.available) this.resolvePending(stage, { ...record, permissionMode: normalized }, actor);
     if (from !== normalized) this.notifySessionChange(stage.id);
   }
   async setModel(stage: StageTask, model: string, actor: string, effortOverride?: string, serviceTierOverride?: string): Promise<{ from: string; to: string; seq?: number; appliesNextTurn?: boolean; effortFrom?: string; effortTo?: string; serviceTierFrom?: string; serviceTierTo?: string }> {

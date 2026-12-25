@@ -286,6 +286,7 @@ export function piPermissionRequest(line: string): Omit<ApprovalRequest, 'at'> |
     rpcId: evt.id,
     method: `pi:${method}`,
     tool: toolName,
+    ...(typeof toolCall.name === 'string' ? { toolKind: toolCall.name } : {}),
     input,
     options,
   };

@@ -11,7 +11,7 @@ import { agentEngineClass, agentEngineIcon, ICONS } from './icons.js';
 export type Scope = 'session' | 'new';
 const titles = { root: '自主协作', lifecycle: '全流程闭环', agents: '可调用', agent: '可调用组合', relay: '故障接力', confirm: '委派前确认', limits: '上限', review: '交付复核', all: '全部设置' };
 type Page = keyof typeof titles;
-const confirms = { never: '不打扰', next: '下一次委派', model: '用到指定模型时', always: '每次委派' };
+const confirms = { never: '不额外确认', next: '下一次委派', model: '用到指定模型时', always: '每次委派' };
 const strategies = { auto: '自主判断', verify: '指定复核', dual_review: '双引擎复核' };
 const planApprovals = { auto_unless_high_risk: '高风险或有疑问时询问', always_ask: '每次执行前询问' };
 const deliveryActions = { ready_for_review: '保持工作区已验证态', commit_branch: '整理到本地分支（不推送）' };
@@ -514,6 +514,9 @@ export class CollaborationPanel {
       ? `<section>${all ? `<h4>${titles[key]}</h4>` : ''}${render()}</section>` : '';
     const models = unique(this.routes.filter(r => allowedRoute(p,r)).map(r => r.model));
     const confirmation = p.confirmation ?? 'never';
+    const writeRule = p.lifecycleMode === 'full_cycle'
+      ? '全流程下，写任务须开启方案内免确认并绑定已批准的子任务，才可免去启动确认。'
+      : '主会话选「全量放开」时，授权内的写任务可直接启动，执行方向由 Agent 自行判断。';
     const header = page === 'agent' ? this.routes.find(r => r.agentId === this.agent)?.name : titles[page];
     const coldLoading = this.loading && !this.routes.length;
     return `<div class="cv-settings${all ? ' cv-sheet' : ''}" data-cv-settings="${page}">
@@ -521,7 +524,7 @@ export class CollaborationPanel {
       ${coldLoading ? '<small role="status">正在读取可用组合…</small>' : ''}${this.error ? `<p role="alert">${esc(this.error)} <button type="button" data-cv-page="reload">刷新</button></p>` : ''}
       <fieldset${disabled(coldLoading)}>
       ${section('root',()=>this.root(p))}${section('lifecycle',()=>this.lifecycle(p))}${section('agents',()=>this.resources(p,all))}${section('agent',()=>this.combinations(p,this.agent))}${section('relay',()=>this.relay(p))}
-      ${section('confirm',()=>`<label class="cv-line">只读委派<select data-cv-edit="confirmation">${entries(confirms).map(([k,v])=>option(k,v,confirmation === k)).join('')}</select></label>${confirmation === 'model' ? models.map(m=>check('model',m,esc(m),p.confirmModels?.includes(m) ?? false)).join('') : ''}<small>可写委派始终先确认。</small>`)}
+      ${section('confirm',()=>`<label class="cv-line">只读与可写委派<select data-cv-edit="confirmation">${entries(confirms).map(([k,v])=>option(k,v,confirmation === k)).join('')}</select></label>${confirmation === 'model' ? models.map(m=>check('model',m,esc(m),p.confirmModels?.includes(m) ?? false)).join('') : ''}<small>${writeRule} 这里指定的确认和安全检查仍生效。</small>`)}
       ${section('limits',()=>`${numberInput('maxDelegationsPerChain','每链委派次数',p.maxDelegationsPerChain ?? 6,1,50)}${numberInput('maxParallelReadonly','同时只读任务',p.maxParallelReadonly ?? 3,1,3)}${numberInput('longRunRemindMinutes','长时提醒（分钟，0 关闭）',p.longRunRemindMinutes ?? 30,0,1440)}<small>委派仅一层，子任务不能继续委派。</small>`)}
       ${section('review',()=>this.review(p,presets))}</fieldset>
       <div class="cv-line cv-end">${check('defaults','', '同步为新会话默认',this.alsoDefault)}${!all ? '<button type="button" class="cv-link" data-cv-page="all">全部设置 ›</button>' : ''}</div></div>`;

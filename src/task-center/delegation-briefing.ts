@@ -12,6 +12,7 @@ import type { DelegationMode, DelegationRecord, SessionCollaborationPolicy } fro
 
 export const DELEGATION_CALLBACK_CONCLUSION_MAX_CHARS = 8_000;
 const CHANGE_FILES_PREVIEW_LIMIT = 40;
+const childDecisions = '主会话全量放开时，授权范围内的执行细节请自行决定，不向用户询问方向。提问被跳过不代表获批，不要重复提问；确实受阻时说明证据、建议和缺少的决定，以「状态：等你回答」交回主会话。';
 
 function formatFilesList(files: readonly BriefingFile[] | undefined): string {
   if (!files || files.length === 0) return '（当前工作区相对起点无文件改动）';
@@ -60,6 +61,7 @@ export function buildChildDelegationPrompt(input: ChildDelegationPromptInput): s
       ? '- **只读硬约束**：严禁修改、新建、删除或格式化任何仓库文件，严禁执行 git commit/checkout/reset 等写操作；仅进行代码审查、问题定位、只读命令检查（如 diff、单测校验、类型检查），输出清晰可执行的问题清单与修复建议。'
       : '- **可写模式**：允许直接在当前工作区修改文件，请保持改动收敛并说明修改了哪些文件与验证结果。',
     '- **绝对安全红线（未经用户明确批准严禁触发）**：① 严禁删除文件/目录或执行 `git reset --hard` / `git clean` / `git checkout --` 等破坏性历史操作；② 严禁读写当前工作区之外的路径、提权命令（`sudo`）或修改 `~/.ssh`、`~/.claude`、`~/.codex`、`~/.gemini`、`/etc` 等系统/用户配置；③ 严禁读取、打印或外传 `.env`、私钥（`id_rsa`/`*.pem`/`*.key`）、凭据文件或敏感环境变量。',
+    `- ${childDecisions}`,
     '- 本子会话不允许再委派其他 Agent；完成任务后直接给出完整结论即可，底座会自动把结论回传给主会话。',
   ];
 
@@ -99,6 +101,7 @@ export function buildChildContinuePrompt(input: ChildContinuePromptInput): strin
     '',
     '## 本轮复检要求',
     input.instruction,
+    childDecisions,
   ];
   if (input.mode === 'readonly') {
     lines.push('', '（仍处于只读模式：严禁修改任何仓库文件，只输出复检结论。）');
@@ -132,6 +135,8 @@ export function buildParentCallbackMessage(items: readonly CallbackDelegationIte
     const d = item.delegation;
     const statusText =
       d.status === 'completed' ? '已完成'
+        : d.status === 'needs_clarification' && d.effectivePermissionMode === 'bypassPermissions'
+          ? `提出澄清问题（由你根据目标和证据决定执行方向，必要时用 \`yanshi-collab delegate --continue ${d.id}\` 续接。不要转发普通选择题；仅超出授权或确实缺少用户决定时再询问。）`
         : d.status === 'needs_clarification' ? '提出澄清问题（如你能直接解答，可用 `yanshi-collab delegate --continue ' + d.id + '` 续接该子会话；若需用户拍板，请向用户提问）'
           : d.status === 'failed' ? `执行失败（${d.error || '未知错误'}）`
             : '已取消';
@@ -271,7 +276,7 @@ export function buildParentCollaborationHint(
       '- **当前协作模式：按需自主**（由你结合任务复杂度、风险与对话意图自主判断是否需要其他 Agent 协助）：',
       '  - **建议主动介入的契机**：① 完成重大功能更新、跨模块重构、核心逻辑/状态机/安全/并发改动后，主动请异构引擎或用户预设强模型做只读把关；② 用户在对话中直接提及或暗示需要其他 Agent 协助/复核/给第二意见时，直接顺势委派；③ 面临复杂架构权衡或连续排查/单测受阻时，主动寻求第二视角。',
       '  - **保持克制原则**：针对大功能后的小范围修复、局部样式/文案微调、简单问答，默认自己直接闭环，不要为了协作而拉起冗余子任务。',
-      '  - **透明与安全边界**：自主委派时请附带 `--reason "<一句话说明为何请其介入>"` 并在回复中简要告知用户；默认优先使用 `--mode readonly`，若确需 `--mode write` 让子 Agent 直接修改代码，底座会先请用户确认再启动。',
+      '  - **透明与安全边界**：自主委派时请附带 `--reason "<一句话说明为何请其介入>"` 并在回复中简要告知用户；默认优先使用 `--mode readonly`，确需修改时用 `--mode write`。轻量模式下主会话全量放开时，授权内写任务直接启动。全流程按已批方案和写委派开关执行。显式预确认和安全检查始终生效。',
       '- 派发示例：`yanshi-collab delegate --to <agent|codex|claude|agy> --title "一句话主题" --reason "触发原因" --task "具体校验要求" [--mode readonly|write] [--model <模型>] [--effort <强度>] [--continue <delegationId>]`。',
     );
   }
@@ -281,6 +286,7 @@ export function buildParentCollaborationHint(
   }
 
   lines.push(
+    '- 协作子会话跟随主会话权限。全量放开时自行决定普通执行方向，子任务受阻由你处理，不转问用户，不代替用户批准越界操作。',
     '- 调用 `yanshi-collab delegate` 成功后，若本轮不再并发派发其他子任务，请直接简要说明并结束本轮，等待底座自动把子任务结果回传给你。',
   );
   return lines.join('\n');

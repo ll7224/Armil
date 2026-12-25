@@ -31,6 +31,9 @@ touches:
       - /api/v1/host/keep-awake
       - /api/v1/notifications/push
       - /api/v1/desktop/activity
+  - file: src/task-center/main.ts
+    anchors:
+      - buildLivePushCandidate
   - file: src/task-center/db.ts
     anchors:
       - device_tokens
@@ -39,6 +42,7 @@ touches:
       - data-mobile-actor
 tests:
   - tests/mobile-companion-core.test.mjs
+  - tests/cockpit-delegation-http.test.mjs
   - tests/multi-host-core.test.mjs
   - tests/desktop-mobile-pairing.test.mjs
 specs:
@@ -84,6 +88,7 @@ specs:
   - `src/task-center/host-identity.ts`（`HostIdentityService`、`RemoteHostPolicy`、敏感路径与权限上限守卫）。
   - `src/task-center/auth.ts`（`AdminTokenStore` 双作用域鉴权、配对挑战隔离与状态查询、`DEVICE_TOKEN_REVOKED` / `INVALID_TOKEN` / `PAIRING_SCOPE_MISMATCH`）。
   - `src/task-center/host-keep-awake.ts`、`src/task-center/tailscale-probe.ts`、`src/task-center/push-relay.ts`。
+  - `main.ts::buildLivePushCandidate` → `extractCockpitPushCandidate`：全量放开时，Agent 控制的子会话仅以文本提出的方向题交回主 Agent，不向用户推送。仍待回答的卡片、人工接管和安全审批照常通知。
 - **持久化**：
   - SQLite `device_tokens`（v72 含 `scope` 与 `(scope, platform)` 联合约束）、`pairing_challenges`（含 `scope`）、`mobile_host_settings`（含 `host_identity` / `remote_policy`，见 `src/task-center/db.ts`）。
 
@@ -99,7 +104,7 @@ specs:
 
 - **Core 与桌面端全套自动化单测**：
   ```bash
-  npx tsx --test tests/mobile-companion-core.test.mjs tests/desktop-mobile-pairing.test.mjs
+  pnpm exec tsx --test tests/mobile-companion-core.test.mjs tests/desktop-mobile-pairing.test.mjs tests/cockpit-delegation-http.test.mjs
   ```
 - **API 权限边界快速实测**：用配对生成的 `aos_dev_*` 分别请求 `GET /api/v1/cockpit`（200）与 `POST /api/v1/core/restart`（403 `DESKTOP_ONLY`），吊销后确认返回 `401 DEVICE_TOKEN_REVOKED`。
 - **CLI 应急验证**：`pnpm center:token devices` 核对设备列表与最后活跃时间。

@@ -58,6 +58,7 @@ import {
 import type { BriefingFile } from './handoff-briefing.js';
 import { childFailure, type ChildTurnSettlement } from './delegation-outcome.js';
 export type { ChildTurnSettlement } from './delegation-outcome.js';
+import { sameWriteScope, validWritePlan, writePlanOf } from './delegation-permissions.js';
 import type { UnifiedCockpitPermissionMode } from './permission.js';
 import type { TaskStore, WorkItem } from './store.js';
 import { WorkItemControlError } from './stage-control.js';
@@ -322,7 +323,7 @@ export class DelegationCoordinator {
   private readonly wakingParents = new Set<string>();
   private wakeupGuard?: ParentWakeupGuard;
   /** 等待停止收据时，CLI 可能先送来 turn/completed(interrupted)，由发起停止的路径统一结算。 */
-  private readonly stoppingChildren = new Set<string>();
+  private readonly stoppingChildren = new Map<string, number>();
   /** 红线 6：同链重复/循环委派触发的熔断提示（用户解除或新链开始时清除提示） */
   private readonly loopBlockedByParent = new Map<string, LoopBlock>();
   /**
@@ -526,11 +527,32 @@ export class DelegationCoordinator {
     };
   }
 
+  private parentPermission(parentId: string): UnifiedCockpitPermissionMode {
+    const ctx = this.runtime.getParentContext(parentId);
+    if (!ctx) throw new WorkItemControlError(409, '无法确认主会话当前权限');
+    return ctx.parentPermissionMode;
+  }
+
   validateChild(stageId: string, agentId?: string, approving = false): void {
     const d = this.store.getDelegationByChildStage(stageId);
     if (!d || (agentId && d.targetAgentId !== agentId)) throw new WorkItemControlError(409, '不是当前执行尝试');
     const p = this.effectivePolicy(d.parentWorkItemId);
     if (!allowedAgent(p, d.targetAgentId)) throw new WorkItemControlError(409, '该 Agent 已被排除');
+    if (this.stoppingChildren.has(d.id)) throw new WorkItemControlError(409, '子任务正在停止');
+    if (d.mode === 'write' && !approving) {
+      const bound = !!writePlanOf(d);
+      if (bound) {
+        const chain = this.store.getLatestDelegationChain(d.parentWorkItemId);
+        if (!validWritePlan(d, p, chain && this.store.getCollaborationLifecycle(chain.chainId)))
+          throw new WorkItemControlError(409, 'PLAN_CHANGED:方案版本或写入范围已变化，请重新委派');
+      }
+      if (d.startApprovalStatus !== 'approved' && (d.task || p.lifecycleMode === 'full_cycle')) {
+        const full = d.effectivePermissionMode === 'bypassPermissions' && this.parentPermission(d.parentWorkItemId) === 'bypassPermissions';
+        const first = !d.continuedFromRun && (!d.task || d.task.attemptNo === 1);
+        if (p.lifecycleMode === 'full_cycle' ? !bound || !p.allowPlanWriteDelegation || (!first && !full) : !full)
+          throw new WorkItemControlError(409, '方案授权或主会话权限已变化，请重新确认');
+      }
+    }
     if (!d.task) {
       if (p.version === 3) throw new WorkItemControlError(409, '旧任务缺少组合凭据，请重新委派');
       return;
@@ -706,9 +728,13 @@ export class DelegationCoordinator {
         break;
     }
     let result = this.store.commitControl(id, cmd, actor, next);
-    if (action === 'approve' || action === 'deny') result = await this.resolveStartApproval(id, action === 'approve', cmd.reason, actor);
+    if (action === 'approve' || action === 'deny') result = await this.afterStartDecision(result, action === 'approve');
     else if (action === 'cancel') result = await this.cancelDelegation(id, cmd.reason);
-    else if (action === 'return' || action === 'handback' || action === 'waive') await this.maybeWakeParent(d.parentWorkItemId);
+    else if (action === 'handback' && result.status === 'waiting_approval' && result.effectivePermissionMode === 'bypassPermissions') {
+      // 用户交还后，重新检查接管期间留下的方向题和普通写确认。
+      await this.syncChildPermission(result, this.parentPermission(d.parentWorkItemId));
+      result = this.store.getDelegation(id)!;
+    } else if (action === 'return' || action === 'handback' || action === 'waive') await this.maybeWakeParent(d.parentWorkItemId);
     if (action === 'process' || action === 'waive') this.maybeRevertTurnScopedStrategy(d.parentWorkItemId);
     this.runtime.notifyParentChanged(d.parentWorkItemId, d.parentStageId);
     return result;
@@ -1340,6 +1366,7 @@ export class DelegationCoordinator {
           maxParallelReadonly: policy.maxParallelReadonly,
           instruction: task,
           requestedMode: params.mode,
+          subtaskId: params.subtaskId,
           effectivePermissionMode,
           focusFiles: params.files,
           clientRequestId: requestId,
@@ -1358,13 +1385,10 @@ export class DelegationCoordinator {
           runNumber: continuedRes.delegation.continuedFromRun,
           instruction: evidence ? `${task}\n新增证据：${evidence}` : task,
           mode: continuedRes.delegation.mode,
-          focusFiles: params.files,
+          focusFiles: continuedRes.delegation.focusFiles,
           incrementalFiles,
           prevTree: prevAfterTree,
         });
-        try {
-          await this.runtime.syncChildPermissionMode?.(continuedRes.delegation, effectivePermissionMode);
-        } catch { /* best-effort permission sync before launch */ }
         await this.launchChild(continuedRes.delegation, ctx.worktree, prompt, true);
       }
       this.runtime.notifyParentChanged(parent.id, ctx.parentStageId);
@@ -1377,6 +1401,8 @@ export class DelegationCoordinator {
           targetAgentId: continuedRes.delegation.targetAgentId,
           targetEngine: continuedRes.delegation.targetEngine,
           mode: continuedRes.delegation.mode,
+          effectivePermissionMode,
+          ...(continuedRes.delegation.startApprovalStatus === 'pending' ? { awaitingUserApproval: true } : {}),
           status: this.store.getDelegation(continuedRes.delegation.id)?.status ?? 'running',
           chainUsed: continuedRes.chain.usedCount,
           chainLimit: continuedRes.chain.maxLimit,
@@ -1416,10 +1442,15 @@ export class DelegationCoordinator {
     const triggerReason = typeof params.reason === 'string' && params.reason.trim()
       ? params.reason.trim().slice(0, 160)
       : undefined;
-    // 子任务权限严格跟随主对话当前权限（readonly 的写隔离由引擎只读沙箱/禁用写工具独立保障）
-    const effectivePermissionMode = ctx.parentPermissionMode;
     const title = (params.title?.trim() || `${target.name} ${mode === 'readonly' ? '校验' : '协作'}：${task.split('\n')[0]}`).slice(0, 120);
 
+    // 门控先于同文案复用；不同版本、子任务或文件集不能冒用旧结果。
+    const lifecycle = mode === 'write' && policy.lifecycleMode === 'full_cycle'
+      ? this.store.getCollaborationLifecycle(chainId) : undefined;
+    if (lifecycle?.phase === 'awaiting_plan_approval')
+      return { ok: false, code: 'PLAN_NOT_APPROVED', error: '请先审批当前执行方案' };
+    const focusFiles = params.files?.length ? params.files
+      : lifecycle?.plan?.subtasks.find(s => s.id === params.subtaskId)?.files;
     // 红线 6：同链同目标重复循环委派检测（避免失控死循环消耗额度）；用户放行只对被拦下的这一次生效
     const candidateFingerprint = normalizeLoopFingerprint(target.id, mode, title, task);
     const sameChainRepeats = this.store
@@ -1433,24 +1464,6 @@ export class DelegationCoordinator {
       return { ok: false, code: 'LOOP_DETECTED', error: detail };
     }
 
-    // 红线 6：自主发起的可写委派（mode === 'write'）启动前默认强制挂起，经用户确认后再拉起子会话；
-    // 全流程闭环下若方案等待审批禁止发起写委派；仅当用户显式开启 allowPlanWriteDelegation 且绑定已批准方案子任务 ID 时放行启动前审批（安全红线永不降级）。
-    const activeLifecycle = policy.lifecycleMode === 'full_cycle'
-      ? this.store.getCollaborationLifecycle(chainId)
-      : undefined;
-    if (mode === 'write' && activeLifecycle?.phase === 'awaiting_plan_approval') {
-      return { ok: false, code: 'PLAN_NOT_APPROVED', error: '当前执行方案正在等待用户审批，批准前禁止发起可写委派' };
-    }
-    const planWriteAuthorized = Boolean(
-      mode === 'write'
-      && policy.lifecycleMode === 'full_cycle'
-      && policy.allowPlanWriteDelegation
-      && activeLifecycle?.phase === 'execute'
-      && (activeLifecycle.plan?.approvalStatus === 'auto_approved' || activeLifecycle.plan?.approvalStatus === 'approved_by_user')
-      && params.subtaskId
-      && activeLifecycle.plan?.subtasks.some(s => s.id === params.subtaskId),
-    );
-    const requireStartApproval = (mode === 'write' && !planWriteAuthorized) || !!managed?.hold;
     const beforeTree = this.runtime.captureWorktreeTree(ctx.worktree);
     if (managed) {
       const records = this.store.listDelegationsForParent(parent.id).filter(d => d.chainId === chainId && d.task && !d.task.waived);
@@ -1459,6 +1472,7 @@ export class DelegationCoordinator {
         if (managed.evidence && managed.evidence !== d.task!.evidence) return false;
         if (review && reviewEvidence(d, review, beforeTree)) return true;
         if (d.mode !== mode || d.task!.slot !== managed.slot || d.task!.intent !== managed.intent) return false;
+        if (mode === 'write' && !sameWriteScope(d, params.subtaskId, focusFiles, policy, lifecycle)) return false;
         const sameScope = review ? d.task!.reviewKey === managed.reviewKey : d.instruction.trim() === task && d.task!.expected === managed.expected;
         return sameScope && (isActiveDelegationStatus(d.status) || d.beforeTree === beforeTree);
       });
@@ -1474,6 +1488,8 @@ export class DelegationCoordinator {
     const parentContextBriefing = params.includeContext && this.runtime.buildParentContextBriefing
       ? await this.runtime.buildParentContextBriefing(parent.id)
       : undefined;
+    if (lifecycle && this.store.getCollaborationLifecycle(chainId)?.plan?.version !== lifecycle.plan?.version)
+      return { ok: false, code: 'PLAN_CHANGED', error: '准备任务期间方案已变化，请按新方案重新委派' };
     const delegationId = shortDelegationId();
     const childGoalPrompt = buildChildDelegationPrompt({
       delegationId,
@@ -1484,7 +1500,7 @@ export class DelegationCoordinator {
       worktree: ctx.worktree,
       baseRef: ctx.baseRef,
       changedFiles,
-      focusFiles: params.files,
+      focusFiles,
       parentContextBriefing,
     });
 
@@ -1504,13 +1520,13 @@ export class DelegationCoordinator {
         targetEngine: target.engine,
         ...(resolvedModel ? { targetModel: resolvedModel } : {}),
         ...(resolvedEffort ? { targetEffort: resolvedEffort } : {}),
-        effectivePermissionMode,
+        effectivePermissionMode: this.parentPermission(parent.id),
+        subtaskId: params.subtaskId,
         mode,
         title,
         instruction: task,
         ...(triggerReason ? { triggerReason } : {}),
-        ...(requireStartApproval ? { requireStartApproval: true } : {}),
-        focusFiles: params.files,
+        focusFiles,
         includeParentContext: Boolean(params.includeContext),
         clientRequestId: requestId,
         actor: `agent:${ctx.parentAgentId}`,
@@ -1537,7 +1553,7 @@ export class DelegationCoordinator {
         ...(createdRes.delegation.targetEffort ? { targetEffort: createdRes.delegation.targetEffort } : {}),
         mode: createdRes.delegation.mode,
         effectivePermissionMode: createdRes.delegation.effectivePermissionMode,
-        status: latestDelegation?.status ?? (requireStartApproval ? 'waiting_approval' : 'running'),
+        status: latestDelegation?.status ?? createdRes.delegation.status,
         ...(latestDelegation?.startApprovalStatus === 'pending' ? { awaitingUserApproval: true } : {}),
         chainUsed: createdRes.chain.usedCount,
         chainLimit: createdRes.chain.maxLimit,
@@ -1547,14 +1563,18 @@ export class DelegationCoordinator {
   }
 
   private async launchChild(delegation: DelegationRecord, worktree: string, prompt: string, isContinue: boolean): Promise<void> {
-    const startedAt = new Date(this.now()).toISOString();
-    if (delegation.task) this.validateChild(delegation.childStageId);
-    this.store.updateDelegation(delegation.id, { status: 'running', startedAt });
+    // 续接要先同步复用的进程；等待期间可能被取消、降档或替换，不能再以旧快照启动。
     try {
+      if (isContinue) await this.runtime.syncChildPermissionMode?.(delegation, delegation.effectivePermissionMode);
+      const live = this.store.getDelegation(delegation.id);
+      if (this.stoppingChildren.has(delegation.id) || live?.status !== 'queued' || live.childStageId !== delegation.childStageId
+        || live.continuedFromRun !== delegation.continuedFromRun || live.startApprovalStatus === 'pending') return;
+      this.validateChild(live.childStageId);
+      this.store.updateDelegation(live.id, { status: 'running', startedAt: new Date(this.now()).toISOString() });
       if (isContinue) {
-        await this.runtime.continueChildSession(delegation, worktree, prompt);
+        await this.runtime.continueChildSession(live, worktree, prompt);
       } else {
-        await this.runtime.startChildSession(delegation, worktree, prompt);
+        await this.runtime.startChildSession(live, worktree, prompt);
       }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
@@ -1640,11 +1660,12 @@ export class DelegationCoordinator {
     this.runtime.notifyParentChanged(d.parentWorkItemId, d.parentStageId);
   }
 
-  /** 子会话进入工具审批或显式交互提问（Q15：安全边界永远冒泡给人类） */
+  /** 仅宿主未处理的审批或提问进入待决；启动确认不能被旧进程的回调清除。 */
   onChildApprovalChanged(childStageId: string, hasPendingApproval: boolean): void {
     const delegation = this.store.getDelegationByChildStage(childStageId);
-    if (!delegation || isTerminalDelegationStatus(delegation.status) || delegation.status === 'stop_unconfirmed') return;
-    if (delegation.status === 'rate_limited') return;
+    if (!delegation || isTerminalDelegationStatus(delegation.status) || delegation.status === 'stop_unconfirmed'
+      || delegation.startApprovalStatus === 'pending') return;
+    if (delegation.status === 'rate_limited' || delegation.status === 'queued') return;
     const nextStatus = hasPendingApproval ? 'waiting_approval' : 'running';
     if (delegation.status !== nextStatus) {
       this.store.updateDelegation(delegation.id, { status: nextStatus });
@@ -1655,7 +1676,8 @@ export class DelegationCoordinator {
   /** 子会话撞 429 且账号池无备用号（Q14：冒泡进等我，支持改派或重试） */
   onChildRateLimited(childStageId: string, detail: string): void {
     const delegation = this.store.getDelegationByChildStage(childStageId);
-    if (!delegation || isTerminalDelegationStatus(delegation.status) || delegation.status === 'stop_unconfirmed') return;
+    if (!delegation || isTerminalDelegationStatus(delegation.status) || delegation.status === 'stop_unconfirmed'
+      || delegation.startApprovalStatus === 'pending') return;
     this.store.updateDelegation(delegation.id, { status: 'rate_limited', faultKind: 'quota', error: detail });
     this.runtime.notifyParentChanged(delegation.parentWorkItemId, delegation.parentStageId);
   }
@@ -1663,7 +1685,8 @@ export class DelegationCoordinator {
   /** 子会话一轮结束（正常完成 / 文本提问 / 失败 / 取消）：执行事后快照核验与父会话唤醒屏障判定 */
   async onChildRoundSettled(childStageId: string, outcome: ChildTurnSettlement): Promise<void> {
     const delegation = this.store.getDelegationByChildStage(childStageId);
-    if (!delegation || isTerminalDelegationStatus(delegation.status) || delegation.status === 'stop_unconfirmed') return;
+    if (!delegation || isTerminalDelegationStatus(delegation.status) || delegation.status === 'stop_unconfirmed'
+      || delegation.startApprovalStatus === 'pending') return;
     if (previousInput(delegation, outcome.execution) || delegation.task?.stopping || delegation.task?.stopped) return;
     if (this.stoppingChildren.has(delegation.id)) return;
     if (outcome.execution && this.store.getStageTask(childStageId)?.attempts !== outcome.execution.stageAttempt) return;
@@ -1981,12 +2004,18 @@ export class DelegationCoordinator {
     actor = 'admin',
   ): Promise<DelegationRecord> {
     const res = this.store.resolveDelegationStartApproval(delegationId, { allow, reason, actor });
-    const delegation = res.delegation;
+    return this.afterStartDecision(res.delegation, res.approved);
+  }
+
+  private async afterStartDecision(delegation: DelegationRecord, approved: boolean): Promise<DelegationRecord> {
     const ctx = this.runtime.getParentContext(delegation.parentWorkItemId);
-    if (res.approved) {
+    if (approved) {
       if (ctx) {
-        const resume = !!delegation.task && delegation.continuedFromRun > 0 && delegation.task.attemptNo === 1;
-        const childPrompt = resume ? delegation.instruction : this.store.getWorkItem(delegation.childWorkItemId)?.goal ?? delegation.instruction;
+        const resume = delegation.continuedFromRun > 0 && (!delegation.task || delegation.task.attemptNo === 1);
+        const childPrompt = resume ? buildChildContinuePrompt({
+          delegationId: delegation.id, runNumber: delegation.continuedFromRun, mode: delegation.mode, focusFiles: delegation.focusFiles,
+          instruction: delegation.task?.evidence ? `${delegation.instruction}\n新增证据：${delegation.task.evidence}` : delegation.instruction,
+        }) : this.store.getWorkItem(delegation.childWorkItemId)?.goal ?? delegation.instruction;
         await this.launchChild(delegation, ctx.worktree, childPrompt, resume);
         this.runtime.notifyParentChanged(delegation.parentWorkItemId, ctx.parentStageId);
       }
@@ -2002,10 +2031,43 @@ export class DelegationCoordinator {
     return this.store.getDelegation(delegation.id) ?? delegation;
   }
 
-  private async stopChild(d: DelegationRecord, reason: string): Promise<void> {
-    this.stoppingChildren.add(d.id);
-    try { await this.runtime.stopChildSession(d, reason); }
-    finally { this.stoppingChildren.delete(d.id); }
+  /** 停机中的回调和复检均不得接管执行。重叠的停止操作只释放自己的保护。 */
+  private async withStopGuard<T>(id: string, action: () => T | Promise<T>): Promise<T> {
+    this.stoppingChildren.set(id, (this.stoppingChildren.get(id) ?? 0) + 1);
+    try { return await action(); }
+    finally {
+      const remaining = this.stoppingChildren.get(id)! - 1;
+      if (remaining) this.stoppingChildren.set(id, remaining);
+      else this.stoppingChildren.delete(id);
+    }
+  }
+
+  private stopChild(d: DelegationRecord, reason: string): Promise<void> {
+    return this.withStopGuard(d.id, () => this.runtime.stopChildSession(d, reason));
+  }
+
+  /** 单项和级联取消共用。保护持续到 cancelled 或 stop_unconfirmed 落库，不能在收到停机回执时提前释放。 */
+  private cancelChildExecution(d: DelegationRecord, reason: string): Promise<DelegationRecord> {
+    return this.withStopGuard(d.id, async () => {
+      const pending = d.status === 'waiting_approval' && d.startApprovalStatus === 'pending';
+      try {
+        if (pending) this.store.stopChildDelegationWorkItem(d.childWorkItemId, reason);
+        else await this.runtime.stopChildSession(d, reason);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        return this.store.updateDelegation(d.id, {
+          status: 'stop_unconfirmed', error: `停止未确认：${detail}`,
+        })!;
+      }
+      const latest = this.store.getDelegation(d.id) ?? d;
+      const captured = pending ? undefined : this.runtime.captureChildExecution?.(latest);
+      const execution = mergeDelegationExecution(latest.execution, captured);
+      return this.store.updateDelegation(d.id, {
+        status: 'cancelled', faultKind: 'user_cancelled', error: reason,
+        ...(execution ? { execution } : {}),
+        finishedAt: new Date(this.now()).toISOString(),
+      })!;
+    });
   }
 
   /** 取消单个排队中或运行中（含停止未确认或待启动确认）的子任务 */
@@ -2013,34 +2075,11 @@ export class DelegationCoordinator {
     const delegation = this.store.getDelegation(delegationId);
     if (!delegation) throw new WorkItemControlError(404, '协作子任务不存在');
     if (isTerminalDelegationStatus(delegation.status)) return delegation;
-    const awaitingStartApproval = delegation.status === 'waiting_approval' && delegation.startApprovalStatus === 'pending';
-    if (awaitingStartApproval) {
-      this.store.stopChildDelegationWorkItem(delegation.childWorkItemId, reason);
-    } else {
-      try {
-        await this.stopChild(delegation, reason);
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        const stopMsg = `停止未确认：${detail}`;
-        this.store.updateDelegation(delegation.id, {
-          status: 'stop_unconfirmed',
-          error: stopMsg,
-        });
-        this.runtime.notifyParentChanged(delegation.parentWorkItemId, delegation.parentStageId);
-        throw new WorkItemControlError(409, `STOP_UNCONFIRMED:${stopMsg}；已保留工作区占用，确认进程退出前不会放行新任务或归档/删除`);
-      }
-    }
-    const latestBeforeCancel = this.store.getDelegation(delegation.id) ?? delegation;
-    const capturedExecution = awaitingStartApproval ? undefined : this.runtime.captureChildExecution?.(latestBeforeCancel);
-    const mergedExecution = mergeDelegationExecution(latestBeforeCancel.execution, capturedExecution);
-    const updated = this.store.updateDelegation(delegation.id, {
-      status: 'cancelled',
-      faultKind: 'user_cancelled',
-      error: reason,
-      ...(mergedExecution ? { execution: mergedExecution } : {}),
-      finishedAt: new Date(this.now()).toISOString(),
-    })!;
+    const updated = await this.cancelChildExecution(delegation, reason);
     this.runtime.notifyParentChanged(delegation.parentWorkItemId, delegation.parentStageId);
+    if (updated.status === 'stop_unconfirmed') {
+      throw new WorkItemControlError(409, `STOP_UNCONFIRMED:${updated.error}；已保留工作区占用，确认进程退出前不会放行新任务或归档/删除`);
+    }
     const woke = await this.maybeWakeParent(delegation.parentWorkItemId);
     if (!woke) {
       this.maybeRevertTurnScopedStrategy(delegation.parentWorkItemId);
@@ -2052,36 +2091,11 @@ export class DelegationCoordinator {
   async cancelActiveDelegationsForParent(parentWorkItemId: string, reason = '父会话已打断，级联取消子任务'): Promise<DelegationRecord[]> {
     const active = this.store.listActiveDelegations(parentWorkItemId);
     const stopped: DelegationRecord[] = [];
-    const unconfirmed: Array<{ delegation: DelegationRecord; message: string }> = [];
+    const unconfirmed: DelegationRecord[] = [];
     for (const d of active) {
-      try {
-        if (d.status === 'waiting_approval' && d.startApprovalStatus === 'pending') {
-          this.store.stopChildDelegationWorkItem(d.childWorkItemId, reason);
-        } else {
-          await this.stopChild(d, reason);
-        }
-        const latestBeforeCancel = this.store.getDelegation(d.id) ?? d;
-        const capturedExecution = (d.status === 'waiting_approval' && d.startApprovalStatus === 'pending')
-          ? undefined
-          : this.runtime.captureChildExecution?.(latestBeforeCancel);
-        const mergedExecution = mergeDelegationExecution(latestBeforeCancel.execution, capturedExecution);
-        const updated = this.store.updateDelegation(d.id, {
-          status: 'cancelled',
-          faultKind: 'user_cancelled',
-          error: reason,
-          ...(mergedExecution ? { execution: mergedExecution } : {}),
-          finishedAt: new Date(this.now()).toISOString(),
-        });
-        if (updated) stopped.push(updated);
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        const stopMsg = `停止未确认：${detail}`;
-        const marked = this.store.updateDelegation(d.id, {
-          status: 'stop_unconfirmed',
-          error: stopMsg,
-        }) ?? d;
-        unconfirmed.push({ delegation: marked, message: stopMsg });
-      }
+      const updated = await this.cancelChildExecution(d, reason);
+      if (updated.status === 'stop_unconfirmed') unconfirmed.push(updated);
+      else stopped.push(updated);
     }
     if (stopped.length > 0) {
       this.store.claimUndeliveredDelegationsForWakeup(parentWorkItemId, stopped.map(d => d.id));
@@ -2091,7 +2105,7 @@ export class DelegationCoordinator {
       if (ctx) this.runtime.notifyParentChanged(parentWorkItemId, ctx.parentStageId);
     }
     if (unconfirmed.length > 0) {
-      const summary = unconfirmed.map(u => `${u.delegation.title}（${u.message}）`).join('；');
+      const summary = unconfirmed.map(d => `${d.title}（${d.error}）`).join('；');
       throw new WorkItemControlError(
         409,
         `STOP_UNCONFIRMED:仍有 ${unconfirmed.length} 个子任务停止未确认，已保留工作区占用，暂不继续后续操作：${summary}`,
@@ -2128,7 +2142,6 @@ export class DelegationCoordinator {
     const parentContextBriefing = prev.includeParentContext && this.runtime.buildParentContextBriefing
       ? await this.runtime.buildParentContextBriefing(parent.id)
       : undefined;
-    const effectivePermissionMode = ctx.parentPermissionMode;
     const newId = shortDelegationId();
     const cancelReason = `已改派给 ${target.name}`;
     const childGoalPrompt = buildChildDelegationPrompt({
@@ -2169,14 +2182,14 @@ export class DelegationCoordinator {
       targetEngine: target.engine,
       ...(resolvedModel ? { targetModel: resolvedModel } : {}),
       ...(resolvedEffort ? { targetEffort: resolvedEffort } : {}),
-      effectivePermissionMode,
+      effectivePermissionMode: this.parentPermission(parent.id),
       cancelReason,
       clientRequestId: `reassign_${prev.id}_${Date.now()}`,
       actor: 'admin',
       beforeTree,
       childGoalPrompt,
     });
-    await this.launchChild(reassigned.delegation, ctx.worktree, childGoalPrompt, false);
+    if (reassigned.delegation.startApprovalStatus !== 'pending') await this.launchChild(reassigned.delegation, ctx.worktree, childGoalPrompt, false);
     this.runtime.notifyParentChanged(parent.id, ctx.parentStageId);
     return this.store.getDelegation(reassigned.delegation.id)!;
   }
@@ -2299,7 +2312,7 @@ export class DelegationCoordinator {
     for (let idx = 0; idx < plans.length; idx++) {
       const plan = plans[idx];
       const delegationId = shortDelegationId();
-      const effectivePermissionMode = ctx.parentPermissionMode;
+      const effectivePermissionMode = this.parentPermission(parent.id);
       const childGoalPrompt = buildChildDelegationPrompt({
         delegationId,
         parentAgentLabel: ctx.parentAgentLabel,
@@ -2317,7 +2330,7 @@ export class DelegationCoordinator {
       if (managed) { plan.model = managed.route.model; plan.effort = managed.route.effort; }
       const res = this.store.createDelegationAtomic({
         id: delegationId,
-        task: managed, requireStartApproval: !!managed && plan.mode === 'write',
+        task: managed,
         parentWorkItemId: parent.id,
         parentStageId: ctx.parentStageId,
         parentAttempt: ctx.parentAttempt,
@@ -2579,9 +2592,20 @@ export class DelegationCoordinator {
     return this.buildCollaborationState(parentWorkItemId);
   }
 
-  /**
-   * 主会话切换权限模式后，实时同步该主会话下所有未取消子任务的权限档位与运行时模式。
-   */
+  private async syncChildPermission(d: DelegationRecord, mode: UnifiedCockpitPermissionMode): Promise<void> {
+    const current = this.store.getDelegation(d.id);
+    if (current?.childStageId !== d.childStageId || current.status === 'cancelled'
+      || current.effectivePermissionMode !== mode) return;
+    await this.runtime.syncChildPermissionMode?.(current, mode);
+    if (mode !== 'bypassPermissions' || current.startApprovalStatus !== 'pending' || current.mode !== 'write') return;
+    const waiting = this.store.getDelegation(d.id);
+    if (waiting?.childStageId !== d.childStageId || waiting.startApprovalStatus !== 'pending'
+      || !(waiting.task ?? waiting.legacyStart)?.waitingForWritePermission || this.parentPermission(d.parentWorkItemId) !== mode) return;
+    this.validateChild(waiting.childStageId, undefined, true);
+    await this.resolveStartApproval(waiting.id, true, '跟随主会话全量放开', 'core');
+  }
+
+  /** 主会话切档后，先同步持久化上限，再更新各自进程。 */
   async syncChildPermissionsFromParent(
     parentWorkItemId: string,
     parentPermissionMode: UnifiedCockpitPermissionMode,
@@ -2590,7 +2614,7 @@ export class DelegationCoordinator {
     if (targets.length === 0) return 0;
     for (const d of targets) {
       try {
-        await this.runtime.syncChildPermissionMode?.(d, parentPermissionMode);
+        await this.syncChildPermission(d, parentPermissionMode);
       } catch {
         // 单个子会话已退出或暂不可切换时不阻塞其余子任务同步
       }
@@ -2646,8 +2670,12 @@ export class DelegationCoordinator {
     }
     for (const d of candidates) {
       parentsToCheck.add(d.parentWorkItemId);
-      // 红线 6：尚未启动、等待人类确认的自主 write 委派，核心重启后继续保持 waiting_approval 等待拍板
+      // 升档已落库但未启动就退出：仅重评明确标记的普通写等待，不代替显式确认。
       if (d.status === 'waiting_approval' && d.startApprovalStatus === 'pending') {
+        if (d.effectivePermissionMode === 'bypassPermissions' && (d.task ?? d.legacyStart)?.waitingForWritePermission) {
+          try { await this.syncChildPermission(d, d.effectivePermissionMode); }
+          catch { /* 主会话尚未恢复或授权已变化时保留原待决项 */ }
+        }
         continue;
       }
       if (isActiveDelegationStatus(d.status) && this.runtime.inspectChildAfterRestart) {

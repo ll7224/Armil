@@ -4,7 +4,8 @@
  */
 import { execFileSync } from 'node:child_process';
 import type { AgentConfig } from './config.js';
-import { collaborationPolicySignature, isTerminalDelegationStatus, type DelegationPendingApproval, type DelegationRecord } from './delegation.js';
+import { validWritePlan, writePlanOf } from './delegation-permissions.js';
+import { capDelegationPermission, collaborationPolicySignature, isTerminalDelegationStatus, type DelegationPendingApproval, type DelegationRecord } from './delegation.js';
 import { buildParentCollaborationHint, buildTurnCollaborationDirective } from './delegation-briefing.js';
 import {
   DelegationCoordinator,
@@ -401,6 +402,27 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
   const coordinator = new DelegationCoordinator(store, runtime, dataDir);
 
   const hooks: LocalDelegationHooks = {
+    childAuthority(stageId) {
+      const d = store.getDelegationByChildStage(stageId);
+      if (!d) return;
+      const parent = store.getStageTask(d.parentStageId);
+      const current = parent && executor.sessionPermissionMode?.(parent);
+      const t = d.task;
+      let permission = capDelegationPermission(d.effectivePermissionMode, current ?? d.effectivePermissionMode);
+      let writeFiles: string[] | undefined;
+      const binding = writePlanOf(d);
+      if (binding) {
+        const chain = store.getLatestDelegationChain(d.parentWorkItemId);
+        const lifecycle = chain && store.getCollaborationLifecycle(chain.chainId);
+        if (!validWritePlan(d, coordinator.effectivePolicy(d.parentWorkItemId), lifecycle)) permission = 'default';
+        else writeFiles = lifecycle?.plan?.subtasks.find(s => s.id === binding.subtaskId)?.files ?? d.focusFiles;
+      }
+      return {
+        permission, writeFiles, takenOver: t?.owner === 'user',
+        active: (d.status === 'running' || d.status === 'waiting_approval' || d.status === 'queued')
+          && d.startApprovalStatus !== 'pending' && !t?.stopping && !t?.stopped && !t?.waived,
+      };
+    },
     validateChild(stageId, agentId) {
       const d = store.getDelegationByChildStage(stageId);
       // 旧版允许直接创建只读子会话。v3 的已换线子会话绝不能借这条兼容路径重启。

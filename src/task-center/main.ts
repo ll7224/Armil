@@ -278,6 +278,7 @@ const buildLivePushCandidate = (stageId: string) => {
   const session = executor.sessionSnapshotForRuntime(stage);
   const pendingApp = session.approvals.find(req => req.status === 'pending' && !req.questions?.length);
   const pendingQ = session.approvals.find(req => req.status === 'pending' && Boolean(req.questions?.length));
+  const child = item.parentWorkItemId && session.state === 'question' ? store.getDelegationByChildStage(stage.id) : undefined;
   const activeDelegations = !item.parentWorkItemId ? store.listActiveDelegations(item.id) : [];
   const waitingForDelegations = activeDelegations.some(d => !store.getDelegationChain(d.chainId)?.autoResumePaused);
   const latestLifecycle = !item.parentWorkItemId ? store.getLatestCollaborationLifecycle(item.id) : undefined;
@@ -296,6 +297,7 @@ const buildLivePushCandidate = (stageId: string) => {
     archived: Boolean(item.archivedAt),
     attempt: stage.attempts,
     sessionState: session.state,
+    childDelegation: child,
     waitingForDelegations,
     ...(pendingPlanApproval ? { pendingPlanApproval } : {}),
     ...(pendingApp && !item.parentWorkItemId ? { pendingApproval: { id: pendingApp.id, tool: pendingApp.tool, detail: pendingApp.detail } } : {}),
