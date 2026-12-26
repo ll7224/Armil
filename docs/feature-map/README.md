@@ -22,7 +22,7 @@
 
 ---
 
-## 2. Active 核心功能路由表（11 篇，日常开发按需只读 1～2 篇）
+## 2. Active 核心功能路由表（12 篇，日常开发按需只读 1～2 篇）
 
 ### A. 驾驶舱主线（Cockpit）
 
@@ -31,7 +31,8 @@
 | [cockpit-sessions](./features/cockpit-sessions.md) | 会话生命周期、增量 SSE、权限/模型/本地命令与终端交出接回 | 新建/追加/打断/验收/归档、SSE 卡顿断流、审批或提问卡片、`/compact` 本地命令、终端交出接回、日志回放恢复 |
 | [cockpit-engines-and-accounts](./features/cockpit-engines-and-accounts.md) | 开放 4 协议多引擎、CLI 扫描安装、多账号池与进程治理 | 接入新 CLI/Preset/自定义 ACP/Pi-RPC、账号切换/5H7D 额度/429 轮换、Magpie 配置变更、空闲休眠与残留进程 |
 | [cockpit-projects-and-worktrees](./features/cockpit-projects-and-worktrees.md) | 本地多项目热管理、Local/Worktree、按轮快照 Diff 与卸载复水 | 添加/重定位/移除本地文件夹、新建 Worktree、按轮或累计 Diff、卸载冻结/复水/应用回本地/建分支、钩子与清理 |
-| [cockpit-workbench-and-inputs](./features/cockpit-workbench-and-inputs.md) | 右侧分屏工作台、文件链接外部打开、附件管线、技能与 `/` 菜单 | 文件树/CodeMirror 编辑与 409 冲突、打开方式/右键菜单、访达与 IDE 行列跳转、多终端、附件与 `/` 胶囊 |
+| [cockpit-workbench-and-inputs](./features/cockpit-workbench-and-inputs.md) | 右侧分屏工作台、文件链接外部打开、附件管线、技能与 `/` 菜单 | 文件树/CodeMirror 编辑与 409 冲突、打开方式/右键菜单、访达与 IDE 行列跳转、多终端、附件、外部技能过滤与 `/` 胶囊 |
+| [cockpit-mcp](./features/cockpit-mcp.md) | 全 Agent 原生 MCP 能力矩阵、安全写回与双宿主桌面工作区 | 33 引擎原生 MCP 盘点/启停/增改删、无损 TOML/JSON/YAML 编辑、乐观锁 409、全链脱敏与 `admin-only` 隔离 |
 | [cockpit-preview-and-ports](./features/cockpit-preview-and-ports.md) | 会话输出与本机监听端口、独立预览窗和工作台控制 | `lsof` 工作区归属、`:5173` 与 `⌘⌥B`、视口与导航、静态 HTML 沙箱、截图加入草稿、切机清理、远端只复制 |
 | [cockpit-goal-mode](./features/cockpit-goal-mode.md) | 三引擎原生目标模式、Goal Dock Bar 与预算恢复 | `/goal` 或 `◎ 目标` 开关、Codex 暂停/预算提额、Claude Stop hook、agy 标记剥离与清除、目标超长时提醒 |
 | [cockpit-handoff-and-collaboration](./features/cockpit-handoff-and-collaboration.md) | 快照转交、本会话交接、File-Box/MCP 自主协作（v1～v4） | 「交给…」快照转交、本会话原地交接与能力预检、`⇄ 协作`/交付复核、v4 全流程闭环与方案审批、子会话透视与四大安全红线 |
@@ -57,7 +58,7 @@
   2. `cockpit-engines-and-accounts`（引擎扫描、驱动与账号池）
   3. `cockpit-projects-and-worktrees`（本地项目、Worktree 快照与 Diff）
   4. `cockpit-sessions`（三引擎会话收发、流式回放、权限与恢复）
-  5. `cockpit-workbench-and-inputs` → `cockpit-preview-and-ports` → `cockpit-goal-mode` → `cockpit-handoff-and-collaboration`
+  5. `cockpit-workbench-and-inputs` → `cockpit-mcp` → `cockpit-preview-and-ports` → `cockpit-goal-mode` → `cockpit-handoff-and-collaboration`
   6. `mobile-companion-and-pairing` → `desktop-shell-and-ux`（真机/WKWebView 亮暗与窄窗渲染验收）
 
 ---

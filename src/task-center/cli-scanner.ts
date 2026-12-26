@@ -11,17 +11,19 @@
  *   4. Codex 探测走异步 `readCodexBinaryVersionAsync`，不阻塞 Node 事件循环。
  */
 import { execFile } from 'node:child_process';
-import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
+import { parseDocument } from 'yaml';
+import { parseTomlMcpServers } from './mcp-toml.js';
 import { compareCodexSemver, readCodexBinaryVersionAsync } from './codex-bin.js';
 import {
   agyOAuthTokenPath,
   createDefaultAgyAuthAdapter,
   type AgyAuthAdapter,
 } from './agy-auth.js';
-import { readClaudeBaseUrlHost, type SessionModelEngine } from './session-model.js';
+import type { SessionModelEngine } from './session-model.js';
 import { BUILTIN_COCKPIT_ENGINES } from './engine-account-registry.js';
 import {
   buildHostSearchDirEntries,
@@ -258,32 +260,249 @@ function collectCandidates(
   return out;
 }
 
+function hasClaudeJsonAuthState(filePath: string): boolean {
+  if (!existsSync(filePath)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    if (isExplicitlyLoggedOut(parsed)) return false;
+    const oauthAccount = parsed.oauthAccount;
+    if (oauthAccount && typeof oauthAccount === 'object' && !Array.isArray(oauthAccount)) {
+      const acct = oauthAccount as Record<string, unknown>;
+      if (isExplicitlyLoggedOut(acct)) return false;
+      for (const [k, v] of Object.entries(acct)) {
+        if (!/^(?:account_?uuid|email_?address|organization_?uuid|access_?token|oauth_?token|refresh_?token|token)$/i.test(k)) {
+          continue;
+        }
+        if (isEffectiveAuthLeafValue(v)) return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+const DEDICATED_AUTH_PATH_RE = /(?:^|[/\\])(?:\.?credentials\.json|auth\.json|oauth_creds\.json|secrets\.json|session\.json|hosts\.json|antigravity-oauth-token)$|[/\\]\.aws[/\\]sso[/\\]cache$/i;
+// 仅包含真正证明已登录的凭据/账号字段，不包含 selectedAuthType/authType 等模式选择偏好
+const AUTH_LEAF_KEY_RE = /^(?:oauth_?token|auth_?token|access_?token|refresh_?token|id_?token|session_?token|token|(?:[a-z0-9]+_)?api_?key|api_?token|account_?uuid|email_?address|logged_?in|authenticated|client_?secret)$/i;
+const AUTH_SUB_KEY_RE = /^(?:email|email_?address|account_?id|account_?uuid|user_?id|sub|uuid|uid|api_?key|secret|client_?secret|access_?token|refresh_?token|id_?token|oauth_?token|auth_?token|bearer_?token|jwt|pat|personal_?access_?token|token)$/i;
+const AUTH_CONTAINER_KEY_RE = /^(?:oauth|oauth_?account|oauth_?creds|auth|credentials|creds|account|accounts|tokens|session)$/i;
+const NON_AUTH_CONTAINER_RE = /^(?:mcp|mcpServers|mcp_servers|servers|context_servers|extensions|theme|themes|ui|editor|appearance|keybindings|telemetry|onboarding|hasCompletedOnboarding|selected_?auth_?type|auth_?type|auth_?mode|\$schema)$/i;
+const NON_CREDENTIAL_VALUES = new Set(['', 'none', 'null', 'false', 'anonymous', 'unauthenticated', 'guest']);
+
+function isEffectiveAuthLeafValue(value: unknown): boolean {
+  if (typeof value === 'boolean') return value === true;
+  if (typeof value === 'string') {
+    const trimmed = value.trim().toLowerCase();
+    return trimmed.length > 0 && !NON_CREDENTIAL_VALUES.has(trimmed);
+  }
+  return false;
+}
+
+function isExplicitlyLoggedOut(obj: Record<string, unknown>): boolean {
+  for (const [k, v] of Object.entries(obj)) {
+    if (/^(?:logged_?in|authenticated)$/i.test(k) && v === false) return true;
+  }
+  return false;
+}
+
+function authContainerHasRealEvidence(obj: unknown, depth = 0): boolean {
+  if (!obj || typeof obj !== 'object' || depth > 3) return false;
+  if (Array.isArray(obj)) return obj.some(item => authContainerHasRealEvidence(item, depth + 1));
+  const rec = obj as Record<string, unknown>;
+  if (isExplicitlyLoggedOut(rec)) return false;
+  for (const [key, value] of Object.entries(rec)) {
+    if (NON_AUTH_CONTAINER_RE.test(key)) continue;
+    if (AUTH_LEAF_KEY_RE.test(key)) {
+      if (isEffectiveAuthLeafValue(value)) return true;
+      continue;
+    }
+    if (typeof value === 'string' && AUTH_SUB_KEY_RE.test(key)) {
+      if (isEffectiveAuthLeafValue(value)) return true;
+      continue;
+    }
+    if (value && typeof value === 'object') {
+      if (authContainerHasRealEvidence(value, depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
+function objectHasExplicitAuthEvidence(obj: unknown, depth = 0): boolean {
+  if (!obj || typeof obj !== 'object' || depth > 3) return false;
+  if (Array.isArray(obj)) return false;
+  const rec = obj as Record<string, unknown>;
+  if (isExplicitlyLoggedOut(rec)) return false;
+  for (const [key, value] of Object.entries(rec)) {
+    if (NON_AUTH_CONTAINER_RE.test(key)) continue;
+    if (AUTH_LEAF_KEY_RE.test(key)) {
+      if (isEffectiveAuthLeafValue(value)) return true;
+      continue;
+    }
+    if (AUTH_CONTAINER_KEY_RE.test(key)) {
+      // 认证容器键（如 auth / session / oauth）仅接受含真实有效凭据字段的嵌套对象，绝不凭 auth:"oauth" 或 session:true 误判已登录
+      if (value && typeof value === 'object' && authContainerHasRealEvidence(value, depth + 1)) {
+        return true;
+      }
+      continue;
+    }
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      if (objectHasExplicitAuthEvidence(value, depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
+function hasDedicatedAuthFileEvidence(filePath: string): boolean {
+  if (!existsSync(filePath)) return false;
+  try {
+    const st = statSync(filePath);
+    if (st.isDirectory()) {
+      const entries = readdirSync(filePath);
+      return entries.some(name => {
+        if (name.startsWith('.')) return false;
+        const p = join(filePath, name);
+        try {
+          const cst = statSync(p);
+          return cst.isFile() && cst.size > 0;
+        } catch {
+          return false;
+        }
+      });
+    }
+    if (!st.isFile() || st.size === 0) return false;
+    const raw = readFileSync(filePath, 'utf8');
+    const trimmed = raw.trim();
+    if (!trimmed) return false;
+    if (/\.json$/i.test(filePath) || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed.some(item => objectHasExplicitAuthEvidence(item));
+      }
+      return objectHasExplicitAuthEvidence(parsed);
+    }
+    // 非 JSON 专用凭据文件（如原始令牌文本）：拒绝占位词，要求有效非空内容
+    return !NON_CREDENTIAL_VALUES.has(trimmed.toLowerCase()) && trimmed !== '{}' && trimmed !== '[]';
+  } catch {
+    return false;
+  }
+}
+
+function configFileHasNonMcpAuthHint(filePath: string): boolean {
+  if (!existsSync(filePath)) return false;
+  if (DEDICATED_AUTH_PATH_RE.test(filePath)) {
+    return hasDedicatedAuthFileEvidence(filePath);
+  }
+  if (/\.json$/i.test(filePath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+      return objectHasExplicitAuthEvidence(parsed);
+    } catch {
+      return false;
+    }
+  }
+  if (/\.ya?ml$/i.test(filePath)) {
+    try {
+      const doc = parseDocument(readFileSync(filePath, 'utf8'), { logLevel: 'silent' });
+      if (doc.errors.length > 0) return false;
+      return objectHasExplicitAuthEvidence(doc.toJSON());
+    } catch {
+      return false;
+    }
+  }
+  if (/\.toml$/i.test(filePath)) {
+    try {
+      const parsed = parseTomlMcpServers(readFileSync(filePath, 'utf8'));
+      if (!parsed.ok) return false;
+      return objectHasExplicitAuthEvidence(parsed.nonMcpSemantics);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function isCustomClaudeRelayBaseUrl(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  const host = parsed.hostname.toLowerCase();
+  if (!host) return false;
+  return host !== 'api.anthropic.com' && !host.endsWith('.anthropic.com');
+}
+
 function detectHostClaudeAuth(env: NodeJS.ProcessEnv): HostAuthKind {
-  const host = readClaudeBaseUrlHost(env);
-  if (host && host !== 'api.anthropic.com') return 'relay';
+  if (isCustomClaudeRelayBaseUrl(env.ANTHROPIC_BASE_URL || env.CLAUDE_CODE_BASE_URL)) return 'relay';
   if (env.ANTHROPIC_API_KEY?.trim() || env.ANTHROPIC_AUTH_TOKEN?.trim()) return 'api-key';
-  const dir = env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), '.claude');
+  const home = env.HOME || homedir();
+  const dir = env.CLAUDE_CONFIG_DIR || join(home, '.claude');
   const settingsPath = join(dir, 'settings.json');
   try {
-    const parsed = JSON.parse(readFileSync(settingsPath, 'utf8')) as { env?: Record<string, unknown>; apiKeyHelper?: unknown };
-    if (parsed?.env?.ANTHROPIC_BASE_URL) return 'relay';
+    const parsed = JSON.parse(readFileSync(settingsPath, 'utf8')) as {
+      env?: Record<string, unknown>;
+      apiKeyHelper?: unknown;
+      apiBaseUrl?: unknown;
+    };
+    if (isCustomClaudeRelayBaseUrl(parsed?.env?.ANTHROPIC_BASE_URL) || isCustomClaudeRelayBaseUrl(parsed?.apiBaseUrl)) {
+      return 'relay';
+    }
     if (parsed?.env?.ANTHROPIC_API_KEY || parsed?.env?.ANTHROPIC_AUTH_TOKEN || parsed?.apiKeyHelper) return 'api-key';
   } catch { /* ignore */ }
-  if (existsSync(join(dir, '.credentials.json')) || existsSync(join(env.HOME || homedir(), '.claude.json'))) {
-    return 'oauth';
-  }
+  if (hasDedicatedAuthFileEvidence(join(dir, '.credentials.json'))) return 'oauth';
+  const claudeJsonPath = env.CLAUDE_CONFIG_DIR ? join(dir, '.claude.json') : join(home, '.claude.json');
+  if (hasClaudeJsonAuthState(claudeJsonPath)) return 'oauth';
   return 'none';
 }
 
+function isCustomRelayBaseUrl(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  const host = parsed.hostname.toLowerCase();
+  if (!host) return false;
+  return host !== 'api.openai.com' && host !== 'chatgpt.com' && !host.endsWith('.openai.com') && !host.endsWith('.chatgpt.com');
+}
+
 function detectHostCodexAuth(env: NodeJS.ProcessEnv): HostAuthKind {
-  if (env.OPENAI_BASE_URL?.trim() && !/api\.openai\.com|chatgpt\.com/i.test(env.OPENAI_BASE_URL)) return 'relay';
+  if (isCustomRelayBaseUrl(env.OPENAI_BASE_URL)) return 'relay';
   const codexHome = env.CODEX_HOME || join(env.HOME || homedir(), '.codex');
   try {
     const toml = readFileSync(join(codexHome, 'config.toml'), 'utf8');
-    if (/^\s*base_url\s*=\s*["'](?!https?:\/\/(?:api\.openai\.com|chatgpt\.com))/m.test(toml)) return 'relay';
-    if (/^\s*model_provider\s*=\s*["'](?!openai["'])/m.test(toml)) return 'relay';
+    // 复用具备完整字符串/注释/表节语义的 TOML 解析器，仅检查有效 URL 与实际选中的 model_provider，忽略未使用的其他供应商定义
+    const parsed = parseTomlMcpServers(toml);
+    if (parsed.ok) {
+      const nonMcp = parsed.nonMcpSemantics;
+      if (isCustomRelayBaseUrl(nonMcp.base_url)) return 'relay';
+      const selectedProvider = typeof nonMcp.model_provider === 'string' ? nonMcp.model_provider.trim() : '';
+      const providers = nonMcp.model_providers;
+      if (providers && typeof providers === 'object' && !Array.isArray(providers)) {
+        const providerTable = providers as Record<string, unknown>;
+        const activeKey = selectedProvider || 'openai';
+        const activeEntry = Object.prototype.hasOwnProperty.call(providerTable, activeKey)
+          ? providerTable[activeKey]
+          : undefined;
+        if (activeEntry && typeof activeEntry === 'object' && !Array.isArray(activeEntry)) {
+          if (isCustomRelayBaseUrl((activeEntry as Record<string, unknown>).base_url)) return 'relay';
+        }
+      }
+    }
   } catch { /* ignore */ }
-  if (existsSync(join(codexHome, 'auth.json'))) return 'oauth';
+  if (hasDedicatedAuthFileEvidence(join(codexHome, 'auth.json'))) return 'oauth';
   if (env.OPENAI_API_KEY?.trim()) return 'api-key';
   return 'none';
 }
@@ -291,7 +510,7 @@ function detectHostCodexAuth(env: NodeJS.ProcessEnv): HostAuthKind {
 async function detectHostAgyAuth(env: NodeJS.ProcessEnv, adapter: AgyAuthAdapter): Promise<HostAuthKind> {
   if (env.GEMINI_API_KEY?.trim()) return 'api-key';
   const home = env.HOME || homedir();
-  if (existsSync(agyOAuthTokenPath(home))) return 'oauth';
+  if (hasDedicatedAuthFileEvidence(agyOAuthTokenPath(home))) return 'oauth';
   const meta = await adapter.readMetadataFingerprint(env);
   if (meta && /gemini\/antigravity:(?!-)|gemini\/jetski-cli:(?!-)|jetski-cli:(?!-)|antigravity:(?!-)/.test(meta)) {
     return 'oauth';
@@ -306,7 +525,7 @@ function detectGenericHostAuth(spec: AgentLaunchSpec | undefined, env: NodeJS.Pr
   if (hints.relayEnvVars?.some(key => Boolean(env[key]?.trim()))) return 'relay';
   if (hints.envVars?.some(key => Boolean(env[key]?.trim()))) return 'api-key';
   const home = env.HOME || homedir();
-  if (hints.configPaths?.some(rel => existsSync(join(home, rel)))) return 'oauth';
+  if (hints.configPaths?.some(rel => configFileHasNonMcpAuthHint(join(home, rel)))) return 'oauth';
   return 'none';
 }
 

@@ -81,7 +81,7 @@ specs:
 
 - 右侧分屏文件/Diff 多 Tab、文件树（全部/改动、M/A/D）、CodeMirror 6 编辑、内联/分栏对比、⌘S/自动保存、409 冲突对比及行号选区「引用到对话」。
 - 回复中的文件进工作台；顶栏和右键可选访达、编辑器、终端与 Git 客户端。回环链接归 [端口与预览](./cockpit-preview-and-ports.md)。
-- 附件粘贴/拖放/选择、SHA-256 去重、图片原生格式送达与放大；本机/内置技能扫描、启停、查看与斜杠命令胶囊。
+- 附件粘贴/拖放/选择、SHA-256 去重、图片原生格式送达与放大；外部/插件/项目技能管理视图（自动过滤 Agent/Armil 内置技能，`/` 菜单保持全集）与斜杠命令胶囊；MCP 管理见 [cockpit-mcp](./cockpit-mcp.md)。
 - [协作透视](./cockpit-handoff-and-collaboration.md) 复用 Tab 容器；[工作区管理](./cockpit-projects-and-worktrees.md) 负责快照与卸载。
 
 ## 2. 架构不变量与防漂移红线

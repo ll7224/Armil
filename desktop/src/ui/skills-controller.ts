@@ -6,6 +6,7 @@ import { skillsSnapshotVersionKey, type CockpitSkillsSnapshot, type SkillEngine 
 import type { NativeOpener } from '../native-open.js';
 import {
   renderSkillsWorkspaceHtml,
+  skillMatchesFilter,
   type SkillsStatusFilter,
   type SkillsViewState,
   type SkillsViewTab,
@@ -86,15 +87,18 @@ export class SkillsController {
     }
     this.state.notice = '';
     this.renderKey = '';
-    this.render();
     if (!this.state.snapshot) {
+      this.render();
       void this.loadSnapshot(false, focusSkillName, focusSkillId);
     } else {
       const targetId = this.resolveTargetSkillId(focusSkillId, focusSkillName, tab ?? this.state.tab);
       if (targetId) {
+        this.ensureSkillVisibleInCurrentFilter(targetId);
+        this.render();
         void this.selectSkill(targetId);
-      } else if (!this.state.selectedSkillId && this.state.snapshot.skills.length) {
-        void this.selectSkill(this.state.snapshot.skills[0].id);
+      } else {
+        this.reconcileSelectedSkillForView();
+        this.render();
       }
       // 离开期间目录版本变了：先显示旧列表，后台静默重拉；要聚焦的技能旧列表里没有时交给重拉后再选
       if (!this.snapshotInFlight && this.isSnapshotStale()) {
@@ -106,17 +110,55 @@ export class SkillsController {
   setTab(tab: SkillsViewTab): void {
     this.state.tab = tab;
     this.state.notice = '';
+    this.reconcileSelectedSkillForView();
     this.render();
   }
 
   setQuery(query: string): void {
     this.state.query = query;
+    this.reconcileSelectedSkillForView();
     this.render();
   }
 
   setFilter(filter: SkillsStatusFilter): void {
     this.state.filter = filter;
+    this.reconcileSelectedSkillForView();
     this.render();
+  }
+
+  /** 显式从会话技能入口定位某项技能时，同步放宽与之冲突的筛选条件，避免出现列表为空但详情显示该技能的不一致态 */
+  private ensureSkillVisibleInCurrentFilter(skillId: string): void {
+    const skill = this.state.snapshot?.skills.find(s => s.id === skillId);
+    if (!skill) return;
+    if (this.state.tab !== 'all' && skill.engine !== this.state.tab) {
+      this.state.tab = 'all';
+    }
+    if (!skillMatchesFilter(skill, this.state.query, this.state.filter)) {
+      this.state.filter = 'all';
+      this.state.query = '';
+    }
+  }
+
+  /** 切换来源/状态筛选或引擎视角时，确保右侧详情同步切换至当前可见集合，避免残留被过滤的全局技能 */
+  private reconcileSelectedSkillForView(): void {
+    const skills = this.state.snapshot?.skills;
+    if (!skills) return;
+    const visible = skills.filter(skill =>
+      (this.state.tab === 'all' || skill.engine === this.state.tab)
+      && skillMatchesFilter(skill, this.state.query, this.state.filter),
+    );
+    if (this.state.selectedSkillId && visible.some(s => s.id === this.state.selectedSkillId)) {
+      return;
+    }
+    const next = visible[0];
+    if (next) {
+      void this.selectSkill(next.id);
+    } else {
+      this.state.selectedSkillId = undefined;
+      this.state.selectedFile = undefined;
+      this.state.content = undefined;
+      this.state.contentError = '';
+    }
   }
 
   setProject(projectId: string): void {
@@ -142,7 +184,7 @@ export class SkillsController {
     if (preferredTab && preferredTab !== 'all') {
       const exactEngine = candidates.find(s => s.engine === preferredTab && !s.shadowedBy)
         ?? candidates.find(s => s.engine === preferredTab);
-      if (exactEngine) return exactEngine;
+      return exactEngine;
     }
     return candidates.find(s => !s.shadowedBy) ?? candidates[0];
   }
@@ -177,13 +219,12 @@ export class SkillsController {
   }
 
   render(force = false): void {
-    const host = this.host.root.querySelector<HTMLElement>('[data-cockpit-skills-host]');
+    const host = this.host.root.querySelector<HTMLElement>('[data-skills-pane-host]')
+      ?? this.host.root.querySelector<HTMLElement>('[data-cockpit-skills-host]');
     if (!host) return;
     if (!this.host.isActiveView()) {
-      host.hidden = true;
       return;
     }
-    host.hidden = false;
     const nextKey = this.currentRenderKey();
     if (!force && this.renderKey === nextKey && host.children.length > 0) return;
     this.renderKey = nextKey;
@@ -249,10 +290,28 @@ export class SkillsController {
         this.host.onInvalidateSlash();
         this.state.notice = '已重新扫描本机三引擎技能目录。';
       }
-      const nextSkillId = this.resolveTargetSkillId(focusSkillId, focusSkillName, this.state.tab)
-        ?? (this.state.selectedSkillId && snap.skills.some(s => s.id === this.state.selectedSkillId)
+      const focusedRequested = Boolean(focusSkillId || focusSkillName);
+      const resolvedTarget = this.resolveTargetSkillId(focusSkillId, focusSkillName, this.state.tab);
+      if (resolvedTarget) {
+        this.ensureSkillVisibleInCurrentFilter(resolvedTarget);
+      }
+      if (focusedRequested && !resolvedTarget && focusSkillName) {
+        this.state.notice = `技能 /${focusSkillName} 为内置或未外部安装技能，已按设置从管理列表隐藏。`;
+      }
+      const visibleSkills = snap.skills.filter(skill =>
+        (this.state.tab === 'all' || skill.engine === this.state.tab)
+        && skillMatchesFilter(skill, this.state.query, this.state.filter),
+      );
+      const nextSkillId = resolvedTarget
+        ?? (this.state.selectedSkillId && visibleSkills.some(s => s.id === this.state.selectedSkillId)
           ? this.state.selectedSkillId
-          : snap.skills[0]?.id);
+          : (!focusedRequested ? visibleSkills[0]?.id : undefined));
+      if (!nextSkillId) {
+        this.state.selectedSkillId = undefined;
+        this.state.selectedFile = undefined;
+        this.state.content = undefined;
+        this.state.contentError = '';
+      }
       // 静默重拉只在选中项变化时改选，不重复加载正在看的文件
       if (nextSkillId && (nextSkillId !== this.state.selectedSkillId || (!silent && !this.state.content))) {
         this.state.loading = false;
@@ -375,6 +434,7 @@ export class SkillsController {
         if (!this.host.signal.aborted) {
           this.state.snapshot = snap;
           this.snapshotVersionKey = this.snapshotKeyOf(snap, this.snapshotVersionKey);
+          this.reconcileSelectedSkillForView();
         }
       }
     } catch (error) {

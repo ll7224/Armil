@@ -24,6 +24,7 @@ export interface HealthCapabilitiesResponse {
     coreRestart?: boolean;
     dynamicEngines?: boolean;
     mcpCollaboration?: boolean;
+    mcpManagement?: boolean;
   };
   runtime?: CoreRuntimeMeta;
 }
@@ -692,6 +693,26 @@ export class CoreClient {
   }
   toggleCockpitSkill(input: { engine: 'claude-code' | 'codex' | 'agy'; skillId: string; enabled: boolean; projectId?: string; stageId?: string }): Promise<import('./cockpit.js').SkillToggleResult> {
     return this.request('/api/v1/cockpit/skills/toggle', { method: 'POST', body: JSON.stringify(input) });
+  }
+  cockpitMcps(projectId?: string): Promise<import('./cockpit.js').CockpitMcpSnapshot> {
+    const query = new URLSearchParams();
+    if (projectId) query.set('projectId', projectId);
+    return this.request(`/api/v1/cockpit/mcps${query.size ? `?${query}` : ''}`);
+  }
+  refreshCockpitMcps(projectId?: string): Promise<import('./cockpit.js').CockpitMcpSnapshot> {
+    return this.request('/api/v1/cockpit/mcps/refresh', {
+      method: 'POST',
+      body: JSON.stringify({ ...(projectId ? { projectId } : {}) }),
+    });
+  }
+  toggleCockpitMcp(input: { engine: string; name: string; enabled: boolean; expectedFingerprint: string; projectId?: string }): Promise<import('./cockpit.js').CockpitMcpMutationResponse> {
+    return this.request('/api/v1/cockpit/mcps/toggle', { method: 'POST', body: JSON.stringify(input) });
+  }
+  upsertCockpitMcp(input: import('./cockpit.js').CockpitMcpUpsertInput): Promise<import('./cockpit.js').CockpitMcpMutationResponse> {
+    return this.request('/api/v1/cockpit/mcps/upsert', { method: 'POST', body: JSON.stringify(input) });
+  }
+  deleteCockpitMcp(input: { engine: string; name: string; expectedFingerprint: string; projectId?: string }): Promise<import('./cockpit.js').CockpitMcpMutationResponse> {
+    return this.request('/api/v1/cockpit/mcps/delete', { method: 'POST', body: JSON.stringify(input) });
   }
   cockpitSlashCatalog(params: { agentId: string; scope: 'new' | 'session'; stageId?: string; projectId?: string }): Promise<import('./cockpit.js').CockpitSlashCatalog> {
     const query = new URLSearchParams({ agentId: params.agentId, scope: params.scope });

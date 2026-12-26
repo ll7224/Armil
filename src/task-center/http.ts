@@ -58,6 +58,8 @@ import { coerceStoredPermissionMode, normalizePermissionMode, type CockpitPermis
 import { AttachmentError, MAX_ATTACHMENT_BYTES, type AttachmentMeta, type AttachmentStore } from './attachments.js';
 import { isSessionModelEngine, mergeAgentModelCatalog, normalizeRequestedEffort, normalizeRequestedModel, normalizeRequestedServiceTier, validateSessionEffort, validateSessionModel, validateSessionServiceTier, type LocalModelCatalog } from './session-model.js';
 import { SkillCatalogError, type LocalSkillCatalog, type SkillEngine, type SkillRef } from './session-skills.js';
+import { LocalMcpCatalog } from './session-mcp.js';
+import { handleCockpitMcpRoutes } from './cockpit-mcp-routes.js';
 import { ProjectRegistryError, type ProjectRegistry } from './project-registry.js';
 import { capDelegationPermission, normalizeCollaborationPolicy } from './delegation.js';
 import type { DelegationCoordinator } from './delegation-coordinator.js';
@@ -178,6 +180,7 @@ export interface TaskCenterApiDeps {
     resolveAgentProjectIds?: (agentId: string) => readonly string[];
     modelCatalog?: LocalModelCatalog;
     skillCatalog?: LocalSkillCatalog;
+    mcpCatalog?: LocalMcpCatalog;
     engineAccounts?: EngineAccountRegistry;
     cliScanner?: CliScanner;
     authManager?: AccountAuthManager;
@@ -1159,6 +1162,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     }
     return running;
   };
+  const defaultMcpCatalog = new LocalMcpCatalog();
   const pairFailuresByIp = new Map<string, number[]>();
   const pairInFlightByIp = new Map<string, number>();
   const acquirePairRateLimitSlot = (ip: string): void => {
@@ -1352,6 +1356,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           coreRestart: true,
           dynamicEngines: true,
           mcpCollaboration: true,
+          mcpManagement: true,
           multiHost: true,
           remoteDesktopPairing: true,
         },
@@ -1745,9 +1750,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         return value;
       })();
       const engines = baseEngines.map(status => {
-        const withSkills = cockpit.skillCatalog
-          ? { ...status, ...cockpit.skillCatalog.engineSkillCounts(status.engine, cockpitProject) }
-          : status;
+        const skillCounts = cockpit.skillCatalog?.engineSkillCounts(status.engine, cockpitProject);
+        const withSkills = skillCounts ? { ...status, ...skillCounts } : status;
         return cockpit.engineAccounts && cockpit.cliScanner
           ? enrichCockpitEngineStatus(withSkills, {
             engineAccounts: cockpit.engineAccounts,
@@ -2836,9 +2840,8 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         })
         : undefined;
       const enriched = engines.map(status => {
-        const withSkills = cockpit.skillCatalog
-          ? { ...status, ...cockpit.skillCatalog.engineSkillCounts(status.engine, cockpitProject) }
-          : status;
+        const skillCounts = cockpit.skillCatalog?.engineSkillCounts(status.engine, cockpitProject);
+        const withSkills = skillCounts ? { ...status, ...skillCounts } : status;
         return cockpit.engineAccounts && cockpit.cliScanner
           ? enrichCockpitEngineStatus(withSkills, {
             engineAccounts: cockpit.engineAccounts,
@@ -2859,6 +2862,35 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         throwDeviceForbidden('移动端仅允许访问本机驾驶舱会话资源', '远端桌面仅允许访问本机驾驶舱会话资源');
       }
     };
+    if (path === '/api/v1/cockpit/mcps' || path.startsWith('/api/v1/cockpit/mcps/')) {
+      const cockpit = deps.cockpit;
+      if (!cockpit) throw new HttpError(409, '当前核心未启用本机驾驶舱');
+      const mcpCatalog = cockpit.mcpCatalog ?? defaultMcpCatalog;
+      const handledMcp = await handleCockpitMcpRoutes(req, res, url, path, method, {
+        auth,
+        mcpCatalog,
+        engineAccounts: cockpit.engineAccounts,
+        cliScanner: cockpit.cliScanner,
+        agents: cockpit.agents,
+        projects: getCockpitProjectConfigs(),
+        resolveProjectId: requested => cockpitScopeProjectId(requested ?? undefined, undefined),
+        readJsonBody: async incoming => {
+          const chunks: Buffer[] = [];
+          let size = 0;
+          for await (const chunk of incoming) {
+            size += (chunk as Buffer).length;
+            if (size > MAX_BODY_BYTES) throw new HttpError(413, '请求体过大');
+            chunks.push(chunk as Buffer);
+          }
+          const text = Buffer.concat(chunks).toString('utf8').trim();
+          if (!text) return {};
+          try { return JSON.parse(text); }
+          catch { throw new HttpError(400, '请求体不是合法 JSON'); }
+        },
+        send,
+      });
+      if (handledMcp) return;
+    }
     if (path === '/api/v1/cockpit/skills' && method === 'GET') {
       const cockpit = deps.cockpit;
       if (!cockpit?.skillCatalog) throw new HttpError(409, '当前核心未启用本机驾驶舱技能目录');
