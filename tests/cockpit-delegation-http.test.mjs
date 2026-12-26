@@ -118,13 +118,17 @@ test('LocalSkillCatalog discovers built-in collab-verify and collab-dual-review 
         return { effectiveEnabled: false };
       },
     });
-    const snap = catalog.snapshot({ engines: ['claude-code', 'codex', 'agy'], projects: [] });
+    // 管理视图（默认）排除 Armil 内置协作技能，底层完整目录（includeBuiltin: true）与 / 菜单完整保留
+    const managedSnap = catalog.snapshot({ engines: ['claude-code', 'codex', 'agy'], projects: [] });
+    assert.equal(managedSnap.skills.some(s => s.name === 'collab-verify' || s.name === 'collab-dual-review'), false);
+    const snap = catalog.snapshot({ engines: ['claude-code', 'codex', 'agy'], projects: [], includeBuiltin: true });
     for (const engine of ['claude-code', 'codex', 'agy']) {
       const names = snap.skills.filter(s => s.engine === engine).map(s => s.name);
       assert.ok(names.includes('collab-verify'), `${engine} should include collab-verify`);
       assert.ok(names.includes('collab-dual-review'), `${engine} should include collab-dual-review`);
       const verify = snap.skills.find(s => s.engine === engine && s.name === 'collab-verify');
       assert.equal(verify.scope, 'builtin');
+      assert.equal(verify.origin, 'armil_bundled');
       assert.equal(verify.toggleCapability, engine === 'claude-code' ? 'cockpit_session' : 'menu_hide_only');
     }
 

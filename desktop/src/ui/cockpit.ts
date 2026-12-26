@@ -39,6 +39,7 @@ import {
   type SessionUpdateSource,
 } from '../session-sync.js';
 import type { EnginesAccountsController } from './engines-accounts-controller.js';
+import type { McpsController } from './mcps-controller.js';
 import { formatGoalElapsed, formatGoalTokenProgress, goalStatusLabel, mergeSessionRoundsByNumber, parseTokenBudgetInput, protocolDisplayLabel, safetyTierLabel, supportsGoalMode, supportsNativeResume, delegationStatusLabel, formatDelegationElapsed, isActiveDelegationStatus, isCollabCallbackText, normalizeCollaborationStrategyScopeUi, normalizeCollaborationStrategyUi, parseCollabCallbackSummary, partitionSessionDelegations, partitionSystemEvents, resolveEffectiveReviewers, reviewerEffortOptions, type CollaborationPresetRecord, type DelegationRecord, type SessionCollaborationState, type StageCollaborationPatch } from '../cockpit.js';
 import { formatBudgetForInput, goalDockBarHtml, type GoalEditDraft } from './goal-bar.js';
 import { followupComposerHintText, followupDockHtml, followupDockRenderKey } from './followup-dock.js';
@@ -2056,6 +2057,9 @@ export class CockpitApp {
   private currentTheme: 'system' | 'light' | 'dark' = savedTheme();
   private skillsCtrl?: SkillsController;
   private skillsCtrlLoading?: Promise<SkillsController>;
+  private mcpsCtrl?: McpsController;
+  private mcpsCtrlLoading?: Promise<McpsController>;
+  private capabilitiesMode: 'skills' | 'mcps' = 'skills';
   private enginesCtrl?: EnginesAccountsController;
   private enginesCtrlLoading?: Promise<EnginesAccountsController>;
   private readonly slashCtrl: SlashController;
@@ -2365,7 +2369,7 @@ export class CockpitApp {
           signal: this.lifetime.signal,
           refreshIcon: RAIL_ICONS.refresh,
           isOnline: () => this.online,
-          isActiveView: () => this.activeView === 'skills',
+          isActiveView: () => this.activeView === 'skills' && this.capabilitiesMode === 'skills',
           defaultProjectId: () => this.current?.workItem.projectId ?? this.newProject()?.id ?? this.data?.project?.id,
           renderMarkdown: md => sessionMarkdown(md),
           onInvalidateSlash: () => this.slashCtrl.clearCache(),
@@ -2379,6 +2383,59 @@ export class CockpitApp {
       });
     }
     return this.skillsCtrlLoading;
+  }
+
+  private ensureMcpsCtrl(): Promise<McpsController> {
+    if (this.mcpsCtrl) return Promise.resolve(this.mcpsCtrl);
+    if (!this.mcpsCtrlLoading) {
+      this.mcpsCtrlLoading = import('./mcps-controller.js').then(({ McpsController }) => {
+        if (this.mcpsCtrl) return this.mcpsCtrl;
+        const ctrl = new McpsController({
+          root: this.root,
+          client: this.client,
+          opener: this.opener,
+          signal: this.lifetime.signal,
+          refreshIcon: RAIL_ICONS.refresh,
+          isOnline: () => this.online,
+          isActiveView: () => this.activeView === 'skills' && this.capabilitiesMode === 'mcps',
+          isRemoteDevice: () => this.isRemoteDevice,
+          defaultProjectId: () => this.current?.workItem.projectId ?? this.newProject()?.id ?? this.data?.project?.id,
+          onStateChanged: () => this.renderRailState(),
+        });
+        this.mcpsCtrl = ctrl;
+        return ctrl;
+      }).finally(() => {
+        this.mcpsCtrlLoading = undefined;
+      });
+    }
+    return this.mcpsCtrlLoading;
+  }
+
+  private ensureCapabilitiesShell(): HTMLElement | null {
+    const host = this.getShellRefs()?.skillsHost ?? this.root.querySelector<HTMLElement>('[data-cockpit-skills-host]');
+    if (!host) return null;
+    if (!host.querySelector('[data-capabilities-shell]')) {
+      host.innerHTML = `<div class="capabilities-shell" data-capabilities-shell>
+        <div class="capabilities-subnav-bar">
+          <div class="capabilities-subnav" role="tablist" aria-label="扩展能力管理">
+            <button type="button" class="capabilities-subnav-btn is-active" role="tab" aria-selected="true" data-capabilities-mode="skills">技能</button>
+            <button type="button" class="capabilities-subnav-btn" role="tab" aria-selected="false" data-capabilities-mode="mcps">MCP</button>
+          </div>
+        </div>
+        <div class="capabilities-pane" data-skills-pane-host></div>
+        <div class="capabilities-pane" data-mcps-pane-host hidden></div>
+      </div>`;
+    }
+    const skillsPane = host.querySelector<HTMLElement>('[data-skills-pane-host]');
+    const mcpsPane = host.querySelector<HTMLElement>('[data-mcps-pane-host]');
+    if (skillsPane) skillsPane.hidden = this.capabilitiesMode !== 'skills';
+    if (mcpsPane) mcpsPane.hidden = this.capabilitiesMode !== 'mcps';
+    for (const btn of host.querySelectorAll<HTMLButtonElement>('[data-capabilities-mode]')) {
+      const active = btn.dataset.capabilitiesMode === this.capabilitiesMode;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', String(active));
+    }
+    return host;
   }
 
   private setActiveView(view: 'sessions' | 'skills' | 'engines'): void {
@@ -2532,7 +2589,7 @@ export class CockpitApp {
             <button type="button" class="cockpit-rail-btn" data-rail-engines aria-label="Agent 接入中心" aria-pressed="false">${RAIL_ICONS.engines}<span class="cockpit-rail-badge" data-rail-engines-badge aria-hidden="true"></span><span class="cockpit-rail-tip" data-rail-engines-tip>Agent 接入中心</span></button>
           </div>
           <div class="cockpit-rail-item">
-            <button type="button" class="cockpit-rail-btn" data-rail-skills aria-label="技能管理" aria-pressed="false">${RAIL_ICONS.skills}<span class="cockpit-rail-badge" data-rail-skills-badge aria-hidden="true" hidden></span><span class="cockpit-rail-tip" data-rail-skills-tip>技能管理</span></button>
+            <button type="button" class="cockpit-rail-btn" data-rail-skills aria-label="技能与 MCP" aria-pressed="false">${RAIL_ICONS.skills}<span class="cockpit-rail-badge" data-rail-skills-badge aria-hidden="true" hidden></span><span class="cockpit-rail-tip" data-rail-skills-tip>技能与 MCP</span></button>
           </div>
         </div>
         <div class="cockpit-rail-spacer"></div>
@@ -4288,7 +4345,12 @@ export class CockpitApp {
     const sessionRefs = this.getSessionRefs();
     const feedback = sessionRefs ? sessionRefs.feedback : this.root.querySelector<HTMLElement>('[data-cockpit-feedback]');
     if (feedback) { feedback.textContent = this.error || this.loadError; feedback.hidden = !(this.error || this.loadError); }
-    if (this.activeView === 'skills') { this.stopRunningClockTimer(); this.skillsCtrl?.render(); }
+    if (this.activeView === 'skills') {
+      this.stopRunningClockTimer();
+      this.ensureCapabilitiesShell();
+      if (this.capabilitiesMode === 'mcps') this.mcpsCtrl?.render();
+      else this.skillsCtrl?.render();
+    }
     else if (this.activeView === 'engines') { this.stopRunningClockTimer(); this.enginesCtrl?.render(); }
     this.renderContextMenu();
     this.renderProjectMenu();
@@ -4394,8 +4456,8 @@ export class CockpitApp {
     const skillsTip = shell ? shell.skillsTip : this.root.querySelector<HTMLElement>('[data-rail-skills-tip]');
     if (skillsTip) {
       skillsTip.textContent = totalSkillErrors > 0
-        ? `技能管理 · ${totalSkillErrors} 条诊断`
-        : totalSkills > 0 ? `技能管理 · ${totalSkills}` : '技能管理';
+        ? `技能与 MCP · ${totalSkillErrors} 条诊断`
+        : totalSkills > 0 ? `技能与 MCP · ${totalSkills}` : '技能与 MCP';
     }
     const alertCount = engines.filter(engine => Boolean(engine.lastRuntimeAlert || engine.error)).length;
     const enabledEngineCount = engines.filter(engine => engine.enabled !== false).length;
@@ -14034,6 +14096,11 @@ export class CockpitApp {
         void this.action(async () => { await this.client.confirmAccountRotation(stageId, Number(target.dataset.attempt)); });
         return;
       }
+      if (target.dataset.capabilitiesMode === 'skills' || target.dataset.capabilitiesMode === 'mcps') {
+        this.switchCapabilitiesMode(target.dataset.capabilitiesMode);
+        return;
+      }
+      if (this.mcpsCtrl?.handleClick(target)) return;
       if (target.dataset.skillsTab) {
         this.skillsCtrl?.setTab(target.dataset.skillsTab as SkillsViewTab);
         return;
@@ -15581,6 +15648,7 @@ export class CockpitApp {
         return;
       }
       if (input.hasAttribute('data-skills-search')) { this.skillsCtrl?.setQuery(input.value); return; }
+      if (this.mcpsCtrl?.handleInput(input)) return;
       if (input.hasAttribute('data-goal-edit-objective') && this.current) {
         const scope = this.current.workItem.id;
         const cur = this.goalEditing.get(scope) ?? { objective: '', tokenBudget: '' };
@@ -15629,10 +15697,19 @@ export class CockpitApp {
     this.root.addEventListener('compositionstart', event => {
       const el = eventTargetElement(event.target);
       if (el?.closest?.('[data-composer-editor]')) this.composerComposing = true;
+      if (el?.closest?.('[data-mcps-pane-host]')) this.mcpsCtrl?.handleCompositionStart();
     }, { signal });
     this.root.addEventListener('compositionend', event => {
       this.composerComposing = false;
       const el = eventTargetElement(event.target) as HTMLElement | null;
+      if (el?.closest?.('[data-mcps-pane-host]')) {
+        this.mcpsCtrl?.handleCompositionEnd(
+          el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'
+            ? (el as HTMLInputElement | HTMLTextAreaElement)
+            : undefined,
+        );
+        return;
+      }
       const editor = el?.closest?.<HTMLElement>('[data-composer-editor]') ?? null;
       try {
         if (editor) {
@@ -16143,6 +16220,7 @@ export class CockpitApp {
         this.skillsCtrl?.setFilter(input.value as SkillsStatusFilter);
         return;
       }
+      if (this.mcpsCtrl?.handleChange(input)) return;
       if (input.hasAttribute('data-new-base-ref')) {
         this.newWorkspaceBaseRef = input.value;
         return;
@@ -19995,8 +20073,10 @@ export class CockpitApp {
 
   // ===== 技能管理视图与 `/` 补全控制器桥接 =====
 
-  private openSkillsView(tab?: SkillsViewTab, focusSkillName?: string, focusSkillId?: string): void {
+  private openSkillsView(tab?: SkillsViewTab, focusSkillName?: string, focusSkillId?: string, mode?: 'skills' | 'mcps'): void {
     this.setActiveView('skills');
+    if (mode) this.capabilitiesMode = mode;
+    else if (tab || focusSkillName || focusSkillId) this.capabilitiesMode = 'skills';
     this.railPopover = null;
     this.modelEffortPopover = null;
     this.permissionPopover = null;
@@ -20007,16 +20087,60 @@ export class CockpitApp {
     this.closeProjectMenu();
     this.slashCtrl.close();
     this.renderRailState();
+    const host = this.ensureCapabilitiesShell();
+    if (this.capabilitiesMode === 'mcps') {
+      if (this.mcpsCtrl) {
+        this.mcpsCtrl.open();
+      } else {
+        const pane = host?.querySelector<HTMLElement>('[data-mcps-pane-host]');
+        if (pane && !pane.innerHTML) pane.innerHTML = '<div class="cockpit-new"><p class="setup-note">正在加载 MCP 管理…</p></div>';
+        void this.ensureMcpsCtrl().then(ctrl => {
+          if (!this.lifetime.signal.aborted && this.activeView === 'skills' && this.capabilitiesMode === 'mcps') {
+            ctrl.open();
+          }
+        });
+      }
+      return;
+    }
     if (this.skillsCtrl) {
       this.skillsCtrl.open(tab, focusSkillName, focusSkillId);
     } else {
-      const host = this.getShellRefs()?.skillsHost ?? this.root.querySelector<HTMLElement>('[data-cockpit-skills-host]');
-      if (host && !host.innerHTML) host.innerHTML = '<div class="cockpit-new"><p class="setup-note">正在加载技能管理…</p></div>';
+      const pane = host?.querySelector<HTMLElement>('[data-skills-pane-host]');
+      if (pane && !pane.innerHTML) pane.innerHTML = '<div class="cockpit-new"><p class="setup-note">正在加载技能管理…</p></div>';
       void this.ensureSkillsCtrl().then(ctrl => {
-        if (!this.lifetime.signal.aborted && this.activeView === 'skills') {
+        if (!this.lifetime.signal.aborted && this.activeView === 'skills' && this.capabilitiesMode === 'skills') {
           ctrl.open(tab, focusSkillName, focusSkillId);
         }
       });
+    }
+  }
+
+  private switchCapabilitiesMode(mode: 'skills' | 'mcps'): void {
+    if (this.capabilitiesMode === mode) return;
+    this.capabilitiesMode = mode;
+    const host = this.ensureCapabilitiesShell();
+    if (mode === 'mcps') {
+      if (this.mcpsCtrl) {
+        this.mcpsCtrl.open();
+      } else {
+        const pane = host?.querySelector<HTMLElement>('[data-mcps-pane-host]');
+        if (pane && !pane.innerHTML) pane.innerHTML = '<div class="cockpit-new"><p class="setup-note">正在加载 MCP 管理…</p></div>';
+        void this.ensureMcpsCtrl().then(ctrl => {
+          if (!this.lifetime.signal.aborted && this.activeView === 'skills' && this.capabilitiesMode === 'mcps') {
+            ctrl.open();
+          }
+        });
+      }
+    } else {
+      if (this.skillsCtrl) {
+        this.skillsCtrl.open();
+      } else {
+        void this.ensureSkillsCtrl().then(ctrl => {
+          if (!this.lifetime.signal.aborted && this.activeView === 'skills' && this.capabilitiesMode === 'skills') {
+            ctrl.open();
+          }
+        });
+      }
     }
   }
 

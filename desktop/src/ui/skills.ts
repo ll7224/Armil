@@ -12,7 +12,7 @@ import type {
 import { esc, since } from './dom.js';
 
 export type SkillsViewTab = 'all' | SkillEngine;
-export type SkillsStatusFilter = 'all' | 'enabled' | 'disabled' | 'issues';
+export type SkillsStatusFilter = 'all' | 'enabled' | 'disabled' | 'project' | 'issues';
 
 export interface SkillsViewState {
   tab: SkillsViewTab;
@@ -57,9 +57,10 @@ function isSkillActive(skill: DiscoveredSkill): boolean {
   return skill.engine === 'agy' ? !skill.hiddenInMenu : skill.enabled && !skill.hiddenInMenu;
 }
 
-function skillMatchesFilter(skill: DiscoveredSkill, query: string, filter: SkillsStatusFilter): boolean {
+export function skillMatchesFilter(skill: DiscoveredSkill, query: string, filter: SkillsStatusFilter): boolean {
   if (filter === 'enabled' && !isSkillActive(skill)) return false;
   if (filter === 'disabled' && isSkillActive(skill)) return false;
+  if (filter === 'project' && skill.scope !== 'project') return false;
   if (filter === 'issues' && !skill.loadError && !skill.shadowedBy) return false;
   const q = query.trim().toLowerCase();
   if (!q) return true;
@@ -77,8 +78,10 @@ interface AggregatedSkillRow {
 }
 
 function aggregateSkills(skills: readonly DiscoveredSkill[], query: string, filter: SkillsStatusFilter): AggregatedSkillRow[] {
+  // 「仅项目技能」在聚合前先过滤来源，避免同名其他引擎的全局技能混入该行并暴露操作开关
+  const sourceSkills = filter === 'project' ? skills.filter(s => s.scope === 'project') : skills;
   const groups = new Map<string, DiscoveredSkill[]>();
-  for (const skill of skills) {
+  for (const skill of sourceSkills) {
     // 聚合矩阵每个引擎优先展示未覆盖的生效条目
     const key = skill.name.toLowerCase();
     const bucket = groups.get(key) ?? [];
@@ -172,7 +175,7 @@ function renderSingleEngineHtml(state: SkillsViewState, engine: SkillEngine, onl
     return `${diagHtml}<div class="skills-empty"><p>${ENGINE_LABEL[engine]} 下没有匹配的技能</p></div>`;
   }
 
-  const scopeOrder: SkillScope[] = ['project', 'user', 'plugin', 'builtin'];
+  const scopeOrder: SkillScope[] = ['project', 'user', 'plugin'];
   const groupsHtml = scopeOrder.map(scope => {
     const items = engineSkills.filter(skill => skill.scope === scope).sort((a, b) => a.name.localeCompare(b.name));
     if (!items.length) return '';
@@ -211,7 +214,11 @@ function renderDetailDrawerHtml(
     return '<aside class="skills-detail is-empty" aria-label="技能详情"><p class="setup-note">点击左侧任意技能查看 SKILL.md、来源路径、附属文件与三引擎状态。</p></aside>';
   }
 
-  const sameName = snapshot?.skills.filter(candidate => candidate.name.toLowerCase() === skill.name.toLowerCase() && !candidate.shadowedBy) ?? [skill];
+  const sameName = snapshot?.skills.filter(candidate =>
+    candidate.name.toLowerCase() === skill.name.toLowerCase()
+    && !candidate.shadowedBy
+    && (state.filter !== 'project' || candidate.scope === 'project'),
+  ) ?? [skill];
   const sharedSource = sameName.length >= 2 && new Set(sameName.map(s => s.resolvedPath)).size === 1;
   const currentFile = state.selectedFile || 'SKILL.md';
   const extraFiles = skill.extraFiles ?? [];
@@ -296,9 +303,9 @@ export function renderSkillsWorkspaceHtml(params: {
   return `<section class="skills-workspace" data-skills-workspace aria-label="技能管理">
     <header class="skills-head">
       <div class="skills-head-top">
-        <div>
-          <h1>技能管理</h1>
-          <p class="setup-note">统一盘点 Claude Code、Codex 与 Antigravity 原生技能目录；绝不搬动原生文件。${latestProbe ? ` 最近扫描：${esc(since(latestProbe))}前` : ''}</p>
+        <div class="skills-head-title-group">
+          <h1>技能</h1>
+          ${latestProbe ? `<span class="mcp-scanned-at">${esc(since(latestProbe))}前</span>` : ''}
         </div>
         <div class="skills-head-actions">
           ${projects.length > 1 ? `<label class="cockpit-ghost-select" title="预览项目级技能"><select data-skills-project aria-label="选择项目">${projects.map(p => `<option value="${esc(p.id)}"${p.id === (state.projectId ?? snap?.selectedProjectId) ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>` : projects[0] ? `<span class="cockpit-project-pill">${esc(projects[0].name)}</span>` : ''}
@@ -318,6 +325,7 @@ export function renderSkillsWorkspaceHtml(params: {
             <option value="all"${state.filter === 'all' ? ' selected' : ''}>全部状态</option>
             <option value="enabled"${state.filter === 'enabled' ? ' selected' : ''}>已启用 / 显示</option>
             <option value="disabled"${state.filter === 'disabled' ? ' selected' : ''}>已禁用 / 隐藏</option>
+            <option value="project"${state.filter === 'project' ? ' selected' : ''}>仅项目技能</option>
             <option value="issues"${state.filter === 'issues' ? ' selected' : ''}>含告警或覆盖</option>
           </select>
         </div>

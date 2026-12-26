@@ -462,6 +462,15 @@ export const CockpitSkillToggleSchema = z.object({
 }).strict().meta({ id: 'CockpitSkillToggle' });
 const SkillEngineEnumSchema = z.enum(['claude-code', 'codex', 'agy']);
 const SkillScopeEnumSchema = z.enum(['project', 'user', 'plugin', 'builtin']);
+const SkillOriginEnumSchema = z.enum([
+  'user_installed',
+  'project_repo',
+  'third_party_plugin',
+  'agent_builtin',
+  'system_managed',
+  'armil_bundled',
+  'unknown',
+]);
 const SkillToggleCapabilitySchema = z.enum(['native_global', 'cockpit_session', 'menu_hide_only']);
 const SkillShadowRefSchema = z.object({ id: z.string(), scope: SkillScopeEnumSchema, originPath: z.string() });
 export const DiscoveredSkillSchema = z.object({
@@ -472,6 +481,7 @@ export const DiscoveredSkillSchema = z.object({
   description: z.string(),
   shortDescription: z.string().optional(),
   scope: SkillScopeEnumSchema,
+  origin: SkillOriginEnumSchema.optional(),
   originPath: z.string(),
   resolvedPath: z.string(),
   entryFilePath: z.string(),
@@ -527,7 +537,7 @@ export const SkillToggleResultSchema = z.object({
   notice: z.string().optional(),
 }).meta({ id: 'SkillToggleResult' });
 export const CockpitSlashCatalogSchema = z.object({
-  engine: SkillEngineEnumSchema,
+  engine: z.string().min(1),
   skills: z.array(z.object({
     id: z.string(),
     name: z.string(),
@@ -556,6 +566,151 @@ export const CockpitSlashCatalogSchema = z.object({
   })),
   catalogVersion: z.string(),
 }).meta({ id: 'CockpitSlashCatalog' });
+
+const McpTransportSchema = z.enum(['stdio', 'http', 'sse']);
+const McpConfigFormatSchema = z.enum(['json-mcp-servers', 'claude-json', 'codex-toml', 'opencode-json', 'goose-yaml', 'none']);
+const McpToggleSupportSchema = z.enum(['native', 'unsupported']);
+const McpReloadBehaviorSchema = z.enum(['next_turn', 'new_session', 'restart_required', 'unknown']);
+const McpAccountSharingSchema = z.enum(['host_shared', 'isolated_per_account', 'env_profile_shared', 'unknown']);
+const McpEngineTierSchema = z.enum(['managed', 'readonly', 'unsupported']);
+
+export const McpRedactedEntrySchema = z.object({
+  key: z.string(),
+  isEnvRef: z.boolean(),
+  preview: z.string(),
+  configured: z.boolean(),
+}).meta({ id: 'McpRedactedEntry' });
+
+export const DiscoveredMcpServerSchema = z.object({
+  id: z.string(),
+  engine: z.string(),
+  name: z.string(),
+  scope: z.enum(['user', 'project', 'plugin']),
+  transport: McpTransportSchema,
+  enabled: z.boolean(),
+  command: z.string().optional(),
+  args: z.array(z.string()).optional(),
+  hasArgSecrets: z.boolean().optional(),
+  hasArgCredentialRefs: z.boolean().optional(),
+  cwd: z.string().optional(),
+  url: z.string().optional(),
+  hasUrlSecrets: z.boolean().optional(),
+  hasUrlCredentialRefs: z.boolean().optional(),
+  urlEnvRefs: z.array(z.string()).optional(),
+  bearerTokenEnvVar: z.string().optional(),
+  env: z.array(McpRedactedEntrySchema),
+  headers: z.array(McpRedactedEntrySchema),
+  envHeaders: z.array(z.object({ header: z.string(), envVar: z.string() })).optional(),
+  hasNativeAuth: z.boolean().optional(),
+  configPath: z.string(),
+  resolvedConfigPath: z.string(),
+  configFormat: McpConfigFormatSchema,
+  configFingerprint: z.string(),
+  targetFingerprint: z.string().optional(),
+  projectId: z.string().optional(),
+  pluginId: z.string().optional(),
+  writable: z.boolean(),
+  toggleCapability: McpToggleSupportSchema,
+  readOnlyReason: z.string().optional(),
+  loadError: z.string().optional(),
+}).meta({ id: 'DiscoveredMcpServer' });
+
+export const McpEngineSummarySchema = z.object({
+  engine: z.string(),
+  displayName: z.string(),
+  shortName: z.string(),
+  iconKey: z.string(),
+  enabled: z.boolean(),
+  installed: z.boolean(),
+  tier: McpEngineTierSchema,
+  discover: z.boolean(),
+  nativeWrite: z.boolean(),
+  nativeToggle: McpToggleSupportSchema,
+  supportedTransports: z.array(McpTransportSchema),
+  supportsCwd: z.boolean().optional(),
+  reloadBehavior: McpReloadBehaviorSchema,
+  accountSharing: McpAccountSharingSchema,
+  accountSharingNote: z.string(),
+  unsupportedReason: z.string().optional(),
+  userConfigPath: z.string().optional(),
+  userConfigExists: z.boolean(),
+  userConfigFingerprint: z.string(),
+  userConfigWritable: z.boolean(),
+  userConfigReadOnlyReason: z.string().optional(),
+  counts: z.object({
+    total: z.number().int().min(0),
+    enabled: z.number().int().min(0),
+    disabled: z.number().int().min(0),
+    errors: z.number().int().min(0),
+  }),
+}).meta({ id: 'McpEngineSummary' });
+
+export const CockpitMcpSnapshotSchema = z.object({
+  projects: z.array(z.object({ id: z.string(), name: z.string() })),
+  selectedProjectId: z.string().optional(),
+  engines: z.array(McpEngineSummarySchema),
+  servers: z.array(DiscoveredMcpServerSchema),
+  diagnostics: z.array(z.object({ engine: z.string(), path: z.string(), message: z.string() })),
+  version: z.string(),
+  scannedAt: z.string(),
+}).meta({ id: 'CockpitMcpSnapshot' });
+
+export const CockpitMcpRefreshSchema = z.object({
+  projectId: z.string().min(1).optional(),
+}).strict().meta({ id: 'CockpitMcpRefresh' });
+
+const McpSecretFieldMutationSchema = z.object({
+  key: z.string().min(1).max(160),
+  action: z.enum(['keep', 'replace', 'remove']),
+  value: z.string().max(8192).optional(),
+}).strict();
+
+export const CockpitMcpToggleSchema = z.object({
+  engine: z.string().min(1).max(80),
+  name: z.string().min(1).max(160),
+  enabled: z.boolean(),
+  expectedFingerprint: z.string().min(1).max(128),
+  projectId: z.string().min(1).optional(),
+}).strict().meta({ id: 'CockpitMcpToggle' });
+
+export const CockpitMcpUpsertSchema = z.object({
+  engine: z.string().min(1).max(80),
+  name: z.string().min(1).max(160),
+  mode: z.enum(['create', 'update']),
+  expectedFingerprint: z.string().min(1).max(128),
+  transport: McpTransportSchema,
+  enabled: z.boolean().optional(),
+  command: z.string().max(1024).optional(),
+  args: z.array(z.string().max(4096)).max(128).optional(),
+  argsAction: z.enum(['keep', 'replace']).optional(),
+  cwd: z.string().max(1024).optional(),
+  url: z.string().max(4096).optional(),
+  urlAction: z.enum(['keep', 'replace']).optional(),
+  bearerTokenEnvVar: z.string().max(160).optional(),
+  env: z.array(McpSecretFieldMutationSchema).max(128).optional(),
+  headers: z.array(McpSecretFieldMutationSchema).max(128).optional(),
+  confirmCredentialRetarget: z.boolean().optional(),
+  projectId: z.string().min(1).optional(),
+}).strict().meta({ id: 'CockpitMcpUpsert' });
+
+export const CockpitMcpDeleteSchema = z.object({
+  engine: z.string().min(1).max(80),
+  name: z.string().min(1).max(160),
+  expectedFingerprint: z.string().min(1).max(128),
+  projectId: z.string().min(1).optional(),
+}).strict().meta({ id: 'CockpitMcpDelete' });
+
+export const CockpitMcpMutationResultSchema = z.object({
+  result: z.object({
+    engine: z.string(),
+    name: z.string(),
+    configPath: z.string(),
+    fingerprint: z.string(),
+    notice: z.string(),
+    server: DiscoveredMcpServerSchema.optional(),
+  }),
+  snapshot: CockpitMcpSnapshotSchema,
+}).meta({ id: 'CockpitMcpMutationResult' });
 export const StageCommandResultSchema = z.object({
   accepted: z.literal(true),
   seq: z.number().int(),
@@ -1906,6 +2061,7 @@ export const HealthResponseSchema = z.object({
     coreRestart: z.boolean().optional(),
     dynamicEngines: z.boolean().optional(),
     mcpCollaboration: z.boolean().optional(),
+    mcpManagement: z.boolean().optional(),
     multiHost: z.boolean().optional(),
     remoteDesktopPairing: z.boolean().optional(),
   }),
@@ -2087,7 +2243,7 @@ const SCHEMAS = [
   WorkItemControlSchema, WorkItemControlsSchema, ErrorSchema, AttachmentSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
   ProjectSummarySchema, SnapshotSchema, SessionSchema, SessionRoundSchema, SessionHistoryMetaSchema, SessionHistoryPageSchema, CockpitProjectSchema, CockpitProjectsAddSchema, CockpitProjectAddItemResultSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, CockpitSessionItemSchema, CockpitSchema, InterventionSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, LocalEscapeResultSchema, SessionSwitchSchema, SessionSwitchResultSchema, SessionSwitchCancelSchema, SessionHandoffSourceSchema, SessionHandoffSchema, SessionHandoffResponseSchema, LocalDiffFileSchema, LocalRoundDiffSchema, LocalDiffResponseSchema, WorktreeFileSchema, WorktreeFileWriteSchema, WorktreeFileWriteResultSchema, WorktreeFileWriteConflictSchema, WorktreeTreeEntrySchema, WorktreeTreeResponseSchema, StageLogSchema, TokenSchema,
   DiffSummarySchema, CleanupTaskSchema,
-  TaskEventSchema, WorkItemEventsSchema, SyncEventSchema, ResetEventSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, SessionArchiveSchema, SessionArchiveResultSchema, SessionWorkspaceSchema, WorktreeChangeStatusSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryItemSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicySettingsSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryItemSchema, ProcessInventorySummarySchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionDeleteResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, SessionEffortStateSchema, SessionEffortChangeSchema, CockpitEngineStatusSchema, CockpitEngineRefreshSchema, CockpitEngineRefreshResponseSchema, SessionSystemEventSchema, StageCommandSchema, StageCommandResultSchema, StageRetryInputSchema, StageRetryInputResultSchema, FollowUpDeliveryModeSchema, StageQueueUpdateSchema, StageQueueSteerSchema, SessionQueuedInputSchema, WorkItemGoalModeSchema, SessionGoalCapabilitiesSchema, SessionGoalStateSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageGoalActionResultSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, DiscoveredSkillSchema, CockpitSkillsSnapshotSchema, SkillContentResultSchema, SkillToggleResultSchema, CockpitSlashCatalogSchema, CollaborationStrategySchema, CollaborationStrategyScopeSchema, CollaborationReturnTargetSchema, CollaborationTurnBindingSchema, CollaborationReviewerSpecSchema, SafetyRedlineCodeSchema, SafetyRedlineHitSchema, SessionCollaborationPolicyInputSchema, SessionCollaborationPolicySchema, CollaborationDefaultUpdateSchema, CollaborationDefaultResponseSchema, CollaborationRouteSchema, CollaborationRoutesResponseSchema, CollaborationUsageSummarySchema, ChainExecutionSummarySchema, PlanSubtaskSchema, PlanOpenQuestionSchema, CollaborationPlanSchema, CollaborationDeliveryTestResultSchema, CollaborationDeliveryReportSchema, CollaborationLifecycleStateSchema, DelegationRecordSchema, DelegationPendingApprovalSchema, SessionCollaborationStateSchema, StageCollaborationPatchSchema, StageCollaborationPlanDecisionSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, StageCollaborationDismissSchema, TaskCommandSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema, DelegationDetailResponseSchema, DelegationActionResponseSchema,
+  TaskEventSchema, WorkItemEventsSchema, SyncEventSchema, ResetEventSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, SessionArchiveSchema, SessionArchiveResultSchema, SessionWorkspaceSchema, WorktreeChangeStatusSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryItemSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicySettingsSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryItemSchema, ProcessInventorySummarySchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionDeleteResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, SessionEffortStateSchema, SessionEffortChangeSchema, CockpitEngineStatusSchema, CockpitEngineRefreshSchema, CockpitEngineRefreshResponseSchema, SessionSystemEventSchema, StageCommandSchema, StageCommandResultSchema, StageRetryInputSchema, StageRetryInputResultSchema, FollowUpDeliveryModeSchema, StageQueueUpdateSchema, StageQueueSteerSchema, SessionQueuedInputSchema, WorkItemGoalModeSchema, SessionGoalCapabilitiesSchema, SessionGoalStateSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageGoalActionResultSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, DiscoveredSkillSchema, CockpitSkillsSnapshotSchema, SkillContentResultSchema, SkillToggleResultSchema, CockpitSlashCatalogSchema, McpRedactedEntrySchema, DiscoveredMcpServerSchema, McpEngineSummarySchema, CockpitMcpSnapshotSchema, CockpitMcpRefreshSchema, CockpitMcpToggleSchema, CockpitMcpUpsertSchema, CockpitMcpDeleteSchema, CockpitMcpMutationResultSchema, CollaborationStrategySchema, CollaborationStrategyScopeSchema, CollaborationReturnTargetSchema, CollaborationTurnBindingSchema, CollaborationReviewerSpecSchema, SafetyRedlineCodeSchema, SafetyRedlineHitSchema, SessionCollaborationPolicyInputSchema, SessionCollaborationPolicySchema, CollaborationDefaultUpdateSchema, CollaborationDefaultResponseSchema, CollaborationRouteSchema, CollaborationRoutesResponseSchema, CollaborationUsageSummarySchema, ChainExecutionSummarySchema, PlanSubtaskSchema, PlanOpenQuestionSchema, CollaborationPlanSchema, CollaborationDeliveryTestResultSchema, CollaborationDeliveryReportSchema, CollaborationLifecycleStateSchema, DelegationRecordSchema, DelegationPendingApprovalSchema, SessionCollaborationStateSchema, StageCollaborationPatchSchema, StageCollaborationPlanDecisionSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, StageCollaborationDismissSchema, TaskCommandSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema, DelegationDetailResponseSchema, DelegationActionResponseSchema,
 ];
 
 /** OpenAPI 引用与常用响应片段的简写 */
@@ -2098,7 +2254,7 @@ const errors = {
   401: { description: '缺少或无效的管理员令牌', ...json('Error') },
 };
 
-const REQUEST_SCHEMAS = new Set<z.ZodType>([CoreRestartRequestSchema, PairChallengeRequestSchema, PairRedeemRequestSchema, HostIdentityPatchSchema, RemoteHostPolicyPatchSchema, HostKeepAwakePatchSchema, PushRelayPatchSchema, DesktopActivityRequestSchema, SessionForkSummarySchema, WorktreeFileWriteSchema, CockpitProjectsAddSchema, CockpitProjectInspectSchema, CockpitProjectPatchSchema, CockpitProjectsOrderSchema, CockpitProjectRemoveSchema, SessionHandoffSchema, StageInputSchema, StageQueueUpdateSchema, StageQueueSteerSchema, StageCommandSchema, StageRetryInputSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageCollaborationPatchSchema, StageCollaborationPlanDecisionSchema, CollaborationDefaultUpdateSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, StageCollaborationDismissSchema, TaskCommandSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, StageApprovalDecisionSchema, SetupChangeSchema, WorkItemControlSchema, NewWorkItemSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, ProcessPolicyPatchSchema, SessionParkRequestSchema, SessionDeleteSchema]);
+const REQUEST_SCHEMAS = new Set<z.ZodType>([CoreRestartRequestSchema, PairChallengeRequestSchema, PairRedeemRequestSchema, HostIdentityPatchSchema, RemoteHostPolicyPatchSchema, HostKeepAwakePatchSchema, PushRelayPatchSchema, DesktopActivityRequestSchema, SessionForkSummarySchema, WorktreeFileWriteSchema, CockpitProjectsAddSchema, CockpitProjectInspectSchema, CockpitProjectPatchSchema, CockpitProjectsOrderSchema, CockpitProjectRemoveSchema, SessionHandoffSchema, StageInputSchema, StageQueueUpdateSchema, StageQueueSteerSchema, StageCommandSchema, StageRetryInputSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageCollaborationPatchSchema, StageCollaborationPlanDecisionSchema, CollaborationDefaultUpdateSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, StageCollaborationDismissSchema, TaskCommandSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, CockpitMcpRefreshSchema, CockpitMcpToggleSchema, CockpitMcpUpsertSchema, CockpitMcpDeleteSchema, StageApprovalDecisionSchema, SetupChangeSchema, WorkItemControlSchema, NewWorkItemSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, ProcessPolicyPatchSchema, SessionParkRequestSchema, SessionDeleteSchema]);
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -2171,6 +2327,11 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/cockpit/skills/refresh': { post: { summary: '手动刷新本机驾驶舱一个或多个引擎的 Skill 目录', requestBody: { required: false, ...json('CockpitSkillsRefresh') }, responses: { 200: { description: '刷新后的技能快照', ...json('CockpitSkillsSnapshot') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
       '/api/v1/cockpit/skills/content': { get: { summary: '只读预览指定 Skill 的 SKILL.md 或附属文件（严格路径 containment 校验）', parameters: [{ name: 'skillId', in: 'query', required: true, schema: { type: 'string' } }, { name: 'file', in: 'query', required: false, schema: { type: 'string' } }, { name: 'projectId', in: 'query', required: false, schema: { type: 'string' } }, { name: 'stageId', in: 'query', required: false, schema: { type: 'string' } }], responses: { 200: { description: '文件内容', ...json('SkillContentResult') }, ...errors, 403: { description: '越界拒绝', ...json('Error') }, 404: { description: '技能或文件不存在', ...json('Error') } } } },
       '/api/v1/cockpit/skills/toggle': { post: { summary: '按三引擎真实能力分层切换 Skill 启用/禁用或菜单隐藏', requestBody: { required: true, ...json('CockpitSkillToggle') }, responses: { 200: { description: '切换结果与生效边界说明', ...json('SkillToggleResult') }, ...errors, 404: { description: '技能不存在', ...json('Error') }, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
+      '/api/v1/cockpit/mcps': { get: { summary: '本机驾驶舱全 Agent 原生 MCP 统一盘点（全链路凭据脱敏，仅限本机管理员）', parameters: [{ name: 'projectId', in: 'query', required: false, schema: { type: 'string' } }], responses: { 200: { description: '全 Agent MCP 快照', ...json('CockpitMcpSnapshot') }, ...errors, 403: { description: '仅限本机管理员', ...json('Error') }, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
+      '/api/v1/cockpit/mcps/refresh': { post: { summary: '手动重扫本机驾驶舱全 Agent 原生 MCP 配置（仅限本机管理员）', requestBody: { required: false, ...json('CockpitMcpRefresh') }, responses: { 200: { description: '刷新后的全 Agent MCP 快照', ...json('CockpitMcpSnapshot') }, ...errors, 403: { description: '仅限本机管理员', ...json('Error') }, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
+      '/api/v1/cockpit/mcps/toggle': { post: { summary: '原生启停已验证 Agent 的用户级 MCP（乐观锁并发校验，仅限本机管理员）', requestBody: { required: true, ...json('CockpitMcpToggle') }, responses: { 200: { description: '启停结果与最新快照', ...json('CockpitMcpMutationResult') }, ...errors, 403: { description: '仅限本机管理员', ...json('Error') }, 404: { description: 'MCP 不存在', ...json('Error') }, 409: { description: '配置并发冲突或该引擎不支持原生启停', ...json('Error') } } } },
+      '/api/v1/cockpit/mcps/upsert': { post: { summary: '新增或编辑已验证 Agent 的用户级原生 MCP（敏感项三态与目标变更凭据保护，仅限本机管理员）', requestBody: { required: true, ...json('CockpitMcpUpsert') }, responses: { 200: { description: '保存结果与最新快照', ...json('CockpitMcpMutationResult') }, ...errors, 403: { description: '仅限本机管理员', ...json('Error') }, 409: { description: '配置并发冲突或只读降级', ...json('Error') } } } },
+      '/api/v1/cockpit/mcps/delete': { post: { summary: '删除已验证 Agent 的用户级原生 MCP（保留无关配置与注释，仅限本机管理员）', requestBody: { required: true, ...json('CockpitMcpDelete') }, responses: { 200: { description: '删除结果与最新快照', ...json('CockpitMcpMutationResult') }, ...errors, 403: { description: '仅限本机管理员', ...json('Error') }, 404: { description: 'MCP 不存在', ...json('Error') }, 409: { description: '配置并发冲突或只读降级', ...json('Error') } } } },
       '/api/v1/cockpit/slash-catalog': { get: { summary: '获取指定 Agent 与上下文的统一 / 候选列表（Skills + UI 子菜单 + 无头实测原生命令）', parameters: [{ name: 'agentId', in: 'query', required: true, schema: { type: 'string' } }, { name: 'scope', in: 'query', required: false, schema: { type: 'string', enum: ['new', 'session'] } }, { name: 'stageId', in: 'query', required: false, schema: { type: 'string' } }, { name: 'projectId', in: 'query', required: false, description: '新建会话所选的驾驶舱项目；给了 stageId 时取会话所属项目，都没有时为默认项目', schema: { type: 'string' } }], responses: { 200: { description: '统一 / 目录', ...json('CockpitSlashCatalog') }, ...errors, 409: { description: '未启用本机驾驶舱', ...json('Error') } } } },
       '/api/v1/stages/{id}/command': { post: { summary: '执行经无头协议实测准入的引擎原生命令（如 /compact、/review）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, stageAttempt], requestBody: { required: true, ...json('StageCommand') }, responses: { 202: { description: '命令已派发', ...json('StageCommandResult') }, ...errors, 409: { description: '当前轮运行中或会话不可执行', ...json('Error') } } } },
       '/api/v1/stages/{id}/retry-input': { post: { summary: '原位重试或继续执行本机驾驶舱会话中的失败消息（支持一键切换就绪账号并原会话续接/重启）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: true, ...json('StageRetryInput') }, responses: { 202: { description: '失败消息已重新投递或已排队恢复', ...json('StageRetryInputResult') }, ...errors, 404: { description: '阶段不存在', ...json('Error') }, 409: { description: '失败来源无效、已重试、存在副作用不可原位重试、会话已归档或切号停驻失败', ...json('Error') } } } },

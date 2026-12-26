@@ -22,6 +22,7 @@ import { assessDelivery } from './collaboration-delivery.js';
 import { normalizeCollaborationPolicy } from './delegation.js';
 import { normalizePermissionMode } from './permission.js';
 import { LocalSkillCatalog } from './session-skills.js';
+import { LocalMcpCatalog } from './session-mcp.js';
 import { EngineAccountRegistry, extractLocalCommandsFromConfig } from './engine-account-registry.js';
 import { CliScanner } from './cli-scanner.js';
 import { CliInstallManager } from './cli-installer.js';
@@ -176,6 +177,7 @@ const skillCatalog = nativeLocal ? new LocalSkillCatalog(config.dataDir, {
   codexCommand: config.local.codexCommand,
   agyCommand: config.local.agyCommand,
 }) : undefined;
+const mcpCatalog = nativeLocal ? new LocalMcpCatalog() : undefined;
 
 const executor = nativeLocal
   ? new LocalStageExecutor({
@@ -195,6 +197,7 @@ const executor = nativeLocal
     ...(accountPool ? { accountPool } : {}),
     ...(modelCatalog ? { modelCatalog } : {}),
     ...(skillCatalog ? { skillCatalog } : {}),
+    ...(mcpCatalog ? { mcpCatalog } : {}),
   })
   : createMockExecutor();
 
@@ -523,6 +526,7 @@ const server = createTaskCenterServer({
     },
     ...(modelCatalog ? { modelCatalog } : {}),
     ...(skillCatalog ? { skillCatalog } : {}),
+    ...(mcpCatalog ? { mcpCatalog } : {}),
     ...(engineAccounts ? { engineAccounts } : {}),
     ...(cliScanner ? { cliScanner } : {}),
     ...(cliInstaller ? { cliInstaller } : {}),
