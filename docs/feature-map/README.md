@@ -22,7 +22,7 @@
 
 ---
 
-## 2. Active 核心功能路由表（11 篇，日常开发按需只读 1～2 篇）
+## 2. Active 核心功能路由表（12 篇，日常开发按需只读 1～2 篇）
 
 ### A. 驾驶舱主线（Cockpit）
 
@@ -35,6 +35,7 @@
 | [cockpit-preview-and-ports](./features/cockpit-preview-and-ports.md) | 会话输出与本机监听端口、独立预览窗和工作台控制 | `lsof` 工作区归属、`:5173` 与 `⌘⌥B`、视口与导航、静态 HTML 沙箱、截图加入草稿、切机清理、远端只复制 |
 | [cockpit-goal-mode](./features/cockpit-goal-mode.md) | 三引擎原生目标模式、Goal Dock Bar 与预算恢复 | `/goal` 或 `◎ 目标` 开关、Codex 暂停/预算提额、Claude Stop hook、agy 标记剥离与清除、目标超长时提醒 |
 | [cockpit-handoff-and-collaboration](./features/cockpit-handoff-and-collaboration.md) | 快照转交、本会话交接、File-Box/MCP 自主协作（v1～v4） | 「交给…」快照转交、本会话原地交接与能力预检、`⇄ 协作`/交付复核、v4 全流程闭环与方案审批、子会话透视与四大安全红线 |
+| [cockpit-collaboration-brain](./features/cockpit-collaboration-brain.md) | 自主协作 v5 自适应路由、快循环画像与 Dream Mode 协作大脑（RSI） | L0～L3 动态分档、运维直通豁免、软认证冷却、规则知识库与离线回放门禁、Dream Mode 设置与右侧「协作认知」抽屉 |
 
 ### B. 平台底座（Platform & Ops）
 

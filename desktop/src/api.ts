@@ -1,4 +1,6 @@
 import type { Route, TaskCommand } from '../../src/task-center/collaboration-v3.js';
+import type { CollabBrainExportPayload, CollabBrainOverview, CollabBrainSettings, CollabBrainSettingsPatch, CollabDreamRunRecord, CollabPolicyMutationRecord } from '../../src/task-center/collab-brain-store.js';
+import type { CollabBrainRule } from '../../src/task-center/collab-router.js';
 /**
  * 核心管理 API 客户端：所有请求都带管理员令牌（Bearer）。
  */
@@ -18,6 +20,7 @@ export interface HealthCapabilitiesResponse {
     collaborationV2?: boolean;
     collaborationV3?: boolean;
     collaborationV4?: boolean;
+    collaborationV5?: boolean;
     collaborationDefaults?: boolean;
     intakeQueue?: boolean;
     outboundWebhooks?: boolean;
@@ -26,6 +29,20 @@ export interface HealthCapabilitiesResponse {
     mcpCollaboration?: boolean;
   };
   runtime?: CoreRuntimeMeta;
+}
+
+/** 手动新增协作规则的载荷；缺省按「用户锁定、置信度 0.9」入库 */
+export interface CollaborationBrainRuleInput {
+  id?: string;
+  scope: 'global' | 'project';
+  projectId?: string;
+  status?: 'active' | 'pinned';
+  taskKinds: CollabBrainRule['taskKinds'];
+  pathPatterns?: string[];
+  actionKind: CollabBrainRule['actionKind'];
+  actionPayload: Record<string, unknown>;
+  summary: string;
+  confidence?: number;
 }
 
 export type DevicePlatform = 'ios' | 'android' | 'macos' | 'other';
@@ -778,6 +795,44 @@ export class CoreClient {
     policy: import('./types.js').SessionCollaborationPolicyInput & { scope?: 'global' | 'project'; projectId?: string },
   ): Promise<{ policy: import('./types.js').SessionCollaborationPolicy; scope: 'project' | 'global' }> {
     return this.request('/api/v1/collaboration/defaults', { method: 'PUT', body: JSON.stringify(policy) });
+  }
+  /** v5 本机协作大脑：概览只读接口对远端/移动端开放，其余管理操作仅限本机管理员（移动端 403 DESKTOP_ONLY / 远端桌面 403 HOST_ADMIN_ONLY） */
+  collaborationBrain(projectId?: string): Promise<{ brain: CollabBrainOverview }> {
+    const qs = projectId ? `?${new URLSearchParams({ projectId })}` : '';
+    return this.request(`/api/v1/collaboration/brain${qs}`);
+  }
+  /** 注意：返回的 brain 未按项目过滤，界面应按当前项目重新读取概览 */
+  patchCollaborationBrainSettings(patch: CollabBrainSettingsPatch): Promise<{ settings: CollabBrainSettings; brain: CollabBrainOverview }> {
+    return this.request('/api/v1/collaboration/brain/settings', { method: 'PATCH', body: JSON.stringify(patch) });
+  }
+  createCollaborationBrainRule(body: CollaborationBrainRuleInput): Promise<{ rule: CollabBrainRule; brain: CollabBrainOverview }> {
+    return this.request('/api/v1/collaboration/brain/rules', { method: 'POST', body: JSON.stringify(body) });
+  }
+  setCollaborationBrainRuleStatus(id: string, status: CollabBrainRule['status']): Promise<{ rule: CollabBrainRule }> {
+    return this.request(`/api/v1/collaboration/brain/rules/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ status }) });
+  }
+  decideCollaborationBrainMutation(id: string, action: 'activate' | 'rollback' | 'reject'): Promise<{ mutation: CollabPolicyMutationRecord }> {
+    return this.request(`/api/v1/collaboration/brain/mutations/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: '{}' });
+  }
+  /** 反思失败时仍返回 200，结果看 run.status */
+  triggerCollaborationBrainDream(projectId?: string): Promise<{ run: CollabDreamRunRecord; brain: CollabBrainOverview }> {
+    return this.request('/api/v1/collaboration/brain/dream', { method: 'POST', body: JSON.stringify(projectId ? { projectId } : {}) });
+  }
+  /** 不传 accountId 会解除该引擎全部账号的冷却 */
+  clearCollaborationBrainCooldown(engine: string, accountId?: string): Promise<{ cleared: number }> {
+    return this.request('/api/v1/collaboration/brain/cooldowns/clear', { method: 'POST', body: JSON.stringify({ engine, ...(accountId ? { accountId } : {}) }) });
+  }
+  exportCollaborationBrain(opts: { projectId?: string; playbookOnly?: boolean } = {}): Promise<{ snapshot: CollabBrainExportPayload }> {
+    const query = new URLSearchParams();
+    if (opts.projectId) query.set('projectId', opts.projectId);
+    if (opts.playbookOnly) query.set('playbookOnly', '1');
+    return this.request(`/api/v1/collaboration/brain/export${query.size ? `?${query}` : ''}`);
+  }
+  importCollaborationBrain(snapshot: unknown, projectId?: string): Promise<{ importedRules: number; skippedPinned: number; brain: CollabBrainOverview }> {
+    return this.request('/api/v1/collaboration/brain/import', { method: 'POST', body: JSON.stringify({ snapshot, ...(projectId ? { projectId } : {}) }) });
+  }
+  resetCollaborationBrain(opts: { scope: 'all' } | { scope: 'project'; projectId: string }): Promise<{ cleared: true; brain: CollabBrainOverview }> {
+    return this.request('/api/v1/collaboration/brain/reset', { method: 'POST', body: JSON.stringify(opts) });
   }
   controlDelegation(id: string, command: TaskCommand): Promise<{ delegation: import('./cockpit.js').DelegationRecord; collaboration: import('./cockpit.js').SessionCollaborationState }> {
     return this.request(`/api/v1/delegations/${encodeURIComponent(id)}/control`, { method: 'POST', body: JSON.stringify(command) });

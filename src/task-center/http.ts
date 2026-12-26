@@ -15,7 +15,7 @@ import { WorkItemControlError } from './stage-control.js';
 import { diffStreamRound, roundBaseline, type StreamRoundBaseline } from './session-stream.js';
 import type { TaskScheduler } from './scheduler.js';
 import { bearerToken, isOwnerActor, PairingError, type AdminTokenStore, type AuthIdentity } from './auth.js';
-import { checkDeviceRouteAccess, forbiddenDetailsForAuth, isDeviceAllowedRoute, projectTaskEventForDevice } from './device-route-policy.js';
+import { checkDeviceRouteAccess, forbiddenCodeForScope, forbiddenDetailsForAuth, isDeviceAllowedRoute, projectTaskEventForDevice } from './device-route-policy.js';
 import { HostIdentityError, HostIdentityService } from './host-identity.js';
 import { HostKeepAwakeService } from './host-keep-awake.js';
 import { extractCockpitPushCandidate, PushRelayError, PushRelayService } from './push-relay.js';
@@ -61,6 +61,9 @@ import { SkillCatalogError, type LocalSkillCatalog, type SkillEngine, type Skill
 import { ProjectRegistryError, type ProjectRegistry } from './project-registry.js';
 import { capDelegationPermission, normalizeCollaborationPolicy } from './delegation.js';
 import type { DelegationCoordinator } from './delegation-coordinator.js';
+import { CollabBrainStore } from './collab-brain-store.js';
+import { handleCollabBrainRoute } from './collab-brain-routes.js';
+import { CollabDreamRunner } from './collab-dream-runner.js';
 import { createCockpitDelegationCoordinator } from './delegation-runtime.js';
 import { createCoreRuntimeInspector, type CoreRuntimeInspector } from './core-runtime.js';
 import { FollowUpQueueError, resolveMidTurnInputCapability, SessionFollowUpCoordinator, type FollowUpDeliveryMode } from './session-followup-queue.js';
@@ -186,6 +189,7 @@ export interface TaskCenterApiDeps {
     dataDir?: string;
     worktreeDefaults?: Partial<WorktreePolicySettings>;
     delegationCoordinator?: DelegationCoordinator;
+    dreamReflector?: import('./collab-dream-runner.js').ReflectorModelInvoker;
     registrySync?: AcpRegistrySyncService;
     cliInstaller?: CliInstallManager;
     cliUpdater?: CliUpdateManager;
@@ -971,7 +975,43 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     hostIdentity,
     keepAwake: hostKeepAwake,
   });
+  const collabBrainStore = new CollabBrainStore(store.getDatabase());
+  let lastCockpitActiveMs = Date.now();
+  const collabDreamRunner = new CollabDreamRunner({
+    brainStore: collabBrainStore,
+    listAvailableRoutes: () => {
+      if (!delegationCoordinator) return [];
+      const seen = new Map<string, import('./collaboration-v3.js').Route>();
+      for (const pid of getCockpitProjectIds()) {
+        for (const r of delegationCoordinator.routesForProject(pid)) {
+          if (!seen.has(r.id)) seen.set(r.id, r);
+        }
+      }
+      return [...seen.values()];
+    },
+    priceForModel: model => deps.cockpit?.pricing?.find(p => p.model === model || model.endsWith(`/${p.model}`)),
+    invokeReflector: deps.cockpit?.dreamReflector,
+    getIdleStatus: () => {
+      const hasActiveChild = store.listActiveDelegations().length > 0;
+      const running = hasActiveChild || store.listWorkItems().some(w => {
+        if (w.archivedAt || w.template !== 'session') return false;
+        const st = store.listStageTasks(w.id)[0];
+        if (!st || st.status !== 'claimed') return false;
+        try {
+          return deps.cockpit?.executor.session(st).state === 'running';
+        } catch { return false; }
+      });
+      if (running) {
+        lastCockpitActiveMs = Date.now();
+        return { idle: false, idleMs: 0 };
+      }
+      return { idle: true, idleMs: Math.max(0, Date.now() - lastCockpitActiveMs) };
+    },
+  });
   if (delegationCoordinator) {
+    delegationCoordinator.setBrainStore(collabBrainStore);
+    delegationCoordinator.setDreamRunner(collabDreamRunner);
+    collabDreamRunner.startBackgroundSweep();
     delegationCoordinator.setWakeupGuard((id, deliver) => intakeQueue.deliverWakeup(id, deliver));
     intakeQueue.setResumeHandler(id => {
       void delegationCoordinator.maybeWakeParent(id).catch(() => { /* 保留待投递批次供下次对账 */ });
@@ -1342,7 +1382,7 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
           keepAwake: true,
           pushRelay: true,
           collaborationV2: true,
-          ...(delegationCoordinator ? { collaborationV3: true, collaborationV4: true, collaborationDefaults: true } : {}),
+          ...(delegationCoordinator ? { collaborationV3: true, collaborationV4: true, collaborationV5: true, collaborationDefaults: true } : {}),
           intakeQueue: true,
           outboundWebhooks: true,
           coreRestart: true,
@@ -4651,6 +4691,20 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       if (handled) return;
     }
 
+    if (path.startsWith('/api/v1/collaboration/brain')) {
+      const handled = await handleCollabBrainRoute(req, res, url, {
+        brainStore: collabBrainStore,
+        dreamRunner: collabDreamRunner,
+        isValidProject: pid => getCockpitProjectSet().has(pid),
+        isAdmin: auth.kind === 'admin',
+        forbiddenCode: auth.kind === 'device' ? forbiddenCodeForScope(auth.scope) : 'DESKTOP_ONLY',
+        modelReflectorAvailable: Boolean(deps.cockpit?.dreamReflector),
+        readJson,
+        send,
+      });
+      if (handled) return;
+    }
+
     if (path === '/api/v1/collaboration/routes' && method === 'GET') {
       if (!delegationCoordinator) throw new HttpError(409, '当前核心未启用本机驾驶舱协作');
       const stageId = url.searchParams.get('stageId');
@@ -5310,9 +5364,12 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
     stopHostIdentitySummarySub();
     stopSessionSummarySub?.();
   };
-  if (delegationCoordinator && !deps.cockpit?.delegationCoordinator) {
-    handler.__disposeDelegation = () => delegationCoordinator.stop();
-  }
+  handler.__disposeDelegation = () => {
+    collabDreamRunner.stop();
+    if (delegationCoordinator && !deps.cockpit?.delegationCoordinator) {
+      delegationCoordinator.stop();
+    }
+  };
   if (followUpCoordinator) {
     handler.__disposeFollowUp = () => followUpCoordinator.dispose();
   }

@@ -5,6 +5,7 @@
 import { execFileSync } from 'node:child_process';
 import type { AgentConfig } from './config.js';
 import { collaborationPolicySignature, isTerminalDelegationStatus, type DelegationPendingApproval, type DelegationRecord } from './delegation.js';
+import { buildTurnRoutingStamp } from './collab-router.js';
 import { buildParentCollaborationHint, buildTurnCollaborationDirective } from './delegation-briefing.js';
 import {
   DelegationCoordinator,
@@ -424,7 +425,13 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
       const attached = coordinator.attachParentSession(parentWorkItemId, parentStageId, attempt, previousNonce);
       const policy = coordinator.effectivePolicy(parentWorkItemId);
       const allowed = coordinator.resolveAllowedAgents(parentWorkItemId);
-      const hintText = buildParentCollaborationHint(policy, allowed);
+      const initialRouting = coordinator.previewTurnRouting(parentWorkItemId);
+      if (initialRouting) coordinator.syncInitialTurnPolicy(parentWorkItemId, initialRouting);
+      const stamp = initialRouting ? buildTurnRoutingStamp(initialRouting) : undefined;
+      const baseHint = buildParentCollaborationHint(policy, allowed);
+      const hintText = initialRouting?.fastPathExempt && stamp
+        ? stamp
+        : stamp ? `${baseHint}\n\n${stamp}` : baseHint;
       const policySignature = collaborationPolicySignature(policy);
       return { ...attached, hintText, policySignature };
     },
@@ -454,29 +461,45 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
         return { policySignature, enabled: false, ...(turnedOffNotice ? { directive: turnedOffNotice } : {}) };
       }
       const allowed = coordinator.resolveAllowedAgents(parentWorkItemId);
-      if (!ctx.alreadyInjectedHint) {
+      const routingDecision = ctx.promptText !== undefined
+        ? coordinator.previewTurnRouting(parentWorkItemId, ctx.promptText)
+        : coordinator.getLatestTurnRouting(parentWorkItemId);
+      const routingStamp = routingDecision ? buildTurnRoutingStamp(routingDecision) : undefined;
+      // v5 L0 直通豁免：确定性运维/纯问答直接注入 L0 边界章，覆盖历史 full_cycle / 复核惯性
+      if (routingDecision?.fastPathExempt && routingStamp) {
         return {
           policySignature,
           enabled: true,
-          directive: buildParentCollaborationHint(policy, allowed),
+          directive: routingStamp,
+        };
+      }
+      if (!ctx.alreadyInjectedHint) {
+        const baseHint = buildParentCollaborationHint(policy, allowed);
+        return {
+          policySignature,
+          enabled: true,
+          directive: routingStamp ? `${baseHint}\n\n${routingStamp}` : baseHint,
         };
       }
       if (ctx.lastSignature && ctx.lastSignature !== policySignature) {
         if (policy.strategy === 'auto' && policy.lifecycleMode !== 'full_cycle') {
+          const resetHint = '【协作策略已恢复为：按需自主】本轮起不再强制要求每轮兜底校验或全流程闭环；请自主判断是否需要其他 Agent 协助，小范围修复或普通问答直接自行闭环即可。';
           return {
             policySignature,
             enabled: true,
-            directive: '【协作策略已恢复为：按需自主】本轮起不再强制要求每轮兜底校验或全流程闭环；请自主判断是否需要其他 Agent 协助，小范围修复或普通问答直接自行闭环即可。',
+            directive: routingStamp ? `${resetHint}\n\n${routingStamp}` : resetHint,
           };
         }
+        const fullHint = buildParentCollaborationHint(policy, allowed);
         return {
           policySignature,
           enabled: true,
-          directive: buildParentCollaborationHint(policy, allowed),
+          directive: routingStamp ? `${fullHint}\n\n${routingStamp}` : fullHint,
         };
       }
       const directive = buildTurnCollaborationDirective(policy, allowed);
-      return { policySignature, enabled: true, ...(directive ? { directive } : {}) };
+      const combined = [directive, routingStamp].filter(Boolean).join('\n\n');
+      return { policySignature, enabled: true, ...(combined ? { directive: combined } : {}) };
     },
     buildTurnCollaborationDirective(parentWorkItemId: string, lastSignature?: string) {
       const policy = coordinator.effectivePolicy(parentWorkItemId);

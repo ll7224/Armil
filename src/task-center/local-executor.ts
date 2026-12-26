@@ -342,7 +342,7 @@ export interface LocalDelegationHooks {
   onParentPromptQueued?(parentWorkItemId: string, text: string, attempt: number, roundNumber: number, initial: boolean): void;
   prepareTurnCollaborationDirective?(
     parentWorkItemId: string,
-    ctx: { attempt: number; roundNumber: number; lastSignature?: string; alreadyInjectedHint?: boolean },
+    ctx: { attempt: number; roundNumber: number; lastSignature?: string; alreadyInjectedHint?: boolean; promptText?: string },
   ): {
     policySignature: string;
     enabled: boolean;
@@ -3086,6 +3086,7 @@ export class LocalStageExecutor implements StageExecutor {
         roundNumber: wakeupRoundNumber,
         lastSignature: previous?.collabPolicySignature,
         alreadyInjectedHint: Boolean(previous?.collabHintInjected && !needsResumeCollabHint),
+        promptText: pendingWakeup?.label ?? pendingWakeup?.promptText,
       })
       : undefined;
     const effectiveWakeupCollabPrefix = wakeupCollabTurn?.directive
@@ -9205,6 +9206,7 @@ export class LocalStageExecutor implements StageExecutor {
           roundNumber: nextRoundNumber,
           lastSignature: record.collabPolicySignature,
           alreadyInjectedHint: Boolean(record.collabHintInjected),
+          promptText: text,
         });
         if (turnInfo.enabled) queuedCollabRound = nextRoundNumber;
         if (turnInfo.directive) {

@@ -2115,6 +2115,147 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
         ON outbound_webhook_dedup(updated_at DESC);
     `,
   },
+  {
+    // v76：驾驶舱自主协作 v5 本机协作大脑、路由画像、规则库、慢循环变异与 Dream Mode 账本
+    version: 76,
+    sql: `
+      CREATE TABLE IF NOT EXISTS collab_brain_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        adaptive_routing_enabled INTEGER NOT NULL DEFAULT 1,
+        fast_loop_enabled INTEGER NOT NULL DEFAULT 1,
+        dream_enabled INTEGER NOT NULL DEFAULT 0,
+        slow_loop_auto_canary INTEGER NOT NULL DEFAULT 1,
+        reflector_route_mode TEXT NOT NULL DEFAULT 'auto_cheapest'
+          CHECK (reflector_route_mode IN ('auto_cheapest', 'pinned')),
+        reflector_agent_id TEXT,
+        reflector_model TEXT,
+        reflector_effort TEXT,
+        daily_max_runs INTEGER NOT NULL DEFAULT 3,
+        daily_token_budget INTEGER NOT NULL DEFAULT 60000,
+        idle_minutes INTEGER NOT NULL DEFAULT 10,
+        min_episodes_per_dream INTEGER NOT NULL DEFAULT 8,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS collab_episodes (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        chain_id TEXT,
+        round_number INTEGER NOT NULL,
+        primary_engine TEXT NOT NULL,
+        task_kind TEXT NOT NULL,
+        features_json TEXT NOT NULL,
+        routed_tier TEXT NOT NULL CHECK (routed_tier IN ('L0', 'L1', 'L2', 'L3')),
+        manual_override INTEGER NOT NULL DEFAULT 0,
+        applied_rule_ids_json TEXT,
+        delegations_count INTEGER NOT NULL DEFAULT 0,
+        adopted_findings_count INTEGER NOT NULL DEFAULT 0,
+        rejected_findings_count INTEGER NOT NULL DEFAULT 0,
+        cancelled_or_waived_count INTEGER NOT NULL DEFAULT 0,
+        manual_dispatch_count INTEGER NOT NULL DEFAULT 0,
+        rework_rounds INTEGER NOT NULL DEFAULT 0,
+        total_delegation_ms INTEGER NOT NULL DEFAULT 0,
+        total_delegation_tokens INTEGER NOT NULL DEFAULT 0,
+        correction_excerpt TEXT,
+        outcome_label TEXT CHECK (outcome_label IS NULL OR outcome_label IN ('tp', 'tn', 'fp', 'fn', 'mixed', 'neutral')),
+        reward_score REAL,
+        dream_processed_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_collab_episodes_pending
+        ON collab_episodes(dream_processed_at, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_collab_episodes_project
+        ON collab_episodes(project_id, task_kind, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_collab_episodes_chain
+        ON collab_episodes(chain_id);
+
+      CREATE TABLE IF NOT EXISTS collab_route_stats (
+        stat_key TEXT PRIMARY KEY,
+        scope TEXT NOT NULL CHECK (scope IN ('global', 'project')),
+        project_id TEXT NOT NULL DEFAULT '',
+        task_kind TEXT NOT NULL DEFAULT '*',
+        engine TEXT NOT NULL,
+        model TEXT NOT NULL,
+        account_id TEXT NOT NULL DEFAULT '',
+        sample_count INTEGER NOT NULL DEFAULT 0,
+        ewma_hit_rate REAL NOT NULL DEFAULT 0.5,
+        ewma_reliability REAL NOT NULL DEFAULT 1.0,
+        ewma_latency_ms REAL NOT NULL DEFAULT 0,
+        auth_block_streak INTEGER NOT NULL DEFAULT 0,
+        cooldown_until TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_collab_route_stats_lookup
+        ON collab_route_stats(scope, project_id, engine, model);
+
+      CREATE TABLE IF NOT EXISTS collab_brain_rules (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL CHECK (scope IN ('global', 'project')),
+        project_id TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL CHECK (source IN ('seed', 'dream', 'user', 'imported')),
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'pinned', 'deprecated', 'deleted')),
+        task_kinds_json TEXT NOT NULL,
+        path_patterns_json TEXT,
+        action_kind TEXT NOT NULL CHECK (action_kind IN ('tier_floor', 'tier_cap', 'prefer_route', 'avoid_route', 'prompt_hint')),
+        action_payload_json TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        confidence REAL NOT NULL DEFAULT 0.6,
+        evidence_episode_ids_json TEXT NOT NULL DEFAULT '[]',
+        hit_count INTEGER NOT NULL DEFAULT 0,
+        positive_hits INTEGER NOT NULL DEFAULT 0,
+        negative_hits INTEGER NOT NULL DEFAULT 0,
+        last_hit_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_collab_brain_rules_active
+        ON collab_brain_rules(scope, project_id, status, confidence DESC);
+
+      CREATE TABLE IF NOT EXISTS collab_policy_mutations (
+        id TEXT PRIMARY KEY,
+        version INTEGER NOT NULL,
+        parent_version INTEGER,
+        target_kind TEXT NOT NULL CHECK (target_kind IN ('router_weights', 'turn_directive_template', 'child_brief_template', 'preset_suggestion')),
+        scope TEXT NOT NULL CHECK (scope IN ('global', 'project')),
+        project_id TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL CHECK (status IN ('candidate', 'pending_review', 'canary', 'active', 'rolled_back', 'rejected')),
+        rationale TEXT NOT NULL,
+        patch_json TEXT NOT NULL,
+        replay_report_json TEXT,
+        canary_budget INTEGER NOT NULL DEFAULT 10,
+        canary_samples INTEGER NOT NULL DEFAULT 0,
+        canary_metrics_json TEXT,
+        dream_run_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_collab_policy_mutations_status
+        ON collab_policy_mutations(target_kind, scope, project_id, status);
+
+      CREATE TABLE IF NOT EXISTS collab_dream_runs (
+        id TEXT PRIMARY KEY,
+        trigger TEXT NOT NULL CHECK (trigger IN ('idle_batch', 'high_signal', 'manual')),
+        status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'skipped', 'failed')),
+        engine TEXT,
+        model TEXT,
+        effort TEXT,
+        episodes_analyzed INTEGER NOT NULL DEFAULT 0,
+        rules_added INTEGER NOT NULL DEFAULT 0,
+        rules_updated INTEGER NOT NULL DEFAULT 0,
+        rules_deprecated INTEGER NOT NULL DEFAULT 0,
+        mutations_proposed INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER,
+        output_tokens INTEGER,
+        duration_ms INTEGER,
+        summary TEXT,
+        error TEXT,
+        started_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

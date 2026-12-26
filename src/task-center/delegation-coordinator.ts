@@ -10,6 +10,15 @@
  * 6. 维护非阻塞唤醒屏障与核心重启幂等恢复（按 delivered_to_parent=0 原子认领，防丢回调、防重复唤醒）。
  */
 import { RECEIPT_OVERWRITE_RULE, assessDelivery, evaluateDelivery, pendingUserRequest, reviewEvidence, reviewSlotKey, unresolvedFindings } from './collaboration-delivery.js';
+import type { CollabBrainStore } from './collab-brain-store.js';
+import type { CollabDreamRunner } from './collab-dream-runner.js';
+import { rankRoutesWithBrainStats, routeCollaborationTurn, type TurnRoutingDecision } from './collab-router.js';
+import {
+  attributeCollaborationEpisode,
+  buildRouteStatKey,
+  detectNaturalLanguageCorrection,
+  updateRouteStatEwma,
+} from './collab-telemetry.js';
 import { allowedAgent, allowedRoute, choices, matchesLocks, confirmRoute, affected, decideRelay, handled, summarizeChainExecution, type ChainExecutionSummary, type TaskCommand, type CollaborationTask, type Route, type RouteLock } from './collaboration-v3.js';
 import {
   buildCollaborationPlanRecord,
@@ -50,6 +59,7 @@ import {
   ensureCollabDir,
   ReceiptSchema,
   FileBoxHostWatcher,
+  writeJsonAtomic,
   type DelegationIpcDelegateParams,
   type DelegationIpcRequest,
   type DelegationIpcResponse,
@@ -330,6 +340,13 @@ export class DelegationCoordinator {
    * 与熔断提示一样只存内存：核心重启后放行失效，再触发时用户需重新确认。
    */
   private readonly loopReleasesByParent = new Map<string, Set<string>>();
+  private readonly lastRoutingByParent = new Map<string, TurnRoutingDecision>();
+  private readonly lastSeenTreeByParent = new Map<string, string>();
+  private readonly recordedSettlementKeys = new Set<string>();
+  private readonly recordedAdoptedKeys = new Set<string>();
+  private readonly recordedCanaryEpisodes = new Set<string>();
+  private brainStore?: CollabBrainStore;
+  private dreamRunner?: CollabDreamRunner;
   private longRunTimer?: ReturnType<typeof setInterval>;
   private stopped = false;
 
@@ -339,6 +356,234 @@ export class DelegationCoordinator {
     private readonly dataDir: string,
     private readonly now: () => number = Date.now,
   ) {}
+
+  setBrainStore(brainStore?: CollabBrainStore): void {
+    this.brainStore = brainStore;
+  }
+
+  setDreamRunner(dreamRunner?: CollabDreamRunner): void {
+    this.dreamRunner = dreamRunner;
+  }
+
+  getLatestTurnRouting(parentWorkItemId: string): TurnRoutingDecision | undefined {
+    return this.lastRoutingByParent.get(parentWorkItemId);
+  }
+
+  /** 无副作用预览本轮协作路由档位（供发送前构造本轮边界章，绝不提前落库） */
+  previewTurnRouting(parentWorkItemId: string, text?: string): TurnRoutingDecision | undefined {
+    const parent = this.store.getWorkItem(parentWorkItemId);
+    if (!parent || parent.parentWorkItemId) return undefined;
+    const policy = this.effectivePolicy(parentWorkItemId);
+    const ctx = this.runtime.getParentContext(parentWorkItemId);
+    const promptText = text ?? parent.goal;
+    const directive = this.directive(parent, promptText);
+    const prevChain = this.store.getLatestDelegationChain(parentWorkItemId);
+    const prevLifecycle = prevChain ? this.store.getCollaborationLifecycle(prevChain.chainId) : undefined;
+    const tree = ctx ? this.runtime.captureWorktreeTree(ctx.worktree) : undefined;
+    // 优先使用上一轮结束以来增量 diff，避免长会话累计几十个文件导致微调/简单指令被动升档
+    const diffFrom = this.lastSeenTreeByParent.get(parentWorkItemId) ?? ctx?.baseRef;
+    const changedFiles = ctx && diffFrom && tree && diffFrom !== tree
+      ? this.runtime.diffWorktreeFiles(ctx.worktree, diffFrom, tree)
+      : undefined;
+    const settings = this.brainStore?.getSettings();
+    // 包含 deleted 影子规则，确保用户删除出厂先验规则后在路由层真实生效
+    const rules = this.brainStore?.listRules({ projectId: parent.projectId, includeSeeds: false, includeDeleted: true }) ?? [];
+    const routeStats = this.brainStore && settings?.fastLoopEnabled !== false
+      ? this.brainStore.listRouteStats(parent.projectId)
+      : [];
+    const weights = this.brainStore?.getActiveRouterWeights(parent.projectId);
+    return routeCollaborationTurn({
+      text: promptText,
+      policy,
+      projectId: parent.projectId,
+      changedFiles,
+      explicitNamedAgent: Boolean(directive?.requested),
+      lifecycle: prevLifecycle,
+      rules,
+      routeStats,
+      adaptiveRoutingEnabled: settings?.adaptiveRoutingEnabled ?? true,
+      weights,
+      nowMs: this.now(),
+    });
+  }
+
+  private syncTurnPolicyFile(parentWorkItemId: string, decision?: TurnRoutingDecision): void {
+    if (!decision) return;
+    for (const entry of this.attached.values()) {
+      if (entry.parentWorkItemId !== parentWorkItemId) continue;
+      try {
+        writeJsonAtomic(join(entry.collabDir, 'turn-policy.json'), {
+          tier: decision.tier,
+          explicitNamedAgent: decision.features.explicitNamedAgent,
+          fastPathExempt: decision.fastPathExempt,
+          updatedAt: new Date(this.now()).toISOString(),
+        });
+      } catch { /* best-effort */ }
+    }
+  }
+
+  /** 首轮附着会话时即按初始目标写入本轮策略文件，避免首轮 MCP 工具列表与提示词漂移 */
+  syncInitialTurnPolicy(parentWorkItemId: string, decision?: TurnRoutingDecision): void {
+    if (!decision) return;
+    this.lastRoutingByParent.set(parentWorkItemId, decision);
+    this.syncTurnPolicyFile(parentWorkItemId, decision);
+  }
+
+  private rankAuthorizedRoutes(parent: WorkItem, p: SessionCollaborationPolicy, locks: RouteLock, chainId?: string): Route[] {
+    const base = choices(p, this.routesForParent(parent.id), locks);
+    if (!this.brainStore || base.length <= 1) return base;
+    const settings = this.brainStore.getSettings();
+    if (!settings.fastLoopEnabled) return base;
+    const decision = this.lastRoutingByParent.get(parent.id);
+    const chain = chainId ? this.store.getDelegationChain(chainId) : undefined;
+    const taskKind = decision?.features.taskKind ?? chain?.directive?.routing?.taskKind;
+    return rankRoutesWithBrainStats(base, this.brainStore.listRouteStats(parent.projectId), {
+      projectId: parent.projectId,
+      taskKind,
+      preferredRoutes: decision?.preferredRoutes,
+      avoidedRoutes: decision?.avoidedRoutes,
+      nowMs: this.now(),
+    });
+  }
+
+  private recordBrainTelemetry(
+    d: DelegationRecord,
+    opts: { userCancelled?: boolean; adopted?: boolean; manualDispatched?: boolean; waived?: boolean; fromReceipt?: boolean } = {},
+  ): void {
+    if (!this.brainStore) return;
+    try {
+      const settings = this.brainStore.getSettings();
+      const parent = this.store.getWorkItem(d.parentWorkItemId);
+      if (!parent) return;
+      const chain = this.store.getDelegationChain(d.chainId);
+      const taskKind = chain?.directive?.routing?.taskKind ?? 'unknown';
+      const nowMs = this.now();
+
+      // 1. 快循环：按 (delegationId, runNo, attemptNo) 严格去重更新路由画像，避免 waive/重复回执反复记账或叠加认证冷却
+      if (settings.fastLoopEnabled && !opts.manualDispatched && !opts.waived) {
+        const model = d.execution?.reportedModel ?? d.execution?.requestedModel ?? d.targetModel ?? d.task?.route.model ?? 'default';
+        const accountId = d.task?.route.accountId ?? '';
+        const runNo = d.task?.runNo ?? 1;
+        const attemptNo = d.task?.attemptNo ?? 1;
+
+        if (opts.fromReceipt) {
+          // 仅在首次观测到已采纳并验证的发现时记 hit=true；干净无发现不记 hit=false，防止把首选模型评分拉低
+          const adoptKey = `${d.id}:${runNo}`;
+          if (opts.adopted && !this.recordedAdoptedKeys.has(adoptKey)) {
+            this.recordedAdoptedKeys.add(adoptKey);
+            for (const scope of ['global', 'project'] as const) {
+              const statKey = buildRouteStatKey(scope, scope === 'project' ? parent.projectId : '', taskKind, d.targetEngine, model, accountId);
+              const prev = this.brainStore.getRouteStat(statKey);
+              if (prev) {
+                this.brainStore.upsertRouteStat({
+                  ...prev,
+                  ewmaHitRate: prev.ewmaHitRate + 0.25 * (1 - prev.ewmaHitRate),
+                  updatedAt: new Date(nowMs).toISOString(),
+                });
+              }
+            }
+          }
+        } else {
+          const settleKey = `${d.id}:${runNo}:${attemptNo}`;
+          if (!this.recordedSettlementKeys.has(settleKey)) {
+            this.recordedSettlementKeys.add(settleKey);
+            const authBlocked = d.faultKind === 'auth';
+            const quotaBlocked = d.faultKind === 'quota';
+            const success = d.status === 'completed';
+            for (const scope of ['global', 'project'] as const) {
+              const statKey = buildRouteStatKey(scope, scope === 'project' ? parent.projectId : '', taskKind, d.targetEngine, model, accountId);
+              const prev = this.brainStore.getRouteStat(statKey);
+              const next = updateRouteStatEwma({
+                previous: prev,
+                scope,
+                projectId: scope === 'project' ? parent.projectId : undefined,
+                taskKind,
+                engine: d.targetEngine,
+                model,
+                accountId,
+                success,
+                latencyMs: d.execution?.durationMs,
+                authBlocked,
+                quotaBlocked,
+                userCancelled: opts.userCancelled,
+                nowMs,
+              });
+              this.brainStore.upsertRouteStat(next);
+            }
+          }
+        }
+      }
+
+      // 2. 重算本链 Episode 归因与双边奖励（严格绑定 d.chainId，绝不串写到其他链）
+      const ep = this.brainStore.getLatestEpisodeForChain(d.chainId);
+      if (!ep) return;
+      const chainRecords = this.store.listDelegationsForParent(parent.id).filter(r => r.chainId === d.chainId);
+      const delegationsCount = chainRecords.length;
+      const adoptedFindingsCount = chainRecords.reduce(
+        (sum, r) => sum + (r.task?.findings?.filter(f => f.decision === 'adopted' && Boolean(f.verification?.trim())).length ?? 0),
+        0,
+      );
+      const rejectedFindingsCount = chainRecords.reduce(
+        (sum, r) => sum + (r.task?.findings?.filter(f => f.decision === 'rejected').length ?? 0),
+        0,
+      );
+      const cancelledOrWaivedCount = chainRecords.filter(r => r.status === 'cancelled' || Boolean(r.task?.waived)).length;
+      const manualDispatchCount = chainRecords.filter(r => r.task?.origin === 'manual').length;
+      const totalDelegationMs = chainRecords.reduce((sum, r) => sum + (r.execution?.durationMs ?? 0), 0);
+      const totalDelegationTokens = chainRecords.reduce(
+        (sum, r) => sum + (r.execution?.inputTokens ?? 0) + (r.execution?.outputTokens ?? 0),
+        0,
+      );
+      const cleanReadonlyReview = chainRecords.length > 0 && chainRecords.every(r =>
+        r.mode === 'readonly'
+        && r.status === 'completed'
+        && !r.faultKind
+        && (!r.readonlyVerification || r.readonlyVerification === 'clean'),
+      );
+      const correction = ep.correctionExcerpt ? detectNaturalLanguageCorrection(ep.correctionExcerpt) : undefined;
+      const attr = attributeCollaborationEpisode({
+        routedTier: ep.routedTier,
+        taskKind: ep.taskKind,
+        delegationsCount,
+        adoptedFindingsCount,
+        rejectedFindingsCount,
+        cancelledOrWaivedCount,
+        manualDispatchCount,
+        reworkRounds: ep.reworkRounds,
+        totalDelegationMs,
+        totalDelegationTokens,
+        readonlyReview: cleanReadonlyReview,
+        correction,
+      });
+      const prevLabel = ep.outcomeLabel;
+      this.brainStore.updateEpisode(ep.id, {
+        delegationsCount,
+        adoptedFindingsCount,
+        rejectedFindingsCount,
+        cancelledOrWaivedCount,
+        manualDispatchCount,
+        totalDelegationMs,
+        totalDelegationTokens,
+        outcomeLabel: attr.label,
+        rewardScore: attr.reward,
+      });
+      if (ep.appliedRuleIds.length > 0 && attr.label !== prevLabel && (attr.label === 'tp' || attr.label === 'fp' || attr.label === 'fn')) {
+        this.brainStore.recordRuleHits(ep.appliedRuleIds, attr.label === 'tp' ? 'positive' : 'negative');
+      }
+      // 3. 每个 (canaryId, episodeId) 最多记一次 Canary 观测，防止同一次任务多次回执/取消提前晋升或误回滚
+      const canary = this.brainStore.getActiveCanaryMutation('router_weights', parent.projectId);
+      if (canary && (opts.userCancelled || opts.waived || opts.manualDispatched || d.status === 'completed')) {
+        const obsKey = `${canary.id}:${ep.id}`;
+        if (!this.recordedCanaryEpisodes.has(obsKey)) {
+          this.recordedCanaryEpisodes.add(obsKey);
+          this.dreamRunner?.recordCanaryObservation(parent.projectId, {
+            cancelled: cancelledOrWaivedCount > 0 || Boolean(opts.userCancelled || opts.waived),
+            manualDispatched: manualDispatchCount > 0 || Boolean(opts.manualDispatched),
+          });
+        }
+      }
+    } catch { /* telemetry must never fail core delegation flow */ }
+  }
 
   /** 返回 false 时保留待投递批次，由值守调度器拿到执行槽后再次调用 maybeWakeParent。 */
   setWakeupGuard(guard: ParentWakeupGuard): void {
@@ -513,7 +758,7 @@ export class DelegationCoordinator {
       }
     }
     const requested = { agentId: target.id, model: params.model, effort: params.effort };
-    const route = choices(p, this.routesForParent(parent.id), locks).find(r => matchesLocks(r, requested));
+    const route = this.rankAuthorizedRoutes(parent, p, locks, chainId).find(r => matchesLocks(r, requested));
     if (!route) throw new WorkItemControlError(409, 'TARGET_NOT_ALLOWED:当前模型、账号或渠道不在可用范围内，请检查点名与授权');
     return {
       revision: 1, runNo: 1, attemptNo: 1, recoveries: 0, owner: 'agent', policyRevision: p.revision!, route, minProtection: route.tier,
@@ -710,38 +955,113 @@ export class DelegationCoordinator {
     else if (action === 'cancel') result = await this.cancelDelegation(id, cmd.reason);
     else if (action === 'return' || action === 'handback' || action === 'waive') await this.maybeWakeParent(d.parentWorkItemId);
     if (action === 'process' || action === 'waive') this.maybeRevertTurnScopedStrategy(d.parentWorkItemId);
+    if (action === 'process') {
+      const hasAdopted = Boolean(cmd.findings?.some(f => f.decision === 'adopted' && Boolean(f.verification?.trim())));
+      this.recordBrainTelemetry(result, { adopted: hasAdopted, fromReceipt: true });
+    } else if (action === 'waive') {
+      this.recordBrainTelemetry(result, { waived: true });
+    }
     this.runtime.notifyParentChanged(d.parentWorkItemId, d.parentStageId);
     return result;
   }
 
-  /** 新工作指令建链。未兑现的点名、在途的单轮复核不会被普通追问冲掉。 */
+  /** 新工作指令建链。未兑现的点名、在途的单轮复核不会被普通追问冲掉；v5 确定性 L0 指令走直通快车道。 */
   beginUserChain(parentWorkItemId: string, text?: string, binding?: { attempt: number; roundNumber: number }): string {
     const policy = this.effectivePolicy(parentWorkItemId);
+    const item = this.store.getWorkItem(parentWorkItemId);
+    const promptText = text ?? item?.goal ?? '';
+    // 检测上一轮的自然语言纠偏反馈并归因
+    if (this.brainStore && item && text?.trim()) {
+      try {
+        const corr = detectNaturalLanguageCorrection(text);
+        const prevEp = corr ? this.brainStore.getLatestEpisodeForWorkItem(parentWorkItemId) : undefined;
+        if (corr && prevEp && !prevEp.correctionExcerpt) {
+          const attr = attributeCollaborationEpisode({
+            routedTier: prevEp.routedTier,
+            taskKind: prevEp.taskKind,
+            delegationsCount: prevEp.delegationsCount,
+            adoptedFindingsCount: prevEp.adoptedFindingsCount,
+            rejectedFindingsCount: prevEp.rejectedFindingsCount,
+            cancelledOrWaivedCount: prevEp.cancelledOrWaivedCount,
+            manualDispatchCount: prevEp.manualDispatchCount,
+            reworkRounds: prevEp.reworkRounds,
+            totalDelegationMs: prevEp.totalDelegationMs,
+            totalDelegationTokens: prevEp.totalDelegationTokens,
+            correction: corr,
+          });
+          this.brainStore.updateEpisode(prevEp.id, {
+            correctionExcerpt: corr.excerpt,
+            outcomeLabel: attr.label,
+            rewardScore: attr.reward,
+          });
+        }
+      } catch { /* best-effort */ }
+    }
+    const routingDecision = this.previewTurnRouting(parentWorkItemId, promptText);
+    const isL0FastPath = Boolean(routingDecision?.fastPathExempt);
     let directive: DelegationChainState['directive'];
-    if (policy.version === 3) {
-      const item = this.store.getWorkItem(parentWorkItemId)!;
-      directive = this.directive(item, text ?? item.goal);
+    if (policy.version === 3 && item) {
+      directive = this.directive(item, promptText);
+      if (routingDecision && directive) {
+        directive.routing = {
+          tier: routingDecision.tier,
+          taskKind: routingDecision.features.taskKind,
+          ...(routingDecision.fastPathExempt ? { fastPathExempt: true } : {}),
+          ...(routingDecision.appliedRuleIds.length ? { appliedRuleIds: routingDecision.appliedRuleIds } : {}),
+        };
+      }
       const previous = this.store.getLatestDelegationChain(parentWorkItemId);
       if (previous && !directive?.requested) {
         const records = this.store.listDelegationsForParent(parentWorkItemId);
         const prevLifecycle = this.store.getCollaborationLifecycle(previous.chainId);
-        const activeFullCycle = prevLifecycle && prevLifecycle.phase !== 'delivered';
+        // 只有在途生命周期处于未交付状态，且不是确定性运维 L0 Fast-Path（或已提交方案），才必须复用旧链，绝不因纯问答/进度查询冲掉分析态闭环
+        const activeFullCycle = Boolean(prevLifecycle && prevLifecycle.phase !== 'delivered') && (!isL0FastPath || Boolean(prevLifecycle?.plan));
         if (policy.turnBinding || pendingUserRequest(previous, records) || activeFullCycle
-          || (!directive?.substantive && evaluateDelivery(policy, previous, records, prevLifecycle ? { lifecycle: prevLifecycle } : undefined))) {
+          || (!isL0FastPath && !directive?.substantive && evaluateDelivery(policy, previous, records, prevLifecycle ? { lifecycle: prevLifecycle } : undefined))) {
           if (binding) this.store.bindCollaborationTurn(parentWorkItemId, binding);
           this.activeChains.set(parentWorkItemId, previous.chainId);
           return previous.chainId;
         }
       }
     }
+    if (routingDecision) {
+      this.lastRoutingByParent.set(parentWorkItemId, routingDecision);
+      this.syncTurnPolicyFile(parentWorkItemId, routingDecision);
+    }
     const chainId = `ch_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`;
     this.store.ensureDelegationChain(chainId, parentWorkItemId, policy.maxDelegationsPerChain, directive, binding);
-    if (policy.lifecycleMode === 'full_cycle') {
+    const shouldCreateLifecycle = (policy.lifecycleMode === 'full_cycle' && !isL0FastPath && routingDecision?.tier !== 'L0')
+      || (routingDecision?.tier === 'L3');
+    if (shouldCreateLifecycle) {
       this.store.upsertCollaborationLifecycle(parentWorkItemId, {
         chainId,
         phase: 'analyze',
         updatedAt: new Date(this.now()).toISOString(),
       }, 'core');
+    }
+    const ctxForTree = this.runtime.getParentContext(parentWorkItemId);
+    const curTree = ctxForTree ? this.runtime.captureWorktreeTree(ctxForTree.worktree) : undefined;
+    if (curTree) this.lastSeenTreeByParent.set(parentWorkItemId, curTree);
+    if (this.brainStore && item && routingDecision) {
+      try {
+        const ctx = ctxForTree;
+        const primaryAgent = this.runtime.listAgents(item.projectId).find(a => a.id === ctx?.parentAgentId);
+        this.brainStore.recordEpisode({
+          projectId: item.projectId,
+          workItemId: parentWorkItemId,
+          chainId,
+          roundNumber: binding?.roundNumber ?? ctx?.parentRoundNumber ?? 1,
+          primaryEngine: primaryAgent?.engine ?? 'unknown',
+          taskKind: routingDecision.features.taskKind,
+          features: routingDecision.features,
+          routedTier: routingDecision.tier,
+          manualOverride: routingDecision.manualOverride,
+          appliedRuleIds: routingDecision.appliedRuleIds,
+        });
+        if (routingDecision.appliedRuleIds.length > 0) {
+          this.brainStore.recordRuleHits(routingDecision.appliedRuleIds);
+        }
+      } catch { /* best-effort */ }
     }
     this.store.archiveStaleFailedDelegationsForNewChain(parentWorkItemId, chainId);
     this.activeChains.set(parentWorkItemId, chainId);
@@ -752,6 +1072,8 @@ export class DelegationCoordinator {
   /** 归档或删除父会话时释放内存中的活跃协作链缓存 */
   clearActiveChain(parentWorkItemId: string): void {
     this.activeChains.delete(parentWorkItemId);
+    this.lastRoutingByParent.delete(parentWorkItemId);
+    this.lastSeenTreeByParent.delete(parentWorkItemId);
     this.loopBlockedByParent.delete(parentWorkItemId);
     this.loopReleasesByParent.delete(parentWorkItemId);
   }
@@ -926,8 +1248,18 @@ export class DelegationCoordinator {
     policy: SessionCollaborationPolicy,
     rawParams: unknown,
   ): Omit<DelegationIpcResponse, 'requestId'> {
-    if (policy.lifecycleMode !== 'full_cycle') {
+    const activeChainId = this.activeChains.get(parent.id) ?? this.store.getLatestDelegationChain(parent.id)?.chainId;
+    const activeChain = activeChainId ? this.store.getDelegationChain(activeChainId) : undefined;
+    const isAutoL3 = activeChain?.directive?.routing?.tier === 'L3';
+    if (policy.lifecycleMode !== 'full_cycle' && !isAutoL3) {
       return { ok: false, code: 'LIFECYCLE_NOT_ENABLED', error: '当前会话未开启全流程闭环（lifecycleMode: full_cycle），无需提交结构化方案' };
+    }
+    if (activeChain?.directive?.routing?.fastPathExempt) {
+      return {
+        ok: false,
+        code: 'L0_FAST_PATH',
+        error: '本轮已路由为 L0 直通（确定性运维命令），无需跨引擎方案质疑或提交审批方案，请直接处理或在涉及外部操作时向用户确认。',
+      };
     }
     const parsed = PlanSubmitIpcSchema.safeParse(rawParams);
     if (!parsed.success) {
@@ -1007,7 +1339,9 @@ export class DelegationCoordinator {
     policy: SessionCollaborationPolicy,
     rawParams: unknown,
   ): Omit<DelegationIpcResponse, 'requestId'> {
-    if (policy.lifecycleMode !== 'full_cycle') {
+    const stepChainId = this.activeChains.get(parent.id) ?? this.store.getLatestDelegationChain(parent.id)?.chainId;
+    const stepChain = stepChainId ? this.store.getDelegationChain(stepChainId) : undefined;
+    if (policy.lifecycleMode !== 'full_cycle' && stepChain?.directive?.routing?.tier !== 'L3') {
       return { ok: false, code: 'LIFECYCLE_NOT_ENABLED', error: '当前会话未开启全流程闭环' };
     }
     const parsed = PlanStepIpcSchema.safeParse(rawParams);
@@ -1077,7 +1411,9 @@ export class DelegationCoordinator {
     policy: SessionCollaborationPolicy,
     rawParams: unknown,
   ): Omit<DelegationIpcResponse, 'requestId'> {
-    if (policy.lifecycleMode !== 'full_cycle') {
+    const delivChainId = this.activeChains.get(parent.id) ?? this.store.getLatestDelegationChain(parent.id)?.chainId;
+    const delivChain = delivChainId ? this.store.getDelegationChain(delivChainId) : undefined;
+    if (policy.lifecycleMode !== 'full_cycle' && delivChain?.directive?.routing?.tier !== 'L3') {
       return { ok: false, code: 'LIFECYCLE_NOT_ENABLED', error: '当前会话未开启全流程闭环' };
     }
     const parsed = DeliverIpcSchema.safeParse(rawParams);
@@ -1386,6 +1722,15 @@ export class DelegationCoordinator {
     }
 
     // 2. 新建协作子任务
+    // v5 宿主层强守卫：本轮为 L0 直通且非用户显式点名时，拒绝主动发起新委派
+    const currentChain = this.store.getDelegationChain(chainId);
+    if (currentChain?.directive?.routing?.tier === 'L0' && !currentChain.directive.requested) {
+      return {
+        ok: false,
+        code: 'L0_DELEGATION_BLOCKED',
+        error: '本轮已路由为 L0 直通（确定性运维或纯问答），禁止主动委派其他 Agent，请直接处理或在涉及外部操作时向用户确认。',
+      };
+    }
     const rawTarget = typeof params.to === 'string' ? params.to.trim() : '';
     if (!rawTarget) return { ok: false, code: 'MISSING_TARGET', error: '首次委派必须指定目标 Agent（--to）' };
     const target = this.resolveTargetAgent(parent.id, rawTarget);
@@ -1786,6 +2131,9 @@ export class DelegationCoordinator {
     });
 
     this.runtime.notifyParentChanged(delegation.parentWorkItemId, delegation.parentStageId);
+    if (settled) {
+      this.recordBrainTelemetry(settled, { userCancelled: status === 'cancelled' });
+    }
     if (failing && settled) return this.settleManagedFailure(settled);
     await this.maybeWakeParent(delegation.parentWorkItemId);
   }
@@ -2040,6 +2388,7 @@ export class DelegationCoordinator {
       ...(mergedExecution ? { execution: mergedExecution } : {}),
       finishedAt: new Date(this.now()).toISOString(),
     })!;
+    this.recordBrainTelemetry(updated, { userCancelled: true });
     this.runtime.notifyParentChanged(delegation.parentWorkItemId, delegation.parentStageId);
     const woke = await this.maybeWakeParent(delegation.parentWorkItemId);
     if (!woke) {
@@ -2345,6 +2694,9 @@ export class DelegationCoordinator {
       created.push(this.store.getDelegation(res.delegation.id) ?? res.delegation);
     }
 
+    if (created.length > 0) {
+      this.recordBrainTelemetry(created[0], { manualDispatched: true });
+    }
     this.runtime.notifyParentChanged(parent.id, ctx.parentStageId);
     return {
       delegations: created,
@@ -2471,7 +2823,7 @@ export class DelegationCoordinator {
           relayStopped: true,
           lastAction: defaultReason,
         };
-        this.store.commitControl(
+        const waivedRecord = this.store.commitControl(
           current.id,
           {
             requestId: `dismiss:${Date.now()}:${randomBytes(3).toString('hex')}`,
@@ -2484,6 +2836,7 @@ export class DelegationCoordinator {
           actor,
           nextTask,
         );
+        this.recordBrainTelemetry(waivedRecord, { waived: true });
       } else if (!current.deliveredToParent) {
         this.store.claimUndeliveredDelegationsForWakeup(parentWorkItemId, [current.id]);
       }
@@ -2807,6 +3160,7 @@ export class DelegationCoordinator {
       ...(pendingApprovals.length > 0 ? { pendingApprovals } : {}),
       delegations: compactDelegations,
       ...(lifecycle ? { lifecycle } : {}),
+      ...(chain?.directive?.routing ? { lastRouting: chain.directive.routing } : {}),
       deliveryGap: delivery.gap,
       ...(delivery.delegationIds?.length ? { deliveryGapDelegationIds: delivery.delegationIds } : {}),
     };
@@ -2934,6 +3288,7 @@ export class DelegationCoordinator {
       ...(pendingApprovals.length > 0 ? { pendingApprovals } : {}),
       delegations: enrichedDelegations,
       ...(lifecycle ? { lifecycle } : {}),
+      ...(chain?.directive?.routing ? { lastRouting: chain.directive.routing } : {}),
       deliveryGap: delivery.gap,
       ...(delivery.delegationIds?.length ? { deliveryGapDelegationIds: delivery.delegationIds } : {}),
       ...(ctx?.envReady !== undefined ? { envReady: ctx.envReady } : {}),

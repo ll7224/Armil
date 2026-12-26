@@ -107,7 +107,7 @@ specs:
   - **本会话原地交接**：同 worktree 换 Agent，优先原生续接，不支持时降级 16K `handoff-briefing`，交接前经 `handoff-preflight` 预检能力落差。
   - **自主协作（v1～v3）**：零网络 File-Box CLI（`yanshi-collab.cjs`）与 stdio MCP（`yanshi-collab-mcp.cjs`）委派隐藏子会话（只读并发 3 / 可写互斥 / `--continue` 复检 / 非阻塞唤醒屏障）；过程自主与交付复核正交，三层记账（`delegationId / runNo / attemptNo`）。
   - **全流程弹性闭环（v4）**：默认轻量 `standard`，可选 `lifecycleMode: 'full_cycle'`（`仅本轮 / 持续生效`），贯通「分析论证（跨引擎只读方案质疑 + 机械风险门控）→ 执行落地（单 Worktree 主 Agent 串行推进 `plan-step`）→ 独立验收交付（测试实证 + v3 复核 + `deliver` 本地验证态或本地 `armil/<slug>` 分支，绝不 `git push`）」，经 `POST /api/v1/stages/:id/collaboration/plan-decision` 与 Push Relay 贯通桌面与移动端。
-- **明确不管**：不做固定岗位、递归多层委派、默认群聊投票或第 4 栏；工作台容器归 [cockpit-workbench-and-inputs.md](./cockpit-workbench-and-inputs.md)；引擎底层归 [cockpit-engines-and-accounts.md](./cockpit-engines-and-accounts.md)。
+- **明确不管**：不做固定岗位、递归多层委派、默认群聊投票或第 4 栏；v5 自适应路由与协作大脑见 [cockpit-collaboration-brain.md](./cockpit-collaboration-brain.md)；工作台容器归 [cockpit-workbench-and-inputs.md](./cockpit-workbench-and-inputs.md)；引擎底层归 [cockpit-engines-and-accounts.md](./cockpit-engines-and-accounts.md)。
 
 ## 2. 架构不变量与防漂移红线
 

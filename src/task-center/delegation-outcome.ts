@@ -1,3 +1,4 @@
+import { detectSoftAuthVerificationBlock } from './collab-telemetry.js';
 import type { DelegationExecution } from './delegation.js';
 import type { InboxEntry } from './live-input.js';
 import {
@@ -85,6 +86,18 @@ export function childTurnOutcome(
   if (fault) return childFailure(fault.summary, fault);
   if (exitError || state === 'interrupted' || state === 'running') {
     return childFailure(exitError || '子任务异常中断，未收到完成回执');
+  }
+  const softAuth = detectSoftAuthVerificationBlock(last?.conclusion, {
+    durationMs: last?.durationMs,
+    steps: last?.steps,
+    explicitDoneState: state === 'review' && last?.durationMs === undefined,
+  });
+  if (softAuth.matched) {
+    return childFailure(softAuth.reason, {
+      kind: 'auth',
+      summary: softAuth.reason,
+      detail: redactSessionErrorDetail(last?.conclusion ?? softAuth.reason),
+    });
   }
   return { sessionState: state === 'review' || state === 'question' ? state : 'waiting', conclusion: last?.conclusion };
 }

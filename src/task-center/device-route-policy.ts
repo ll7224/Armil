@@ -55,6 +55,7 @@ export function isMobileCockpitAllowedRoute(method: string, path: string): boole
   if (path === '/api/v1/cockpit/engines' && method === 'GET') return true;
   if (path === '/api/v1/cockpit/collaboration-presets' && method === 'GET') return true;
   if (path === '/api/v1/collaboration/routes' && method === 'GET') return true;
+  if (path === '/api/v1/collaboration/brain' && method === 'GET') return true;
   if (path === '/api/v1/collaboration/defaults' && (method === 'GET' || method === 'PUT')) return true;
   if (path === '/api/v1/intake/queue' && (method === 'GET' || method === 'POST')) return true;
   if (/^\/api\/v1\/intake\/queue\/[^/]+\/(cancel|route|retry)$/.test(path) && method === 'POST') return true;

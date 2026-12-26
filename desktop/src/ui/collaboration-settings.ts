@@ -228,6 +228,8 @@ export class CollaborationPanel {
   source = '';
   expanded = false;
   expandedGroup = '';
+  /** v5：核心支持协作认知且有右侧工作台可开时，规则区显示入口 */
+  brainEntry = false;
   private rememberedEffort = new Map<string, string>();
   constructor(readonly scope: Scope, readonly key: string) {}
 
@@ -437,7 +439,7 @@ export class CollaborationPanel {
     const coldEmpty = !rows && this.loading && !this.routes.length ? this.skeletonRows() : '';
     return `${link('agents', '默认请求', `可调用 · ${agents.length} 个 Agent`)}${rows || coldEmpty || (!this.loading ? '<p>没有已允许的 Agent。</p>' : '')}${more}
       ${skip.length ? `<small class="cv-skip" title="${esc(skip.join('；'))}">跳过 ${esc(skip.join('；'))}</small>` : ''}
-      <div class="cv-rule">${link('lifecycle', '全流程闭环', lifecycleLabel(p))}${link('relay', '故障接力', relayLabel(p))}${link('confirm', '委派前确认', confirms[p.confirmation ?? 'never'])}${link('limits', '上限', `每链 ${p.maxDelegationsPerChain ?? 6} 次 · 只读并发 ${p.maxParallelReadonly ?? 3}`)}</div>`;
+      <div class="cv-rule">${link('lifecycle', '全流程闭环', lifecycleLabel(p))}${link('relay', '故障接力', relayLabel(p))}${link('confirm', '委派前确认', confirms[p.confirmation ?? 'never'])}${link('limits', '上限', `每链 ${p.maxDelegationsPerChain ?? 6} 次 · 只读并发 ${p.maxParallelReadonly ?? 3}`)}${this.brainEntry ? '<button type="button" class="cv-line" data-brain-act="open"><span>协作认知 · Dream</span><span>›</span></button>' : ''}</div>`;
   }
 
   private lifecycle(p: Policy) {
