@@ -109,11 +109,11 @@ specs:
 ## 1. 功能边界
 
 - **当前提供**：
-  - **跨会话快照转交**：稳定轮次 tree 封为私有快照，在新 Agent 独立 worktree 开工（含 Local → Worktree），未送达占位轮连附件转交。
-  - **本会话原地交接**：同 worktree 换 Agent，优先原生续接，不支持时降级 16K `handoff-briefing`，先经 `handoff-preflight` 预检落差。
-  - **自主协作（v1～v3）**：零网络 File-Box CLI（`yanshi-collab.cjs`）与 stdio MCP（`yanshi-collab-mcp.cjs`）委派隐藏子会话（只读并发 3 / 可写互斥 / `--continue` 复检 / 非阻塞唤醒）；过程与交付正交，三层记账（`delegationId / runNo / attemptNo`）。
-  - **全流程（v4）**：默认 `standard`；`full_cycle` 可仅本轮或持续生效。跨引擎只读质疑与风险门控 → 单工作区串行执行、`plan-step` → 测试与独立复核、`deliver`。桌面、移动端共用 `POST /api/v1/stages/:id/collaboration/plan-decision` 与 Push Relay。
-- **明确不管**：不做固定岗位、递归多层委派、默认群聊投票或第 4 栏；工作台归 [cockpit-workbench-and-inputs.md](./cockpit-workbench-and-inputs.md)；引擎归 [cockpit-engines-and-accounts.md](./cockpit-engines-and-accounts.md)。
+  - **跨会话转交**：封私有快照在新 worktree 开工（含 Local → Worktree），连未送达轮与附件。
+  - **本会话交接**：同 worktree 换 Agent，优先原生续接，降级 16K `handoff-briefing`，先经 `handoff-preflight`。
+  - **自主协作（v1～v3）**：File-Box CLI（`yanshi-collab.cjs`）与 stdio MCP（`yanshi-collab-mcp.cjs`）派发子会话（只读并发 3 / 可写互斥 / `--continue` / 非阻塞唤醒）；过程与交付正交，三层记账。
+  - **全流程（v4）**：默认 `standard`，`full_cycle` 支持单轮或持续；质疑+门控 → 串行 `plan-step` → 验收 `deliver`，共用 `plan-decision` 与 Push Relay。
+- **明确不管**：不做固定岗位、递归委派、群聊投票或第 4 栏；v5 见 [cockpit-collaboration-brain.md](./cockpit-collaboration-brain.md)，工作台归 [cockpit-workbench-and-inputs.md](./cockpit-workbench-and-inputs.md)，引擎归 [cockpit-engines-and-accounts.md](./cockpit-engines-and-accounts.md)。
 
 ## 2. 架构不变量与防漂移红线
 

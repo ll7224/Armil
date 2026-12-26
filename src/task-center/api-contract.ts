@@ -1243,6 +1243,13 @@ export const StageCollaborationPlanDecisionSchema = z.object({
   note: z.string().trim().max(2000).optional(),
 }).strict().meta({ id: 'StageCollaborationPlanDecision' });
 
+export const CollaborationTurnRoutingSchema = z.object({
+  tier: z.enum(['L0', 'L1', 'L2', 'L3']),
+  taskKind: z.string(),
+  fastPathExempt: z.boolean().optional(),
+  appliedRuleIds: z.array(z.string()).optional(),
+}).meta({ id: 'CollaborationTurnRouting' });
+
 export const SessionCollaborationStateSchema = z.object({
   deliveryGap: z.string().optional(),
   deliveryGapDelegationIds: z.array(z.string()).optional(),
@@ -1259,6 +1266,7 @@ export const SessionCollaborationStateSchema = z.object({
   pendingApprovals: z.array(DelegationPendingApprovalSchema).optional(),
   delegations: z.array(DelegationRecordSchema),
   lifecycle: CollaborationLifecycleStateSchema.optional(),
+  lastRouting: CollaborationTurnRoutingSchema.optional(),
   envReady: z.boolean().optional(),
   pendingRestartNotice: z.string().optional(),
 }).meta({ id: 'SessionCollaborationState' });
@@ -2055,6 +2063,7 @@ export const HealthResponseSchema = z.object({
     collaborationV2: z.boolean().optional(),
     collaborationV3: z.boolean().optional(),
     collaborationV4: z.boolean().optional(),
+    collaborationV5: z.boolean().optional(),
     collaborationDefaults: z.boolean().optional(),
     intakeQueue: z.boolean().optional(),
     outboundWebhooks: z.boolean().optional(),
@@ -2345,6 +2354,42 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
       '/api/v1/collaboration/defaults': {
         get: { summary: '读取自主协作新会话默认策略（优先项目级覆盖，缺省回退全局默认）', parameters: [{ name: 'projectId', in: 'query', required: false, schema: { type: 'string' } }], responses: { 200: { description: '默认策略', ...json('CollaborationDefaultResponse') }, ...errors, 404: { description: '驾驶舱项目不存在', ...json('Error') }, 409: { description: '未启用本机驾驶舱协作', ...json('Error') } } },
         put: { summary: '保存自主协作新会话默认策略（默认写入全局作用域，自动剥离单轮临时复核与运行时绑定）', requestBody: { required: true, ...json('CollaborationDefaultUpdate') }, responses: { 200: { description: '已保存的默认策略', ...json('CollaborationDefaultResponse') }, ...errors, 400: { description: '策略参数无效', ...json('Error') }, 409: { description: '未启用本机驾驶舱协作', ...json('Error') } } },
+      },
+      '/api/v1/collaboration/brain': {
+        get: { summary: '读取本机协作大脑只读概览（规则、EWMA 画像、策略变异、Dream 用量与运行历史；移动与远端桌面剥离 accountId 只读可见）', parameters: [{ name: 'projectId', in: 'query', required: false, schema: { type: 'string' } }], responses: { 200: { description: '协作大脑概览' }, ...errors } },
+      },
+      '/api/v1/collaboration/brain/settings': {
+        patch: { summary: '更新自适应路由、快循环与 Dream Mode 开关及预算设置（仅限本机管理员）', responses: { 200: { description: '已更新设置' }, ...errors, 403: { description: '仅限本机管理员', ...json('Error') } } },
+      },
+      '/api/v1/collaboration/brain/rules': {
+        post: { summary: '创建一条全局或项目级协作大脑规则（仅限本机管理员）', responses: { 201: { description: '已创建规则' }, ...errors, 403: { description: '仅限本机管理员', ...json('Error') } } },
+      },
+      '/api/v1/collaboration/brain/rules/{id}': {
+        patch: { summary: '锁定、启用、停用或删除协作大脑规则（仅限本机管理员）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '已更新规则' }, ...errors, 403: { description: '仅限本机管理员', ...json('Error') } } },
+      },
+      '/api/v1/collaboration/brain/cooldowns/clear': {
+        post: { summary: '手动解除指定引擎或账号的软认证退避冷却（仅限本机管理员）', responses: { 200: { description: '已清除冷却' }, ...errors, 403: { description: '仅限本机管理员', ...json('Error') } } },
+      },
+      '/api/v1/collaboration/brain/dream': {
+        post: { summary: '手动触发一次 Dream 整理与规则蒸馏（关闭 Dream 时仅运行本地 0-Token 整理，仅限本机管理员）', responses: { 200: { description: '运行结果' }, ...errors, 403: { description: '仅限本机管理员', ...json('Error') } } },
+      },
+      '/api/v1/collaboration/brain/mutations/{id}/activate': {
+        post: { summary: '激活已通过离线回放门禁的策略变异版本（仅限本机管理员）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '已激活' }, ...errors, 403: { description: '仅限本机管理员', ...json('Error') }, 409: { description: '未通过门禁或状态冲突', ...json('Error') } } },
+      },
+      '/api/v1/collaboration/brain/mutations/{id}/rollback': {
+        post: { summary: '回滚已生效或灰度中的策略变异版本（仅限本机管理员）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '已回滚' }, ...errors, 403: { description: '仅限本机管理员', ...json('Error') } } },
+      },
+      '/api/v1/collaboration/brain/mutations/{id}/reject': {
+        post: { summary: '拒绝待审核的策略变异版本（仅限本机管理员）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '已拒绝' }, ...errors, 403: { description: '仅限本机管理员', ...json('Error') } } },
+      },
+      '/api/v1/collaboration/brain/export': {
+        get: { summary: '导出脱敏协作大脑快照或项目级 .armil/collab-playbook.json（仅限本机管理员）', parameters: [{ name: 'projectId', in: 'query', required: false, schema: { type: 'string' } }, { name: 'playbookOnly', in: 'query', required: false, schema: { type: 'string' } }], responses: { 200: { description: '脱敏导出快照' }, ...errors, 403: { description: '仅限本机管理员', ...json('Error') } } },
+      },
+      '/api/v1/collaboration/brain/import': {
+        post: { summary: '导入脱敏快照或项目 Playbook（规则不自获 pinned，权重进入 pending_review，仅限本机管理员）', responses: { 200: { description: '导入摘要' }, ...errors, 403: { description: '仅限本机管理员', ...json('Error') } } },
+      },
+      '/api/v1/collaboration/brain/reset': {
+        post: { summary: '按严格 scope（all 或带 projectId 的 project）清空本地学习记录（仅限本机管理员）', responses: { 200: { description: '清空结果' }, ...errors, 400: { description: 'scope 参数无效', ...json('Error') }, 403: { description: '仅限本机管理员', ...json('Error') } } },
       },
       '/api/v1/stages/{id}/collaboration': { patch: { summary: '热切换或调整本机驾驶舱主会话的自主协作策略（含启停、允许委派的本地 Agent、单链上限）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: true, ...json('StageCollaborationPatch') }, responses: { 200: { description: '最新协作状态', content: { 'application/json': { schema: { type: 'object', properties: { collaboration: ref('SessionCollaborationState') }, required: ['collaboration'] } } } }, ...errors, 404: { description: '阶段不存在', ...json('Error') }, 409: { description: '非主会话或未启用协作', ...json('Error') } } } },
       '/api/v1/stages/{id}/collaboration/pause': { post: { summary: '暂停或恢复本机驾驶舱主会话的子任务完成后自动续跑（暂停后结果仍归档，由人决定是否交回主 Agent）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: true, ...json('StageCollaborationPause') }, responses: { 200: { description: '最新协作状态', content: { 'application/json': { schema: { type: 'object', properties: { collaboration: ref('SessionCollaborationState') }, required: ['collaboration'] } } } }, ...errors, 404: { description: '阶段不存在', ...json('Error') }, 409: { description: '非主会话或未启用协作', ...json('Error') } } } },

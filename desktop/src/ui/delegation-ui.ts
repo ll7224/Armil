@@ -1,5 +1,6 @@
 import { formatChainUsage, inspector, taskNote, taskStatus, inlineControls, type InspectorOptions } from './collaboration-inspector.js';
 import { lifecyclePhaseShortLabel, lifecycleWorkbenchSectionHtml } from './collaboration-lifecycle.js';
+import { brainReviewCount, collabBrainWorkbenchHtml, collabTimelineModeSwitchHtml, type CollabBrainWorkbenchOptions, type CollabTimelineView } from './collaboration-brain.js';
 /**
  * 驾驶舱三引擎自主协作 UI 纯渲染模块（CD-04 / CD-05 / B+C 融合改版）。
  *
@@ -674,8 +675,18 @@ export function collaborationTimelineWorkbenchHtml(opts: {
   parentRoundsCount: number;
   busy?: boolean;
   nowMs?: number;
+  /** v5：核心支持协作认知时传入，顶部才出现「当前链路 | 协作认知」 */
+  brain?: CollabBrainWorkbenchOptions;
+  view?: CollabTimelineView;
 }): string {
-  const { collab, agents, parentAgentId, busy = false, nowMs = Date.now() } = opts;
+  const { collab, agents, parentAgentId, busy = false, nowMs = Date.now(), brain, view = 'timeline' } = opts;
+  const modeSwitchHtml = brain ? collabTimelineModeSwitchHtml(view, brainReviewCount(brain.brain)) : '';
+  if (brain && view === 'brain') {
+    return `<div class="wb-tl-shell" data-wb-collab-timeline>
+    <header class="wb-dlg-head wb-tl-head">${modeSwitchHtml}</header>
+    ${collabBrainWorkbenchHtml(brain)}
+  </div>`;
+  }
   const policy = collab?.policy;
   const strategy = normalizeCollaborationStrategyUi(policy?.strategy);
   const strategyText = policy?.enabled ? collaborationStrategyLabel(strategy) : '未开启';
@@ -811,10 +822,11 @@ export function collaborationTimelineWorkbenchHtml(opts: {
 
   return `<div class="wb-tl-shell" data-wb-collab-timeline>
     <header class="wb-dlg-head wb-tl-head">
+      ${modeSwitchHtml}
       <div class="wb-dlg-head-main">
         <div class="wb-dlg-title-row">
-          <span class="wb-tl-icon" aria-hidden="true">${ICONS.collab}</span>
-          <strong class="wb-dlg-title">协作链路</strong>
+          ${modeSwitchHtml ? '' : `<span class="wb-tl-icon" aria-hidden="true">${ICONS.collab}</span>
+          <strong class="wb-dlg-title">协作链路</strong>`}
           <span class="dlg-status-pill ${readinessTone}">${esc(readinessLabel)}</span>
           <span class="dlg-pill is-muted">${esc(policy?.lifecycleMode === 'full_cycle' ? '全流程闭环' : strategyText)}</span>
           <span class="collab-dock-quota n">${used}/${limit}</span>

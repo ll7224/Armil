@@ -180,6 +180,8 @@ export interface IntakeQueueSessionSnapshot {
   waitingForDelegations?: boolean;
   deliveryGap?: string;
   lifecycle?: CollaborationLifecycleState;
+  /** v5：本轮已明确命中 L0 运维直通豁免，允许无生命周期闭环直接完成 */
+  fastPathExempt?: boolean;
   lastConclusion?: string;
 }
 
@@ -1233,7 +1235,8 @@ export class IntakeQueueService {
     }
 
     const lifecycle = snapshot.lifecycle;
-    const isFullCycle = snapshot.workItem.collaboration?.lifecycleMode === 'full_cycle' || Boolean(lifecycle);
+    const isL0Exempt = Boolean(snapshot.fastPathExempt && !lifecycle);
+    const isFullCycle = !isL0Exempt && (snapshot.workItem.collaboration?.lifecycleMode === 'full_cycle' || Boolean(lifecycle));
     const planAwaiting = lifecycle?.phase === 'awaiting_plan_approval';
     const delivered = lifecycle?.phase === 'delivered';
     const isFailed = Boolean(snapshot.workItem.stoppedAt)

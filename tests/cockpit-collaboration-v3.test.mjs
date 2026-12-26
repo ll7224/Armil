@@ -323,7 +323,7 @@ test('§3.2: 用户开了新链但还没委派时，时间线头部汇总回退�
   await h.settle(d, success);
   await h.receipt(h.get(d));
   const oldChain = h.get(d).chainId;
-  h.c.beginUserChain(h.parent.id, '提交并推送');
+  h.c.beginUserChain(h.parent.id, '补充边界校验并准备提交');
   const state = h.c.buildCollaborationState(h.parent.id);
   assert.notEqual(state.activeChainId, oldChain, '新消息开了新链');
   assert.equal(state.activeChainUsed, 0, '额度仍按当前链计算');

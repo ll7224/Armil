@@ -7,9 +7,10 @@
  * - 子会话严禁挂载 MCP Server 与环境变量，机械保证嵌套深度 = 1。
  */
 import { randomUUID } from 'node:crypto';
-import { chmodSync, copyFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { filterCollabToolsForTier, type CollabTier } from './collab-router.js';
 import type { DeliverIpcParams, PlanStepIpcParams, PlanSubmitIpcParams } from './collaboration-v4.js';
 import { sendFileBoxRequest, type DelegationIpcDelegateParams, type DelegationReceipt, type FileBoxClientOptions } from './delegation-ipc.js';
 import type { AcpMcpStdioServerSpec } from './engines/drivers/acp-driver.js';
@@ -231,6 +232,22 @@ export function buildAcpCollabMcpServerSpec(
   };
 }
 
+/** 根据控制目录下当前轮的 `turn-policy.json` 动态裁剪暴露的 MCP 工具（无文件时全量兼容） */
+export function visibleToolsForCollabDir(collabDir?: string): readonly CollabMcpToolDefinition[] {
+  if (!collabDir) return COLLAB_MCP_TOOLS;
+  try {
+    const policyPath = join(collabDir, 'turn-policy.json');
+    if (!existsSync(policyPath)) return COLLAB_MCP_TOOLS;
+    const raw = JSON.parse(readFileSync(policyPath, 'utf8')) as { tier?: string; explicitNamedAgent?: boolean };
+    if (raw.tier === 'L0' || raw.tier === 'L1' || raw.tier === 'L2' || raw.tier === 'L3') {
+      return filterCollabToolsForTier(COLLAB_MCP_TOOLS, raw.tier as CollabTier, {
+        explicitNamedAgent: Boolean(raw.explicitNamedAgent),
+      });
+    }
+  } catch { /* ignore malformed turn-policy */ }
+  return COLLAB_MCP_TOOLS;
+}
+
 /** 进程内处理单条 MCP JSON-RPC 请求（供单测及轻量宿主桥接复用） */
 export async function handleCollabMcpRpcRequest(
   message: { id?: string | number; method?: string; params?: Record<string, unknown> },
@@ -253,7 +270,8 @@ export async function handleCollabMcpRpcRequest(
     return { jsonrpc: '2.0', id, result: {} };
   }
   if (method === 'tools/list') {
-    return { jsonrpc: '2.0', id, result: { tools: COLLAB_MCP_TOOLS } };
+    const tools = client ? visibleToolsForCollabDir(client.dir) : COLLAB_MCP_TOOLS;
+    return { jsonrpc: '2.0', id, result: { tools } };
   }
   if (method === 'tools/call') {
     const toolName = typeof params?.name === 'string' ? params.name : '';
@@ -266,6 +284,17 @@ export async function handleCollabMcpRpcRequest(
         id,
         result: {
           content: [{ type: 'text', text: JSON.stringify({ ok: false, code: 'COLLAB_DISABLED', error: '当前会话未启用协作环境' }) }],
+          isError: true,
+        },
+      };
+    }
+    const allowedTools = visibleToolsForCollabDir(client.dir);
+    if (toolName && COLLAB_MCP_TOOLS.some(t => t.name === toolName) && !allowedTools.some(t => t.name === toolName)) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify({ ok: false, code: 'TOOL_NOT_ALLOWED_FOR_TIER', error: `当前轮次协作档位禁止调用 ${toolName}` }) }],
           isError: true,
         },
       };

@@ -5,6 +5,7 @@
  */
 import type { ChainExecutionSummary, CollaborationSettings, CollaborationTask, CollaborationUsageSummary } from './collaboration-v3.js';
 export type { ChainExecutionSummary, CollaborationUsageSummary };
+import type { CollabTaskKind, CollabTier } from './collab-router.js';
 import {
   normalizeDeliveryAction,
   normalizeHighRiskTriggers,
@@ -404,6 +405,13 @@ export interface DelegationChainState {
     reviewCount?: number;
     /** 用户已确认本链不再追加额度（仅当 chain.maxLimit <= acknowledgedLimit 时不再报 limit_reached） */
     acknowledgedLimit?: number;
+    /** v5 每轮自适应协作路由决策（L0～L3、任务类型与 L0 快速直通标记） */
+    routing?: {
+      tier: CollabTier;
+      taskKind: CollabTaskKind;
+      fastPathExempt?: boolean;
+      appliedRuleIds?: string[];
+    };
   };
   chainId: string;
   parentWorkItemId: string;
@@ -451,6 +459,13 @@ export interface SessionCollaborationState {
   delegations: DelegationRecord[];
   /** v4 全流程弹性闭环的当前链阶段、方案、子任务进度与交付报告 */
   lifecycle?: CollaborationLifecycleState;
+  /** v5 当前链最新一轮的自适应协作路由摘要（L0～L3 与直通标记） */
+  lastRouting?: {
+    tier: CollabTier;
+    taskKind: CollabTaskKind;
+    fastPathExempt?: boolean;
+    appliedRuleIds?: string[];
+  };
   /** 当前存活父进程是否已注入协作环境（true=本轮已就绪，false=需等当前轮结束下轮生效） */
   envReady?: boolean;
   /** 运行中首次开启协作但当前轮尚未结束时，提示下一轮生效 */

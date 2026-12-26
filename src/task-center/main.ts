@@ -407,6 +407,7 @@ const buildIntakeSnapshotForWorkItem = (workItemId: string) => {
     waitingForDelegations,
     ...(deliveryAssessment.gap ? { deliveryGap: deliveryAssessment.gap } : {}),
     ...(lifecycle ? { lifecycle } : {}),
+    ...(latestChain?.directive?.routing?.fastPathExempt ? { fastPathExempt: true } : {}),
     lastConclusion: session.rounds.at(-1)?.conclusion,
   };
 };

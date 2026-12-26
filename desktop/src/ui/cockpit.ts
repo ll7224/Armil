@@ -26,7 +26,9 @@ import { LiveBoard, type ConnectionState } from '../live-board.js';
 import { AuthError, StreamGoneError, StreamUnsupportedError, streamSessionEvents } from '../sse.js';
 import { CockpitNotificationTracker, sendCockpitNotification, shouldSuppressCockpitNotification } from '../notifications.js';
 import { desktopSessionTerminal, scopedSessionTerminal, type SessionTerminal, type TerminalResult } from '../session-terminal.js';
-import { terminalEngine } from '../external-apps.js';
+import { terminalEngine, writeClipboardText } from '../external-apps.js';
+import type { CollabBrainOverview } from '../../../src/task-center/collab-brain-store.js';
+import { brainRequest, brainReviewCount, type BrainCommand, type BrainExport, type BrainStatus, type CollabBrainWorkbenchOptions, type CollabTimelineView } from './collaboration-brain.js';
 import { diffPathData, SessionOpenController } from './session-open.js';
 import { menuIcon } from './context-menu.js';
 import { adaptEffortForModel, adaptServiceTierForModel, agentDisplayName, agentsForProject, applySessionStreamPatch, buildProcessBlocks, cockpitProjects, disambiguateProjectNames, projectRowTooltip, reorderProjectIds, SessionViewCache, summarizeProjectAdd, type CockpitEngineId, type CockpitProjectAccountPolicy, type CockpitProjectInspectResult, type CockpitProjectRemoveResponse, coercePermissionMode, countActiveLocalSessions, defaultPermissionModeForEngine, diffFileStatusLabel, effectiveAgentModels, effectiveSessionWorkspaceMode, engineLabel, contextThreshold, formatContextTokens, formatServiceTierCopy, formatServiceTierDisabledReason, formatSessionContextUsage, promptCacheLines, formatSessionModelHint, formatWorktreeChangeStatus, groupActiveSessionsByProject, isArchivedSession, isValidSessionModelDraft, isWorktreePinned, isWorktreeUnloaded, normalizeSystemEvents, permissionModeLabel, permissionModes, permissionModesForEngine, resolveDefaultWorkspaceMode, resolveModelEffortMeta, resolveModelServiceTierMeta, resolveNewSessionProject, RUNNING_SILENCE_HINT_MS, runningSilenceMs, sessionDuration, sessionGroups, sessionLabel, sessionModelOptions, sessionStatusDot, shortModelLabel, skillCatalogVersionKey, splitDiffFilePath, suggestWorktreeBranchName, type ActivityIconKind, type CockpitAgent, type CockpitEngineStatus, type CockpitItem, type CockpitProject, type CockpitSnapshot, type DisplaySystemEvent, type InterventionCategory, type LocalDiffResponse, type ProcessBlock, type ProcessInventoryResponse, type ResolvedEffortMeta, type ResolvedServiceTierMeta, type SessionAsOf, type SessionAttachment, type SessionDeletePreview, type SessionEffortState, type SessionInput, type SessionInputSkill, type SessionModelOption, type SessionModelState, type SessionNativeAgentInfo, type SessionRound, type SessionServiceTierState, type SessionStep, type SessionStreamPatch, type SessionSystemEvent, type SkillEngine, type WorktreeCleanupTarget, type WorktreeFile, type WorktreeInventoryItem, type WorktreeTreeResponse, latestSessionTokenSpeed, roundTokenSpeed } from '../cockpit.js';
@@ -75,7 +77,7 @@ import { HostSwitcherController } from './host-switcher.js';
 import { displayHostLabel, hostPreferenceScopeKey, isLocalHostContext, shortenEndpointLabel, type HostRegistry, type SavedHostProfile } from '../hosts.js';
 import type { CollaborationReturnTarget, CollaborationReviewerSpec, CollaborationStrategy, CollaborationStrategyScope, CoreRestartRunningSession, SessionCollaborationPolicy, SessionCollaborationPolicyInput, TaskEvent, WorkspaceMode } from '../types.js';
 import { questionCardHtml, readAllQuestionDrafts, readQuestionAnswers } from './question-card.js';
-import { callsign, esc, since } from './dom.js';
+import { callsign, esc, patchHtml, since } from './dom.js';
 import { applyFixedViewportCoords } from './popover-position.js';
 import { agentEngineClass, agentEngineIcon, ARMIL_PLAN_CORE_ICON, CODE_BLOCK_ICONS, GOAL_ICONS, ICONS } from './icons.js';
 import {
@@ -2153,6 +2155,17 @@ export class CockpitApp {
   private readonly v3CollabBaseline = new Map<string, SessionCollaborationState | undefined>();
   private readonly collabRoutesCache = new Map<string, { routes: Route[]; fetchedAt: number }>();
   private readonly collabRoutesInFlight = new Map<string, Promise<Route[]>>();
+  /** v5 协作认知薄状态：渲染、文案与请求映射都在 collaboration-brain.ts */
+  private collabTimelineView: CollabTimelineView = 'timeline';
+  private collabBrainData?: { projectId: string; brain?: CollabBrainOverview; loadError?: string };
+  private collabBrainSeq = 0;
+  private collabBrainHtml?: string;
+  private readonly collabBrainPending = new Set<string>();
+  private collabBrainResetConfirm = false;
+  private collabBrainImportOpen = false;
+  private collabBrainDeletingRule?: string;
+  private collabBrainExported?: BrainExport;
+  private collabBrainStatusMsg?: BrainStatus;
   /** 在途 PATCH 期间若收到来自其他标签页的差异 collaborationOnly 事件，标记该 stage 在队列排空后做轻量单阶段对账 */
   private readonly collabNeedsReconcile = new Set<string>();
   /** 核心版本自省、顶栏非阻断提示条与一键平滑重启状态（CR-02 / CR-03） */
@@ -6570,6 +6583,10 @@ export class CockpitApp {
     return Boolean(this.data?.collaborationDefault || Object.keys(this.data?.collaborationProjectDefaults ?? {}).length);
   }
 
+  private supportsCollaborationV5(): boolean {
+    return this.coreHealth?.capabilities?.collaborationV5 === true;
+  }
+
   private supportsCollaborationDefaults(): boolean {
     if (this.coreHealth) return this.coreHealth.capabilities?.collaborationDefaults === true;
     return Boolean(this.data?.collaborationDefault || Object.keys(this.data?.collaborationProjectDefaults ?? {}).length);
@@ -6602,6 +6619,7 @@ export class CockpitApp {
       const remembered = this.collabDefaults.alsoDefaultFor(scope, key);
       if (remembered !== undefined) this.collabPanel.alsoDefault = remembered;
     }
+    this.collabPanel.brainEntry = scope === 'session' && this.supportsCollaborationV5();
     this.seedPanelRoutes(this.collabPanel);
     return this.collabPanel;
   }
@@ -11153,6 +11171,8 @@ export class CockpitApp {
     this.wbTreeRequest++;
     this.wbHotReloadRequest++;
     this.workbench = createWorkbenchState();
+    this.collabTimelineView = 'timeline';
+    this.closeBrainPanels();
     this.diff = undefined;
     this.diffRound = undefined;
     this.diffExpanded = false;
@@ -12172,16 +12192,151 @@ export class CockpitApp {
     if (!parent) return;
     const id = collabTimelineTabId();
     const active = activeWorkbenchTab(this.workbench);
-    if (this.workbench.open && active?.kind === 'collab_timeline' && active.id === id) {
+    if (this.workbench.open && active?.kind === 'collab_timeline' && active.id === id && this.collabTimelineView === 'timeline') {
       this.setWorkbenchState(closeWorkbenchTab(this.workbench, id));
       return;
     }
+    this.showCollabTimeline(parent, 'timeline');
+  }
+
+  private showCollabTimeline(parent: CockpitItem, view: CollabTimelineView): void {
+    this.collabTimelineView = view;
+    this.closeBrainPanels();
     const tab: WorkbenchCollabTimelineTab = {
       kind: 'collab_timeline',
-      id,
+      id: collabTimelineTabId(),
       parentWorkItemId: parent.workItem.id,
     };
+    if (view === 'brain') void this.loadCollabBrain(parent.workItem.projectId);
     this.setWorkbenchState(upsertWorkbenchTab(this.workbench, tab));
+  }
+
+  private closeBrainPanels(): void {
+    this.collabBrainResetConfirm = false;
+    this.collabBrainImportOpen = false;
+    this.collabBrainDeletingRule = undefined;
+    this.collabBrainExported = undefined;
+    this.collabBrainStatusMsg = undefined;
+  }
+
+  private brainOptions(projectId: string): CollabBrainWorkbenchOptions | undefined {
+    if (!this.supportsCollaborationV5()) return undefined;
+    const data = this.collabBrainData?.projectId === projectId ? this.collabBrainData : undefined;
+    return {
+      brain: data?.brain,
+      loadError: data?.loadError,
+      routes: this.cachedCollabRoutes('new', projectId),
+      disabled: !this.online,
+      readOnly: this.isRemoteDevice,
+      dreaming: [...this.collabBrainPending].some(key => key.startsWith('dream:')),
+      resetConfirm: this.collabBrainResetConfirm,
+      importOpen: this.collabBrainImportOpen,
+      deletingRuleId: this.collabBrainDeletingRule,
+      exported: this.collabBrainExported,
+      status: this.collabBrainStatusMsg,
+    };
+  }
+
+  private refreshBrainView(): void {
+    this.collabBrainHtml = undefined;
+    if (activeWorkbenchTab(this.workbench)?.kind === 'collab_timeline') this.renderWorkbench();
+  }
+
+  /** 只在打开协作工作台、切到「协作认知」和每次操作之后读取，不轮询 */
+  private async loadCollabBrain(projectId: string): Promise<void> {
+    const seq = ++this.collabBrainSeq;
+    const kept = this.collabBrainData?.projectId === projectId ? this.collabBrainData.brain : undefined;
+    this.collabBrainData = { projectId, brain: kept };
+    if (this.collabTimelineView === 'brain' && !this.cachedCollabRoutes('new', projectId)) {
+      void this.fetchCollabRoutes('new', projectId).then(() => this.refreshBrainView(), () => undefined);
+    }
+    let loaded: typeof this.collabBrainData;
+    try {
+      loaded = { projectId, brain: (await this.client.collaborationBrain(projectId)).brain };
+    } catch (error) {
+      if (this.lifetime.signal.aborted) return;
+      if (error instanceof AuthError) { this.handleAuthFailure(error.code, error.message); return; }
+      loaded = { projectId, brain: kept, loadError: (error as Error).message };
+    }
+    if (this.lifetime.signal.aborted || seq !== this.collabBrainSeq) return;
+    this.collabBrainData = loaded;
+    this.refreshBrainView();
+  }
+
+  private async runBrainRequest(cmd: BrainCommand, projectId: string): Promise<void> {
+    const key = `${cmd.act}:${cmd.id}:${cmd.value}`;
+    if (!this.online || this.collabBrainPending.has(key)) return;
+    const request = brainRequest(this.client, cmd, { projectId, routes: this.cachedCollabRoutes('new', projectId) ?? [] });
+    if (!request) return;
+    this.collabBrainPending.add(key);
+    this.collabBrainStatusMsg = undefined;
+    if (cmd.act === 'dream') this.refreshBrainView();
+    let status: BrainStatus | undefined;
+    try {
+      const result = await request;
+      if (this.current?.workItem.projectId === projectId) {
+        if (cmd.act === 'reset') this.collabBrainResetConfirm = false;
+        if (cmd.act === 'import') this.collabBrainImportOpen = false;
+        if (cmd.act === 'rule') this.collabBrainDeletingRule = undefined;
+        if (result.exported) this.collabBrainExported = result.exported;
+      }
+      status = result.status;
+    } catch (error) {
+      if (this.lifetime.signal.aborted) return;
+      if (error instanceof AuthError) { this.handleAuthFailure(error.code, error.message); return; }
+      status = { tone: 'error', text: (error as Error).message };
+    } finally {
+      this.collabBrainPending.delete(key);
+    }
+    if (this.lifetime.signal.aborted || this.current?.workItem.projectId !== projectId) return;
+    this.collabBrainStatusMsg = status;
+    await this.loadCollabBrain(projectId);
+  }
+
+  /** `data-brain-act` 的点击与变更委托；返回 true 表示已处理 */
+  private handleBrainAct(el: HTMLElement): boolean {
+    const { brainAct: act, brainId: id = '', brainValue } = el.dataset;
+    if (!act) return false;
+    const item = this.current;
+    if (!item) return true;
+    const projectId = item.workItem.projectId;
+    const focus = (selector: string) => this.root.querySelector<HTMLElement>(`[data-session-delegation] ${selector}`)?.focus({ preventScroll: true });
+    if (act === 'open' || act === 'view') {
+      const view: CollabTimelineView = act === 'open' || id === 'brain' ? 'brain' : 'timeline';
+      if (act === 'open' && this.collabPanel) this.leaveCollabPage(this.collabPanel, true);
+      this.showCollabTimeline(item, view);
+      focus(`[data-brain-act="view"][data-brain-id="${view}"]`);
+      return true;
+    }
+    if (act === 'reload') { void this.loadCollabBrain(projectId); this.refreshBrainView(); return true; }
+    if (act === 'copy') {
+      void writeClipboardText(this.collabBrainExported?.text ?? '').then(
+        () => { this.collabBrainStatusMsg = { tone: 'ok', text: '已复制' }; },
+        (error: Error) => { this.collabBrainStatusMsg = { tone: 'error', text: `复制失败：${error.message}` }; },
+      ).then(() => this.refreshBrainView());
+      return true;
+    }
+    if (act === 'rule-delete' || act === 'cancel' && !id) {
+      this.collabBrainDeletingRule = act === 'rule-delete' ? id : undefined;
+      this.refreshBrainView();
+      return true;
+    }
+    if (act === 'import-toggle' || act === 'reset-ask' || act === 'cancel') {
+      const reopen = act === 'import-toggle' ? !this.collabBrainImportOpen : act === 'reset-ask' && !this.collabBrainResetConfirm;
+      this.closeBrainPanels();
+      this.collabBrainImportOpen = reopen && act === 'import-toggle';
+      this.collabBrainResetConfirm = reopen && act === 'reset-ask';
+      this.refreshBrainView();
+      if (this.collabBrainImportOpen) focus('[data-brain-act="import-text"]');
+      else if (act === 'cancel') focus(`[data-brain-act="${id}"]`);
+      return true;
+    }
+    const field = el as HTMLInputElement;
+    if (act === 'number' && !field.checkValidity()) { field.reportValidity(); return true; }
+    const value = act === 'import' ? this.root.querySelector<HTMLTextAreaElement>('[data-brain-act="import-text"]')?.value ?? ''
+      : el.tagName === 'BUTTON' ? brainValue ?? '' : field.value;
+    void this.runBrainRequest({ act, id, value }, projectId);
+    return true;
   }
 
   private renderCollabTimelineWorkbench(drawer: HTMLElement): void {
@@ -12191,7 +12346,21 @@ export class CockpitApp {
     const effectiveAgents = agents.length ? agents : (this.data?.agents ?? []);
     const parentAgentId = item.stage.agentId ?? item.workItem.requestedAgents?.develop;
     const collab = item.session.collaboration;
+    const projectId = item.workItem.projectId;
+    const brain = this.brainOptions(projectId);
+    if (brain && this.collabBrainData?.projectId !== projectId) void this.loadCollabBrain(projectId);
+    if (brain && this.collabTimelineView === 'brain') {
+      const html = collaborationTimelineWorkbenchHtml({ collab, agents: effectiveAgents, parentRoundsCount: 0, brain, view: 'brain' });
+      const mounted = Boolean(drawer.querySelector('[data-wb-brain]'));
+      if (mounted && this.collabBrainHtml === html) return;
+      if (mounted) patchHtml(drawer, html);
+      else drawer.innerHTML = html;
+      this.collabBrainHtml = html;
+      drawer.dataset.collabTimelineKey = 'brain';
+      return;
+    }
     const structuralKey = JSON.stringify([
+      brain ? brainReviewCount(brain.brain) : null,
       item.workItem.id,
       parentAgentId ?? '',
       this.busy || !this.online,
@@ -12212,6 +12381,7 @@ export class CockpitApp {
         parentAgentId,
         parentRoundsCount: item.session.history?.totalRounds ?? item.session.rounds.length,
         busy: this.busy || !this.online,
+        brain,
       });
       drawer.dataset.collabTimelineKey = structuralKey;
       drawer.innerHTML = html;
@@ -14082,6 +14252,7 @@ export class CockpitApp {
         this.openSkillsView(target.dataset.openSkillsEngine as SkillsViewTab);
         return;
       }
+      if (this.handleBrainAct(target)) return;
       if (this.handleCollabNavigation(target as HTMLButtonElement)) return;
       if (target.hasAttribute('data-open-engines-view')) {
         const eng = target.dataset.openEnginesView?.trim();
@@ -15995,6 +16166,7 @@ export class CockpitApp {
     }, { signal });
     this.root.addEventListener('change', event => {
       const checkbox = event.target as HTMLInputElement;
+      if (this.handleBrainAct(checkbox)) return;
       if (checkbox.dataset.cvEdit) { void this.editCollabSettings(checkbox); return; }
       if (checkbox.dataset.cvReplace && this.collabIntervention?.id === checkbox.dataset.cvReplace) {
         this.collabIntervention.selected = checkbox.value;
@@ -17029,6 +17201,9 @@ export class CockpitApp {
         if (this.collabIntervention && this.root.querySelector('.cv-intervene')) {
           this.collabIntervention = undefined; this.renderWorkbench();
           this.root.querySelector<HTMLElement>('[data-cv-tools]')?.focus(); return;
+        }
+        if ((this.collabBrainImportOpen || this.collabBrainResetConfirm || this.collabBrainDeletingRule) && activeWorkbenchTab(this.workbench)?.id === collabTimelineTabId()) {
+          this.closeBrainPanels(); this.refreshBrainView(); return;
         }
         if (this.contextPopoverOpen) { this.contextPopoverOpen = false; this.render(); return; }
         if (this.sessionOverviewOpen) { this.sessionOverviewOpen = false; this.render(); this.root.querySelector<HTMLElement>('[data-session-overview-toggle]')?.focus(); return; }

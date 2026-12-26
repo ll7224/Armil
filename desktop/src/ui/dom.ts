@@ -46,3 +46,55 @@ export function tokenCount(value: number): string {
 export function isLong(text: string, lines = 6): boolean {
   return text.length > 280 || text.split('\n').length > lines;
 }
+
+/**
+ * 按新 HTML 就地更新 target 的内容，只改动有差异的节点；带 `data-patch-key` 的元素按键匹配，不会串到相邻行。
+ * 整块重写 innerHTML 会丢焦点、滚动位置和未提交的文本，还会吞掉「改完输入框直接点按钮」的那次点击。
+ */
+export function patchHtml(target: Element, html: string): void {
+  const next = target.cloneNode(false) as Element;
+  next.innerHTML = html;
+  const focused = target.ownerDocument.activeElement as HTMLElement | null;
+  patchChildren(target, next);
+  // 元素换位置时浏览器会让它失焦
+  if (focused && target.contains(focused) && target.ownerDocument.activeElement !== focused) focused.focus({ preventScroll: true });
+}
+
+const patchKey = (node: Node): string | undefined => node.nodeType === 1 ? (node as HTMLElement).dataset?.patchKey : undefined;
+
+function patchChildren(target: Element, next: Element): void {
+  const keyed = new Map<string, ChildNode>();
+  for (const child of target.childNodes) {
+    const key = patchKey(child);
+    if (key) keyed.set(key, child);
+  }
+  let cursor: ChildNode | null = target.firstChild;
+  for (const node of [...next.childNodes]) {
+    const key = patchKey(node);
+    const match: ChildNode | null | undefined = key ? keyed.get(key) : cursor && !patchKey(cursor) && cursor.nodeName === node.nodeName ? cursor : undefined;
+    if (!match) { target.insertBefore(node, cursor); continue; }
+    if (key) keyed.delete(key);
+    if (match === cursor) cursor = cursor.nextSibling;
+    else target.insertBefore(match, cursor);
+    if (match.nodeType === 1) patchElement(match as Element, node as Element);
+    else if (match.nodeValue !== node.nodeValue) match.nodeValue = node.nodeValue;
+  }
+  while (cursor) {
+    const after: ChildNode | null = cursor.nextSibling;
+    cursor.remove();
+    cursor = after;
+  }
+}
+
+function patchElement(old: Element, node: Element): void {
+  for (const { name } of [...old.attributes]) if (!node.hasAttribute(name)) old.removeAttribute(name);
+  for (const { name, value } of [...node.attributes]) if (old.getAttribute(name) !== value) old.setAttribute(name, value);
+  patchChildren(old, node);
+  // 用户改过的控件不再跟随属性，要单独写回；正在输入的数字框与可编辑的多行文本保留用户内容
+  const focused = old.ownerDocument.activeElement === old;
+  if (old.matches('select, textarea[readonly]') || (old.matches('input') && !focused)) {
+    const field = old as HTMLInputElement;
+    const { value } = node as HTMLInputElement;
+    if (field.value !== value) field.value = value;
+  }
+}

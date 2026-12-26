@@ -223,6 +223,25 @@ async function sendFileBox(dir, nonce, stageId, action, params, timeoutMs) {
   };
 }
 
+function visibleToolsForCollabDir(dir) {
+  if (!dir) return TOOLS;
+  try {
+    const policyPath = path.join(dir, 'turn-policy.json');
+    if (!fs.existsSync(policyPath)) return TOOLS;
+    const raw = JSON.parse(fs.readFileSync(policyPath, 'utf8'));
+    const tier = raw && typeof raw.tier === 'string' ? raw.tier : undefined;
+    const explicitNamedAgent = Boolean(raw && raw.explicitNamedAgent);
+    if (!tier || !['L0', 'L1', 'L2', 'L3'].includes(tier)) return TOOLS;
+    return TOOLS.filter(tool => {
+      if (tier !== 'L3' && ['collab_plan', 'collab_plan_step', 'collab_deliver'].includes(tool.name)) return false;
+      if (tier === 'L0' && !explicitNamedAgent && ['collab_delegate', 'collab_continue', 'collab_receipt'].includes(tool.name)) return false;
+      return true;
+    });
+  } catch {
+    return TOOLS;
+  }
+}
+
 function sendRpc(obj) {
   process.stdout.write(`${JSON.stringify(obj)}\n`);
 }
@@ -244,6 +263,14 @@ async function handleToolCall(name, args) {
       ok: false,
       code: 'COLLAB_DISABLED',
       error: '当前会话未启用协作环境（或处于禁止嵌套委派的子会话中）',
+    }, true);
+  }
+  const allowedTools = visibleToolsForCollabDir(collabDir);
+  if (name && TOOLS.some(t => t.name === name) && !allowedTools.some(t => t.name === name)) {
+    return toolResult({
+      ok: false,
+      code: 'TOOL_NOT_ALLOWED_FOR_TIER',
+      error: `当前轮次协作档位禁止调用 ${name}`,
     }, true);
   }
   const input = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
@@ -346,7 +373,7 @@ rl.on('line', raw => {
         return;
       }
       if (msg.method === 'tools/list') {
-        sendRpc({ jsonrpc: '2.0', id: msg.id, result: { tools: TOOLS } });
+        sendRpc({ jsonrpc: '2.0', id: msg.id, result: { tools: visibleToolsForCollabDir(process.env.YANSHI_COLLAB_DIR) } });
         return;
       }
       if (msg.method === 'tools/call') {
