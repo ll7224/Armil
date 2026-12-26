@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { AgentRegistry } from './agents.js';
 import { AdminTokenStore } from './auth.js';
 import { LocalStageExecutor } from './local-executor.js';
+import { StageChangeCoalescer } from './session-replay-cache.js';
 import { LocalModelCatalog, isSessionModelEngine } from './session-model.js';
 import { HostKeepAwakeService } from './host-keep-awake.js';
 import { HostIdentityService } from './host-identity.js';
@@ -21,6 +22,7 @@ import { assessDelivery } from './collaboration-delivery.js';
 import { normalizeCollaborationPolicy } from './delegation.js';
 import { normalizePermissionMode } from './permission.js';
 import { LocalSkillCatalog } from './session-skills.js';
+import { LocalMcpCatalog } from './session-mcp.js';
 import { EngineAccountRegistry, extractLocalCommandsFromConfig } from './engine-account-registry.js';
 import { CliScanner } from './cli-scanner.js';
 import { CliInstallManager } from './cli-installer.js';
@@ -175,6 +177,7 @@ const skillCatalog = nativeLocal ? new LocalSkillCatalog(config.dataDir, {
   codexCommand: config.local.codexCommand,
   agyCommand: config.local.agyCommand,
 }) : undefined;
+const mcpCatalog = nativeLocal ? new LocalMcpCatalog() : undefined;
 
 const executor = nativeLocal
   ? new LocalStageExecutor({
@@ -194,6 +197,7 @@ const executor = nativeLocal
     ...(accountPool ? { accountPool } : {}),
     ...(modelCatalog ? { modelCatalog } : {}),
     ...(skillCatalog ? { skillCatalog } : {}),
+    ...(mcpCatalog ? { mcpCatalog } : {}),
   })
   : createMockExecutor();
 
@@ -278,6 +282,7 @@ const buildLivePushCandidate = (stageId: string) => {
   const session = executor.sessionSnapshotForRuntime(stage);
   const pendingApp = session.approvals.find(req => req.status === 'pending' && !req.questions?.length);
   const pendingQ = session.approvals.find(req => req.status === 'pending' && Boolean(req.questions?.length));
+  const child = item.parentWorkItemId && session.state === 'question' ? store.getDelegationByChildStage(stage.id) : undefined;
   const activeDelegations = !item.parentWorkItemId ? store.listActiveDelegations(item.id) : [];
   const waitingForDelegations = activeDelegations.some(d => !store.getDelegationChain(d.chainId)?.autoResumePaused);
   const latestLifecycle = !item.parentWorkItemId ? store.getLatestCollaborationLifecycle(item.id) : undefined;
@@ -296,6 +301,7 @@ const buildLivePushCandidate = (stageId: string) => {
     archived: Boolean(item.archivedAt),
     attempt: stage.attempts,
     sessionState: session.state,
+    childDelegation: child,
     waitingForDelegations,
     ...(pendingPlanApproval ? { pendingPlanApproval } : {}),
     ...(pendingApp && !item.parentWorkItemId ? { pendingApproval: { id: pendingApp.id, tool: pendingApp.tool, detail: pendingApp.detail } } : {}),
@@ -424,14 +430,19 @@ const syncIntakeSession = (stageId: string) => {
   intakeQueue.syncSessionState(outcome);
 };
 
-const stopPushSubscription = executor instanceof LocalStageExecutor && nativeLocal
-  ? executor.subscribeAnySession(stageId => {
+const reportStageChangeError = (error: unknown, stageId: string) => {
+  console.error('[task-center] 会话推送或入队状态同步失败', stageId, error);
+};
+const coalescer = new StageChangeCoalescer(stageId => {
+  try {
     const candidate = buildLivePushCandidate(stageId);
-    if (candidate) {
-      void pushRelay.dispatchEvent(candidate).catch(() => {});
-    }
+    if (candidate) void pushRelay.dispatchEvent(candidate).catch(error => reportStageChangeError(error, stageId));
+  } finally {
     syncIntakeSession(stageId);
-  })
+  }
+}, { onError: reportStageChangeError });
+const stopPushSubscription = executor instanceof LocalStageExecutor && nativeLocal
+  ? executor.subscribeAnySession((stageId, options) => coalescer.notify(stageId, options))
   : undefined;
 
 // P1-02 / P1-07：按事件序号增量过滤受影响的 workItemId（O(1)），杜绝全表重扫风暴并实时捕获归档/软删除收口
@@ -516,6 +527,7 @@ const server = createTaskCenterServer({
     },
     ...(modelCatalog ? { modelCatalog } : {}),
     ...(skillCatalog ? { skillCatalog } : {}),
+    ...(mcpCatalog ? { mcpCatalog } : {}),
     ...(engineAccounts ? { engineAccounts } : {}),
     ...(cliScanner ? { cliScanner } : {}),
     ...(cliInstaller ? { cliInstaller } : {}),
@@ -613,6 +625,7 @@ async function shutdown(signal: string): Promise<void> {
   skillCatalog?.stop();
   await retention.stop();
   stopPushSubscription?.();
+  coalescer.dispose();
   stopIntakeStoreSub();
   pushRelay.stop();
   hostKeepAwake.stop();

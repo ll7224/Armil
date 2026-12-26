@@ -23,6 +23,7 @@ import {
 } from './collaboration-defaults.js';
 import type { AgentEngine, ModelRoute } from './config.js';
 import type { CockpitPermissionMode, UnifiedCockpitPermissionMode } from './permission.js';
+import { canInheritPendingStart, decideDelegationStart, validWritePlan, writePlanOf, type DelegationStart } from './delegation-permissions.js';
 import {
   normalizeCollaborationPolicy,
   type CollaborationReturnTarget,
@@ -2309,6 +2310,23 @@ export class TaskStore {
     return confirmRoute(p, task.route);
   }
 
+  private gateDelegationStart(parent: WorkItem, start: DelegationStart) {
+    const policy = normalizeCollaborationPolicy(parent.collaboration);
+    const gate = start.task && this.claimPreconfirmation(parent, start.task);
+    const chain = start.mode === 'write' && policy.lifecycleMode === 'full_cycle'
+      ? this.getLatestDelegationChain(parent.id) : undefined;
+    const { pending, ...state } = decideDelegationStart({ ...start, explicit: gate || start.explicit }, policy,
+      chain && this.getCollaborationLifecycle(chain.chainId));
+    if (start.task) Object.assign(start.task, state);
+    return { pending, state };
+  }
+
+  /** 无版本号的旧客户端仍使用原审批接口，不把授权元数据当做 v3 任务单。 */
+  private writeLegacyStart(id: string, state: NonNullable<DelegationRecord['legacyStart']>): void {
+    const value = state.writePlan || state.waitingForWritePermission ? JSON.stringify({ legacyStart: state }) : null;
+    this.stmt('UPDATE session_delegations SET task_json=? WHERE id=?').run(value, id);
+  }
+
   private writeTask(id: string, task: CollaborationTask): void {
     this.stmt('UPDATE session_delegations SET task_json=? WHERE id=?').run(JSON.stringify(task), id);
   }
@@ -2398,8 +2416,9 @@ export class TaskStore {
         if (!t.stopped && d.startApprovalStatus !== 'pending') throw new WorkItemControlError(409, '未确认原执行已停止');
         if (replacement.automatic && (t.owner === 'user' || t.relayStopped || !t.safeToRepeat || t.recoveries >= parent.collaboration!.maxRecoveries!))
           throw new WorkItemControlError(409, '自动接力条件已变化');
-        const gate = this.claimPreconfirmation(parent, next);
-        const pending = gate || d.mode === 'write';
+        const { pending } = this.gateDelegationStart(parent, {
+          task: next, mode: d.mode, permission: replacement.permission, previous: d, chainId: d.chainId,
+        });
         // 委派在接力期间仍持有运行锁，但归档的是刚结束的单次执行。
         this.archiveAttempt({ ...d, status: d.faultKind ? 'failed' : 'cancelled', finishedAt: d.finishedAt ?? at,
           task: { ...t, stopping: false, hold: undefined, stopped: true } });
@@ -2422,6 +2441,9 @@ export class TaskStore {
             pending ? 'waiting_approval' : 'queued', pending ? 'pending' : null, replacement.beforeTree ?? null, id);
       }
       this.writeTask(id, next);
+      // 审批、版本号、启动状态与控制日志共用事务；任何一步拒绝都不留下可重放的成功记录。
+      if (cmd.action === 'approve' || cmd.action === 'deny')
+        this.resolveDelegationStartApproval(id, { allow: cmd.action === 'approve', reason: cmd.reason, actor });
       // 显式撤销已终态任务时同步结案未送达标记，避免继续阻塞唤醒或滞留停靠条（不伪装通过，审计日志与 waived 完整留痕）。
       if (cmd.action === 'waive' && !d.deliveredToParent) {
         this.stmt('UPDATE session_delegations SET delivered_to_parent = 1, delivered_at = COALESCE(delivered_at, ?) WHERE id = ?').run(at, id);
@@ -2434,8 +2456,10 @@ export class TaskStore {
   }
 
   private toDelegationRecord(row: Row): DelegationRecord {
+    const state: CollaborationTask | Pick<DelegationRecord, 'legacyStart'> | undefined =
+      row.task_json ? JSON.parse(String(row.task_json)) : undefined;
     return {
-      ...(row.task_json ? { task: JSON.parse(String(row.task_json)) as CollaborationTask } : {}),
+      ...(state && 'route' in state ? { task: state } : state),
       id: row.id as string,
       parentWorkItemId: row.parent_work_item_id as string,
       parentStageId: row.parent_stage_id as string,
@@ -2804,7 +2828,8 @@ export class TaskStore {
     title: string;
     instruction: string;
     triggerReason?: string;
-    /** 红线 6：自主 write 委派需先经用户确认后才启动子会话 */
+    subtaskId?: string;
+    /** 额外的显式确认要求，不因主会话全量放开而跳过。 */
     requireStartApproval?: boolean;
     focusFiles?: string[];
     includeParentContext?: boolean;
@@ -2852,8 +2877,11 @@ export class TaskStore {
         }
       }
 
-      const gate = input.task && this.claimPreconfirmation(parent, input.task);
-      const requireStartApproval = Boolean(input.requireStartApproval || gate);
+      const { pending: requireStartApproval, state } = this.gateDelegationStart(parent, {
+        task: input.task, mode: input.mode, permission: input.effectivePermissionMode, chainId: input.chainId,
+        subtaskId: input.subtaskId, files: input.focusFiles, explicit: input.requireStartApproval,
+        manual: !input.task && input.actor === 'admin',
+      });
       const childWorkItemId = this.insertWorkItem({
         projectId: parent.projectId,
         template: 'session',
@@ -2897,6 +2925,7 @@ export class TaskStore {
       );
 
       if (input.task) this.writeTask(input.id, input.task);
+      else if (input.mode === 'write') this.writeLegacyStart(input.id, state);
       this.insertIntervention({
         sourceKey: `auto_delegation:${input.id}:run0`,
         projectId: parent.projectId,
@@ -2935,6 +2964,7 @@ export class TaskStore {
     maxParallelReadonly: number;
     instruction: string;
     requestedMode?: DelegationMode;
+    subtaskId?: string;
     effectivePermissionMode?: UnifiedCockpitPermissionMode;
     focusFiles?: string[];
     clientRequestId: string;
@@ -2953,7 +2983,7 @@ export class TaskStore {
         result = { delegation: existing, chain, continued: false };
         return;
       }
-      if (existing.status === 'cancelled') {
+      if (existing.status === 'cancelled' || existing.startApprovalStatus === 'denied') {
         throw new WorkItemControlError(409, `子任务 ${existing.id} 已取消，无法续接；请重新发起新的委派`);
       }
       if (existing.status === 'queued' || existing.status === 'running' || existing.status === 'waiting_approval' || existing.status === 'rate_limited' || existing.status === 'stop_unconfirmed') {
@@ -2988,17 +3018,28 @@ export class TaskStore {
       }
 
       const nextUsed = chain.usedCount + 1;
+      const parent = this.getWorkItem(input.parentWorkItemId)!;
+      let pending = false;
       if (existing.task) {
         this.archiveAttempt(existing);
         const task: CollaborationTask = { ...existing.task, revision: existing.task.revision + 1,
           runNo: existing.task.runNo + 1, attemptNo: 1, recoveries: 0, lastAction: '增量复检',
           findings: undefined, supplements: undefined, stopped: false, safeToRepeat: undefined, hold: undefined, lastFault: undefined,
           previousInput: existing.execution && { stageAttempt: existing.execution.stageAttempt, inputSeq: existing.execution.inputSeq },
-          policyRevision: this.getWorkItem(input.parentWorkItemId)!.collaboration!.revision!,
+          policyRevision: parent.collaboration!.revision!,
           evidence: input.evidence, approvedRevision: undefined };
-        const ask = this.claimPreconfirmation(this.getWorkItem(input.parentWorkItemId)!, task);
-        if (ask || existing.mode === 'write') task.hold = '复检前确认';
+        ({ pending } = this.gateDelegationStart(parent, {
+          task, mode: existing.mode, permission: nextEffectivePerm, previous: existing,
+          chainId: input.chainId, subtaskId: input.subtaskId, files: input.focusFiles,
+        }));
         this.writeTask(existing.id, task);
+      } else if (existing.mode === 'write') {
+        const gate = this.gateDelegationStart(parent, {
+          mode: existing.mode, permission: nextEffectivePerm, previous: existing, chainId: input.chainId,
+          subtaskId: input.subtaskId, files: input.focusFiles,
+        });
+        pending = gate.pending;
+        this.writeLegacyStart(existing.id, gate.state);
       }
       const nextRun = existing.continuedFromRun + 1;
       const resetFailures = chain.chainId !== existing.chainId ? 0 : existing.consecutiveFailures;
@@ -3008,7 +3049,7 @@ export class TaskStore {
         UPDATE session_delegations
         SET parent_attempt = ?, parent_round_number = ?, chain_id = ?, chain_seq = ?,
             effective_permission_mode = ?, instruction = ?, focus_files_json = ?, continued_from_run = ?,
-            status = 'queued', delivered_to_parent = 0, delivered_at = NULL,
+            status = ?, start_approval_status = ?, start_approval_reason = NULL, delivered_to_parent = 0, delivered_at = NULL,
             before_tree = ?, after_tree = NULL, changed_files_count = 0, readonly_breach_json = NULL, readonly_verification = NULL,
             conclusion = NULL, error = NULL, execution_json = NULL, fault_kind = NULL,
             consecutive_failures = ?, started_at = NULL, finished_at = NULL, long_run_reminded_at = NULL,
@@ -3017,13 +3058,10 @@ export class TaskStore {
       `).run(
         input.parentAttempt, input.parentRoundNumber, chain.chainId, nextUsed,
         nextEffectivePerm, input.instruction, input.focusFiles?.length ? JSON.stringify(input.focusFiles) : existing.focusFiles ? JSON.stringify(existing.focusFiles) : null,
-        nextRun, input.beforeTree ?? null, resetFailures, input.clientRequestId, existing.id,
+        nextRun, pending ? 'waiting_approval' : 'queued', pending ? 'pending' : null,
+        input.beforeTree ?? null, resetFailures, input.clientRequestId, existing.id,
       );
 
-      if (existing.task && this.getDelegation(existing.id)?.task?.hold) {
-        this.stmt("UPDATE session_delegations SET status='waiting_approval',start_approval_status='pending' WHERE id=?").run(existing.id);
-      }
-      const parent = this.getWorkItem(input.parentWorkItemId)!;
       this.insertIntervention({
         sourceKey: `auto_delegation:${existing.id}:run${nextRun}`,
         projectId: parent.projectId,
@@ -3107,6 +3145,9 @@ export class TaskStore {
         chain = this.getDelegationChain(prev.chainId)!;
       }
 
+      const { pending, state } = this.gateDelegationStart(parent, {
+        mode: prev.mode, permission: input.effectivePermissionMode, previous: prev, chainId: prev.chainId, manual: true,
+      });
       this.stmt(`
         UPDATE session_delegations
         SET status = 'cancelled', error = ?, finished_at = ?, delivered_to_parent = 1, delivered_at = ?
@@ -3124,7 +3165,7 @@ export class TaskStore {
         ...(input.targetEffort ? { effort: input.targetEffort } : {}),
         workspaceMode: parent.workspaceMode ?? 'local',
         parentWorkItemId: parent.id,
-      }, at);
+      }, at, undefined, { initialStageStatus: pending ? 'blocked' : 'ready' });
       const childStage = this.listStageTasks(childWorkItemId)[0];
       if (!childStage) throw new WorkItemControlError(500, '未能创建协作子会话阶段');
 
@@ -3133,10 +3174,10 @@ export class TaskStore {
           id, parent_work_item_id, parent_stage_id, parent_attempt, parent_round_number,
           chain_id, chain_seq, depth, child_work_item_id, child_stage_id,
           target_agent_id, target_engine, target_model, effective_permission_mode,
-          mode, title, instruction, trigger_reason, focus_files_json, include_parent_context,
+          mode, title, instruction, trigger_reason, focus_files_json, include_parent_context, start_approval_status,
           continued_from_run, status, delivered_to_parent, before_tree,
           changed_files_count, consecutive_failures, client_request_id, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'queued', 0, ?, 0, 0, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, 0, 0, ?, ?)
       `).run(
         input.newDelegationId, input.parentWorkItemId, input.parentStageId, input.parentAttempt, input.parentRoundNumber ?? prev.parentRoundNumber,
         chain.chainId, prev.chainSeq, childWorkItemId, childStage.id,
@@ -3144,9 +3185,11 @@ export class TaskStore {
         prev.mode, prev.title, prev.instruction, prev.triggerReason ?? null,
         prev.focusFiles?.length ? JSON.stringify(prev.focusFiles) : null,
         prev.includeParentContext ? 1 : 0,
+        pending ? 'pending' : null, pending ? 'waiting_approval' : 'queued',
         input.beforeTree ?? null, input.clientRequestId, at,
       );
 
+      if (prev.mode === 'write') this.writeLegacyStart(input.newDelegationId, state);
       this.insertIntervention({
         sourceKey: `auto_delegation:${input.newDelegationId}:reassign`,
         projectId: parent.projectId,
@@ -3189,15 +3232,27 @@ export class TaskStore {
       }
       const note = input.reason?.trim() ? input.reason.trim().slice(0, 500) : undefined;
       if (input.allow) {
+        if (existing.mode === 'write') {
+          const parent = this.getWorkItem(existing.parentWorkItemId)!;
+          const policy = normalizeCollaborationPolicy(parent.collaboration);
+          const chain = this.getLatestDelegationChain(parent.id);
+          const lifecycle = chain && this.getCollaborationLifecycle(chain.chainId);
+          if (policy.lifecycleMode === 'full_cycle' && lifecycle?.phase === 'awaiting_plan_approval')
+            throw new WorkItemControlError(409, 'PLAN_NOT_APPROVED:请先审批当前执行方案');
+          if (writePlanOf(existing) && !validWritePlan(existing, policy, lifecycle))
+            throw new WorkItemControlError(409, 'PLAN_CHANGED:方案版本或写入范围已变化，请重新委派');
+          if (input.actor === 'core' && (chain?.chainId !== existing.chainId || !canInheritPendingStart(existing, policy, lifecycle)))
+            throw new WorkItemControlError(409, '当前写任务仍需确认');
+        }
         const otherActive = this.listActiveDelegations(existing.parentWorkItemId).filter(d => d.id !== existing.id);
         if (otherActive.some(d => d.mode === 'write' || existing.mode === 'write')) {
           throw new WorkItemControlError(409, 'WRITE_LOCKED:当前已有其他活跃子任务，同一工作区一次只允许执行一个可写子任务');
         }
         this.stmt(`
           UPDATE session_delegations
-          SET status = 'queued', start_approval_status = 'approved', start_approval_reason = ?
+          SET status = 'queued', start_approval_status = ?, start_approval_reason = ?
           WHERE id = ?
-        `).run(note ?? null, existing.id);
+        `).run(input.actor === 'core' ? null : 'approved', note ?? null, existing.id);
         this.stmt(`
           UPDATE stage_tasks
           SET status = 'ready', updated_at = ?
@@ -3207,9 +3262,10 @@ export class TaskStore {
         if (childStage) {
           this.appendEvent('stage_task.updated', { stageTask: childStage }, at);
         }
-        if (existing.task?.recoveryReserved) {
-          this.writeTask(existing.id, { ...existing.task, recoveryReserved: undefined });
+        if (existing.task?.recoveryReserved || existing.task?.waitingForWritePermission) {
+          this.writeTask(existing.id, { ...existing.task, recoveryReserved: undefined, waitingForWritePermission: undefined });
         }
+        if (existing.legacyStart?.waitingForWritePermission) this.writeLegacyStart(existing.id, { writePlan: existing.legacyStart.writePlan });
         out = { delegation: this.getDelegation(existing.id)!, approved: true };
         return;
       }
@@ -3296,6 +3352,7 @@ export class TaskStore {
       deliveredToParent: boolean;
       deliveredAt: string | null;
     }>,
+    options?: { emitWorkItemEvent?: boolean },
   ): DelegationRecord | undefined {
     const sets: string[] = [];
     const values: Array<string | number | null> = [];
@@ -3323,7 +3380,7 @@ export class TaskStore {
     this.transaction(() => {
       this.stmt(`UPDATE session_delegations SET ${sets.join(', ')} WHERE id = ?`).run(...values, id);
       updated = this.getDelegation(id);
-      if (updated) {
+      if (updated && options?.emitWorkItemEvent !== false) {
         const parent = this.getWorkItem(updated.parentWorkItemId);
         if (parent) this.appendEvent('work_item.updated', { workItem: parent }, at);
       }

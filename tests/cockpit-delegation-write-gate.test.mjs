@@ -8,7 +8,7 @@ import { TaskStore } from '../src/task-center/store.ts';
 import { DelegationCoordinator } from '../src/task-center/delegation-coordinator.ts';
 import { sendFileBoxRequest } from '../src/task-center/delegation-ipc.ts';
 
-function setupHarness() {
+function setupHarness(parentPermissionMode = 'auto') {
   const dir = mkdtempSync(join(tmpdir(), 'yanshi-cd2-05-'));
   const { db } = openDatabase(join(dir, 'center.db'));
   let clock = Date.parse('2026-12-08T12:00:00.000Z');
@@ -29,7 +29,7 @@ function setupHarness() {
     title: '红线 6 测试会话',
     goal: '测试自主可写委派门禁与循环熔断',
     requestedAgents: { develop: 'local-agy' },
-    permissionMode: 'bypassPermissions',
+    permissionMode: parentPermissionMode,
     collaboration: { enabled: true, strategy: 'auto', maxDelegationsPerChain: 10 },
   });
   const parentStage = store.listStageTasks(parent.id)[0];
@@ -42,7 +42,7 @@ function setupHarness() {
       parentRoundNumber: 1,
       parentAgentId: 'local-agy',
       parentAgentLabel: 'Antigravity',
-      parentPermissionMode: 'bypassPermissions',
+      parentPermissionMode,
       worktree: dir,
       baseRef: 'tree-base',
       isRunningTurn: parentRunning,
@@ -83,6 +83,17 @@ function setupHarness() {
     },
   };
 }
+
+test('全量：旧版自主写直接启动，仍独占工作区', async t => {
+  const h = setupHarness('bypassPermissions');
+  t.after(h.cleanup);
+  const ipc = { dir: h.attached.collabDir, nonce: h.attached.nonce, stageId: h.attached.stageId };
+  const write = await sendFileBoxRequest(ipc, 'delegate', { to: 'codex', mode: 'write', task: '更新测试' });
+  assert.equal(write.data.status, 'running');
+  assert.equal(write.data.awaitingUserApproval, undefined);
+  assert.deepEqual(h.startedChildren, [write.data.delegationId]);
+  assert.equal((await sendFileBoxRequest(ipc, 'delegate', { to: 'codex', task: '校验' })).code, 'WRITE_LOCKED');
+});
 
 test('CD2-05 Redline 6: autonomous write delegation parks in waiting_approval before launch, survives restart, and launches only after user approval', async () => {
   assert.ok(LATEST_SCHEMA_VERSION >= 65);

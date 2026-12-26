@@ -20,11 +20,34 @@ import type { SessionModelEngine } from './session-model.js';
 import { withSystemProxyEnv } from './system-proxy.js';
 
 export type SkillEngine = SessionModelEngine;
+export const SKILL_SUPPORTED_ENGINES = ['claude-code', 'codex', 'agy'] as const;
+export type NativeSkillEngine = typeof SKILL_SUPPORTED_ENGINES[number];
+export function isSkillSupportedEngine(engine: string): engine is NativeSkillEngine {
+  return engine === 'claude-code' || engine === 'codex' || engine === 'agy';
+}
+
 export type SkillScope = 'project' | 'user' | 'plugin' | 'builtin';
+export type SkillOrigin =
+  | 'user_installed'
+  | 'project_repo'
+  | 'third_party_plugin'
+  | 'agent_builtin'
+  | 'system_managed'
+  | 'armil_bundled'
+  | 'unknown';
 export type SkillToggleCapability =
   | 'native_global'
   | 'cockpit_session'
   | 'menu_hide_only';
+
+/** 管理视图是否应展示该 Skill（Q2=A：隐藏全部 Agent 内置/系统自带、Armil 内置及未知内置来源，保留外部安装、外部插件与项目仓库技能） */
+export function isManagedSkillOrigin(origin: SkillOrigin | undefined, scope: SkillScope): boolean {
+  if (scope === 'builtin') return false;
+  if (origin === 'agent_builtin' || origin === 'system_managed' || origin === 'armil_bundled' || origin === 'unknown') {
+    return false;
+  }
+  return true;
+}
 
 export interface SkillExtraFile {
   relativePath: string;
@@ -46,6 +69,8 @@ export interface DiscoveredSkill {
   description: string;
   shortDescription?: string;
   scope: SkillScope;
+  /** 独立来源分类，用于区分用户外部安装、项目仓库、第三方插件与各类内置/系统自带技能 */
+  origin?: SkillOrigin;
   /** 发现时的路径（目录或 SKILL.md，可能是软链） */
   originPath: string;
   /** realpath 解析后的真实目录（或单文件命令的真实路径） */
@@ -71,6 +96,7 @@ export interface SkillDiagnosticError {
   engine: SkillEngine;
   path: string;
   message: string;
+  origin?: SkillOrigin;
 }
 
 export type SlashCommandCategory = 'ui_submenu' | 'engine_native';
@@ -548,11 +574,57 @@ function matchesSkillPattern(name: string, patterns?: readonly string[]): boolea
 const BUNDLED_COLLAB_SKILLS_DIR = fileURLToPath(new URL('../../agent/skills', import.meta.url));
 const BUNDLED_COLLAB_SKILL_NAMES = ['collab-verify', 'collab-dual-review'] as const;
 
+function isInsideDir(parentDir: string, targetPath: string): boolean {
+  const realParent = safeRealpath(parentDir) ?? resolve(parentDir);
+  const realTarget = safeRealpath(targetPath) ?? resolve(targetPath);
+  const rel = relative(realParent, realTarget);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+function isCodexSystemSkillPath(rawPath: string): boolean {
+  const normalized = rawPath.replace(/\\/g, '/');
+  return /(?:^|\/)\.codex\/skills\/\.system(?:\/|$)/.test(normalized)
+    || /(?:^|\/)skills\/\.system(?:\/|$)/.test(normalized);
+}
+
+function isAgyBuiltinSkillPath(rawPath: string): boolean {
+  const normalized = rawPath.replace(/\\/g, '/');
+  return /(?:^|\/)\.gemini\/antigravity-cli\/builtin\/skills(?:\/|$)/.test(normalized);
+}
+
+function resolveBuiltinOriginOverride(
+  resolvedPath: string,
+  defaultScope: SkillScope,
+  defaultOrigin: SkillOrigin,
+  resolvedEntryPath?: string,
+): { scope: SkillScope; origin: SkillOrigin } {
+  const candidates = resolvedEntryPath && resolvedEntryPath !== resolvedPath
+    ? [resolvedPath, resolvedEntryPath]
+    : [resolvedPath];
+  for (const p of candidates) {
+    if (isInsideDir(BUNDLED_COLLAB_SKILLS_DIR, p)) {
+      return { scope: 'builtin', origin: 'armil_bundled' };
+    }
+    if (isAgyBuiltinSkillPath(p) || isCodexSystemSkillPath(p)) {
+      return { scope: 'builtin', origin: 'agent_builtin' };
+    }
+  }
+  return { scope: defaultScope, origin: defaultOrigin };
+}
+
+function defaultOriginForScope(scope: SkillScope): SkillOrigin {
+  if (scope === 'project') return 'project_repo';
+  if (scope === 'plugin') return 'third_party_plugin';
+  if (scope === 'builtin') return 'agent_builtin';
+  return 'user_installed';
+}
+
 function scanBundledCollabSkills(engine: SkillEngine): DiscoveredSkill[] {
   return scanSkillDirectory({
     engine,
     dir: BUNDLED_COLLAB_SKILLS_DIR,
     scope: 'builtin',
+    origin: 'armil_bundled',
     toggleCapability: engine === 'claude-code' ? 'cockpit_session' : 'menu_hide_only',
     includeOnly: BUNDLED_COLLAB_SKILL_NAMES,
     diagnostics: [],
@@ -577,6 +649,7 @@ function scanSkillDirectory(params: {
   engine: SkillEngine;
   dir: string;
   scope: SkillScope;
+  origin?: SkillOrigin;
   toggleCapability: SkillToggleCapability;
   projectId?: string;
   pluginId?: string;
@@ -585,11 +658,12 @@ function scanSkillDirectory(params: {
   diagnostics: SkillDiagnosticError[];
 }): DiscoveredSkill[] {
   const { engine, dir, scope, toggleCapability, projectId, pluginId, includeOnly, exclude, diagnostics } = params;
+  const origin = params.origin ?? defaultOriginForScope(scope);
   if (!existsSync(dir)) return [];
   let entries;
   try { entries = readdirSync(dir, { withFileTypes: true }); }
   catch (err) {
-    diagnostics.push({ engine, path: dir, message: `无法读取技能目录：${(err as Error).message}` });
+    diagnostics.push({ engine, path: dir, message: `无法读取技能目录：${(err as Error).message}`, origin });
     return [];
   }
 
@@ -605,50 +679,58 @@ function scanSkillDirectory(params: {
     const isSymlink = lst.isSymbolicLink();
     const resolvedDir = safeRealpath(candidateDir);
     if (!resolvedDir) {
-      diagnostics.push({ engine, path: candidateDir, message: '悬空符号链接，目标目录不存在' });
+      diagnostics.push({ engine, path: candidateDir, message: '悬空符号链接，目标目录不存在', origin });
       continue;
     }
     const resolvedStat = safeStat(resolvedDir);
     if (!resolvedStat?.isDirectory()) continue;
 
-    const resolvedSkillMd = join(resolvedDir, 'SKILL.md');
-    if (!existsSync(resolvedSkillMd)) {
-      diagnostics.push({ engine, path: candidateDir, message: '目录缺少 SKILL.md 文件' });
+    const candidateSkillMd = join(resolvedDir, 'SKILL.md');
+    if (!existsSync(candidateSkillMd)) {
+      diagnostics.push({ engine, path: candidateDir, message: '目录缺少 SKILL.md 文件', origin });
       continue;
     }
+    const skillMdLst = safeLstat(candidateSkillMd);
+    const resolvedSkillMd = safeRealpath(candidateSkillMd) ?? candidateSkillMd;
+    const effectiveIsSymlink = isSymlink || Boolean(skillMdLst?.isSymbolicLink());
 
     let raw = '';
     try { raw = readBoundedUtf8Prefix(resolvedSkillMd); }
     catch (err) {
-      diagnostics.push({ engine, path: resolvedSkillMd, message: `无法读取 SKILL.md：${(err as Error).message}` });
+      diagnostics.push({ engine, path: resolvedSkillMd, message: `无法读取 SKILL.md：${(err as Error).message}`, origin });
       continue;
     }
 
+    const effective = resolveBuiltinOriginOverride(resolvedDir, scope, origin, resolvedSkillMd);
+    const effectiveToggle: SkillToggleCapability = effective.origin === 'armil_bundled'
+      ? (engine === 'claude-code' ? 'cockpit_session' : 'menu_hide_only')
+      : toggleCapability;
     const parsed = parseSkillFrontmatter(raw);
     const name = parsed.name || entry.name;
     const description = parsed.description || firstParagraphSnippet(parsed.body) || '（未填写技能描述）';
     const extraFiles = collectExtraFiles(resolvedDir);
     const loadError = parsed.error ?? (!parsed.description ? 'SKILL.md frontmatter 缺少 description 字段' : undefined);
     if (parsed.error) {
-      diagnostics.push({ engine, path: resolvedSkillMd, message: parsed.error });
+      diagnostics.push({ engine, path: resolvedSkillMd, message: parsed.error, origin: effective.origin });
     }
     skills.push({
-      id: makeSkillId(engine, scope, name, candidateDir, pluginId),
+      id: makeSkillId(engine, effective.scope, name, candidateDir, pluginId),
       engine,
       name,
       description,
       ...(parsed.shortDescription ? { shortDescription: parsed.shortDescription } : {}),
       ...(parsed.argumentHint ? { argumentHint: parsed.argumentHint } : {}),
-      scope,
+      scope: effective.scope,
+      origin: effective.origin,
       originPath: candidateDir,
       resolvedPath: resolvedDir,
       entryFilePath: resolvedSkillMd,
-      isSymlink,
+      isSymlink: effectiveIsSymlink,
       ...(projectId ? { projectId } : {}),
       ...(pluginId ? { pluginId } : {}),
       enabled: true,
       hiddenInMenu: false,
-      toggleCapability,
+      toggleCapability: effectiveToggle,
       ...(loadError ? { loadError } : {}),
       ...(extraFiles.length ? { extraFiles } : {}),
     });
@@ -660,12 +742,14 @@ function scanSkillDirectory(params: {
 function scanClaudeCommandsDirectory(params: {
   dir: string;
   scope: SkillScope;
+  origin?: SkillOrigin;
   toggleCapability: SkillToggleCapability;
   projectId?: string;
   pluginId?: string;
   diagnostics: SkillDiagnosticError[];
 }): DiscoveredSkill[] {
   const { dir, scope, toggleCapability, projectId, pluginId, diagnostics } = params;
+  const origin = params.origin ?? defaultOriginForScope(scope);
   if (!existsSync(dir)) return [];
   const skills: DiscoveredSkill[] = [];
   const walk = (current: string, prefixParts: string[], depth: number) => {
@@ -680,7 +764,7 @@ function scanClaudeCommandsDirectory(params: {
       const isSymlink = lst.isSymbolicLink();
       const resolved = safeRealpath(full);
       if (!resolved) {
-        diagnostics.push({ engine: 'claude-code', path: full, message: '悬空符号链接，目标文件不存在' });
+        diagnostics.push({ engine: 'claude-code', path: full, message: '悬空符号链接，目标文件不存在', origin });
         continue;
       }
       const st = safeStat(resolved);
@@ -691,19 +775,21 @@ function scanClaudeCommandsDirectory(params: {
       if (!st?.isFile() || !entry.name.endsWith('.md')) continue;
       let raw = '';
       try { raw = readBoundedUtf8Prefix(resolved); } catch { continue; }
+      const effective = resolveBuiltinOriginOverride(resolved, scope, origin, resolved);
       const parsed = parseSkillFrontmatter(raw);
       const base = entry.name.replace(/\.md$/i, '');
       const defaultName = prefixParts.length ? `${prefixParts.join(':')}:${base}` : base;
       const name = pluginId ? `${pluginId}:${parsed.name || defaultName}` : (parsed.name || defaultName);
       const description = parsed.description || firstParagraphSnippet(parsed.body) || 'Claude 自定义斜杠命令';
-      if (parsed.error) diagnostics.push({ engine: 'claude-code', path: resolved, message: parsed.error });
+      if (parsed.error) diagnostics.push({ engine: 'claude-code', path: resolved, message: parsed.error, origin: effective.origin });
       skills.push({
-        id: makeSkillId('claude-code', scope, name, full, pluginId),
+        id: makeSkillId('claude-code', effective.scope, name, full, pluginId),
         engine: 'claude-code',
         name,
         description,
         ...(parsed.argumentHint ? { argumentHint: parsed.argumentHint } : {}),
-        scope,
+        scope: effective.scope,
+        origin: effective.origin,
         originPath: full,
         resolvedPath: resolved,
         entryFilePath: resolved,
@@ -1007,6 +1093,7 @@ export function scanAgySkills(params: {
     engine: 'agy',
     dir: join(home, '.gemini', 'antigravity-cli', 'builtin', 'skills'),
     scope: 'builtin',
+    origin: 'agent_builtin',
     toggleCapability: 'menu_hide_only',
     diagnostics,
   }));
@@ -1062,7 +1149,7 @@ export function scanClaudeDiskSkills(params: {
   }));
 
   // 3. Claude 已启用插件目录（读取 settings.json enabledPlugins + ~/.claude/plugins/cache 或 installed_plugins.json）
-  const pluginSkills = scanClaudeInstalledPlugins(claudeHome, diagnostics);
+  const { skills: pluginSkills, pluginIds: installedPluginIds } = scanClaudeInstalledPlugins(claudeHome, diagnostics);
   raw.push(...pluginSkills);
 
   // 4. 用 initialize 返回的 commands 补充磁盘未扫描到的插件/用户技能（保留其描述与 argumentHint）
@@ -1076,18 +1163,41 @@ export function scanClaudeDiskSkills(params: {
       if (cmd.argumentHint && !existing.argumentHint) existing.argumentHint = cmd.argumentHint;
       continue;
     }
-    // 跳过内置斜杠命令（没有 (user)/(project)/(plugin) 标记且属于内置/TUI 命令）
     const desc = cmd.description?.trim() ?? '';
+    const isBuiltinTag = /\((?:bundled|builtin|built-in|system)\)\s*$/i.test(desc);
     const isUserTag = /\((?:user|project|plugin:[^)]+)\)\s*$/i.test(desc);
     const hasPluginPrefix = cleanName.includes(':');
-    if (!isUserTag && !hasPluginPrefix) continue;
+    // 保持底层完整发现与基线一致（不丢弃 / 菜单可用命令），仅通过 origin 在管理视图投影层过滤内置项
+    if (!isUserTag && !hasPluginPrefix && !isBuiltinTag) continue;
     if (TUI_ONLY_COMMANDS.has(cleanName.toLowerCase()) || UI_SUBMENU_COMMAND_NAMES.has(cleanName.toLowerCase())) continue;
 
-    const scope: SkillScope = /\(project\)\s*$/i.test(desc)
-      ? 'project'
-      : hasPluginPrefix ? 'plugin' : 'user';
-    const pluginId = hasPluginPrefix ? cleanName.split(':')[0] : undefined;
-    const cleanDesc = desc.replace(/\s*\((?:user|project|plugin:[^)]+)\)\s*$/i, '').trim() || 'Claude 技能';
+    const isExplicitProjectTag = /\(project\)\s*$/i.test(desc);
+    const isExplicitUserTag = /\(user\)\s*$/i.test(desc);
+    const isExplicitPluginTag = /\(plugin:[^)]+\)\s*$/i.test(desc);
+    const pluginPrefix = hasPluginPrefix ? cleanName.split(':')[0] : undefined;
+    const isVerifiedPlugin = Boolean(
+      isExplicitPluginTag
+      || (pluginPrefix && installedPluginIds.has(pluginPrefix)),
+    );
+    const isBuiltinNamespace = Boolean(pluginPrefix && /^(?:claude|builtin|system|internal)$/i.test(pluginPrefix));
+
+    // 明确的 (project) / (user) 来源标记优先于名称中的冒号推断，避免用户自建命名空间命令被误归为未验证插件
+    const scope: SkillScope = isBuiltinTag || (!isExplicitUserTag && !isExplicitProjectTag && isBuiltinNamespace && !isVerifiedPlugin)
+      ? 'builtin'
+      : isExplicitProjectTag
+        ? 'project'
+        : isExplicitUserTag
+          ? 'user'
+          : hasPluginPrefix ? 'plugin' : 'user';
+    const origin: SkillOrigin = scope === 'builtin'
+      ? 'agent_builtin'
+      : scope === 'project'
+        ? 'project_repo'
+        : scope === 'plugin'
+          ? (isVerifiedPlugin ? 'third_party_plugin' : 'unknown')
+          : 'user_installed';
+    const pluginId = scope === 'plugin' ? pluginPrefix : undefined;
+    const cleanDesc = desc.replace(/\s*\((?:user|project|plugin:[^)]+|bundled|builtin|built-in|system)\)\s*$/i, '').trim() || 'Claude 技能';
     const virtualPath = join(claudeHome, 'skills', cleanName);
     deduped.push({
       id: makeSkillId('claude-code', scope, cleanName, virtualPath, pluginId),
@@ -1096,6 +1206,7 @@ export function scanClaudeDiskSkills(params: {
       description: cleanDesc,
       ...(cmd.argumentHint ? { argumentHint: cmd.argumentHint } : {}),
       scope,
+      origin,
       originPath: virtualPath,
       resolvedPath: virtualPath,
       entryFilePath: virtualPath,
@@ -1110,10 +1221,11 @@ export function scanClaudeDiskSkills(params: {
   return { skills: deduped, diagnostics };
 }
 
-function scanClaudeInstalledPlugins(claudeHome: string, diagnostics: SkillDiagnosticError[]): DiscoveredSkill[] {
+function scanClaudeInstalledPlugins(claudeHome: string, diagnostics: SkillDiagnosticError[]): { skills: DiscoveredSkill[]; pluginIds: Set<string> } {
   const out: DiscoveredSkill[] = [];
+  const pluginIds = new Set<string>();
   const installedFile = join(claudeHome, 'plugins', 'installed_plugins.json');
-  if (!existsSync(installedFile)) return out;
+  if (!existsSync(installedFile)) return { skills: out, pluginIds };
   let enabledPlugins: Record<string, boolean> = {};
   try {
     const settings = JSON.parse(readFileSync(join(claudeHome, 'settings.json'), 'utf8')) as { enabledPlugins?: Record<string, boolean> };
@@ -1128,10 +1240,12 @@ function scanClaudeInstalledPlugins(claudeHome: string, diagnostics: SkillDiagno
       const installPath = entries?.[0]?.installPath;
       if (!installPath || !existsSync(installPath)) continue;
       const pluginId = pluginKey.split('@')[0] || pluginKey;
+      pluginIds.add(pluginId);
       out.push(...scanSkillDirectory({
         engine: 'claude-code',
         dir: join(installPath, 'skills'),
         scope: 'plugin',
+        origin: 'third_party_plugin',
         toggleCapability: 'cockpit_session',
         pluginId,
         diagnostics,
@@ -1139,13 +1253,14 @@ function scanClaudeInstalledPlugins(claudeHome: string, diagnostics: SkillDiagno
       out.push(...scanClaudeCommandsDirectory({
         dir: join(installPath, 'commands'),
         scope: 'plugin',
+        origin: 'third_party_plugin',
         toggleCapability: 'cockpit_session',
         pluginId,
         diagnostics,
       }));
     }
   } catch { /* ignore malformed plugin registry */ }
-  return out;
+  return { skills: out, pluginIds };
 }
 
 function applyCodexDisabledConfig(skills: readonly DiscoveredSkill[], env: NodeJS.ProcessEnv): void {
@@ -1227,6 +1342,7 @@ export function scanCodexFallbackDiskSkills(params: {
     engine: 'codex',
     dir: join(codexHome, 'skills', '.system'),
     scope: 'builtin',
+    origin: 'agent_builtin',
     toggleCapability: 'native_global',
     diagnostics,
   }));
@@ -1244,19 +1360,42 @@ export function normalizeCodexSkills(
   const out: DiscoveredSkill[] = [];
   for (const row of rows) {
     if (!row?.name || !row?.path) continue;
-    const scope: SkillScope = row.pluginId
-      ? 'plugin'
-      : row.scope === 'repo'
-        ? 'project'
-        : row.scope === 'system' || row.scope === 'admin'
-          ? 'builtin'
-          : 'user';
     const entryPath = row.path;
     const rawDir = basename(entryPath).toLowerCase() === 'skill.md' ? dirname(entryPath) : entryPath;
     const lst = safeLstat(rawDir);
     const isSymlink = Boolean(lst?.isSymbolicLink() || safeLstat(entryPath)?.isSymbolicLink());
     const resolvedDir = safeRealpath(rawDir) ?? rawDir;
     const resolvedEntry = safeRealpath(entryPath) ?? entryPath;
+
+    // 优先识别 system / admin 与 .system 内置路径，避免带 pluginId 的系统自带技能被误分为第三方插件
+    let scope: SkillScope;
+    let origin: SkillOrigin;
+    if (row.scope === 'admin') {
+      scope = 'builtin';
+      origin = 'system_managed';
+    } else if (row.scope === 'system' || isCodexSystemSkillPath(entryPath) || isCodexSystemSkillPath(resolvedEntry)) {
+      scope = 'builtin';
+      origin = 'agent_builtin';
+    } else if (isInsideDir(BUNDLED_COLLAB_SKILLS_DIR, resolvedDir) || isInsideDir(BUNDLED_COLLAB_SKILLS_DIR, resolvedEntry)) {
+      scope = 'builtin';
+      origin = 'armil_bundled';
+    } else if (isAgyBuiltinSkillPath(resolvedDir) || isAgyBuiltinSkillPath(resolvedEntry)) {
+      scope = 'builtin';
+      origin = 'agent_builtin';
+    } else if (row.pluginId) {
+      scope = 'plugin';
+      origin = 'third_party_plugin';
+    } else if (row.scope === 'repo') {
+      scope = 'project';
+      origin = 'project_repo';
+    } else if (row.scope === 'user') {
+      scope = 'user';
+      origin = 'user_installed';
+    } else {
+      scope = 'user';
+      origin = 'unknown';
+    }
+
     const extraFiles = safeStat(resolvedDir)?.isDirectory() ? collectExtraFiles(resolvedDir) : [];
     const displayName = row.interface?.displayName?.trim() || undefined;
     const shortDescription = row.interface?.shortDescription?.trim() || row.shortDescription?.trim() || undefined;
@@ -1269,6 +1408,7 @@ export function normalizeCodexSkills(
       description: row.description?.trim() || shortDescription || '（未填写技能描述）',
       ...(shortDescription ? { shortDescription } : {}),
       scope,
+      origin,
       originPath: rawDir,
       resolvedPath: resolvedDir,
       entryFilePath: resolvedEntry,
@@ -1566,6 +1706,7 @@ async function probeClaudeCommandsCli(
 }
 
 function watchedSkillPathsForEngine(engine: SkillEngine, env: NodeJS.ProcessEnv, projectDirs: readonly string[]): string[] {
+  if (!isSkillSupportedEngine(engine)) return [];
   const home = env.HOME || homedir();
   const paths: string[] = [];
   if (engine === 'claude-code') {
@@ -1614,6 +1755,48 @@ function skillListVersion(skills: readonly DiscoveredSkill[], diagnostics: reado
   return hashId(JSON.stringify([rows, issues]));
 }
 
+/**
+ * 管理视图投影：不修改底层完整目录缓存，只过滤内置/自带技能与归属内置目录的诊断，
+ * 同时清理指向被隐藏内置项的 shadows 引用（保留运行时完整覆盖语义不变）。
+ */
+function projectManagedView(
+  skills: readonly DiscoveredSkill[],
+  diagnostics: readonly SkillDiagnosticError[],
+): { skills: DiscoveredSkill[]; diagnostics: SkillDiagnosticError[]; version: string } {
+  const visible = skills.filter(skill => isManagedSkillOrigin(skill.origin, skill.scope));
+  const visibleIds = new Set(visible.map(skill => skill.id));
+  const projectedSkills = visible.map(skill => {
+    const nextShadows = skill.shadows?.filter(ref => visibleIds.has(ref.id));
+    const nextShadowedBy = skill.shadowedBy && visibleIds.has(skill.shadowedBy.id) ? skill.shadowedBy : undefined;
+    const clone: DiscoveredSkill = { ...skill };
+    if (nextShadows?.length) clone.shadows = nextShadows;
+    else delete clone.shadows;
+    if (nextShadowedBy) clone.shadowedBy = nextShadowedBy;
+    else delete clone.shadowedBy;
+    return clone;
+  });
+  const projectedDiagnostics = diagnostics.filter(diag => {
+    if (diag.origin === 'agent_builtin' || diag.origin === 'system_managed' || diag.origin === 'armil_bundled') return false;
+    if (isAgyBuiltinSkillPath(diag.path) || isCodexSystemSkillPath(diag.path) || isInsideDir(BUNDLED_COLLAB_SKILLS_DIR, diag.path)) {
+      return false;
+    }
+    return true;
+  });
+  const version = skillListVersion(projectedSkills, projectedDiagnostics);
+  return { skills: projectedSkills, diagnostics: projectedDiagnostics, version };
+}
+
+interface EngineSkillScanEntry {
+  generation: number;
+  fingerprint: string;
+  skills: DiscoveredSkill[];
+  diagnostics: SkillDiagnosticError[];
+  version: string;
+  managedSkills: DiscoveredSkill[];
+  managedDiagnostics: SkillDiagnosticError[];
+  managedVersion: string;
+}
+
 export class LocalSkillCatalog {
   private readonly cacheFile: string;
   private readonly prefsFile: string;
@@ -1622,7 +1805,7 @@ export class LocalSkillCatalog {
   private readonly inflight = new Map<SkillEngine, Promise<void>>();
   private readonly watchedFingerprints = new Map<SkillEngine, string>();
   private readonly debounceTimers = new Map<SkillEngine, ReturnType<typeof setTimeout>>();
-  private readonly scanCache = new Map<string, { generation: number; fingerprint: string; skills: DiscoveredSkill[]; diagnostics: SkillDiagnosticError[]; version: string }>();
+  private readonly scanCache = new Map<string, EngineSkillScanEntry>();
   private catalogGeneration = 0;
   private watchTimer?: ReturnType<typeof setInterval>;
   private monitoredEngines: SkillEngine[] = [];
@@ -1728,7 +1911,7 @@ export class LocalSkillCatalog {
   }
 
   startMonitoring(engines: readonly SkillEngine[], projects: readonly SkillProjectInfo[]): void {
-    this.monitoredEngines = [...new Set(engines)];
+    this.monitoredEngines = [...new Set(engines.filter(isSkillSupportedEngine))];
     this.monitoredProjects = [...projects];
     this.stopped = false;
     const env = this.options.env ?? process.env;
@@ -1788,17 +1971,18 @@ export class LocalSkillCatalog {
   }
 
   async warm(engines: readonly SkillEngine[], projectDir?: string): Promise<void> {
-    const unique = [...new Set(engines)];
+    const unique = [...new Set(engines.filter(isSkillSupportedEngine))];
     await Promise.all(unique.map(engine => this.warmOne(engine, projectDir)));
   }
 
   async refresh(engines: readonly SkillEngine[], projectDir?: string): Promise<void> {
     this.invalidateScanCache();
-    const unique = [...new Set(engines)];
+    const unique = [...new Set(engines.filter(isSkillSupportedEngine))];
     await Promise.all(unique.map(engine => this.warmOne(engine, projectDir, true)));
   }
 
   private async warmOne(engine: SkillEngine, projectDir?: string, explicit = false): Promise<void> {
+    if (!isSkillSupportedEngine(engine)) return;
     if (this.inflight.has(engine)) return this.inflight.get(engine);
     const task = (async () => {
       const env = this.options.env ?? process.env;
@@ -1865,30 +2049,63 @@ export class LocalSkillCatalog {
     return task;
   }
 
-  /** 按引擎实时汇总当前 Skill 与诊断（带目录指纹 + 代际缓存，避免高频 1.5s 轮询阻塞磁盘 I/O）；version 随扫描结果一并缓存 */
+  /** 按引擎实时汇总当前 Skill 与诊断（带目录指纹 + 代际缓存，避免高频 1.5s 轮询阻塞磁盘 I/O）；同时缓存完整目录与管理视图投影 */
   private collectEngineSkills(
     engine: SkillEngine,
     project?: SkillProjectInfo,
     worktree?: string,
     opts?: { fastMemoryOnly?: boolean },
-  ): { skills: DiscoveredSkill[]; diagnostics: SkillDiagnosticError[]; version: string } {
+  ): {
+    skills: DiscoveredSkill[];
+    diagnostics: SkillDiagnosticError[];
+    version: string;
+    managedSkills: DiscoveredSkill[];
+    managedDiagnostics: SkillDiagnosticError[];
+    managedVersion: string;
+  } {
+    if (!isSkillSupportedEngine(engine)) {
+      const emptyVersion = skillListVersion([], []);
+      return {
+        skills: [],
+        diagnostics: [],
+        version: emptyVersion,
+        managedSkills: [],
+        managedDiagnostics: [],
+        managedVersion: emptyVersion,
+      };
+    }
     const env = this.options.env ?? process.env;
     const repoRoot = worktree || project?.workspaceDir;
     const cacheKey = `${engine}|${project?.id ?? ''}|${repoRoot ?? ''}`;
     const cached = this.scanCache.get(cacheKey);
     if (cached && cached.generation === this.catalogGeneration) {
       if (opts?.fastMemoryOnly) {
-        return { skills: cached.skills, diagnostics: cached.diagnostics, version: cached.version };
+        return {
+          skills: cached.skills,
+          diagnostics: cached.diagnostics,
+          version: cached.version,
+          managedSkills: cached.managedSkills,
+          managedDiagnostics: cached.managedDiagnostics,
+          managedVersion: cached.managedVersion,
+        };
       }
       const fp = pathsFingerprint(watchedSkillPathsForEngine(engine, env, repoRoot ? [repoRoot] : []));
       if (cached.fingerprint === fp) {
-        return { skills: cached.skills, diagnostics: cached.diagnostics, version: cached.version };
+        return {
+          skills: cached.skills,
+          diagnostics: cached.diagnostics,
+          version: cached.version,
+          managedSkills: cached.managedSkills,
+          managedDiagnostics: cached.managedDiagnostics,
+          managedVersion: cached.managedVersion,
+        };
       }
     }
 
     const result = this.scanEngineSkillsUncached(engine, env, project, worktree);
     const fingerprint = pathsFingerprint(watchedSkillPathsForEngine(engine, env, repoRoot ? [repoRoot] : []));
     const version = skillListVersion(result.skills, result.diagnostics);
+    const managed = projectManagedView(result.skills, result.diagnostics);
     this.scanCache.delete(cacheKey);
     this.scanCache.set(cacheKey, {
       generation: this.catalogGeneration,
@@ -1896,12 +2113,21 @@ export class LocalSkillCatalog {
       skills: result.skills,
       diagnostics: result.diagnostics,
       version,
+      managedSkills: managed.skills,
+      managedDiagnostics: managed.diagnostics,
+      managedVersion: managed.version,
     });
     if (this.scanCache.size > MAX_SCAN_CACHE_ENTRIES) {
       const oldest = this.scanCache.keys().next().value;
       if (oldest !== undefined) this.scanCache.delete(oldest);
     }
-    return { ...result, version };
+    return {
+      ...result,
+      version,
+      managedSkills: managed.skills,
+      managedDiagnostics: managed.diagnostics,
+      managedVersion: managed.version,
+    };
   }
 
   private scanEngineSkillsUncached(
@@ -1910,6 +2136,9 @@ export class LocalSkillCatalog {
     project?: SkillProjectInfo,
     worktree?: string,
   ): { skills: DiscoveredSkill[]; diagnostics: SkillDiagnosticError[] } {
+    if (!isSkillSupportedEngine(engine)) {
+      return { skills: [], diagnostics: [] };
+    }
     if (engine === 'agy') {
       const scanned = scanAgySkills({ env, project, worktree });
       const merged = deduplicateByResolvedPath([...scanned.skills, ...scanBundledCollabSkills('agy')]);
@@ -1954,10 +2183,15 @@ export class LocalSkillCatalog {
       ),
     );
     const codexHidden = new Set(this.prefs.codexHiddenSkills);
-    const bundledCodex = scanBundledCollabSkills('codex').map(skill => ({
-      ...skill,
-      hiddenInMenu: codexHidden.has(skill.name),
-    }));
+    const applyCodexBundledPrefs = (items: DiscoveredSkill[]): DiscoveredSkill[] => items.map(skill => {
+      if (skill.origin !== 'armil_bundled') return skill;
+      return {
+        ...skill,
+        hiddenInMenu: codexHidden.has(skill.name),
+        toggleCapability: 'menu_hide_only',
+      };
+    });
+    const bundledCodex = scanBundledCollabSkills('codex');
     if (cachedCodex && codexUsableCache) {
       const diagnostics: SkillDiagnosticError[] = [...codexDiagnostics];
       let list = normalizeCodexSkills(cachedCodex.skills, project?.id);
@@ -1967,38 +2201,44 @@ export class LocalSkillCatalog {
         const repoSkills = scanCodexRepoSkills(repoRoot, project?.id, env, diagnostics);
         list = [...repoSkills, ...nonRepo];
       }
-      return { skills: annotateShadowing(deduplicateByResolvedPath([...list, ...bundledCodex])), diagnostics };
+      return { skills: annotateShadowing(applyCodexBundledPrefs(deduplicateByResolvedPath([...list, ...bundledCodex]))), diagnostics };
     }
     const fallback = scanCodexFallbackDiskSkills({ env, project, worktree });
     const diagnostics = deduplicateDiagnostics([...codexDiagnostics, ...fallback.diagnostics]);
-    return { skills: annotateShadowing(deduplicateByResolvedPath([...fallback.skills, ...bundledCodex])), diagnostics };
+    return { skills: annotateShadowing(applyCodexBundledPrefs(deduplicateByResolvedPath([...fallback.skills, ...bundledCodex]))), diagnostics };
   }
 
-  /** 返回供 /api/v1/cockpit 引擎状态卡片使用的轻量计数与目录版本（命中内存缓存时零磁盘 I/O） */
-  engineSkillCounts(engine: SkillEngine, project?: SkillProjectInfo): { skillCount: number; skillErrorCount: number; skillVersion: string } {
-    const { skills, diagnostics, version } = this.collectEngineSkills(engine, project, undefined, { fastMemoryOnly: true });
-    const active = skills.filter(skill => !skill.shadowedBy && skill.enabled && !skill.hiddenInMenu);
-    return { skillCount: active.length, skillErrorCount: diagnostics.length, skillVersion: version };
+  /** 返回供 /api/v1/cockpit 引擎状态卡片使用的轻量计数与目录版本（计数用管理视图口径，skillVersion 沿用完整目录版本以确保 / 菜单缓存零回归） */
+  engineSkillCounts(engine: SkillEngine, project?: SkillProjectInfo): { skillCount: number; skillErrorCount: number; skillVersion: string } | undefined {
+    if (!isSkillSupportedEngine(engine)) return undefined;
+    const { managedSkills, managedDiagnostics, version } = this.collectEngineSkills(engine, project, undefined, { fastMemoryOnly: true });
+    const active = managedSkills.filter(skill => !skill.shadowedBy && skill.enabled && !skill.hiddenInMenu);
+    return { skillCount: active.length, skillErrorCount: managedDiagnostics.length, skillVersion: version };
   }
 
-  /** 返回技能管理页完整快照 */
+  /** 返回技能管理页快照；默认仅返回管理视图投影（隐藏 Agent/系统/Armil 内置技能），传 includeBuiltin: true 可访问底层完整目录 */
   snapshot(params: {
     engines: readonly SkillEngine[];
     projects: readonly SkillProjectInfo[];
     selectedProjectId?: string;
     worktree?: string;
+    includeBuiltin?: boolean;
   }): CockpitSkillsSnapshot {
     const selectedProject = params.projects.find(p => p.id === params.selectedProjectId) ?? params.projects[0];
+    const includeBuiltin = params.includeBuiltin === true;
     const allSkills: DiscoveredSkill[] = [];
     const allDiagnostics: SkillDiagnosticError[] = [];
     const engineMap = {} as Record<SkillEngine, SkillEngineSummary>;
 
-    for (const engine of ['claude-code', 'codex', 'agy'] as SkillEngine[]) {
+    for (const engine of SKILL_SUPPORTED_ENGINES) {
       if (!params.engines.includes(engine)) {
         engineMap[engine] = { counts: { total: 0, enabled: 0, disabled: 0, errors: 0, shadowed: 0 } };
         continue;
       }
-      const { skills, diagnostics, version } = this.collectEngineSkills(engine, selectedProject, params.worktree);
+      const collected = this.collectEngineSkills(engine, selectedProject, params.worktree);
+      const skills = includeBuiltin ? collected.skills : collected.managedSkills;
+      const diagnostics = includeBuiltin ? collected.diagnostics : collected.managedDiagnostics;
+      const version = collected.version;
       allSkills.push(...skills);
       allDiagnostics.push(...diagnostics);
       const cacheEntry = engine === 'codex' ? this.cache.codex : engine === 'claude-code' ? this.cache.claude : this.cache.agy;
@@ -2032,6 +2272,9 @@ export class LocalSkillCatalog {
   /** 返回指定引擎的原生实测命令 + 第一层 UI 联动子菜单命令 */
   commandsForEngine(engine: SkillEngine, scope: 'new' | 'session', sessionRuntimeCommands?: readonly RuntimeCommandInfo[]): SlashCommandDescriptor[] {
     const list: SlashCommandDescriptor[] = [...UI_SUBMENU_COMMANDS];
+    if (!isSkillSupportedEngine(engine)) {
+      return list;
+    }
     if (scope === 'new') {
       if (engine === 'codex') {
         list.push(...CODEX_VERIFIED_NATIVE_COMMANDS.filter(cmd => !cmd.requiresActiveSession));
@@ -2165,7 +2408,7 @@ export class LocalSkillCatalog {
     selectedProjectId?: string;
     worktree?: string;
   }): SkillContentResult {
-    const snap = this.snapshot(params);
+    const snap = this.snapshot({ ...params, includeBuiltin: true });
     const skill = snap.skills.find(candidate => candidate.id === params.skillId);
     if (!skill) throw new SkillCatalogError(404, '找不到指定的技能');
     const rootStat = safeStat(skill.resolvedPath);
@@ -2245,7 +2488,7 @@ export class LocalSkillCatalog {
     selectedProjectId?: string;
     worktree?: string;
   }): Promise<SkillToggleResult> {
-    const snap = this.snapshot(params);
+    const snap = this.snapshot({ ...params, includeBuiltin: true });
     const skill = snap.skills.find(candidate => candidate.id === params.skillId && candidate.engine === params.engine);
     if (!skill) throw new SkillCatalogError(404, '找不到指定的技能');
     const env = this.options.env ?? process.env;
@@ -2259,7 +2502,7 @@ export class LocalSkillCatalog {
         else hidden.add(skill.name);
         this.prefs.codexHiddenSkills = [...hidden].sort();
         this.savePrefs();
-        const refreshed = this.snapshot(params).skills.find(candidate => candidate.id === skill.id) ?? {
+        const refreshed = this.snapshot({ ...params, includeBuiltin: true }).skills.find(candidate => candidate.id === skill.id) ?? {
           ...skill,
           enabled: true,
           hiddenInMenu: !params.enabled,
@@ -2292,7 +2535,7 @@ export class LocalSkillCatalog {
       } else {
         this.invalidateScanCache();
       }
-      const refreshed = this.snapshot(params).skills.find(candidate => candidate.id === skill.id) ?? {
+      const refreshed = this.snapshot({ ...params, includeBuiltin: true }).skills.find(candidate => candidate.id === skill.id) ?? {
         ...skill,
         enabled: result.effectiveEnabled,
         hiddenInMenu: !result.effectiveEnabled,
@@ -2312,7 +2555,7 @@ export class LocalSkillCatalog {
       else next.add(skill.name);
       this.prefs.claudeDisabledSkills = [...next].sort();
       this.savePrefs();
-      const refreshed = this.snapshot(params).skills.find(candidate => candidate.id === skill.id) ?? {
+      const refreshed = this.snapshot({ ...params, includeBuiltin: true }).skills.find(candidate => candidate.id === skill.id) ?? {
         ...skill,
         enabled: params.enabled,
         hiddenInMenu: !params.enabled,
@@ -2332,7 +2575,7 @@ export class LocalSkillCatalog {
     else hidden.add(skill.name);
     this.prefs.agyHiddenSkills = [...hidden].sort();
     this.savePrefs();
-    const refreshed = this.snapshot(params).skills.find(candidate => candidate.id === skill.id) ?? {
+    const refreshed = this.snapshot({ ...params, includeBuiltin: true }).skills.find(candidate => candidate.id === skill.id) ?? {
       ...skill,
       enabled: true,
       hiddenInMenu: !params.enabled,

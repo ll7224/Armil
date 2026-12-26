@@ -297,33 +297,40 @@ test('LocalSkillCatalog skill versions follow catalog content, not routine probe
   t.after(() => catalog.stop());
 
   const initial = catalog.engineSkillCounts('claude-code', project);
-  // 2 个用户技能 + 2 个随仓库内置协作技能（collab-verify / collab-dual-review）
-  assert.equal(initial.skillCount, 4);
-  assert.match(initial.skillVersion, /^[0-9a-f]{12}$/);
-  assert.equal(catalog.engineSkillCounts('claude-code', project).skillVersion, initial.skillVersion, 'same content keeps the same version');
+  // 管理视图仅统计用户外部安装/插件/项目技能（2 个用户技能；随仓库内置协作技能 collab-verify / collab-dual-review 不计入管理页）
+  assert.equal(initial?.skillCount, 2);
+  assert.match(initial?.skillVersion ?? '', /^[0-9a-f]{12}$/);
+  assert.equal(catalog.engineSkillCounts('claude-code', project)?.skillVersion, initial?.skillVersion, 'same content keeps the same version');
+  // 非三家扩展引擎不误套 agy / codex 技能目录，返回 undefined
+  assert.equal(catalog.engineSkillCounts('cursor', project), undefined);
 
   // 技能页快照与轮询同口径；未配置的引擎不带版本
   const snap = catalog.snapshot({ engines: ['claude-code'], projects: [project], selectedProjectId: 'p1' });
-  assert.equal(snap.engines['claude-code'].skillVersion, initial.skillVersion);
+  assert.equal(snap.engines['claude-code'].skillVersion, initial?.skillVersion);
   assert.equal(snap.engines.codex.skillVersion, undefined);
+  assert.equal(snap.skills.some(s => s.scope === 'builtin' || s.name === 'collab-verify' || s.name === 'collab-dual-review'), false);
+  // 完整底层目录与 / 补全菜单仍保留内置协作技能（Q3=A）
+  const fullSnap = catalog.snapshot({ engines: ['claude-code'], projects: [project], selectedProjectId: 'p1', includeBuiltin: true });
+  assert.ok(fullSnap.skills.some(s => s.name === 'collab-verify' && s.origin === 'armil_bundled'));
+  assert.ok(catalog.slashCatalog({ engine: 'claude-code', scope: 'session', project }).skills.some(s => s.name === 'collab-verify'));
 
   // 例行探测只刷新探测时间，没发现新内容时版本不变（桌面端不会白白重拉）
   await catalog.refresh(['claude-code'], repoDir);
   assert.equal(probes, 1);
   assert.ok(catalog.snapshot({ engines: ['claude-code'], projects: [project], selectedProjectId: 'p1' }).engines['claude-code'].probedAt);
-  assert.equal(catalog.engineSkillCounts('claude-code', project).skillVersion, initial.skillVersion);
+  assert.equal(catalog.engineSkillCounts('claude-code', project)?.skillVersion, initial?.skillVersion);
 
   // 卸载一个技能目录：监视器发现后，轮询读到的版本随之改变
   catalog.startMonitoring(['claude-code'], [project]);
   rmSync(join(home, '.claude', 'skills', 'remove-me'), { recursive: true, force: true });
   let next = initial;
   const deadline = Date.now() + 5000;
-  while (next.skillVersion === initial.skillVersion && Date.now() < deadline) {
+  while (next?.skillVersion === initial?.skillVersion && Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 20));
     next = catalog.engineSkillCounts('claude-code', project);
   }
-  assert.notEqual(next.skillVersion, initial.skillVersion);
-  assert.equal(next.skillCount, 3);
+  assert.notEqual(next?.skillVersion, initial?.skillVersion);
+  assert.equal(next?.skillCount, 1);
 });
 
 test('Codex skill UserInput serialization, review target parsing, and maintenance command event isolation', t => {
@@ -504,8 +511,8 @@ test('cockpit skills & slash HTTP API serves inventory, content sandbox, toggle,
   assert.equal(cockpitRes.status, 200);
   const cockpitBody = CockpitSchema.parse(await cockpitRes.json());
   const claudeEngine = cockpitBody.engines?.find(e => e.engine === 'claude-code');
-  // 1 个用户技能（grill-me）+ 2 个随仓库内置协作技能
-  assert.equal(claudeEngine?.skillCount, 3);
+  // 管理视图仅计入外部安装/插件/项目技能（1 个用户技能 grill-me；内置协作技能不计入管理页角标）
+  assert.equal(claudeEngine?.skillCount, 1);
   assert.match(claudeEngine?.skillVersion ?? '', /^[0-9a-f]{12}$/);
 
   // 2. GET /api/v1/cockpit/skills（默认驾驶舱项目时，快照里的目录版本与轮询同口径）
@@ -548,7 +555,7 @@ test('cockpit skills & slash HTTP API serves inventory, content sandbox, toggle,
   // 关闭技能后，轮询带回的目录版本随之改变（桌面端据此重拉技能页与 `/` 浮层）
   const cockpitAfterToggle = CockpitSchema.parse(await (await fetch(`${baseUrl}/api/v1/cockpit`, { headers })).json());
   const claudeAfterToggle = cockpitAfterToggle.engines?.find(e => e.engine === 'claude-code');
-  assert.equal(claudeAfterToggle?.skillCount, 2);
+  assert.equal(claudeAfterToggle?.skillCount, 0);
   assert.notEqual(claudeAfterToggle?.skillVersion, claudeEngine.skillVersion);
 
   // 6. POST /api/v1/cockpit/skills/refresh
@@ -986,10 +993,13 @@ test('resolveCodexBinary prefers newest Codex CLI across nvm/standalone/desktop 
   await catalogFallback.warm(['codex'], fbRepo);
 
   const fbSnap = catalogFallback.snapshot({ engines: ['codex'], projects: [fbProject], selectedProjectId: 'fb' });
-  assert.ok(fbSnap.skills.some(s => s.engine === 'codex' && s.name === 'repo-agents-skill' && s.scope === 'project'));
-  assert.ok(fbSnap.skills.some(s => s.engine === 'codex' && s.name === 'repo-codex-skill' && s.scope === 'project'));
-  assert.ok(fbSnap.skills.some(s => s.engine === 'codex' && s.name === 'enabled-user-skill' && s.scope === 'user' && s.enabled));
-  assert.ok(fbSnap.skills.some(s => s.engine === 'codex' && s.name === 'builtin-system-skill' && s.scope === 'builtin'));
+  assert.ok(fbSnap.skills.some(s => s.engine === 'codex' && s.name === 'repo-agents-skill' && s.scope === 'project' && s.origin === 'project_repo'));
+  assert.ok(fbSnap.skills.some(s => s.engine === 'codex' && s.name === 'repo-codex-skill' && s.scope === 'project' && s.origin === 'project_repo'));
+  assert.ok(fbSnap.skills.some(s => s.engine === 'codex' && s.name === 'enabled-user-skill' && s.scope === 'user' && s.origin === 'user_installed' && s.enabled));
+  // 管理视图隐藏内置 .system 技能，但完整目录与 / 补全菜单仍完整保留（Q2=A, Q3=A）
+  assert.equal(fbSnap.skills.some(s => s.engine === 'codex' && s.name === 'builtin-system-skill'), false);
+  const fbFullSnap = catalogFallback.snapshot({ engines: ['codex'], projects: [fbProject], selectedProjectId: 'fb', includeBuiltin: true });
+  assert.ok(fbFullSnap.skills.some(s => s.engine === 'codex' && s.name === 'builtin-system-skill' && s.scope === 'builtin' && s.origin === 'agent_builtin'));
   const disabledLink = fbSnap.skills.find(s => s.engine === 'codex' && s.name === 'disabled-link-skill');
   assert.ok(disabledLink, 'symlinked skill discovered in fallback');
   assert.equal(disabledLink.enabled, false, 'symlinked skill respects [[skills.config]] disabled path in config.toml');
@@ -999,6 +1009,7 @@ test('resolveCodexBinary prefers newest Codex CLI across nvm/standalone/desktop 
   );
   const fbSlash = catalogFallback.slashCatalog({ engine: 'codex', scope: 'session', project: fbProject });
   assert.ok(fbSlash.skills.some(s => s.name === 'enabled-user-skill'));
+  assert.ok(fbSlash.skills.some(s => s.name === 'builtin-system-skill'), 'slash catalog preserves built-in skills per Q3=A');
   assert.equal(fbSlash.skills.some(s => s.name === 'disabled-link-skill'), false);
 
   // 对照：若 skills/list 无报错且确实为空，不应伪造回落技能
@@ -1009,7 +1020,9 @@ test('resolveCodexBinary prefers newest Codex CLI across nvm/standalone/desktop 
   t.after(() => catalogEmptyOk.stop());
   await catalogEmptyOk.warm(['codex'], fbRepo);
   const emptySnap = catalogEmptyOk.snapshot({ engines: ['codex'], projects: [fbProject], selectedProjectId: 'fb' });
-  const nonBundled = emptySnap.skills.filter(s => s.name !== 'collab-verify' && s.name !== 'collab-dual-review');
+  assert.equal(emptySnap.skills.length, 0);
+  const emptyFullSnap = catalogEmptyOk.snapshot({ engines: ['codex'], projects: [fbProject], selectedProjectId: 'fb', includeBuiltin: true });
+  const nonBundled = emptyFullSnap.skills.filter(s => s.name !== 'collab-verify' && s.name !== 'collab-dual-review');
   assert.equal(nonBundled.length, 0);
   assert.equal(emptySnap.diagnostics.length, 0);
 });
@@ -1277,4 +1290,133 @@ test('Claude local commands without an input echo bind to their inbox commands a
   const ended = buildSessionSystemEvents('claude-code', log, entries, 5, parsed.rounds, true);
   assert.deepEqual(ended.map(event => [event.seq, event.status, event.summary]), [[2, 'ok', '已获取上下文占用'], [3, 'ok', '已压缩上下文'], [5, 'failed', '压缩上下文失败']]);
   assert.equal(ended[2].detail, '会话在命令完成前已结束');
+});
+
+test('LocalSkillCatalog management projection excludes all agent/system/Armil builtins while keeping full catalog, slash menu, and non-native engine guard', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'skills-projection-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+
+  const home = join(root, 'home');
+  const dataDir = join(root, 'data');
+  const repoDir = join(root, 'repo');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
+
+  // 1. agy builtin + 坏内置诊断 + 用户软链到 builtin 目录 + 外部安装 + 项目技能
+  const agyBuiltinDir = writeSkill(join(home, '.gemini', 'antigravity-cli', 'builtin', 'skills'), 'agy-guide', 'Antigravity builtin guide');
+  mkdirSync(join(home, '.gemini', 'antigravity-cli', 'builtin', 'skills', 'broken-builtin'), { recursive: true });
+  writeSkill(join(home, '.agents', 'skills'), 'external-tdd', 'External TDD skill');
+  symlinkSync(agyBuiltinDir, join(home, '.agents', 'skills', 'linked-builtin'));
+  // 同名用户技能覆盖 agy 内置技能，检验投影清理 shadows 不改底层缓存
+  writeSkill(join(home, '.gemini', 'config', 'skills'), 'agy-guide', 'User override guide');
+  writeSkill(join(repoDir, '.agents', 'skills'), 'repo-release', 'Project release skill');
+
+  // 2. Claude 外部插件 + 用户技能 + initCommands 中的 bundled/builtin/未验证命令
+  const pluginRoot = join(home, '.claude', 'plugins', 'cache', 'ext-plug');
+  writeSkill(join(pluginRoot, 'skills'), 'ext-plug:deploy', 'External plugin skill');
+  mkdirSync(join(home, '.claude', 'plugins'), { recursive: true });
+  writeFileSync(
+    join(home, '.claude', 'plugins', 'installed_plugins.json'),
+    JSON.stringify({ plugins: { 'ext-plug@market': [{ installPath: pluginRoot }] } }),
+  );
+  writeSkill(join(home, '.claude', 'skills'), 'claude-ext', 'Claude user external skill');
+
+  // 3. Codex：system/admin 带 pluginId 仍判 builtin；user/repo/第三方 plugin 保留
+  const codexUser = writeSkill(join(home, '.codex', 'skills'), 'codex-ext', 'Codex external skill');
+  const codexSys = writeSkill(join(home, '.codex', 'skills', '.system'), 'skill-creator', 'Codex bundled system skill');
+
+  const project = { id: 'p1', name: '偃师', workspaceDir: repoDir };
+  const catalog = new LocalSkillCatalog(dataDir, {
+    env: { HOME: home },
+    probeCodex: async () => ({
+      skills: [
+        { name: 'codex-ext', description: 'Codex external skill', path: join(codexUser, 'SKILL.md'), scope: 'user', enabled: true },
+        { name: 'skill-creator', description: 'Codex bundled system skill', path: join(codexSys, 'SKILL.md'), scope: 'system', pluginId: 'openai-bundled', enabled: true },
+        { name: 'admin-policy', description: 'Admin enforced skill', path: join(codexSys, 'SKILL.md'), scope: 'admin', pluginId: 'enterprise', enabled: true },
+        { name: 'community-helper', description: 'Third-party plugin skill', path: join(codexUser, 'SKILL.md'), scope: 'user', pluginId: 'community-pack', enabled: true },
+      ],
+      errors: [],
+    }),
+    probeClaude: async () => ({
+      commands: [
+        { name: 'simplify', description: 'Simplify code (bundled)' },
+        { name: 'claude:internal-helper', description: 'Built-in namespaced helper' },
+        { name: 'mystery:unverified', description: 'Unverified namespace command' },
+        { name: 'myns:user-helper', description: 'User custom namespaced command (user)' },
+        { name: 'ext-plug:extra', description: 'Verified plugin command (plugin:ext-plug)' },
+      ],
+    }),
+  });
+  t.after(() => catalog.stop());
+
+  await catalog.warm(['claude-code', 'codex', 'agy', 'cursor', 'opencode'], repoDir);
+
+  const managed = catalog.snapshot({ engines: ['claude-code', 'codex', 'agy'], projects: [project], selectedProjectId: 'p1' });
+  const full = catalog.snapshot({ engines: ['claude-code', 'codex', 'agy'], projects: [project], selectedProjectId: 'p1', includeBuiltin: true });
+
+  // 管理视图彻底排除全部 builtin / system / Armil 内置 / 软链指向内置 / 未验证命名空间
+  assert.equal(managed.skills.some(s => s.scope === 'builtin'), false);
+  assert.equal(managed.skills.some(s => s.name === 'collab-verify' || s.name === 'collab-dual-review'), false);
+  assert.equal(managed.skills.some(s => s.name === 'linked-builtin'), false, 'symlink pointing to builtin dir must be excluded from management');
+  assert.equal(managed.skills.some(s => s.name === 'skill-creator' || s.name === 'admin-policy'), false, 'Codex system/admin with pluginId must still be excluded');
+  assert.equal(managed.skills.some(s => s.name === 'simplify' || s.name === 'claude:internal-helper' || s.name === 'mystery:unverified'), false);
+  assert.equal(managed.diagnostics.some(d => d.path.includes('broken-builtin')), false, 'builtin directory diagnostics hidden from management view');
+
+  // 管理视图保留：用户全局外部安装 + 第三方插件 + 项目仓库技能
+  assert.ok(managed.skills.some(s => s.engine === 'agy' && s.name === 'external-tdd' && s.origin === 'user_installed'));
+  assert.ok(managed.skills.some(s => s.engine === 'agy' && s.name === 'repo-release' && s.origin === 'project_repo'));
+  assert.ok(managed.skills.some(s => s.engine === 'claude-code' && s.name === 'claude-ext' && s.origin === 'user_installed'));
+  assert.ok(managed.skills.some(s => s.engine === 'claude-code' && s.name === 'myns:user-helper' && s.origin === 'user_installed' && s.scope === 'user'), 'P2-R06: explicit (user) tag beats colon plugin inference');
+  assert.ok(managed.skills.some(s => s.engine === 'claude-code' && s.name === 'ext-plug:deploy' && s.origin === 'third_party_plugin'));
+  assert.ok(managed.skills.some(s => s.engine === 'claude-code' && s.name === 'ext-plug:extra' && s.origin === 'third_party_plugin'));
+  assert.ok(managed.skills.some(s => s.engine === 'codex' && s.name === 'codex-ext' && s.origin === 'user_installed'));
+  assert.ok(managed.skills.some(s => s.engine === 'codex' && s.name === 'community-helper' && s.origin === 'third_party_plugin'));
+
+  // 投影清理 shadows 引用但不污染完整底层缓存
+  const managedOverride = managed.skills.find(s => s.engine === 'agy' && s.name === 'agy-guide');
+  assert.ok(managedOverride);
+  assert.equal(managedOverride.shadows, undefined, 'shadows pointing only to hidden builtins are pruned in managed view');
+  const fullOverride = full.skills.find(s => s.engine === 'agy' && s.name === 'agy-guide' && s.scope === 'user');
+  assert.ok(fullOverride?.shadows?.some(ref => ref.scope === 'builtin'), 'full cached catalog retains intact shadowing metadata');
+
+  // / 菜单保持现状可用（含内置技能，Q3=A；含 Claude bundled 与命名空间命令基线零回归）
+  const agySlash = catalog.slashCatalog({ engine: 'agy', scope: 'session', project });
+  assert.ok(agySlash.skills.some(s => s.name === 'collab-verify'));
+  const codexSlash = catalog.slashCatalog({ engine: 'codex', scope: 'session', project });
+  assert.ok(codexSlash.skills.some(s => s.name === 'skill-creator'));
+  const claudeSlash = catalog.slashCatalog({ engine: 'claude-code', scope: 'session', project });
+  assert.ok(claudeSlash.skills.some(s => s.name === 'simplify'), 'Claude (bundled) command stays available in / menu');
+  assert.ok(claudeSlash.skills.some(s => s.name === 'claude:internal-helper'), 'Claude namespaced command stays available in / menu');
+
+  // P1-12: 仅禁用 Codex 内置技能时，轮询 skillVersion（完整目录口径）必须变化以驱逐桌面 / 菜单缓存
+  const beforeVer = catalog.engineSkillCounts('codex', project)?.skillVersion;
+  const fullCollab = full.skills.find(s => s.engine === 'codex' && s.name === 'collab-verify');
+  assert.ok(fullCollab);
+  await catalog.toggleSkill({ engine: 'codex', skillId: fullCollab.id, enabled: false, engines: ['claude-code', 'codex', 'agy'], projects: [project], selectedProjectId: 'p1' });
+  const afterVer = catalog.engineSkillCounts('codex', project)?.skillVersion;
+  assert.notEqual(afterVer, beforeVer, 'toggling builtin skill must invalidate engineSkillCounts().skillVersion for / menu');
+
+  // P2-01: 仅 SKILL.md 软链接到 Armil 内置技能，仍判 armil_bundled（隐藏于管理视图，且继承 codexHiddenSkills 偏好）
+  const entryLinkDir = join(home, '.codex', 'skills', 'alias-verify');
+  mkdirSync(entryLinkDir, { recursive: true });
+  symlinkSync(join(process.cwd(), 'agent', 'skills', 'collab-verify', 'SKILL.md'), join(entryLinkDir, 'SKILL.md'));
+  const claudeCmdDir = join(home, '.claude', 'commands');
+  mkdirSync(claudeCmdDir, { recursive: true });
+  symlinkSync(join(process.cwd(), 'agent', 'skills', 'collab-verify', 'SKILL.md'), join(claudeCmdDir, 'alias-cmd.md'));
+
+  const catalogDisk = new LocalSkillCatalog(dataDir, { env: { HOME: home } });
+  t.after(() => catalogDisk.stop());
+  const managedDisk = catalogDisk.snapshot({ engines: ['claude-code', 'codex'], projects: [project], selectedProjectId: 'p1' });
+  assert.equal(managedDisk.skills.some(s => s.originPath === entryLinkDir), false, 'SKILL.md symlink to armil builtin must be hidden from management view');
+  assert.equal(managedDisk.skills.some(s => s.originPath === join(claudeCmdDir, 'alias-cmd.md')), false, 'Claude command symlink to armil builtin must be hidden from management view');
+  const fullDisk = catalogDisk.snapshot({ engines: ['codex'], projects: [project], selectedProjectId: 'p1', includeBuiltin: true });
+  const linkedVerify = fullDisk.skills.find(s => s.engine === 'codex' && s.name === 'collab-verify');
+  assert.equal(linkedVerify?.hiddenInMenu, true, 'bundled skill hidden preference must apply even when discovered via symlink alias');
+
+  // 非三家引擎守卫：不落入 agy/codex 分支
+  assert.equal(catalog.engineSkillCounts('cursor', project), undefined);
+  assert.equal(catalog.engineSkillCounts('opencode', project), undefined);
+  const cursorSlash = catalog.slashCatalog({ engine: 'cursor', scope: 'session', project });
+  assert.deepEqual(cursorSlash.skills, []);
+  assert.deepEqual(cursorSlash.commands.map(c => c.name), ['model', 'effort', 'mode']);
 });

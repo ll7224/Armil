@@ -1,6 +1,7 @@
 /** 驾驶舱的按轮会话：同一份原始 CLI 日志同时支持重放与实时阅读。 */
 import { TurnTracker, type InboxEntry } from './live-input.js';
 import type { AttachmentMeta } from './attachments.js';
+import { cloneReplayStep, setStepOutput } from './session-replay-cache.js';
 
 export const SESSION_STATUS_PROMPT = '停下来时最后一行写 `状态：完成` 或 `状态：等你回答`。';
 /** Codex 线程级 developerInstructions 使用的状态约定：允许目标模式下持续自主续跑，不在单轮结束时过早放弃目标。 */
@@ -222,6 +223,8 @@ export interface SessionStep {
   text?: string;
   input?: Record<string, unknown>;
   output?: string;
+  /** 为 true 表示服务端回放层已截断超长输出，完整内容仅保存在本地磁盘日志 */
+  outputTruncated?: boolean;
   status?: 'running' | 'ok' | 'failed';
 }
 export interface SessionInputSkill {
@@ -704,7 +707,7 @@ export function cloneSessionRound(round: SessionRound): SessionRound {
   return {
     ...round,
     inputs: round.inputs.map(input => ({ ...input })),
-    steps: round.steps.map(step => ({ ...step })),
+    steps: round.steps.map(cloneReplayStep),
     ...(round.error ? { error: { ...round.error, ...(round.error.retrySource ? { retrySource: { ...round.error.retrySource } } : {}) } } : {}),
   };
 }
@@ -862,6 +865,22 @@ function extractClaudeUserText(message: unknown): string {
     .filter((block): block is { type?: unknown; text?: unknown } => Boolean(block && typeof block === 'object' && (block as { type?: unknown }).type === 'text' && typeof (block as { text?: unknown }).text === 'string'))
     .map(block => block.text as string)
     .join('\n');
+}
+
+/** 只识别原生目标回执；工具返回和普通 assistant 文本不触发即时推送。 */
+export function isClaudeGoalBoundary(event: Record<string, unknown>): boolean {
+  if (event?.type === 'system' && (event.subtype === 'notification' || event.subtype === 'informational')) {
+    const notice = typeof event.message === 'string' ? event.message : event.content;
+    return typeof notice === 'string' && Boolean(parseClaudeGoalPausedNotification(notice));
+  }
+  if (event?.type === 'user') {
+    const text = extractClaudeUserText(event.message);
+    return Boolean(text && (parseClaudeStopHookFeedback(text) || parseClaudeGoalStdout(text)));
+  }
+  if (event?.type !== 'assistant') return false;
+  if (typeof event.local_command_source === 'string') return Boolean(parseClaudeGoalStdout(event.local_command_source));
+  return (event.message as { model?: string } | undefined)?.model === '<synthetic>'
+    && Boolean(parseClaudeGoalStdout(extractClaudeUserText(event.message)));
 }
 
 function isSyntheticClaudeUserEvent(event: { isMeta?: unknown; isCompactSummary?: unknown; isVisibleInTranscriptOnly?: unknown; isSynthetic?: unknown }): boolean {
@@ -1423,8 +1442,8 @@ class ClaudeReplayParser implements IncrementalReplayParser {
             if (this.retiredToolIds.has(block.tool_use_id)) this.forceReparse = true;
             continue;
           }
-          step.output = typeof block.content === 'string' ? block.content : JSON.stringify(block.content ?? '');
           step.status = block.is_error ? 'failed' : 'ok';
+          setStepOutput(step, typeof block.content === 'string' ? block.content : JSON.stringify(block.content ?? ''));
         }
       } else if (event.type === 'assistant' && Array.isArray(event.message?.content)) {
         const isSynthetic = typeof event.local_command_source === 'string' || event.message?.model === '<synthetic>';
@@ -2023,8 +2042,8 @@ export function parseClaudeProjectRounds(log: string, sessionId: string, after?:
           if (block.type !== 'tool_result' || typeof block.tool_use_id !== 'string') continue;
           sawToolResult = true;
           const step = tools.get(block.tool_use_id); if (!step) continue;
-          step.output = typeof block.content === 'string' ? block.content : JSON.stringify(block.content ?? '');
           step.status = block.is_error ? 'failed' : 'ok';
+          setStepOutput(step, typeof block.content === 'string' ? block.content : JSON.stringify(block.content ?? ''));
         }
         if (sawToolResult && Number.isFinite(tsMs)) currentReqStartMs = tsMs;
         continue;

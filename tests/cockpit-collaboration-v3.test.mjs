@@ -50,11 +50,12 @@ function fixture(t, policy = {}, routes = [relay, sibling, official, second], go
     listAgents: () => [...new Map(routes.map(r => [r.agentId, { id: r.agentId, engine: r.engine, name: r.name, projectIds: ['demo'], permissionMode: 'auto' }])).values()],
     listRoutes: () => h.routes,
     getParentContext: () => ({ parentStageId: stageId, parentAttempt: 1, parentRoundNumber: 1, parentAgentId: 'main', parentAgentLabel: '主会话',
-      parentPermissionMode: 'auto', worktree: dir, isRunningTurn: h.running, goalActive: h.goalActive }),
+      parentPermissionMode: h.permission ?? 'auto', worktree: dir, isRunningTurn: h.running, goalActive: h.goalActive }),
     captureWorktreeTree: () => h.tree,
     diffWorktreeFiles: (_w, a, b) => a === b ? [] : [{ path: 'index.ts' }],
     startChildSession: d => { store.claimStage(d.childStageId, 'fake', 30000, d.targetAgentId); started.push(d); },
     continueChildSession: d => { started.push(d); },
+    syncChildPermissionMode: d => h.onSync?.(d),
     stopChildSession: async d => { stopped.push(d); await h.onStop?.(d); },
     inspectChildAfterRestart: d => h.inspect?.(d) ?? { alive: true },
     listChildPendingApprovals: () => h.pending,
@@ -449,6 +450,146 @@ test('AC-04: retry backoff ignores late success; 2nd consecutive failure trips c
   assert.equal(blocked.blockedReason, 'consecutive_failures');
   assert.deepEqual(blocked.blockedDelegationIds, [nd.id]);
 });
+
+test('全量：自动写、复检、补派、自动接力和改派都跟随当前主会话', async t => {
+  const h = fixture(t);
+  h.permission = 'bypassPermissions';
+  const first = await h.start({ mode: 'write' });
+  assert.equal(first.status, 'running');
+  await h.settle(first, success);
+  const cont = await h.start({ continueDelegationId: first.id, evidence: '追加边界检查' });
+  assert.equal(cont.status, 'running');
+  assert.equal(h.started.length, 2);
+  await h.settle(cont, { ...success, execution: { ...execution, inputSeq: 2 } });
+  const manual = await h.c.dispatchManualDelegations(h.parent.id, { targetAgentId: 'codex', mode: 'write', task: '修改测试' });
+  const d = manual.delegations[0];
+  assert.equal(d.status, 'running');
+  await h.c.control(d.id, approval(d, 'reassign', { routeId: 'second' }));
+  assert.equal(h.get(d).status, 'running');
+  assert.equal(h.started.length, 4);
+  const relay = fixture(t);
+  relay.permission = 'bypassPermissions';
+  const w = await relay.start({ mode: 'write' });
+  await relay.settle(w, failure());
+  assert.equal(relay.get(w).task.attemptNo, 2);
+  assert.equal(relay.started.length, 2);
+});
+
+test('切档：普通待写跨重启仅释放一次，停止期间降档不沿用授权', async t => {
+  const h = fixture(t);
+  h.permission = 'default';
+  const d = await h.start({ mode: 'write' });
+  assert.equal(d.startApprovalStatus, 'pending');
+  await h.restart();
+  h.permission = 'bypassPermissions';
+  await Promise.all([1, 2].map(() => h.c.syncChildPermissionsFromParent(h.parent.id, h.permission)));
+  assert.equal(h.started.length, 1);
+  assert.equal(h.get(d).startApprovalStatus, undefined);
+  h.onStop = () => { h.permission = 'auto'; };
+  const changed = await h.c.control(d.id, approval(h.get(d), 'reassign', { routeId: 'second' }));
+  assert.equal(changed.startApprovalStatus, 'pending');
+  assert.equal(h.started.length, 1);
+  await h.c.control(d.id, approval(changed, 'cancel'));
+  h.permission = 'bypassPermissions';
+  await h.c.syncChildPermissionsFromParent(h.parent.id, h.permission);
+  assert.equal(h.started.length, 1);
+});
+
+test('全量不冲销指定的下一次、逐次、指定模型确认，也不接管用户控制的任务', async t => {
+  for (const confirmation of ['next', 'always', 'model']) {
+    const h = fixture(t, { confirmation, confirmModels: ['a'] });
+    h.permission = 'bypassPermissions';
+    const d = await h.start({ mode: 'write' });
+    assert.equal(d.startApprovalStatus, 'pending', confirmation);
+    await h.c.syncChildPermissionsFromParent(h.parent.id, h.permission);
+    assert.equal(h.started.length, 0);
+    await h.c.control(d.id, approval(d, 'reassign', { routeId: 'second' }));
+    assert.equal(h.get(d).startApprovalStatus, 'pending');
+  }
+  const h = fixture(t);
+  const d = await h.start({ mode: 'write' });
+  await h.c.control(d.id, approval(d, 'takeover'));
+  h.permission = 'bypassPermissions';
+  await h.c.syncChildPermissionsFromParent(h.parent.id, h.permission);
+  assert.equal(h.started.length, 0);
+  await h.c.control(d.id, approval(h.get(d), 'handback'));
+  assert.equal(h.started.length, 1);
+});
+
+test('全量下普通澄清交回主控，重复提问续接仍计入熔断', async t => {
+  const h = fixture(t);
+  h.permission = 'bypassPermissions';
+  const d = await h.start();
+  for (let i = 1; i <= 4; i++) {
+    await h.settle(d, { sessionState: 'question', conclusion: '请选择执行方向', execution: { ...execution, inputSeq: i } });
+    assert.equal(h.get(d).status, 'needs_clarification');
+    assert.match(h.deliveries.at(-1).text, /不要转发普通选择题/);
+    const result = await h.delegate({ continueDelegationId: d.id, task: '采用默认方案' });
+    if (i < 4) assert.equal(result.ok, true, result.error);
+    else assert.equal(result.code, 'LOOP_DETECTED');
+  }
+});
+
+test('切全量过程中撤销或降档，等待中的启动不能复活', async t => {
+  for (const cancel of [true, false]) {
+    const h = fixture(t);
+    const d = await h.start({ mode: 'write' });
+    h.permission = 'bypassPermissions';
+    h.onSync = async () => {
+      h.onSync = undefined;
+      if (cancel) await h.c.control(d.id, approval(d, 'cancel'));
+      else {
+        h.permission = 'default';
+        await h.c.syncChildPermissionsFromParent(h.parent.id, h.permission);
+      }
+    };
+    await h.c.syncChildPermissionsFromParent(h.parent.id, h.permission);
+    assert.equal(h.started.length, 0);
+    assert.equal(h.get(d).status, cancel ? 'cancelled' : 'waiting_approval');
+  }
+});
+
+test('切档落库后进程退出：重启只补启动普通写入，不能覆盖已消费的预确认', async t => {
+  for (const confirmation of ['never', 'next']) {
+    const h = fixture(t, { confirmation });
+    const d = await h.start({ mode: 'write' });
+    h.permission = 'bypassPermissions';
+    h.store.syncChildDelegationsPermissionMode(h.parent.id, h.permission);
+    await h.restart();
+    await h.c.reconcileOnStartup();
+    assert.equal(h.started.length, confirmation === 'never' ? 1 : 0);
+    assert.equal(h.get(d).status, confirmation === 'never' ? 'running' : 'waiting_approval');
+  }
+});
+
+for (const scope of ['单项', '级联']) {
+  for (const timing of ['延迟', '立即成功', '立即失败']) {
+    test(`复检同步期间${scope}取消，停机回执${timing}也不能启动复检`, async t => {
+      const h = fixture(t);
+      h.permission = 'bypassPermissions';
+      const d = await h.start({ mode: 'write' });
+      await h.settle(d, success);
+      const stopped = Promise.withResolvers();
+      h.onStop = () => stopped.promise;
+      let cancelling;
+      h.onSync = async () => {
+        cancelling = scope === '单项' ? h.c.cancelDelegation(d.id) : h.c.cancelActiveDelegationsForParent(h.parent.id);
+        if (timing === '立即失败') {
+          cancelling = assert.rejects(cancelling, /STOP_UNCONFIRMED/);
+          stopped.reject(new Error('未能确认停机'));
+        } else if (timing === '立即成功') stopped.resolve();
+        // 将权限同步安排在收到停机回执和取消状态持久化之间。
+        await Promise.resolve();
+      };
+      const cont = await h.delegate({ continueDelegationId: d.id, evidence: '增量复检' });
+      assert.equal(cont.ok, true, cont.error);
+      if (timing === '延迟') stopped.resolve();
+      await cancelling;
+      assert.equal(h.get(d).status, timing === '立即失败' ? 'stop_unconfirmed' : 'cancelled');
+      assert.equal(h.started.length, 1);
+    });
+  }
+}
 
 test('AC-04: a replacement writer needs fresh approval; denial is final and never replayed automatically', async t => {
   const h = fixture(t);

@@ -33,7 +33,9 @@ test('CD2-03: auto hint defines autonomous triggers, restraint principles, write
   assert.match(hint, /用户在对话中直接提及/);
   assert.match(hint, /小范围修复/);
   assert.match(hint, /--reason/);
-  assert.match(hint, /--mode write.*先请用户确认/);
+  assert.match(hint, /--mode write.*全量放开.*写任务直接启动/);
+  assert.match(hint, /显式预确认和安全检查始终生效/);
+  assert.match(hint, /子会话跟随主会话权限/);
   assert.match(hint, /用户预设专家偏好.*gpt-5\.3-codex \/ xhigh/);
   // auto 模式后续轮次不注入冗余强制指令
   assert.equal(buildTurnCollaborationDirective(autoPolicy, AGENTS), undefined);

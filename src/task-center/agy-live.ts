@@ -7,6 +7,7 @@ import { buildRoundError, classifySessionFault, cloneSessionGoalState, cloneSess
 import type { AgyPermissionMode, CockpitPermissionMode } from './permission.js';
 import { coerceStoredPermissionMode, type UnifiedCockpitPermissionMode } from './permission.js';
 import { parseAgyConfigOptions, parseAgyThoughtOptions } from './session-model.js';
+import { setStepOutput } from './session-replay-cache.js';
 import { acpSetModelLine, mapPermissionToAcpMode, type AcpMcpStdioServerSpec } from './engines/drivers/acp-driver.js';
 import type { AgentLaunchQuirks } from './engines/types.js';
 
@@ -95,6 +96,19 @@ export const AGY_GOAL_CANCEL_PROMPT = '用户已取消当前目标，请不要�
 const AGY_GOAL_MARKER_TOKEN_RE = /<!--\s*GOAL_(COMPLETE|CANCELLED)\s*-->/g;
 const AGY_GOAL_MARKER_TEST = /<!--\s*GOAL_(?:COMPLETE|CANCELLED)\s*-->/;
 const AGY_GOAL_SUBCOMMANDS = new Set(['clear', 'stop', 'cancel', 'off', 'pause', 'resume']);
+
+/** follow 只保留跨文本块的短尾以调度刷新；标记是否有效仍由回放器结合 Markdown 围栏判定。 */
+export function createAgyGoalBoundaryDetector() {
+  let tail = '';
+  return (event: { method?: string; params?: { update?: { sessionUpdate?: string; content?: { text?: string } } } }) => {
+    const update = event?.params?.update;
+    if (event?.method !== 'session/update' || update?.sessionUpdate !== 'agent_message_chunk' || typeof update.content?.text !== 'string') return false;
+    const window = tail + update.content.text;
+    const matched = AGY_GOAL_MARKER_TEST.test(window);
+    tail = matched ? '' : Buffer.from(window.slice(-48)).toString();
+    return matched;
+  };
+}
 
 /** 返回不在 Markdown 围栏代码块或行内反引号中的目标控制标记区间。 */
 function findAgyGoalMarkerSpans(text: string): Array<{ start: number; end: number; kind: 'complete' | 'cancelled' }> {
@@ -836,7 +850,8 @@ export function agyPermissionRequest(line: string): Omit<ApprovalRequest, 'at'> 
   const rawInput = toolCall.rawInput ?? toolCall.input;
   const input = rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput) ? rawInput as Record<string, unknown> : {};
   const options = Array.isArray(params.options) ? params.options : [];
-  return { id, rpcId: message.id, method: message.method, tool: String(toolCall.title ?? toolCall.kind ?? '工具调用'), input, options };
+  return { id, rpcId: message.id, method: message.method, tool: String(toolCall.title ?? toolCall.kind ?? '工具调用'),
+    ...(typeof toolCall.kind === 'string' ? { toolKind: toolCall.kind } : {}), input, options };
 }
 
 /** ACP has no free-form denial message field; the option itself remains one-shot. */
@@ -927,6 +942,7 @@ function clearStaleRunningSteps(steps: SessionStep[], options: { keepAsync?: boo
     if (options.keepAsync && isAsyncCapableAgyStep(item)) continue;
     if (options.asFailed) item.status = 'failed';
     else delete item.status;
+    setStepOutput(item);
   }
 }
 
@@ -1034,6 +1050,12 @@ function deliveredCancels(entries: InboxEntry[], acked: number): Array<InboxEntr
     .sort((a, b) => a.seq - b.seq);
 }
 
+function retryWarningStep(id: string, output: string): SessionStep {
+  const step: SessionStep = { kind: 'other', id, name: '接口重试', status: 'failed' };
+  setStepOutput(step, output);
+  return step;
+}
+
 /**
  * 把 agy ACP 在 agent_message_chunk 里混入的重试提示拆成「接口重试」步骤，
  * 避免上游 503/限流重试提示污染正式结论或遮挡末尾的状态行。
@@ -1075,7 +1097,7 @@ function separateAgyRetryWarnings(round: SessionRound): void {
       }
       if (!inFence && API_RETRY_WARNING_LINE.test(trimmed)) {
         flushText();
-        next.push({ kind: 'other', id: `${step.id}-retry-${warnIndex++}`, name: '接口重试', status: 'failed', output: trimmed });
+        next.push(retryWarningStep(`${step.id}-retry-${warnIndex++}`, trimmed));
       } else {
         kept.push(line);
       }
@@ -1142,7 +1164,10 @@ function settleRoundConclusion(
   round.conclusion = conclusion.text || (errorMessage ? publicSessionError(errorMessage) : undefined);
   if (lastText) round.steps.splice(conclusionIndex, 1);
   if (errorMessage || stopReason === 'cancelled') {
-    for (const item of round.steps) if (item.status === 'running') item.status = 'failed';
+    for (const item of round.steps) if (item.status === 'running') {
+      item.status = 'failed';
+      setStepOutput(item);
+    }
     if (errorMessage) {
       round.error = buildRoundError(round, errorMessage);
     } else {
@@ -1531,22 +1556,17 @@ class AgyReplayParser implements IncrementalReplayParser {
     const applyStepUpdate = (target: SessionStep, update: Record<string, unknown>) => {
       if (update.rawInput && typeof update.rawInput === 'object') target.input = update.rawInput as Record<string, unknown>;
       if (update.status !== undefined) target.status = statusOf(update.status);
-      const output = extractToolOutput(update);
-      if (output !== undefined) target.output = output;
+      setStepOutput(target, extractToolOutput(update));
     };
     const step = (round: SessionRound, update: Record<string, unknown>): SessionStep | undefined => {
       const id = String(update.toolCallId ?? update.id ?? '');
       if (!id) return undefined;
       let current = this.tools.get(id);
       if (!current) {
-        const output = extractToolOutput(update);
-        current = { kind: stepKind(update), id, name: String(update.title ?? update.kind ?? '工具调用'),
-          ...(update.rawInput && typeof update.rawInput === 'object' ? { input: update.rawInput as Record<string, unknown> } : {}),
-          ...(output !== undefined ? { output } : {}), status: statusOf(update.status) };
+        current = { kind: stepKind(update), id, name: String(update.title ?? update.kind ?? '工具调用'), status: 'running' };
         this.tools.set(id, current); round.steps.push(current);
-      } else {
-        applyStepUpdate(current, update);
       }
+      applyStepUpdate(current, update);
       return current;
     };
     const updateSettledTool = (update: Record<string, unknown>): boolean => {
@@ -1598,7 +1618,7 @@ class AgyReplayParser implements IncrementalReplayParser {
       for (const part of text.split('\n')) {
         const trimmed = part.trim();
         if (API_RETRY_WARNING_LINE.test(trimmed)) {
-          round.steps.push({ kind: 'other', id: `agy-retry-${round.number}-${index++}`, name: '接口重试', status: 'failed', output: trimmed });
+          round.steps.push(retryWarningStep(`agy-retry-${round.number}-${index++}`, trimmed));
         }
       }
     };
@@ -2035,9 +2055,12 @@ export function parseAgyTranscriptRounds(log: string, range: AgyTranscriptRange 
         // preserve a separate output step when several calls cannot be correlated.
         if (pendingTools.length === 1) {
           const tool = pendingTools.shift()!;
-          tool.output = record.content; tool.status = status;
+          tool.status = status;
+          setStepOutput(tool, record.content);
         } else {
-          current.steps.push({ kind: 'other', id: `agy-terminal-result-${current.number}-${current.steps.length}`, name: '工具结果', output: record.content, status });
+          const result: SessionStep = { kind: 'other', id: `agy-terminal-result-${current.number}-${current.steps.length}`, name: '工具结果', status };
+          setStepOutput(result, record.content);
+          current.steps.push(result);
         }
       }
     }

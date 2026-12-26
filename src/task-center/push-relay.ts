@@ -14,6 +14,7 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { isIP } from 'node:net';
+import type { DelegationRecord } from './delegation.js';
 import type { SessionGoalStatus } from './session.js';
 import type { HostIdentityService } from './host-identity.js';
 
@@ -306,6 +307,7 @@ export interface PushCandidateInput {
   attempt: number;
   sessionState: string;
   waitingForDelegations?: boolean;
+  childDelegation?: Pick<DelegationRecord, 'effectivePermissionMode' | 'task'>;
   pendingApproval?: { id: string; tool: string; detail?: string };
   pendingQuestion?: { id: string; prompt?: string };
   pendingDelegationApproval?: { delegationId: string; approvalId: string; title: string; tool?: string; detail?: string };
@@ -355,6 +357,10 @@ export function extractCockpitPushCandidate(input: PushCandidateInput): MobilePu
       summary: reason ? `方案 v${p.planVersion}（${reason}）：${p.goalSummary}` : `方案 v${p.planVersion} 等待确认：${p.goalSummary}`,
     };
   }
+  // 全量子任务的文本澄清由主 Agent 接收，不能冒充主会话向用户发推送。真实卡片和人工接管照常通知。
+  const child = input.childDelegation;
+  if (!input.pendingQuestion && input.sessionState === 'question'
+    && child?.effectivePermissionMode === 'bypassPermissions' && child.task?.owner !== 'user') return undefined;
   if (input.pendingQuestion || input.sessionState === 'question') {
     const qid = input.pendingQuestion?.id ?? `r${input.roundNumber ?? 0}`;
     return {

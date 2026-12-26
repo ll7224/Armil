@@ -235,8 +235,11 @@ test('agy ACP reloads the same session after the relay stops', async t => {
   assert.equal(before.sessionId, 'agy-fixture-session');
   assert.equal(before.model.value, 'gemini-acp-fixture');
   assert.equal(before.model.source, 'acp');
+  const receipt = JSON.parse(readFileSync(join(h.config.dataDir, 'control', `${h.stageId}-a1`, 'receipts', 'state.json'), 'utf8'));
   process.kill(record.relayPid, 'SIGTERM');
-  await until(() => h.store.getStageTask(h.stageId).status === 'needs_attention');
+  // needs_attention 可能先于旧进程退出；两者都已停止才满足安全续接的前提。
+  await until(() => h.store.getStageTask(h.stageId).status === 'needs_attention'
+    && !processAlive(record.relayPid) && !processAlive(receipt.pid));
   assert.deepEqual(await h.local.resumeState(h.store.getStageTask(h.stageId)), { available: true });
   await h.scheduler.controlWorkItem(h.item.id, 'resume', { stageId: h.stageId, attempt: 1 }, 'admin');
   await until(() => h.store.getStageTask(h.stageId).attempts === 2 && h.store.getStageTask(h.stageId).status === 'claimed');

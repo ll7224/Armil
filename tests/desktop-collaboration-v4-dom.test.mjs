@@ -109,6 +109,17 @@ test('CollaborationPanel lifecycle page toggles full_cycle, scope, risk gate, de
   assert.ok(html.includes('data-cv-edit="allowPlanWriteDelegation"'));
 });
 
+test('委派前确认覆盖读写：区分主会话全量与全流程的方案授权', () => {
+  const panel = new CollaborationPanel('session', 'st_1');
+  panel.page = 'confirm';
+  const settings = mode => new JSDOM(panel.html(samplePolicy({ lifecycleMode: mode }), [])).window.document;
+  const standard = settings('standard');
+  assert.match(standard.querySelector('label.cv-line').textContent, /只读与可写委派/);
+  assert.equal(standard.querySelector('[data-cv-edit="confirmation"]').value, 'never');
+  assert.match(standard.querySelector('small').textContent, /全量放开.*直接启动/);
+  assert.match(settings('full_cycle').querySelector('small').textContent, /开启方案内免确认.*绑定已批准/);
+});
+
 test('lifecycleProgressStripHtml, planApprovalCardHtml, readPlanDecisionDraft, and workbench rendering in JSDOM', () => {
   const lifecycle = sampleLifecycle();
   const collab = {

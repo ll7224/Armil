@@ -5,7 +5,7 @@
  * - 红线 1 (`destructive_fs`)：破坏本地文件与代码历史（删文件/目录、git reset --hard / clean / checkout -- 等）；
  * - 红线 2 (`privilege_or_scope_breach`)：权限与目录越权（readonly 写越权、工作区外路径、提权、系统/工具配置目录）；
  * - 红线 4 (`sensitive_credentials`)：敏感凭据与隐私风险（.env / 私钥 / 凭据文件 / 钥匙串 / 敏感环境变量 / 外传本地文件）；
- * - 红线 6 (`write_delegation`)：自主可写委派启动前确认标签定义（门禁逻辑在 DelegationCoordinator）。
+ * - 红线 6 (`write_delegation`)：自主可写委派启动前确认标签定义（门禁逻辑在 delegation-permissions）。
  */
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -29,6 +29,7 @@ export interface SafetyRedlineHit {
 
 export interface ChildSafetyEvalInput {
   tool: string;
+  toolKind?: string;
   input: Record<string, unknown>;
   method?: string;
 }
@@ -38,6 +39,9 @@ export interface ChildSafetyEvalContext {
   mode: DelegationMode;
   worktree: string;
   homeDir?: string;
+  /** 已批准方案限定的可写文件；只约束写入，不阻碍阅读依赖。 */
+  writeFiles?: readonly string[];
+  cwd?: string;
 }
 
 const DELETE_TOOLS = new Set([
@@ -224,21 +228,21 @@ function extractCommands(req: ChildSafetyEvalInput): string[] {
   return [...new Set(out)];
 }
 
-/** 提取工具入参中的文件路径列表 */
+/** 文件名的首尾空白也有意义。权限校验与工具执行必须针对同一原始路径。 */
 function extractInputPaths(req: ChildSafetyEvalInput): string[] {
   const out: string[] = [];
   const input = req.input ?? {};
-  const singleKeys = ['file_path', 'filePath', 'Path', 'path', 'target_file', 'targetFile', 'TargetFile', 'AbsolutePath', 'SearchPath', 'cwd', 'workdir'];
+  const singleKeys = ['file_path', 'filePath', 'Path', 'path', 'target_file', 'targetFile', 'TargetFile', 'AbsolutePath', 'SearchPath'];
   for (const key of singleKeys) {
     const val = input[key];
-    if (typeof val === 'string' && val.trim()) out.push(val.trim());
+    if (typeof val === 'string') out.push(val);
   }
   const arrayKeys = ['paths', 'files', 'filePaths'];
   for (const key of arrayKeys) {
     const val = input[key];
     if (Array.isArray(val)) {
       for (const item of val) {
-        if (typeof item === 'string' && item.trim()) out.push(item.trim());
+        if (typeof item === 'string') out.push(item);
       }
     }
   }
@@ -365,7 +369,7 @@ function unwrapCommandTokens(tokens: string[]): string[] {
 function findNonNullRedirectionTarget(segment: string): string | undefined {
   // 去掉单/双引号包裹的文本，避免把字符串字面量里的 `>` 误判为重定向
   const stripped = segment.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, '""');
-  const regex = /(?:^|\s)(?:[0-9]|&)?(>>?)\s*([^\s;&|]+)/g;
+  const regex = /(>>?)\s*([^\s;&|]+)/g;
   for (const m of stripped.matchAll(regex)) {
     const target = m[2];
     if (!target) continue;
@@ -409,6 +413,30 @@ function extractPathLikeTokens(tokens: string[]): string[] {
   return out;
 }
 
+/** 仅在已批方案有文件清单时收紧 Shell：只放行能静态判定的读取和定向写入。
+ * 复杂脚本、动态路径和改变工作目录的组合命令交回审批，不把「未匹配」当作只读。 */
+function scopedCommandAllowed(command: string, canWrite: (path: string) => boolean): boolean {
+  if (/[\n\r;&|`$(){}*?\[\]\\<~]/.test(command)) return false;
+  const parts = command.split(/>>?/);
+  // 分隔符不能处于引号内；不猜测残缺引号或多次重定向的实际目标。
+  if (parts.length > 2 || parts.some(part => /['"]/.test(part.replace(/'[^']*'|"[^"]*"/g, '')))) return false;
+  if (parts.length === 2) {
+    const target = tokenizeSegment(parts[1]);
+    if (target.length !== 1 || (target[0] !== '/dev/null' && !canWrite(target[0]))) return false;
+  }
+  const [bin, ...args] = tokenizeSegment(parts[0]);
+  if (bin === 'touch' || bin === 'tee') {
+    if (bin === 'tee' && args[0] === '-a') args.shift();
+    if (args[0] === '--') args.shift();
+    return args.length > 0 && args.every(p => !p.startsWith('-') && canWrite(p));
+  }
+  if (bin === 'cp' && args.length === 2 && args.every(a => !a.startsWith('-'))) return canWrite(args[1]);
+  if (bin === 'git') return ['status', 'diff', 'show', 'log', 'ls-files', 'rev-parse'].includes(args[0])
+    && args.every(a => !a.startsWith('--') || /^(?:--|--(?:short|stat|name-only|name-status|oneline|cached|staged|check|no-color|no-ext-diff))$/.test(a));
+  if (bin === 'rg' && args.some(a => a.startsWith('--pre'))) return false;
+  return ['pwd', 'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'rg', 'echo', 'printf', 'true', 'false'].includes(bin);
+}
+
 export function evaluateChildSafetyRedlines(
   req: ChildSafetyEvalInput,
   ctx: ChildSafetyEvalContext,
@@ -424,10 +452,20 @@ export function evaluateChildSafetyRedlines(
 
   const home = ctx.homeDir || homedir();
   const toolLower = (req.tool || '').trim().toLowerCase();
+  const kind = req.toolKind?.trim().toLowerCase();
+  const writes = WRITE_TOOLS.has(toolLower) || (kind && (WRITE_TOOLS.has(kind) || kind === 'move'))
+    || req.method === 'item/fileChange/requestApproval';
   const isReadonly = ctx.mode === 'readonly';
+  const commands = extractCommands(req);
+
+  // 扩展整轮能力与批准执行方案都不是单次工具授权。
+  if (req.method === 'item/permissions/requestApproval' || toolLower === 'exitplanmode'
+    || kind === 'exitplanmode' || ((req.method === 'item/commandExecution/requestApproval' || kind === 'execute') && !commands.length)) {
+    addHit({ code: 'privilege_or_scope_breach', label: '需要单独授权', reason: '请求扩大权限、批准方案或缺少可核对的命令' });
+  }
 
   // 1) 工具名直接判定
-  if (DELETE_TOOLS.has(toolLower)) {
+  if (DELETE_TOOLS.has(toolLower) || kind === 'delete' || (kind && DELETE_TOOLS.has(kind))) {
     addHit({
       code: 'destructive_fs',
       label: '删除/破坏性操作',
@@ -435,7 +473,7 @@ export function evaluateChildSafetyRedlines(
       matchedTarget: req.tool,
     });
   }
-  if (isReadonly && (WRITE_TOOLS.has(toolLower) || req.method === 'item/fileChange/requestApproval')) {
+  if (isReadonly && writes) {
     addHit({
       code: 'privilege_or_scope_breach',
       label: '只读越权',
@@ -445,8 +483,30 @@ export function evaluateChildSafetyRedlines(
   }
 
   // 2) 工具参数中的文件路径检查（红线 2 & 红线 4）
-  const inputPaths = extractInputPaths(req);
-  for (const p of inputPaths) {
+  const codexChange = req.method === 'item/fileChange/requestApproval';
+  const rawFiles = codexChange && Array.isArray(req.input.filePaths) ? req.input.filePaths : undefined;
+  const inputPaths = rawFiles?.length ? rawFiles.map(p => typeof p === 'string' ? p : '') : extractInputPaths(req);
+  // 旧卡片只有展示串：可逐项检查敏感路径，但不能据此自动授权一组无法还原的文件名。
+  const legacyGroup = codexChange && !rawFiles && inputPaths.some(p => p.includes('、'));
+  const paths = legacyGroup ? inputPaths.flatMap(p => p.split('、')) : inputPaths;
+  const dirs = [req.input.cwd, req.input.workdir, req.input.Cwd].filter((d): d is string => typeof d === 'string' && d.length > 0);
+  if (ctx.writeFiles?.length) {
+    const root = safeRealpath(ctx.worktree);
+    const allowed = new Set(ctx.writeFiles.map(f => resolve(root, f)));
+    const cwd = resolve(ctx.cwd ?? ctx.worktree, dirs[0] ?? '.');
+    const canWrite = (p: string) => {
+      if (dirs.length > 1 || !p || p !== p.trim() || /(?:^|\/)\.\.(?:\/|$)/.test(p)) return false;
+      const target = safeRealpath(resolve(cwd, p));
+      return allowed.has(target) && isWithinDir(target, root)
+        && !isSensitiveCredentialPath(target) && !isSensitiveConfigPath(target, ctx.worktree, home);
+    };
+    const shell = SHELL_TOOLS.has(toolLower) || (kind && SHELL_TOOLS.has(kind)) || commands.length > 0;
+    if ((writes && (!paths.length || rawFiles?.length === 0 || legacyGroup || !paths.every(canWrite)))
+      || (shell && (!commands.length || commands.some(cmd => !scopedCommandAllowed(cmd, canWrite))))) {
+      addHit({ code: 'privilege_or_scope_breach', label: '方案写入范围', reason: '写入目标超出已批文件范围或无法确定' });
+    }
+  }
+  for (const p of [...paths, ...dirs]) {
     if (isSensitiveCredentialPath(p)) {
       addHit({
         code: 'sensitive_credentials',
@@ -473,7 +533,6 @@ export function evaluateChildSafetyRedlines(
   }
 
   // 3) Shell 命令深度检查（红线 1 / 2 / 4）
-  const commands = extractCommands(req);
   const checkShell = SHELL_TOOLS.has(toolLower) || commands.length > 0 || req.method === 'item/commandExecution/requestApproval';
   if (checkShell && commands.length > 0) {
     for (const fullCmd of commands) {

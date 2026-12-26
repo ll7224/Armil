@@ -82,7 +82,7 @@ function fixture(t, policy = {}, routes = [codexRoute, claudeRoute], goal = '实
       parentRoundNumber: 1,
       parentAgentId: 'local-claude',
       parentAgentLabel: 'Claude',
-      parentPermissionMode: 'auto',
+      parentPermissionMode: h.permission ?? 'auto',
       worktree: h.worktree ?? dir,
       baseRef: 'base-tree',
       isRunningTurn: h.running,
@@ -403,6 +403,105 @@ test('High-risk escalation pauses, blocks write/plan-step, wakes parent on appro
   });
   assert.equal(unboundWrite.ok, true);
   assert.equal(unboundWrite.data.awaitingUserApproval, true);
+});
+
+test('全量：复检复用已批写入范围，跨版本、换文件或关闭开关仍等确认', async t => {
+  for (const change of ['same', 'version', 'files', 'disabled']) {
+    const h = fixture(t, { allowPlanWriteDelegation: change !== 'disabled', planChallengeRequired: false });
+    h.permission = 'bypassPermissions';
+    assert.equal((await sendFileBoxRequest(h.ipc, 'plan', basePlan())).ok, true);
+    const w = await sendFileBoxRequest(h.ipc, 'delegate', {
+      to: 'local-codex', mode: 'write', task: '实现校验器', subtaskId: 'T1', files: ['src/validator.ts'],
+    });
+    assert.equal(w.ok, true, w.error);
+    if (change === 'disabled') {
+      assert.equal(w.data.awaitingUserApproval, true);
+      continue;
+    }
+    const d = h.store.getDelegation(w.data.delegationId);
+    assert.equal(d.status, 'running');
+    await h.c.onChildRoundSettled(d.childStageId, cleanSuccess('校验器已完成'));
+    if (change === 'version') assert.equal((await sendFileBoxRequest(h.ipc, 'plan', basePlan({ goalSummary: '新方案' }))).ok, true);
+    const next = await sendFileBoxRequest(h.ipc, 'delegate', { continueDelegationId: d.id, task: '增量复检', evidence: '新增样例',
+      ...(change === 'files' ? { files: ['src/other.ts'] } : {}) });
+    assert.equal(next.ok, true, next.error);
+    await h.c.syncChildPermissionsFromParent(h.parent.id, h.permission);
+    assert.equal(h.store.getDelegation(d.id).status, change === 'same' ? 'running' : 'waiting_approval', change);
+    assert.equal(h.started.length, change === 'same' ? 2 : 1);
+  }
+});
+
+const writeRequest = { to: 'local-codex', mode: 'write', task: '实现相同的校验要求', subtaskId: 'T1' };
+const startApproval = d => ({ action: 'approve', requestId: 'approve-write', revision: d.task.revision, runNo: d.task.runNo, attemptNo: d.task.attemptNo });
+
+test('写启动的预确认与方案授权分开，旧客户端不丢失写入范围', async t => {
+  for (const version of [3, undefined]) {
+    const h = fixture(t, { version, confirmation: 'always', planChallengeRequired: false, allowPlanWriteDelegation: true });
+    h.permission = 'bypassPermissions';
+    assert.equal((await sendFileBoxRequest(h.ipc, 'plan', basePlan())).ok, true);
+    const res = await sendFileBoxRequest(h.ipc, 'delegate', writeRequest);
+    assert.equal(res.ok, true, res.error);
+    const d = h.store.getDelegation(res.data.delegationId);
+    if (version) {
+      assert.equal(d.startApprovalStatus, 'pending');
+      await h.c.control(d.id, startApproval(d));
+      await h.c.control(d.id, startApproval(d));
+    } else assert.equal(d.task, undefined);
+    assert.equal(h.started.length, 1);
+    let hooks;
+    const bridge = createCockpitDelegationCoordinator({
+      store: h.store, dataDir: h.dir, agents: [], resolveAgentProjectIds: () => [],
+      executor: { setDelegationHooks: value => { hooks = value; } },
+    });
+    t.after(() => bridge.stop());
+    assert.deepEqual(hooks.childAuthority(d.childStageId).writeFiles, ['src/validator.ts']);
+    assert.equal((await sendFileBoxRequest(h.ipc, 'plan', basePlan({ goalSummary: '改变方案' }))).ok, true);
+    assert.equal(hooks.childAuthority(d.childStageId).permission, 'default');
+  }
+});
+
+test('旧审批在新方案待批或换版后均被拒绝，控制日志和 revision 原子回滚', async t => {
+  const h = fixture(t, { confirmation: 'always', planChallengeRequired: false, allowPlanWriteDelegation: true });
+  h.permission = 'bypassPermissions';
+  await sendFileBoxRequest(h.ipc, 'plan', basePlan());
+  const w = await sendFileBoxRequest(h.ipc, 'delegate', writeRequest);
+  const d = h.store.getDelegation(w.data.delegationId);
+  const cmd = startApproval(d);
+  const v2 = await sendFileBoxRequest(h.ipc, 'plan', basePlan({ riskLevel: 'high',
+    subtasks: [{ id: 'T1', title: '范围变更', files: ['other.ts'] }] }));
+  assert.equal(v2.data.gate, 'awaiting_user_approval');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await assert.rejects(h.c.control(d.id, cmd), /PLAN_NOT_APPROVED/);
+    assert.equal(h.store.getDelegation(d.id).task.revision, d.task.revision);
+    assert.equal(h.store.controlResult(d.id, cmd), undefined);
+  }
+  await h.c.decidePlan(h.parent.id, { chainId: h.chainId, action: 'approve', planVersion: 2 });
+  await assert.rejects(h.c.control(d.id, cmd), /PLAN_CHANGED/);
+  assert.equal(h.store.controlResult(d.id, cmd), undefined);
+  assert.equal(h.started.length, 0);
+});
+
+test('同文案不能在方案待批时返回旧成功，也不能跨版本、子任务或文件集去重', async t => {
+  for (const change of ['version', 'subtask', 'files']) {
+    const h = fixture(t, { planChallengeRequired: false, allowPlanWriteDelegation: true });
+    h.permission = 'bypassPermissions';
+    await sendFileBoxRequest(h.ipc, 'plan', basePlan());
+    const req = { ...writeRequest, subtaskId: 'T2', files: ['src/route.ts'] };
+    const w = await sendFileBoxRequest(h.ipc, 'delegate', req);
+    const d = h.store.getDelegation(w.data.delegationId);
+    await h.c.onChildRoundSettled(d.childStageId, cleanSuccess());
+    assert.equal((await sendFileBoxRequest(h.ipc, 'delegate', req)).data.reused, true);
+    if (change === 'version') {
+      await sendFileBoxRequest(h.ipc, 'plan', basePlan({ riskLevel: 'high' }));
+      assert.equal((await sendFileBoxRequest(h.ipc, 'delegate', req)).code, 'PLAN_NOT_APPROVED');
+      await h.c.decidePlan(h.parent.id, { chainId: h.chainId, action: 'approve', planVersion: 2 });
+    } else if (change === 'files') req.files = ['tests/validator.test.mjs'];
+    else Object.assign(req, { subtaskId: 'T1', files: ['src/validator.ts'] });
+    const current = await sendFileBoxRequest(h.ipc, 'delegate', req);
+    assert.equal(current.ok, true, current.error);
+    assert.notEqual(current.data.delegationId, d.id, change);
+    assert.equal(h.started.length, 2, change);
+  }
 });
 
 test('Turn-scoped full_cycle reverts cleanly after delivery and defaults sanitize turn-scoped full_cycle', async t => {

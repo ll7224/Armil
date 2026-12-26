@@ -38,6 +38,14 @@ export interface SessionSystemEvent {
 }
 export type SkillEngine = 'claude-code' | 'codex' | 'agy';
 export type SkillScope = 'project' | 'user' | 'plugin' | 'builtin';
+export type SkillOrigin =
+  | 'user_installed'
+  | 'project_repo'
+  | 'third_party_plugin'
+  | 'agent_builtin'
+  | 'system_managed'
+  | 'armil_bundled'
+  | 'unknown';
 export type SkillToggleCapability = 'native_global' | 'cockpit_session' | 'menu_hide_only';
 export interface SkillExtraFile {
   relativePath: string;
@@ -53,6 +61,7 @@ export interface DiscoveredSkill {
   description: string;
   shortDescription?: string;
   scope: SkillScope;
+  origin?: SkillOrigin;
   originPath: string;
   resolvedPath: string;
   entryFilePath: string;
@@ -111,7 +120,7 @@ export interface SlashCommandDescriptor {
   probeVerified: boolean;
 }
 export interface CockpitSlashCatalog {
-  engine: SkillEngine;
+  engine: string;
   skills: SlashSkillItem[];
   commands: SlashCommandDescriptor[];
   catalogVersion: string;
@@ -129,6 +138,134 @@ export interface SkillToggleResult {
   skill: DiscoveredSkill;
   effectScope: SkillToggleCapability;
   notice?: string;
+}
+
+export type McpTransportKind = 'stdio' | 'http' | 'sse';
+export type McpConfigFormat = 'json-mcp-servers' | 'claude-json' | 'codex-toml' | 'opencode-json' | 'goose-yaml' | 'none';
+export type McpToggleSupport = 'native' | 'unsupported';
+export type McpReloadBehavior = 'next_turn' | 'new_session' | 'restart_required' | 'unknown';
+export type McpAccountSharing = 'host_shared' | 'isolated_per_account' | 'env_profile_shared' | 'unknown';
+export type McpEngineManagementTier = 'managed' | 'readonly' | 'unsupported';
+export type McpScope = 'user' | 'project' | 'plugin';
+
+export interface McpRedactedEntry {
+  key: string;
+  isEnvRef: boolean;
+  preview: string;
+  configured: boolean;
+}
+
+export interface DiscoveredMcpServer {
+  id: string;
+  engine: string;
+  name: string;
+  scope: McpScope;
+  transport: McpTransportKind;
+  enabled: boolean;
+  command?: string;
+  args?: string[];
+  hasArgSecrets?: boolean;
+  hasArgCredentialRefs?: boolean;
+  cwd?: string;
+  url?: string;
+  hasUrlSecrets?: boolean;
+  hasUrlCredentialRefs?: boolean;
+  urlEnvRefs?: string[];
+  bearerTokenEnvVar?: string;
+  env: McpRedactedEntry[];
+  headers: McpRedactedEntry[];
+  envHeaders?: Array<{ header: string; envVar: string }>;
+  hasNativeAuth?: boolean;
+  configPath: string;
+  resolvedConfigPath: string;
+  configFormat: McpConfigFormat;
+  configFingerprint: string;
+  targetFingerprint?: string;
+  projectId?: string;
+  pluginId?: string;
+  writable: boolean;
+  toggleCapability: McpToggleSupport;
+  readOnlyReason?: string;
+  loadError?: string;
+}
+
+export interface McpDiagnostic {
+  engine: string;
+  path: string;
+  message: string;
+}
+
+export interface McpEngineSummary {
+  engine: string;
+  displayName: string;
+  shortName: string;
+  iconKey: string;
+  enabled: boolean;
+  installed: boolean;
+  tier: McpEngineManagementTier;
+  discover: boolean;
+  nativeWrite: boolean;
+  nativeToggle: McpToggleSupport;
+  supportedTransports: McpTransportKind[];
+  supportsCwd?: boolean;
+  reloadBehavior: McpReloadBehavior;
+  accountSharing: McpAccountSharing;
+  accountSharingNote: string;
+  unsupportedReason?: string;
+  userConfigPath?: string;
+  userConfigExists: boolean;
+  userConfigFingerprint: string;
+  userConfigWritable: boolean;
+  userConfigReadOnlyReason?: string;
+  counts: { total: number; enabled: number; disabled: number; errors: number };
+}
+
+export interface CockpitMcpSnapshot {
+  projects: Array<{ id: string; name: string }>;
+  selectedProjectId?: string;
+  engines: McpEngineSummary[];
+  servers: DiscoveredMcpServer[];
+  diagnostics: McpDiagnostic[];
+  version: string;
+  scannedAt: string;
+}
+
+export interface McpSecretFieldMutation {
+  key: string;
+  action: 'keep' | 'replace' | 'remove';
+  value?: string;
+}
+
+export interface CockpitMcpUpsertInput {
+  engine: string;
+  name: string;
+  mode: 'create' | 'update';
+  expectedFingerprint: string;
+  transport: McpTransportKind;
+  enabled?: boolean;
+  command?: string;
+  args?: string[];
+  argsAction?: 'keep' | 'replace';
+  cwd?: string;
+  url?: string;
+  urlAction?: 'keep' | 'replace';
+  bearerTokenEnvVar?: string;
+  env?: McpSecretFieldMutation[];
+  headers?: McpSecretFieldMutation[];
+  confirmCredentialRetarget?: boolean;
+  projectId?: string;
+}
+
+export interface CockpitMcpMutationResponse {
+  result: {
+    engine: string;
+    name: string;
+    configPath: string;
+    fingerprint: string;
+    notice: string;
+    server?: DiscoveredMcpServer;
+  };
+  snapshot: CockpitMcpSnapshot;
 }
 export type SessionGoalStatus =
   | 'active'
@@ -230,7 +367,7 @@ export interface NativeSubagentRecord {
 }
 export interface SessionStep {
   kind: 'text' | 'reasoning' | 'read' | 'search' | 'edit' | 'command' | 'compact' | 'goal_check' | 'other'; id: string; name: string;
-  text?: string; input?: Record<string, unknown>; output?: string; status?: 'running' | 'ok' | 'failed';
+  text?: string; input?: Record<string, unknown>; output?: string; outputTruncated?: boolean; status?: 'running' | 'ok' | 'failed';
 }
 export interface SessionRound { number: number; inputs: SessionInput[]; steps: SessionStep[]; state: SessionState; conclusion?: string; durationMs?: number; inputTokens?: number; outputTokens?: number; outputDurationMs?: number; lastRequestOutputTokens?: number; lastRequestDurationMs?: number; thinkingTokens?: number; source?: 'terminal'; goalContinuation?: boolean; goalContinuationIndex?: number; diff?: { attempt: number; index: number; files: number; additions: number; deletions: number; fileList?: LocalDiffFile[]; error?: string }; intervention?: { id: number; category: InterventionCategory; subtype: string; reason?: string }; error?: SessionRoundError;
   reportedModel?: string; reportedEffort?: string; cancelledByUser?: boolean;
@@ -1134,7 +1271,8 @@ export interface Session {
   fault?: SessionFault;
   nativeSubagents?: NativeSubagentRecord[];
 }
-export interface CockpitItem { workItem: WorkItem; stage: StageTask; session: Session; actorLabels?: Record<string, string> }
+export interface SessionAsOf { epoch: string; seq: number }
+export interface CockpitItem { workItem: WorkItem; stage: StageTask; session: Session; actorLabels?: Record<string, string>; asOf?: SessionAsOf }
 export interface SessionArchiveResult {
   workItem: WorkItem;
   changed: boolean;
@@ -1281,11 +1419,14 @@ export interface CockpitSnapshot {
   archivedPagination?: { total: number; loaded: number; hasMore: boolean; nextOffset?: number };
   /** 快照生成时刻的核心全局事件序号，供驾驶舱直接初始化 SSE 游标（免调用 /api/v1/snapshot） */
   latestEventSeq?: number;
+  /** 服务端同步采集时序版本（仅同 epoch 内比较 seq） */
+  asOf?: SessionAsOf;
   /** 轮次输入涉及的远端设备 actor 最小显示名映射（mobile:* / desktop:* -> deviceName） */
   actorLabels?: Record<string, string>;
 }
 export interface SessionStreamSnapshot {
   revision: number;
+  asOf?: SessionAsOf;
   item: CockpitItem;
 }
 /** 流式追加的一段：从 at（上一帧已有的长度）起接上 value */
@@ -1295,13 +1436,14 @@ export interface StreamAppend { at: number; value: string }
  * text / output 给完整值、给 *Append 只接上追加的部分、给 keep* 表示没变；三者都没有表示没有这个字段。
  */
 export interface SessionStepPatch {
-  id: string; same?: true; kind?: SessionStep['kind']; name?: string; input?: Record<string, unknown>; status?: SessionStep['status'];
+  id: string; same?: true; kind?: SessionStep['kind']; name?: string; input?: Record<string, unknown>; outputTruncated?: boolean; status?: SessionStep['status'];
   text?: string; textAppend?: StreamAppend; keepText?: true;
   output?: string; outputAppend?: StreamAppend; keepOutput?: true;
 }
 export type SessionRoundPatch = Omit<SessionRound, 'steps'> & { steps: SessionStepPatch[] };
 export interface SessionStreamPatch {
   revision: number;
+  asOf?: SessionAsOf;
   attempt: number;
   state: SessionState;
   round: SessionRoundPatch;
@@ -1434,7 +1576,7 @@ export function applySessionStreamPatch(item: CockpitItem, patch: SessionStreamP
   // 核心只在有值时才带 waitingSince：没带说明已不在等人（例如又开始运行），清掉上一轮留下的时间
   if (patch.waitingSince !== undefined) nextSession.waitingSince = patch.waitingSince;
   else delete nextSession.waitingSince;
-  return { ...item, session: nextSession };
+  return { ...item, session: nextSession, ...(patch.asOf ? { asOf: patch.asOf } : {}) };
 }
 
 export function goalStatusLabel(status: SessionGoalStatus): string {

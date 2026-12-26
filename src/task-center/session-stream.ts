@@ -22,6 +22,7 @@ export interface SessionStepPatch {
   kind?: SessionStep['kind'];
   name?: string;
   input?: Record<string, unknown>;
+  outputTruncated?: boolean;
   status?: SessionStep['status'];
   text?: string;
   textAppend?: StreamAppend;
@@ -45,7 +46,7 @@ export interface StreamRoundBaseline {
 /** 步骤 input 对象（只读替换，不原地修改）的序列化缓存：避免 500+ 步骤长轮次每 50ms 反复 stringify 同一份参数 */
 const stepInputJsonCache = new WeakMap<Record<string, unknown>, string>();
 /** 不可变步骤对象元数据缓存 */
-const stepMetaCache = new WeakMap<SessionStep, { key: string; kind: string; name: string; status: string | undefined; input: Record<string, unknown> | undefined }>();
+const stepMetaCache = new WeakMap<SessionStep, { key: string; kind: string; name: string; status: string | undefined; outputTruncated: boolean | undefined; input: Record<string, unknown> | undefined }>();
 
 function cachedInputJson(input: Record<string, unknown> | undefined): string {
   if (!input) return '';
@@ -58,11 +59,11 @@ function cachedInputJson(input: Record<string, unknown> | undefined): string {
 
 function stepMeta(step: SessionStep): string {
   const hit = stepMetaCache.get(step);
-  if (hit && hit.kind === step.kind && hit.name === step.name && hit.status === step.status && hit.input === step.input) {
+  if (hit && hit.kind === step.kind && hit.name === step.name && hit.status === step.status && hit.outputTruncated === step.outputTruncated && hit.input === step.input) {
     return hit.key;
   }
-  const key = `${step.id}\0${step.kind}\0${step.name}\0${step.status ?? ''}\0${cachedInputJson(step.input)}`;
-  stepMetaCache.set(step, { key, kind: step.kind, name: step.name, status: step.status, input: step.input });
+  const key = `${step.id}\0${step.kind}\0${step.name}\0${step.status ?? ''}\0${step.outputTruncated ? 1 : 0}\0${cachedInputJson(step.input)}`;
+  stepMetaCache.set(step, { key, kind: step.kind, name: step.name, status: step.status, outputTruncated: step.outputTruncated, input: step.input });
   return key;
 }
 

@@ -14,6 +14,7 @@ import { TaskScheduler } from '../src/task-center/scheduler.ts';
 import { LocalStageExecutor } from '../src/task-center/local-executor.ts';
 import { LocalSkillCatalog } from '../src/task-center/session-skills.ts';
 import { codexTurnSettings } from '../src/task-center/codex-live.ts';
+import { extractCockpitPushCandidate } from '../src/task-center/push-relay.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
 import { AttachmentStore } from '../src/task-center/attachments.ts';
 import { createTaskCenterServer } from '../src/task-center/http.ts';
@@ -117,13 +118,17 @@ test('LocalSkillCatalog discovers built-in collab-verify and collab-dual-review 
         return { effectiveEnabled: false };
       },
     });
-    const snap = catalog.snapshot({ engines: ['claude-code', 'codex', 'agy'], projects: [] });
+    // 管理视图（默认）排除 Armil 内置协作技能，底层完整目录（includeBuiltin: true）与 / 菜单完整保留
+    const managedSnap = catalog.snapshot({ engines: ['claude-code', 'codex', 'agy'], projects: [] });
+    assert.equal(managedSnap.skills.some(s => s.name === 'collab-verify' || s.name === 'collab-dual-review'), false);
+    const snap = catalog.snapshot({ engines: ['claude-code', 'codex', 'agy'], projects: [], includeBuiltin: true });
     for (const engine of ['claude-code', 'codex', 'agy']) {
       const names = snap.skills.filter(s => s.engine === engine).map(s => s.name);
       assert.ok(names.includes('collab-verify'), `${engine} should include collab-verify`);
       assert.ok(names.includes('collab-dual-review'), `${engine} should include collab-dual-review`);
       const verify = snap.skills.find(s => s.engine === engine && s.name === 'collab-verify');
       assert.equal(verify.scope, 'builtin');
+      assert.equal(verify.origin, 'armil_bundled');
       assert.equal(verify.toggleCapability, engine === 'claude-code' ? 'cockpit_session' : 'menu_hide_only');
     }
 
@@ -182,6 +187,15 @@ function finishTurn(tid, text) {
 rl.on('line', line => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
+  if (msg.id === 901 && msg.result?.decision === 'accept') {
+    emit({ method: 'item/tool/requestUserInput', id: 902, params: { turnId: activeTurnId,
+      questions: [{ id: 'choice', question: '怎么实现？', options: [{ label: '默认项' }] }] } });
+    return;
+  }
+  if (msg.id === 902 && JSON.stringify(msg.result) === '{"answers":{}}') {
+    finishTurn(activeTurnId, '已跳过选择，交回主控决定。\\n\\n状态：等你回答');
+    return;
+  }
   if (msg.method === 'initialize') {
     emit({ id: msg.id, result: { userAgent: 'codex-cli/0.173.0' } });
   } else if (msg.method === 'thread/start' || msg.method === 'thread/resume') {
@@ -221,6 +235,19 @@ rl.on('line', line => {
     const promptText = (msg.params?.input || []).map(p => p.text || '').join('\\n');
     if (input.includes('FAIL_DURING_TURN')) {
       emit({ method: 'turn/completed', params: { threadId, turn: { id: tid, status: 'failed', error: rejection } } });
+      return;
+    }
+
+    if (promptText.includes('FULL_AGENT') && process.env.YANSHI_COLLAB_DIR && !promptText.includes('[协作回传]')) {
+      const out = JSON.parse(execFileSync('yanshi-collab', ['delegate', '--to', 'reviewer',
+        '--mode', 'write', '--task', 'CHILD_DECIDE 自动核对'], { encoding: 'utf8' }));
+      finishTurn(tid, '已派发：' + out.data.delegationId + '\\n\\n状态：完成');
+      return;
+    }
+    if (promptText.includes('CHILD_DECIDE') && !process.env.YANSHI_COLLAB_DIR) {
+      const expected = msg.params.sandboxPolicy?.type === 'readOnly' ? 'untrusted' : 'on-request';
+      if (msg.params.approvalPolicy !== expected) throw Error('missing host proxy: ' + msg.params.approvalPolicy);
+      emit({ method: 'item/commandExecution/requestApproval', id: 901, params: { turnId: tid, command: 'git status' } });
       return;
     }
 
@@ -395,6 +422,66 @@ rl.on('line', line => {
 
   return { api, baseUrl, adminToken, store, executor, config, engineAccounts, host, root };
 }
+
+test('主会话全量：真实 CLI 派写、普通工具、方向题和主控回传无需用户操作；切档后处理存量卡片', async t => {
+  const { api, store, executor } = await createDelegationServer(t);
+  const created = await api('POST', '/api/v1/work-items', {
+    projectId: 'p1', template: 'session', title: '权限跟随', goal: 'FULL_AGENT 修改校验器',
+    permissionMode: 'bypassPermissions', agents: { develop: 'main' }, workspaceMode: 'worktree',
+    collaboration: { version: 3, enabled: true, processEnabled: true },
+  });
+  assert.equal(created.status, 201, created.json.error);
+  const stageId = (created.json.stageTasks ?? created.json.stages)[0].id;
+  const base = '/api/v1/stages/' + stageId;
+  const get = async () => (await api('GET', base + '/delegations')).json.collaboration;
+  const first = await until(async () => {
+    const c = await get();
+    const d = c.delegations[0];
+    assert.equal(c.pendingApprovals?.length ?? 0, 0);
+    if (d?.status === 'failed') assert.fail(d.error);
+    return d?.deliveredToParent && d;
+  }, 15000, '首派直接启动并回传');
+  assert.equal(first.status, 'needs_clarification');
+  assert.equal(first.startApprovalStatus, undefined);
+  assert.equal(first.effectivePermissionMode, 'bypassPermissions');
+  assert.match(first.conclusion, /已跳过选择/);
+  const child = store.getStageTask(first.childStageId);
+  const push = { workItemId: store.getWorkItem(child.workItemId).parentWorkItemId, stageId: child.id, attempt: child.attempts,
+    sessionState: executor.sessionSnapshotForRuntime(child).state, childDelegation: store.getDelegationByChildStage(child.id) };
+  assert.equal(push.sessionState, 'question');
+  assert.equal(extractCockpitPushCandidate(push), undefined, '文本澄清不应推给用户');
+  for (const change of [
+    { childDelegation: undefined }, { childDelegation: { ...first, effectivePermissionMode: 'default' } },
+    { childDelegation: { ...first, task: { ...first.task, owner: 'user' } } }, { pendingQuestion: { id: 'secret' } },
+  ]) assert.equal(extractCockpitPushCandidate({ ...push, ...change }).kind, 'question');
+  assert.equal(extractCockpitPushCandidate({ ...push, pendingDelegationApproval: {
+    delegationId: first.id, approvalId: 'safety', title: '越界写入',
+  } }).kind, 'delegation_approval');
+  const parent = () => executor.session(store.getStageTask(stageId));
+  await until(() => parent().rounds.length === 2 && parent().rounds.at(-1).state === 'review', 15000, '主控续跑');
+  const setMode = async mode => {
+    const result = await api('POST', base + '/permission-mode?attempt=1', { mode });
+    assert.equal(result.status, 202, result.json.error);
+  };
+  await setMode('default');
+  const manual = await api('POST', base + '/delegations/dispatch', {
+    mode: 'readonly', targetAgentId: 'reviewer', task: 'CHILD_DECIDE 检查并补充证据', includeContext: false,
+  });
+  assert.equal(manual.status, 201, manual.json.error);
+  await until(async () => {
+    const c = await get();
+    const child = c.delegations.find(d => d.id !== first.id);
+    if (child?.status === 'failed') assert.fail(child.error);
+    return c.pendingApprovals?.some(a => a.approvalId === '901');
+  }, 15000, '降档恢复审批');
+  await setMode('bypassPermissions');
+  const state = await until(async () => {
+    const c = await get();
+    return c.delegations.length === 2 && c.delegations.every(d => d.deliveredToParent) && c;
+  }, 15000, '切回全量后存量工具和新提问都不悬挂');
+  assert.equal(state.pendingApprovals?.length ?? 0, 0);
+  assert.ok(state.delegations.every(d => d.status === 'needs_clarification'));
+});
 
 test('AC-04 / AC-05: 403 replaces the channel once and the final review needs an evidence receipt', async t => {
   const { api, store, executor, engineAccounts, host, root } = await createDelegationServer(t);

@@ -35,6 +35,7 @@ import {
 } from '../../session.js';
 import type { UnifiedCockpitPermissionMode } from '../../permission.js';
 import { coerceStoredPermissionMode } from '../../permission.js';
+import { setStepOutput } from '../../session-replay-cache.js';
 import type { DriverHandshakeResult } from '../types.js';
 
 export const PI_RPC_STATE_FILE = 'pi-rpc.json';
@@ -286,6 +287,7 @@ export function piPermissionRequest(line: string): Omit<ApprovalRequest, 'at'> |
     rpcId: evt.id,
     method: `pi:${method}`,
     tool: toolName,
+    ...(typeof toolCall.name === 'string' ? { toolKind: toolCall.name } : {}),
     input,
     options,
   };
@@ -923,14 +925,16 @@ class PiRpcReplayParser implements IncrementalReplayParser {
     if (finalErr || finalStop === 'aborted' || finalStop === 'cancelled' || finalStop === 'error') {
       round.state = 'interrupted';
       round.conclusion = conclusion.text || (finalErr ? publicSessionError(finalErr) : undefined);
-      for (const s of round.steps) if (s.status === 'running') s.status = 'failed';
       if (finalErr) {
         round.error = buildRoundError(round, finalErr);
       }
     } else {
       round.state = conclusion.state;
       round.conclusion = conclusion.text || undefined;
-      for (const s of round.steps) if (s.status === 'running') s.status = 'ok';
+    }
+    for (const step of round.steps) if (step.status === 'running') {
+      step.status = round.state === 'interrupted' ? 'failed' : 'ok';
+      setStepOutput(step);
     }
     if (lastText) round.steps.splice(lastTextIndex, 1);
 
@@ -1050,10 +1054,7 @@ class PiRpcReplayParser implements IncrementalReplayParser {
         if (!round) continue;
         const id = String(evt.toolCallId ?? '');
         const step = id ? this.activeTools.get(id) : undefined;
-        if (step) {
-          const out = extractPiContentText(evt.partialResult);
-          if (out !== undefined) step.output = out;
-        }
+        if (step) setStepOutput(step, extractPiContentText(evt.partialResult));
         continue;
       }
 
@@ -1069,8 +1070,7 @@ class PiRpcReplayParser implements IncrementalReplayParser {
           round.steps.push(step);
         }
         step.status = evt.isError ? 'failed' : 'ok';
-        const out = extractPiContentText(evt.result);
-        if (out !== undefined) step.output = out;
+        setStepOutput(step, extractPiContentText(evt.result));
         continue;
       }
 
