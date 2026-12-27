@@ -45,7 +45,7 @@ test('Codex DOM: publish engine default permission policy, change next-turn poli
   assert.equal(calls[0].body.permissionMode, 'bypassPermissions');
   assert.match(document.querySelector('[data-session-compose]').textContent, /Codex/);
   assert.match(document.querySelector('[data-session-compose]').textContent, /下一轮生效/);
-  assert.match(document.querySelector('.watch-approval-title').textContent, /Codex 想用/);
+  assert.equal(document.querySelector('.watch-approval-title').textContent, 'Codex 请求额外权限');
   assert.equal(document.querySelector('[data-decision="allow"]').textContent, '允许本轮权限');
   assert.match(document.querySelector('[data-session-approvals]').textContent, /权限有效至当前轮次结束/);
   const mode = document.querySelector('[data-session-mode]');

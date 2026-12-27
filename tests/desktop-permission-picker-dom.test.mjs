@@ -185,7 +185,8 @@ test('permission picker: shared composer menu, keyboard dismissal, saved default
   assert.ok(sessionLeftControls.contains(document.querySelector('[data-session-compose] [data-attach]')), 'attach stays on the left controls');
   assert.ok(sessionSubmitGroup.contains(toggle('session')), 'session permission picker moves to the right next to send');
   assert.ok(sessionSubmitGroup.contains(document.querySelector('[data-model-toggle="session"]')), 'session model picker moves to the right next to send');
-  assert.equal(toggle('session').textContent.trim(), '', 'session permission trigger also renders icon only');
+  assert.equal(toggle('session').querySelector('.session-permission-label').textContent, '自动判断');
+  assert.equal(toggle('session').getAttribute('aria-label'), '权限模式：自动判断');
   assert.ok(toggle('session').querySelector('svg'));
   assert.ok(document.querySelector('[data-model-toggle="session"] .cockpit-me-trigger-icon svg'), 'session model trigger renders leading SVG icon');
   assert.equal(document.querySelector('[data-input-note]').textContent, '', 'active session hides Enter hint');
@@ -209,6 +210,8 @@ test('permission picker: shared composer menu, keyboard dismissal, saved default
   toggle('session').click();
   popover('session').querySelector('[data-permission-pick="bypassPermissions"]').click();
   await until(() => toggle('session').dataset.permissionValue === 'bypassPermissions' && !toggle('session').disabled);
+  assert.equal(toggle('session').querySelector('.session-permission-label').textContent, '全量放开');
+  assert.equal(toggle('session').getAttribute('aria-label'), '权限模式：全量放开');
   assert.deepEqual(requests.at(-1), { path: '/api/v1/stages/s-permissions/permission-mode', input: { mode: 'bypassPermissions' } });
   assert.equal(popover('session').hidden, true);
   assert.equal(document.activeElement, toggle('session'));
