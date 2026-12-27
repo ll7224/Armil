@@ -3,7 +3,7 @@ id: cockpit-sessions
 title: 驾驶舱会话生命周期、流式回放与控制
 status: active
 group: cockpit
-summary: 管理本机驾驶舱会话的新建、流式回放、三档权限、模型/强度切换、本地命令、验收归档与终端交出接回
+summary: 驾驶舱会话、流式回放、权限、审批、模型与终端接回
 keywords: [cockpit, session, stream, sse, replay, permission, model, effort, terminal, escape, accept, archive, relay]
 owns:
   - src/task-center/local-executor.ts
@@ -25,6 +25,9 @@ owns:
   - desktop/src/ui/followup-dock.ts
   - desktop/src/session-terminal.ts
   - desktop/src/ui/question-card.ts
+  - desktop/src/ui/session-approvals.ts
+  - desktop/src/ui/session-render-plan.ts
+  - desktop/src/ui/session-round-view.ts
 touches:
   - file: src/task-center/http.ts
     anchors:
@@ -57,6 +60,7 @@ tests:
   - tests/desktop-cockpit-dom.test.mjs
   - tests/desktop-cockpit-session-stream-dom.test.mjs
   - tests/desktop-cockpit-session-sync-dom.test.mjs
+  - tests/desktop-quiet-rendering.test.mjs
   - tests/desktop-cockpit-followup-dock-dom.test.mjs
 probes:
   - scripts/probes/cockpit/claude-session.ts
@@ -67,6 +71,7 @@ probes:
   - scripts/probes/cockpit/agy-acp-controls.mjs
   - scripts/probes/cockpit/session-models.mjs
 specs:
+  - docs/superpowers/specs/2026-12-27-armil-quiet-rendering-design.md
   - docs/superpowers/specs/2026-11-20-cockpit-design.md
   - docs/superpowers/specs/2026-11-20-cockpit-verification.md
   - docs/superpowers/specs/2026-12-16-cockpit-mid-turn-steer-and-queue-design.md
@@ -95,7 +100,7 @@ specs:
 
 ## 3. 端到端代码导航
 
-- **桌面 UI / Tauri**：`desktop/src/ui/cockpit.ts`（`CockpitApp`、`sessionRoundsHtml`）、`desktop/src/session-sync.ts`（`SessionSyncTracker`、`asOf` 单调门控、三态加载）、`desktop/src/ui/followup-dock.ts`、`desktop/src/cockpit.ts`（补丁合入、`SessionViewCache`、`promptCacheLines`）、`desktop/src/ui/question-card.ts`、`desktop/src/session-terminal.ts` + `desktop/src-tauri/src/session_terminal.rs`（`pub fn open`）。
+- **桌面 UI / Tauri**：`desktop/src/ui/cockpit.ts`（`CockpitApp`、`sessionRoundsHtml`）、`session-render-plan.ts`（主子流分区合帧）、`session-round-view.ts`（主子独立锚定、修补运行轮）、`desktop/src/session-sync.ts`（`SessionSyncTracker`、`asOf` 单调门控、三态加载）、`desktop/src/ui/followup-dock.ts`、`desktop/src/cockpit.ts`（补丁合入、`SessionViewCache`、`promptCacheLines`）、`question-card.ts` 与 `session-approvals.ts`（按尝试隔离审批）及 `desktop/src/session-terminal.ts` + `desktop/src-tauri/src/session_terminal.rs`（`pub fn open`）。
 - **API / SSE**：`src/task-center/http.ts`（`/api/v1/cockpit`、`cockpitSessionStreamMatch`、`cockpitSessionSingleMatch`、`/api/v1/cockpit/archived`、`/stages/:id/{input,queue/*,interrupt,accept,permission-mode,model,effort,service-tier,fork-summary,escape}`）。
 - **核心编排与协议**：`src/task-center/local-executor.ts`、`session.ts`、`session-replay-cache.ts`（步骤输出/大输入裁剪、rollout 单代缓存、`SessionReplayCache`、`StageChangeCoalescer`）、`session-stream.ts`、`session-followup-queue.ts`、`session-model.ts`、`permission.ts`、`live-input.ts`、`codex-live.ts`、`codex-session.ts`、`agy-live.ts`。
 - **持久化**：SQLite `work_items` / `stage_tasks` / `interventions` / `session_queued_inputs` / `session_queue_state`（`v71`，`store.ts`）；`control/<尝试>/{inbox,receipts,local.json}` 与 `.log`/`.log.gz`。
@@ -108,14 +113,13 @@ specs:
 
 ## 5. 如何驱动与验证
 
-- **核心与桌面单测**：
-  ```bash
-  npx tsx --test tests/cockpit.test.mjs tests/cockpit-recovery.test.mjs tests/cockpit-session-replay-perf.test.mjs tests/cockpit-session-stream.test.mjs tests/cockpit-round-settlement.test.mjs tests/codex-cockpit.test.mjs tests/agy-cockpit.test.mjs tests/desktop-cockpit-dom.test.mjs tests/desktop-cockpit-session-stream-dom.test.mjs tests/desktop-cockpit-session-sync-dom.test.mjs
-  ```
+- **回归**：`pnpm exec tsx --test` 加上方文件；B1–B4 见 `desktop-quiet-rendering.test.mjs`。
 - **隔离真 CLI 探针（不调付费模型，CLI 升级必重跑）**：`claude-local-commands.mjs`（先 `pnpm build`）、`claude-permissions.mjs`、`codex-session.mjs --check-parser`、`agy-fake-smoke.mjs`、`agy-acp-controls.mjs`、`session-models.mjs`。
-- **界面验收**：涉及排版/按钮/审批卡须按 [desktop-shell-and-ux.md](./desktop-shell-and-ux.md) 在真实浏览器/WKWebView 测亮暗模式与 600px 窄窗。
+- **界面**：按[桌面切片](./desktop-shell-and-ux.md)实测 WKWebView 亮暗与 600px 窄窗。
 
 ## 6. 活坑记录
+
+- **父子流错序** → 关透视保留草稿和提交态；子流撤回后拦截父流旧卡，按请求时间区分同号新卡（`journey-ahead`）。
 
 - **运行中追加消息** → POST 在途保留乐观气泡，收到排队确认或 SSE 同一 `clientMessageId` 后移交引导条；斜杠菜单打开时 ⌥↩ 只换行。
 - **续租驱逐缓存、大输出阻塞与旧 GET 覆写新流** → `stage.updatedAt`/`project*` 不进回放键；输出写入即 Buffer 拷贝裁剪（运行中 128 KiB / 完成头 96 KiB 尾 32 KiB，豁免 agy 子代理回执）并剔除 `imageGeneration` 重复结果；前端同 `asOf.epoch` 按 `seq` 门控、流首帧后独占激活会话，加载/错误态入 `logKey`（`tests/cockpit-session-replay-perf.test.mjs`、`tests/desktop-cockpit-session-sync-dom.test.mjs`）。

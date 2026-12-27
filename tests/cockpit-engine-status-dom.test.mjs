@@ -171,7 +171,7 @@ test('cockpit API exposes engines in /cockpit and supports POST /cockpit/engines
   assert.equal(badEngine.status, 400);
 });
 
-test('cockpit DOM: left icon rail hosts popovers, collapses nav, displays relay/quota states, and refreshes engines', async t => {
+test('cockpit DOM: integrated sidebar hosts popovers, collapses nav, displays relay/quota states, and refreshes engines', async t => {
   const dom = new JSDOM('<div id="app"></div>', { url: 'http://cockpit-rail.invalid/' });
   const originals = new Map(['window', 'document', 'FormData', 'AbortController', 'fetch'].map(key => [key, globalThis[key]]));
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, FormData: dom.window.FormData, AbortController: dom.window.AbortController });
@@ -312,9 +312,10 @@ test('cockpit DOM: left icon rail hosts popovers, collapses nav, displays relay/
   await app.start();
   await until(() => document.querySelector('[data-cockpit-connection]').textContent === '核心已连接');
 
-  // No global .top bar; left icon rail is present
+  // Global controls share the sidebar with (but live outside) the replaceable list
   assert.equal(document.querySelector('header.top'), null);
-  assert.ok(document.querySelector('aside.cockpit-rail'));
+  assert.ok(document.querySelector('aside.cockpit-sidebar > [data-cockpit-nav]'));
+  assert.equal(document.querySelector('aside.cockpit-rail'), null);
 
   // Toggle nav collapse via rail chat icon
   const navToggle = document.querySelector('[data-rail-toggle-nav]');
@@ -323,11 +324,11 @@ test('cockpit DOM: left icon rail hosts popovers, collapses nav, displays relay/
   navToggle.click();
   assert.equal(document.querySelector('[data-cockpit-body]').classList.contains('is-nav-collapsed'), false);
 
-  // Engine icon lives in the TOP rail group (alongside sessions/skills/factory) and opens Agent Center directly (no giant popover)
-  const topGroup = document.querySelector('aside.cockpit-rail .cockpit-rail-group');
+  // The stable footer opens Agent Center directly, even when the sidebar is collapsed.
+  const tools = document.querySelector('aside.cockpit-sidebar > .cockpit-rail');
   const enginesBtn = document.querySelector('[data-rail-engines]');
-  assert.ok(enginesBtn, 'top rail must expose direct Agent Center button');
-  assert.ok(topGroup.contains(enginesBtn), 'Agent Center icon must reside in the upper rail group');
+  assert.ok(tools.contains(enginesBtn));
+  assert.ok(tools.contains(document.querySelector('[data-rail-popover-toggle="core"]')));
   assert.equal(document.querySelector('[data-rail-popover="engines"]'), null, 'legacy engine status popover must be retired');
   assert.equal(enginesBtn.classList.contains('has-alert'), true);
 

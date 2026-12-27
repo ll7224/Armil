@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CockpitApp } from '../desktop/src/ui/cockpit.ts';
+import { createWorkbenchState } from '../desktop/src/workbench.ts';
 
 test('a refresh requested after publish or handoff waits for a fresh snapshot instead of selecting a missing session', async () => {
   const reads = [];
   const snapshot = items => ({ available: true, items });
   const app = Object.assign(Object.create(CockpitApp.prototype), {
     lifetime: new AbortController(), reading: false, refreshAgain: false, refreshWaiters: [],
+    workbench: createWorkbenchState(),
     collabDefaults: { captureGeneration: () => 0, applySnapshot() {}, pruneSessions() {} },
     followupExpanded: new Map(), dismissedCollabBars: new Map(), recentConfirmedCollab: new Map(),
     syncSessionStream() {}, refreshCoreHealth() {},

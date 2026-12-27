@@ -581,6 +581,7 @@ test('CD-05 JSDOM interactive flow: feed cards, sidebar child open -> right work
   assert.equal(diffBarTitle.querySelector('img'), null, 'delegationTitle in diff header must be HTML-escaped');
 
   // 4. Deny bubbling child tool approval WITH rejection reason & answer bubbling structured question (#11 & #19)
+  root.querySelector('[data-dlg-bubble-approval="apr-child-1"] [data-dlg-approve="deny"]').click();
   const noteArea = root.querySelector('[data-dlg-bubble-approval="apr-child-1"] [data-approval-message]');
   assert.ok(noteArea, 'bubbling child approval card should provide rejection note textarea');
   noteArea.value = '请改用只读命令';

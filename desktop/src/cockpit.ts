@@ -1508,6 +1508,40 @@ export function mergeStreamRound(existing: SessionRound | undefined, patch: Sess
   return { ...roundFields, steps };
 }
 
+// Only mark a merge after checking its real append offset. A prefix rewrite can produce identical-looking metadata.
+const textAppendRounds = new WeakSet<SessionRound>();
+
+function sameFields<T extends object>(a: T, b: T, except: ReadonlySet<string>): boolean {
+  for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    if (except.has(k)) continue;
+    const left = a[k as keyof T], right = b[k as keyof T];
+    if (left !== right && JSON.stringify(left) !== JSON.stringify(right)) return false;
+  }
+  return true;
+}
+
+const localRoundFields = new Set(['steps', 'durationMs', 'inputTokens', 'outputTokens', 'outputDurationMs', 'lastRequestOutputTokens', 'lastRequestDurationMs', 'thinkingTokens']);
+const localSessionFields = new Set(['rounds', 'lastActivityAt', 'contextUsage', 'collaboration']);
+const delegationFields = new Set(['delegations']);
+const previewFields = new Set(['livePreview']);
+
+function sameCollaboration(a: SessionCollaborationState | undefined, b: SessionCollaborationState | undefined): boolean {
+  return a === b || !!a && !!b && a.delegations.length === b.delegations.length
+    && sameFields(a, b, delegationFields) && a.delegations.every((d, i) => d === b.delegations[i] || sameFields(d, b.delegations[i], previewFields));
+}
+
+export function isTextTailUpdate(before: CockpitItem, after: CockpitItem): boolean {
+  const prev = before.session.rounds.at(-1);
+  const next = after.session.rounds.at(-1);
+  return before.stage === after.stage && before.workItem === after.workItem
+    && before.session.state === 'running' && after.session.state === 'running'
+    // A patch to an older round leaves the tail untouched, possibly with a prior append marker.
+    && !!prev && !!next && prev !== next && prev.number === next.number && prev.state === 'running'
+    && (textAppendRounds.has(next) || (prev.steps.length === next.steps.length && prev.steps.every((step, i) => step === next.steps[i])))
+    && sameCollaboration(before.session.collaboration, after.session.collaboration)
+    && sameFields(prev, next, localRoundFields) && sameFields(before.session, after.session, localSessionFields);
+}
+
 /**
  * 将激活会话 SSE 推来的增量 patch 不可变合并到现有 CockpitItem（只更新对应活跃轮与可变会话态）。
  * @returns 合并后的条目；本地内容与增量对不上时 undefined（调用方重连流拿快照）
@@ -1518,6 +1552,16 @@ export function applySessionStreamPatch(item: CockpitItem, patch: SessionStreamP
   const idx = existingRounds.findIndex(round => round.number === patch.round.number);
   const merged = mergeStreamRound(idx >= 0 ? existingRounds[idx] : undefined, patch.round);
   if (!merged) return undefined;
+  const prior = existingRounds[idx];
+  const last = prior?.steps.at(-1);
+  const delta = patch.round.steps.at(-1);
+  if (prior?.state === 'running' && idx === existingRounds.length - 1 && merged.state === 'running'
+    && prior.steps.length === merged.steps.length && last?.kind === 'text' && last.text !== undefined
+    && delta?.id === last.id && delta.same && delta.textAppend?.at === last.text.length && delta.text === undefined
+    && merged.steps.at(-1)?.output === last.output
+    && merged.steps.every((step, i) => i === merged.steps.length - 1 || step === prior.steps[i])) {
+    textAppendRounds.add(merged);
+  }
   const rounds = idx >= 0
     ? [...existingRounds.slice(0, idx), merged, ...existingRounds.slice(idx + 1)]
     : [...existingRounds, merged].sort((a, b) => a.number - b.number);
@@ -2491,6 +2535,7 @@ export function sessionStatusDot(item: CockpitItem): SessionStatusDot {
     || Boolean(item.session.model?.error || item.session.effort?.error || item.session.serviceTier?.error)
     || (lastRound?.state === 'interrupted' && item.session.state !== 'running' && !hibernatedResumable)
     || collab?.blockedReason === 'consecutive_failures'
+    || collab?.delegations.some(d => !d.deliveredToParent && Boolean(d.readonlyBreachFiles?.length))
   ) {
     return 'error';
   }
@@ -2500,6 +2545,23 @@ export function sessionStatusDot(item: CockpitItem): SessionStatusDot {
   if (item.stage.status === 'ready' || item.session.state === 'running' || Boolean(collab?.waitingForDelegations)) return 'running';
   return 'done';
 }
+// 行尾只放能区分下一步操作的短标签，完整说明保留在 sessionLabel。
+export function sessionNavStatus(item: CockpitItem): string {
+  const { session } = item;
+  const pending = session.approvals.find(a => a.status === 'pending');
+  const collab = session.collaboration;
+  const child = collab?.pendingApprovals?.[0];
+  if (pending) return pending.questions?.length ? '待回答' : '待批准';
+  if (child) return child.kind === 'question' ? '待回答' : child.kind === 'delegation_start' ? '待确认' : '待批准';
+  if (collab?.lifecycle?.phase === 'awaiting_plan_approval') return '待批准';
+  if (collab?.delegations.some(d => !d.deliveredToParent && d.readonlyBreachFiles?.length)) return '只读越权';
+  if (sessionStatusDot(item) === 'error') return '异常';
+  if (collaborationNeedsMe(collab)) return '待处理';
+  if (session.state === 'question') return '待回答';
+  if (session.state === 'review') return '待验收';
+  return '';
+}
+
 function safeTimestamp(iso?: string): number {
   if (!iso) return 0;
   const parsed = Date.parse(iso);
