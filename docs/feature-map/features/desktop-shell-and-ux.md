@@ -26,7 +26,8 @@ touches:
       - .cockpit-composer
       - .session-workspace
       - .session-log
-      - .cockpit-body.is-nav-collapsed
+      - .cockpit-sidebar
+      - .is-nav-collapsed
   - file: desktop/src-tauri/build.rs
     anchors: [preview_open_static_html, preview_capture_screenshot]
   - file: desktop/src-tauri/objc/preview_webview.m
@@ -42,6 +43,7 @@ tests:
   - tests/desktop-app-updater.test.mjs
   - tests/desktop-native-dialogs.test.mjs
   - tests/desktop-session-log-scroll.test.mjs
+  - tests/desktop-quiet-rendering.test.mjs
   - tests/desktop-core-switch-dom.test.mjs
   - tests/desktop-multi-host.test.mjs
   - tests/desktop-native-open.test.mjs
@@ -51,8 +53,10 @@ tests:
   - tests/desktop-cockpit-markdown-c.test.mjs
   - tests/desktop-popover-positioning-dom.test.mjs
 probes:
+  - scripts/probes/cockpit/quiet-webkit.sh
   - desktop/src-tauri/examples/preview_webkit.rs
 specs:
+  - docs/superpowers/specs/2026-12-27-armil-quiet-rendering-design.md
   - desktop/DESIGN.md
   - desktop/PRODUCT.md
   - docs/superpowers/specs/2026-12-17-multi-host-switching-and-remote-mac-design.md
@@ -87,6 +91,7 @@ specs:
   - `open_external/discovery.rs` + `objc/app_discovery.m`：LaunchServices 发现与 Bundle/CLI 复验。终端打开目录不交出会话；续接按 `cwdRelativeToWorktree` 校验子目录，Terminal/iTerm2 原生续接，其余返回 `copyOnly`。
 - **桌面前端底座（`desktop/src/`）**：
   - `main.ts`（启动迁移、首次即开即用拉起内置核心、原子 `switchHost` 与深链/通知 `hostId` 路由）、`app-updater.ts`（一键自更新控制器、运行中会话行内确认拦截与单横幅投影）、`sidecar-core.ts`、`hosts.ts`（`HostRegistry`、CSP 端点校验、远端配对兑换与轻探）、`credentials.ts`、`deep-link.ts`、`notifications.ts`。
+  - `ui/cockpit.ts`：侧栏默认 268px，主机、接入、技能与主题不随列表刷新。收起后工具转顶栏；≤820px 覆盖，821–1279px 开工作台临时收起，手动偏好独立。
   - `ui/connect.ts`（管理员令牌 / 远端 Mac 配对双模式）、`ui/host-switcher.ts`（主机切换器与添加远端 Mac 弹层）、`ui/dom.ts`、`ui/icons.ts`、`ui/session-log-scroll.ts`。
 - **样式与设计真源**：
   - `desktop/src/cockpit.css`（`.cockpit-composer` / `.session-workspace` / `.session-log`）、`desktop/src/styles.css`、`desktop/DESIGN.md`、`desktop/.impeccable/design.json`。
@@ -98,10 +103,8 @@ specs:
 
 ## 5. 如何驱动与验证
 
-- **前端底座与守卫单测**：
-  ```bash
-  pnpm exec tsx --test tests/desktop-native-open.test.mjs tests/desktop-preview-host-dom.test.mjs tests/desktop-native-dialogs.test.mjs tests/desktop-session-log-scroll.test.mjs tests/desktop-core-switch-dom.test.mjs tests/desktop-cockpit-markdown-c.test.mjs tests/desktop-popover-positioning-dom.test.mjs
-  ```
+- **前端底座与守卫单测**：`pnpm exec tsx --test` 加上方 `tests` 文件。
+- **实窗**：`sh scripts/probes/cockpit/quiet-webkit.sh "$(mktemp -d)" scroll-child 1440 900` 跑主子滚动，`compose-dark` 检查输入焦点。
 - **前端类型与打包检查**：`pnpm --filter agent-os-desktop build`。
 - **原生**：在 `desktop/src-tauri` 跑 `cargo test`、`cargo run --example preview_webkit`，追加 `-- --noise` 验证 JPEG 回退。
 - **视觉与滚动**：JSDOM 无真实盒模型。排版、弹窗定位、折行与滚动必须在浏览器或 macOS WKWebView 实测亮暗及 600px 窄窗。

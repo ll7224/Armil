@@ -49,6 +49,7 @@ const PREFERENCE_KEYS = {
   newSessionProject: 'yanshi.cockpit.newSessionProject.v1',
   collapsedProjects: 'yanshi.cockpit.collapsedProjects.v1',
   cockpitNavWidthPx: 'yanshi.cockpit.navWidthPx.v1',
+  cockpitNavCollapsed: 'yanshi.cockpit.navCollapsed.v1',
   workbenchWidthPct: 'yanshi.cockpit.workbenchWidthPct.v1',
   workbenchAutoSave: 'yanshi.cockpit.workbenchAutoSave.v1',
   workbenchTreeOpen: 'yanshi.cockpit.workbenchTreeOpen.v1',

@@ -144,7 +144,9 @@ test('cockpit Option B split palette: model/effort selection, caliper adaptation
   const type = text => { const editor = $('[data-composer-editor="session"]'); editor.textContent = text; editor.dispatchEvent(new dom.window.Event('input', { bubbles: true })); };
 
   await until(() => $('[data-session-switch-toggle]'));
-  assert.match($('[data-session-switch-toggle]').textContent, /Claude 在做.*⇄ 交接/);
+  assert.equal($('[data-session-switch-toggle] .session-switch-who').textContent, 'Claude');
+  assert.equal($('[data-session-switch-toggle] .session-switch-action').textContent, '交接');
+  assert.match($('[data-session-switch-toggle]').getAttribute('aria-label'), /交接.*Claude/);
   assert.equal($('[data-session-interrupt]'), null, 'send and interrupt are one round button');
   assert.equal(primary().dataset.mode, 'idle'); assert.equal(primary().disabled, true);
   assert.equal(primary().textContent.trim(), '', 'icon only, no text');

@@ -179,7 +179,7 @@ export class SessionOpenController {
   }
 
   /** 即使 SSE 快路径跳过整壳刷新，也从同一个 renderSession 入口收敛。 */
-  sync(item: CockpitItem): string {
+  sync(item: CockpitItem, tailOnly = false): string {
     const { host, scope, key } = this.identity(item);
     if (this.connectionKey && host !== this.connectionKey) this.reset(true);
     else if (this.sessionKey && key !== this.sessionKey) this.reset();
@@ -194,11 +194,11 @@ export class SessionOpenController {
         void this.scan(false);
       } else this.excluded = previewExcludedPorts(scope.coreUrl);
     }
-    const ports = this.index.update(scope, item.session.rounds);
+    const ports = this.index.update(scope, item.session.rounds, tailOnly);
     if (ports !== this.ports) {
       if (this.menu.name === 'preview') this.menu.close();
       this.ports = ports;
-      this.mergeServices();
+      this.mergeServices(tailOnly);
     }
     return [this.groups.session[0]?.port, this.preview.canOpen, this.previewHost.native, this.deps.opener.canOpenPaths].join(':');
   }

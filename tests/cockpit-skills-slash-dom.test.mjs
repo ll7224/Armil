@@ -102,7 +102,7 @@ test('slash pure helpers: trigger detection, multi-slash path dismissal, direct 
   assert.equal(fuzzySections[0].items[0].name, 'grill-me');
 });
 
-test('cockpit DOM: persistent left rail Skills workspace, /MODEL -> effort drill-down & recent models, skill chips, and /compact command', async t => {
+test('cockpit DOM: persistent global controls in Skills workspace, /MODEL -> effort drill-down & recent models, skill chips, and /compact command', async t => {
   const dom = new JSDOM('<div id="app"></div>', { url: 'http://cockpit-skills.invalid/' });
   const originals = new Map(['window', 'document', 'FormData', 'AbortController', 'fetch', 'localStorage'].map(key => [key, globalThis[key]]));
   Object.assign(globalThis, {
@@ -383,9 +383,10 @@ test('cockpit DOM: persistent left rail Skills workspace, /MODEL -> effort drill
   skillsRailBtn.click();
   await until(() => Boolean(document.querySelector('[data-skills-workspace] .skills-row')));
 
-  // 切到技能页时，左侧 52px 图标栏必须常驻保留！
-  const rail = document.querySelector('aside.cockpit-rail');
-  assert.ok(rail && !rail.hidden, 'left rail remains persistently visible in Skills view');
+  // 切到技能页后，同一组全局控件移到顶栏，不能跟着列表一起消失。
+  const rail = document.querySelector('aside.cockpit-sidebar');
+  assert.ok(rail && !rail.hidden && rail.contains(skillsRailBtn));
+  assert.match(rail.querySelector('[data-rail-toggle-nav]').getAttribute('aria-label'), /返回/);
   assert.equal(document.querySelector('[data-cockpit-body]').classList.contains('is-skills-view'), true);
   assert.equal(skillsRailBtn.classList.contains('is-active'), true);
 

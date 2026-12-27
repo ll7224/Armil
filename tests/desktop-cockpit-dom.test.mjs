@@ -69,13 +69,18 @@ test('cockpit DOM: publish the filled goal, preserve drafts, submit answers, acc
   await until(() => document.querySelector('[data-approval="approval-1"]'));
   assert.ok(document.querySelector('[data-approval="approval-1"][data-escalate-mode="auto"]'), 'default mode shows 1-click auto escalation');
   assert.ok(document.querySelector('[data-approval="approval-1"][data-escalate-mode="bypassPermissions"]'), 'default mode shows 1-click bypass escalation');
+  document.querySelector('[data-approval="approval-1"][data-decision="deny"]').click();
   const approvalMessage = document.querySelector('[data-approval-message]');
   input(approvalMessage, '保留构建产物，改用增量构建。');
   document.querySelector('[data-approval="approval-1"][data-decision="deny"]').click();
   await until(() => requests.some(request => request.path.includes('/approvals/')));
   assert.deepEqual(requests.find(request => request.path.includes('/approvals/')).input, { decision: 'deny', message: '保留构建产物，改用增量构建。' });
-  await until(() => !document.querySelector('[data-approval="approval-1"][data-escalate-mode="bypassPermissions"]').disabled);
-  document.querySelector('[data-approval="approval-1"][data-escalate-mode="bypassPermissions"]').click();
+  await until(() => document.querySelector('[data-approval="approval-1"][data-escalate-mode="bypassPermissions"]').disabled);
+  // A successful rejection stays locked until the authority removes it. Escalation needs a new request.
+  snapshot.items[0].session.approvals = [{ id: 'approval-2', tool: 'Bash', detail: 'pnpm build', at, status: 'pending' }];
+  update(0);
+  await until(() => document.querySelector('[data-approval="approval-2"][data-escalate-mode="bypassPermissions"]:not(:disabled)'));
+  document.querySelector('[data-approval="approval-2"][data-escalate-mode="bypassPermissions"]').click();
   await until(() => requests.some(request => request.path.includes('/permission-mode')));
   assert.deepEqual(requests.filter(request => request.path.includes('/approvals/')).at(-1).input, { decision: 'allow' });
   assert.deepEqual(requests.find(request => request.path.includes('/permission-mode')).input, { mode: 'bypassPermissions' });

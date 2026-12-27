@@ -36,6 +36,7 @@ test('cockpit approval polling keeps buttons and rejection drafts stable, includ
     await app.refresh();
   };
   await app.start(); app.focusTask('w');
+  document.querySelector('[data-decision="deny"]').click();
   const message = document.querySelector('[data-approval-message]');
   const allow = document.querySelector('[data-decision="allow"]');
   message.value = '只新增文档，不覆盖已有内容。'; message.focus(); message.setSelectionRange(2, 5);

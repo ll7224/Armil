@@ -1,0 +1,892 @@
+[
+  {
+    "scene": "ask",
+    "size": [
+      600,
+      800
+    ],
+    "initial": 1,
+    "count": 1,
+    "visibility": "visible"
+  },
+  {
+    "scene": "ask-dark",
+    "size": [
+      1024,
+      800
+    ],
+    "initial": 1,
+    "count": 1,
+    "visibility": "visible"
+  },
+  {
+    "scene": "ask-inspect-dark",
+    "size": [
+      1440,
+      900
+    ],
+    "initial": 1,
+    "count": 1,
+    "visibility": "visible"
+  },
+  {
+    "scene": "ask-reduce",
+    "size": [
+      1440,
+      900
+    ],
+    "initial": 1,
+    "count": 1,
+    "visibility": "visible",
+    "contrast": {
+      "pending": 5.1,
+      "list": 5.47,
+      "prose": 17.76,
+      "command": 16.31
+    },
+    "motion": [
+      "none",
+      "none"
+    ]
+  },
+  {
+    "scene": "ask-reduce-dark",
+    "size": [
+      1280,
+      800
+    ],
+    "initial": 1,
+    "count": 1,
+    "visibility": "visible",
+    "contrast": {
+      "pending": 5.92,
+      "list": 7.7,
+      "prose": 17.33,
+      "command": 15.63
+    },
+    "motion": [
+      "none",
+      "none"
+    ]
+  },
+  {
+    "scene": "complete-dark",
+    "size": [
+      1280,
+      800
+    ],
+    "initial": 1,
+    "count": 1,
+    "visibility": "visible"
+  },
+  {
+    "scene": "compose",
+    "size": [
+      600,
+      800
+    ],
+    "initial": 10,
+    "count": 10,
+    "visibility": "visible",
+    "mouse": true,
+    "idle": "0",
+    "stable": [
+      537,
+      717,
+      646
+    ],
+    "composition": {
+      "text": "请补充唤醒测试",
+      "selected": "补充唤",
+      "same": true
+    }
+  },
+  {
+    "scene": "compose-dark",
+    "size": [
+      1440,
+      900
+    ],
+    "initial": 10,
+    "count": 10,
+    "visibility": "visible",
+    "mouse": true,
+    "idle": "0",
+    "stable": [
+      1225,
+      815,
+      744
+    ],
+    "composition": {
+      "text": "请补充唤醒测试",
+      "selected": "补充唤",
+      "same": true
+    }
+  },
+  {
+    "scene": "compose-native",
+    "size": [
+      600,
+      800
+    ],
+    "initial": 10,
+    "count": 10,
+    "visibility": "visible",
+    "marked": "huanxing",
+    "beforeCommit": "huanxing",
+    "committed": "唤醒",
+    "events": [
+      [
+        "compositionstart",
+        "",
+        true
+      ],
+      [
+        "compositionend",
+        "唤醒",
+        true
+      ]
+    ],
+    "draft": "唤醒"
+  },
+  {
+    "scene": "compose-native-dark",
+    "size": [
+      1440,
+      900
+    ],
+    "initial": 10,
+    "count": 10,
+    "visibility": "visible",
+    "marked": "huanxing",
+    "beforeCommit": "huanxing",
+    "committed": "唤醒",
+    "events": [
+      [
+        "compositionstart",
+        "",
+        true
+      ],
+      [
+        "compositionend",
+        "唤醒",
+        true
+      ]
+    ],
+    "draft": "唤醒"
+  },
+  {
+    "scene": "issue",
+    "size": [
+      1024,
+      800
+    ],
+    "initial": 1,
+    "count": 1,
+    "visibility": "visible"
+  },
+  {
+    "scene": "journey",
+    "size": [
+      600,
+      800
+    ],
+    "initial": 10,
+    "count": 10,
+    "visibility": "visible",
+    "anchor": [
+      90.78125,
+      90.78125,
+      90.78125
+    ],
+    "handoff": true,
+    "sent": [
+      [
+        "s-child",
+        1,
+        "0",
+        "allow"
+      ],
+      [
+        "s-child",
+        1,
+        "0",
+        "allow"
+      ]
+    ],
+    "noStaleParent": true,
+    "splitVisible": false,
+    "afterCloseVisible": true,
+    "unchanged": true,
+    "tail": true
+  },
+  {
+    "scene": "journey",
+    "size": [
+      1280,
+      800
+    ],
+    "initial": 10,
+    "count": 10,
+    "visibility": "visible",
+    "anchor": [
+      90.78125,
+      90.78125,
+      90.78125
+    ],
+    "handoff": true,
+    "sent": [
+      [
+        "s-child",
+        1,
+        "0",
+        "allow"
+      ],
+      [
+        "s-child",
+        1,
+        "0",
+        "allow"
+      ]
+    ],
+    "noStaleParent": true,
+    "splitVisible": true,
+    "afterCloseVisible": true,
+    "unchanged": true,
+    "tail": true
+  },
+  {
+    "scene": "journey",
+    "size": [
+      1440,
+      900
+    ],
+    "initial": 10,
+    "count": 10,
+    "visibility": "visible",
+    "anchor": [
+      90.78125,
+      90.78125,
+      90.78125
+    ],
+    "handoff": true,
+    "sent": [
+      [
+        "s-child",
+        1,
+        "0",
+        "allow"
+      ],
+      [
+        "s-child",
+        1,
+        "0",
+        "allow"
+      ]
+    ],
+    "noStaleParent": true,
+    "splitVisible": true,
+    "afterCloseVisible": true,
+    "unchanged": true,
+    "tail": true
+  },
+  {
+    "scene": "journey-ahead",
+    "size": [
+      600,
+      800
+    ],
+    "initial": 10,
+    "count": 10,
+    "visibility": "visible",
+    "anchor": [
+      90.78125,
+      90.78125
+    ],
+    "draft": "只检查文件，不运行命令",
+    "waiting": true,
+    "sent": [
+      [
+        "s-child",
+        1,
+        "0",
+        "deny",
+        "只检查文件，不运行命令"
+      ]
+    ]
+  },
+  {
+    "scene": "journey-ahead-dark",
+    "size": [
+      1440,
+      900
+    ],
+    "initial": 10,
+    "count": 10,
+    "visibility": "visible",
+    "anchor": [
+      90.78125,
+      90.78125
+    ],
+    "draft": "只检查文件，不运行命令",
+    "waiting": true,
+    "sent": [
+      [
+        "s-child",
+        1,
+        "0",
+        "deny",
+        "只检查文件，不运行命令"
+      ]
+    ]
+  },
+  {
+    "scene": "journey-dark",
+    "size": [
+      820,
+      800
+    ],
+    "initial": 10,
+    "count": 10,
+    "visibility": "visible",
+    "anchor": [
+      90.78125,
+      90.78125,
+      90.78125
+    ],
+    "handoff": true,
+    "sent": [
+      [
+        "s-child",
+        1,
+        "0",
+        "allow"
+      ],
+      [
+        "s-child",
+        1,
+        "0",
+        "allow"
+      ]
+    ],
+    "noStaleParent": true,
+    "splitVisible": false,
+    "afterCloseVisible": true,
+    "unchanged": true,
+    "tail": true
+  },
+  {
+    "scene": "journey-dark",
+    "size": [
+      1024,
+      800
+    ],
+    "initial": 10,
+    "count": 10,
+    "visibility": "visible",
+    "anchor": [
+      90.78125,
+      90.78125,
+      90.78125
+    ],
+    "handoff": true,
+    "sent": [
+      [
+        "s-child",
+        1,
+        "0",
+        "allow"
+      ],
+      [
+        "s-child",
+        1,
+        "0",
+        "allow"
+      ]
+    ],
+    "noStaleParent": true,
+    "splitVisible": true,
+    "afterCloseVisible": true,
+    "unchanged": true,
+    "tail": true
+  },
+  {
+    "scene": "journey-dark",
+    "size": [
+      1440,
+      900
+    ],
+    "initial": 10,
+    "count": 10,
+    "visibility": "visible",
+    "anchor": [
+      90.78125,
+      90.78125,
+      90.78125
+    ],
+    "handoff": true,
+    "sent": [
+      [
+        "s-child",
+        1,
+        "0",
+        "allow"
+      ],
+      [
+        "s-child",
+        1,
+        "0",
+        "allow"
+      ]
+    ],
+    "noStaleParent": true,
+    "splitVisible": true,
+    "afterCloseVisible": true,
+    "unchanged": true,
+    "tail": true
+  },
+  {
+    "scene": "layout-child",
+    "size": [
+      1440,
+      900
+    ],
+    "initial": 10,
+    "count": 10,
+    "visibility": "visible",
+    "jump": -0.4375,
+    "imageHeight": 48,
+    "yAfterImage": -0.4375,
+    "finalY": -0.4375,
+    "mainGap": 0,
+    "selected": true
+  },
+  {
+    "scene": "nav",
+    "size": [
+      600,
+      800
+    ],
+    "initial": 1,
+    "count": 1,
+    "visibility": "visible",
+    "initialNav": 0,
+    "keyboardReturns": [
+      [
+        "skills",
+        true
+      ],
+      [
+        "engines",
+        true
+      ],
+      [
+        "skills",
+        false
+      ],
+      [
+        "engines",
+        false
+      ]
+    ],
+    "autoCollapsed": true,
+    "overlayWidth": 600
+  },
+  {
+    "scene": "nav",
+    "size": [
+      1024,
+      800
+    ],
+    "initial": 1,
+    "count": 1,
+    "visibility": "visible",
+    "initialNav": 268,
+    "keyboardReturns": [
+      [
+        "skills",
+        true
+      ],
+      [
+        "engines",
+        true
+      ],
+      [
+        "skills",
+        false
+      ],
+      [
+        "engines",
+        false
+      ]
+    ],
+    "adjustedWidth": 284,
+    "autoCollapsed": true,
+    "overlayWidth": 471
+  },
+  {
+    "scene": "nav",
+    "size": [
+      1440,
+      900
+    ],
+    "initial": 1,
+    "count": 1,
+    "visibility": "visible",
+    "initialNav": 268,
+    "keyboardReturns": [
+      [
+        "skills",
+        true
+      ],
+      [
+        "engines",
+        true
+      ],
+      [
+        "skills",
+        false
+      ],
+      [
+        "engines",
+        false
+      ]
+    ],
+    "adjustedWidth": 284,
+    "autoCollapsed": false,
+    "overlayWidth": 532
+  },
+  {
+    "scene": "nav-dark",
+    "size": [
+      820,
+      800
+    ],
+    "initial": 1,
+    "count": 1,
+    "visibility": "visible",
+    "initialNav": 0,
+    "keyboardReturns": [
+      [
+        "skills",
+        true
+      ],
+      [
+        "engines",
+        true
+      ],
+      [
+        "skills",
+        false
+      ],
+      [
+        "engines",
+        false
+      ]
+    ],
+    "autoCollapsed": true,
+    "overlayWidth": 820
+  },
+  {
+    "scene": "nav-dark",
+    "size": [
+      1280,
+      800
+    ],
+    "initial": 1,
+    "count": 1,
+    "visibility": "visible",
+    "initialNav": 268,
+    "keyboardReturns": [
+      [
+        "skills",
+        true
+      ],
+      [
+        "engines",
+        true
+      ],
+      [
+        "skills",
+        false
+      ],
+      [
+        "engines",
+        false
+      ]
+    ],
+    "adjustedWidth": 284,
+    "autoCollapsed": false,
+    "overlayWidth": 458
+  },
+  {
+    "scene": "nav-transfer",
+    "size": [
+      600,
+      800
+    ],
+    "initial": 1,
+    "count": 1,
+    "visibility": "visible",
+    "initialNav": 0,
+    "keyboardReturns": [
+      [
+        "skills",
+        true
+      ],
+      [
+        "engines",
+        true
+      ],
+      [
+        "skills",
+        false
+      ],
+      [
+        "engines",
+        false
+      ]
+    ],
+    "autoCollapsed": true,
+    "overlayWidth": 600,
+    "archived": "doc-1",
+    "theme": "light",
+    "newHost": true
+  },
+  {
+    "scene": "nav-transfer-dark",
+    "size": [
+      1440,
+      900
+    ],
+    "initial": 1,
+    "count": 1,
+    "visibility": "visible",
+    "initialNav": 268,
+    "keyboardReturns": [
+      [
+        "skills",
+        true
+      ],
+      [
+        "engines",
+        true
+      ],
+      [
+        "skills",
+        false
+      ],
+      [
+        "engines",
+        false
+      ]
+    ],
+    "adjustedWidth": 284,
+    "autoCollapsed": false,
+    "overlayWidth": 532,
+    "archived": "doc-1",
+    "theme": "dark",
+    "newHost": true
+  },
+  {
+    "scene": "read-diff",
+    "size": [
+      1440,
+      900
+    ],
+    "initial": 10,
+    "count": 10,
+    "visibility": "visible",
+    "diffBefore": 2157,
+    "submitted": true,
+    "diffAfter": 2157,
+    "same": true
+  },
+  {
+    "scene": "resize",
+    "size": [
+      1440,
+      900
+    ],
+    "initial": 10,
+    "count": 10,
+    "visibility": "visible",
+    "resized": 1024,
+    "y": 80.78125
+  },
+  {
+    "scene": "scroll",
+    "size": [
+      600,
+      800
+    ],
+    "initial": 10,
+    "count": 50,
+    "visibility": "visible",
+    "bottomGap": 0,
+    "before": 32.78125,
+    "after": 32.78125,
+    "selection": true,
+    "scrollTop": 312,
+    "tail": true
+  },
+  {
+    "scene": "scroll",
+    "size": [
+      1440,
+      900
+    ],
+    "initial": 10,
+    "count": 50,
+    "visibility": "visible",
+    "bottomGap": 0,
+    "before": 32.78125,
+    "after": 32.78125,
+    "selection": true,
+    "scrollTop": 320,
+    "tail": true
+  },
+  {
+    "scene": "scroll-child",
+    "size": [
+      1280,
+      800
+    ],
+    "initial": 10,
+    "count": 50,
+    "visibility": "visible",
+    "bottomGap": 0,
+    "before": 32.78125,
+    "after": 32.78125,
+    "selection": true,
+    "scrollTop": 320,
+    "tail": true,
+    "childBefore": 24.78125,
+    "childAfter": 24.78125,
+    "childTail": true,
+    "independent": true
+  },
+  {
+    "scene": "scroll-child",
+    "size": [
+      1440,
+      900
+    ],
+    "initial": 10,
+    "count": 50,
+    "visibility": "visible",
+    "bottomGap": 0,
+    "before": 32.78125,
+    "after": 32.78125,
+    "selection": true,
+    "scrollTop": 320,
+    "tail": true,
+    "childBefore": 24.78125,
+    "childAfter": 24.78125,
+    "childTail": true,
+    "independent": true
+  },
+  {
+    "scene": "scroll-child-dark",
+    "size": [
+      1024,
+      800
+    ],
+    "initial": 10,
+    "count": 50,
+    "visibility": "visible",
+    "bottomGap": 0,
+    "before": 32.78125,
+    "after": 32.78125,
+    "selection": true,
+    "scrollTop": 320,
+    "tail": true,
+    "childBefore": 24.78125,
+    "childAfter": 24.78125,
+    "childTail": true,
+    "independent": true
+  },
+  {
+    "scene": "scroll-child-dark",
+    "size": [
+      1440,
+      900
+    ],
+    "initial": 10,
+    "count": 50,
+    "visibility": "visible",
+    "bottomGap": 0,
+    "before": 32.78125,
+    "after": 32.78125,
+    "selection": true,
+    "scrollTop": 320,
+    "tail": true,
+    "childBefore": 24.78125,
+    "childAfter": 24.78125,
+    "childTail": true,
+    "independent": true
+  },
+  {
+    "scene": "scroll-dark",
+    "size": [
+      600,
+      800
+    ],
+    "initial": 10,
+    "count": 50,
+    "visibility": "visible",
+    "bottomGap": 0,
+    "before": 32.78125,
+    "after": 32.78125,
+    "selection": true,
+    "scrollTop": 312,
+    "tail": true
+  },
+  {
+    "scene": "wake",
+    "size": [
+      1440,
+      900
+    ],
+    "initial": 10,
+    "count": 10,
+    "visibility": "visible",
+    "hiddenPaint": false,
+    "resumeMs": 10,
+    "events": [
+      "hidden",
+      "visible"
+    ],
+    "latest": true
+  },
+  {
+    "scene": "work",
+    "size": [
+      1280,
+      800
+    ],
+    "initial": 1,
+    "count": 1,
+    "visibility": "visible"
+  },
+  {
+    "scene": "work",
+    "size": [
+      1440,
+      900
+    ],
+    "initial": 1,
+    "count": 1,
+    "visibility": "visible"
+  },
+  {
+    "scene": "work-dark",
+    "size": [
+      600,
+      800
+    ],
+    "initial": 1,
+    "count": 1,
+    "visibility": "visible"
+  }
+]
