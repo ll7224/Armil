@@ -64,7 +64,7 @@ import {
 import { isRelayAccount } from './account-pool.js';
 import type { Route } from './collaboration-v3.js';
 import { childExecution, childTurnOutcome, publicExecutionLabel, type ChildTurnSettlement } from './delegation-outcome.js';
-import { receiveApproval, resolvePendingApprovals, type ApprovalContext, type ChildAuthority, type ProtocolApproval } from './delegation-approvals.js';
+import { hasAgyCollabMcpConflict, receiveApproval, resolvePendingApprovals, type ApprovalContext, type ChildAuthority, type ProtocolApproval } from './delegation-approvals.js';
 import { buildAcpCollabMcpServerSpec, ensureCollabMcpScript } from './collab-mcp-server.js';
 import { createCodexReplayParser, parseCodexRollout, parseCodexRolloutContextUsage, parseCodexRolloutRounds, type CodexReplayParser } from './codex-session.js';
 import {
@@ -9719,9 +9719,20 @@ export class LocalStageExecutor implements StageExecutor {
   private approvalContext(stage: StageTask, record: LocalRecord): ApprovalContext {
     const permission = coerceStoredPermissionMode(record.permissionMode);
     const authority = record.isDelegationChild ? this.delegationHooks?.childAuthority?.(stage.id) : undefined;
+    const collabMcpServerConflict = !record.isDelegationChild && record.engine === 'agy' && record.collaborationEnabled
+      ? hasAgyCollabMcpConflict(
+          record.worktree,
+          record.accountId
+            ? [homedir(), join(this.options.dataDir, 'accounts', 'agy', record.accountId)]
+            : undefined,
+        )
+      : undefined;
     return {
       engine: record.engine, protocol: this.protocolFor(record.engine, record.protocol), worktree: record.worktree, cwd: record.sessionCwd,
       permission, collaborationEnabled: record.collaborationEnabled,
+      expectedCollabBinPath: join(this.options.dataDir, 'local-bin', 'yanshi-collab'),
+      protectedDirs: [this.options.dataDir],
+      ...(collabMcpServerConflict !== undefined ? { collabMcpServerConflict } : {}),
       child: record.isDelegationChild ? {
         mode: record.delegationMode ?? 'readonly',
         ...(authority ?? { permission, active: !record.managedDelegation, takenOver: false }),

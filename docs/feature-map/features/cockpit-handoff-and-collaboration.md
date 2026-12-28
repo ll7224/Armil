@@ -131,7 +131,7 @@ specs:
 - **桌面**：`session-switch.ts`、`ui/{delegation-ui,collaboration-*}.ts` → `cockpit.ts` 的 `data-collab-control`、`openDelegationTab`、`openCollabTimelineTab`；样式 `.wb-dlg`。
 - **API 路由**：`http.ts`（`handoffPreflightMatch`、`stageCollabMatch` 含 `plan-decision`、`stageDelegationsMatch`、`delegationMatch`、`/collaboration/{routes,defaults}`）与 `cockpit-engines-routes.ts`（`/cockpit/collaboration-presets`）。
 - **编排**：`handoff-*.ts`、`delegation-*.ts`、`collaboration-*.ts`、`collab-mcp-server.ts`、`native-subagents.ts`、`yanshi-collab*.cjs`。
-- **权限**：`delegation-permissions.ts` 管启动与复用；`delegation-approvals.ts` 管即时、切档与重放。全量下方向题跳过不代答，阻塞交回主控。方案限文件时，Shell 写入目标不明或越界须确认。
+- **权限**：`delegation-permissions.ts` 管启动与复用；`delegation-approvals.ts` 管即时、切档与重放（含 `agy` `armil-collab` MCP 冲突校验与 `allow_once` 强检）；`delegation-safety.ts` 守四大红线（收窄版 Heredoc、统一 shell/`rtk`/`git` 解包，全量下仅放行 `$HOME` 内非隐藏非敏感纯只读探查）。全量下方向题跳过不代答，阻塞交回主控。方案限文件时，Shell 写入目标不明或越界须确认。
 - **持久化**：SQLite `work_items`、`session_delegations`、`session_collaboration_chains`、`session_collaboration_lifecycles`（v73）、`collaboration_presets`、`collaboration_defaults`。
 
 ## 4. 运行时如何到达

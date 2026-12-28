@@ -505,7 +505,10 @@ export function capDelegationPermission(
 const FORBIDDEN_SHELL_META = /[;&|`$<>()\r\n\\]/;
 const ALLOWED_SUBCOMMANDS = new Set(['delegate', 'agents', 'status', 'receipt', 'plan', 'plan-step', 'deliver']);
 
-export function isSafeYanshiCollabCommand(commandLine: string | undefined): boolean {
+export function isSafeYanshiCollabCommand(
+  commandLine: string | undefined,
+  expectedCollabBinPath?: string,
+): boolean {
   if (typeof commandLine !== 'string') return false;
   const trimmed = commandLine.trim();
   if (!trimmed || trimmed.length > 16_384) return false;
@@ -515,7 +518,9 @@ export function isSafeYanshiCollabCommand(commandLine: string | undefined): bool
   const tokens = splitSimpleArgs(trimmed);
   if (!tokens || tokens.length < 2) return false;
   const [bin, sub] = tokens;
-  if (bin !== 'yanshi-collab' && !bin.endsWith('/yanshi-collab')) return false;
+  const allowedBin = bin === 'yanshi-collab'
+    || (typeof expectedCollabBinPath === 'string' && expectedCollabBinPath.length > 0 && bin === expectedCollabBinPath);
+  if (!allowedBin) return false;
   return ALLOWED_SUBCOMMANDS.has(sub);
 }
 
