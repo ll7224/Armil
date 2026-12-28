@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AttemptInbox, claudeApprovalRequest } from '../src/task-center/live-input.ts';
 import { codexServerRequest } from '../src/task-center/codex-live.ts';
 import { agyPermissionRequest } from '../src/task-center/agy-live.ts';
 import { piPermissionRequest } from '../src/task-center/engines/drivers/pi-rpc-driver.ts';
-import { receiveApproval, resolvePendingApprovals } from '../src/task-center/delegation-approvals.ts';
+import { hasAgyCollabMcpConflict, receiveApproval, resolvePendingApprovals } from '../src/task-center/delegation-approvals.ts';
 
 const full = 'bypassPermissions';
 function fixture(t, protocol, engine) {
@@ -175,4 +175,125 @@ test('全量不能替子会话申请整轮额外权限或越过已批文件范�
     params: { permissions: { fileSystem: { write: ['../'] } } } }));
   assert.equal(receiveApproval(inbox, permissions, ctx), true);
   assert.ok(inbox.approvals().filter(a => a.id !== legacy.id).every(a => a.safetyHits?.length));
+});
+
+test('Step 3 A2：agy 主会话自动放行 armil-collab MCP 与加固版 CLI（拒绝字段混入、伪造路径、同名冲突与缺 allow_once）', t => {
+  const worktree = mkdtempSync(join(tmpdir(), 'armil-agy-mcp-'));
+  const fakeHome = mkdtempSync(join(tmpdir(), 'armil-agy-home-'));
+  t.after(() => { rmSync(worktree, { recursive: true, force: true }); rmSync(fakeHome, { recursive: true, force: true }); });
+  const inbox = new AttemptInbox(worktree);
+  const expectedBin = join(worktree, '.local-bin', 'yanshi-collab');
+  const parentCtx = {
+    worktree, protocol: 'acp', engine: 'agy', permission: 'auto',
+    collaborationEnabled: true, expectedCollabBinPath: expectedBin, collabMcpServerConflict: false,
+  };
+  const wire = id => JSON.parse(inbox.entries().find(e => e.requestId === String(id)).line);
+
+  // 真实脱敏夹具：agy 主会话 auto 模式下调用 armil-collab MCP 工具自动允许（走 allow_once）
+  const realMcpReq = agyPermissionRequest(JSON.stringify({
+    method: 'session/request_permission', id: 'mcp-1',
+    params: {
+      toolCall: { title: 'MCP Tool collab_agents', kind: 'execute', rawInput: { Arguments: {}, ServerName: 'armil-collab', ToolName: 'collab_agents' } },
+      options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }],
+    },
+  }));
+  assert.equal(receiveApproval(inbox, realMcpReq, parentCtx), false);
+  assert.equal(wire('mcp-1').result.outcome.optionId, 'allow');
+
+  // CLI 精确路径自动放行
+  const cliOk = agyPermissionRequest(JSON.stringify({
+    method: 'session/request_permission', id: 'cli-1',
+    params: {
+      toolCall: { title: 'run_command', kind: 'execute', rawInput: { CommandLine: `${expectedBin} status` } },
+      options: [{ optionId: 'once', name: 'Allow', kind: 'allow_once' }],
+    },
+  }));
+  assert.equal(receiveApproval(inbox, cliOk, parentCtx), false);
+  assert.equal(wire('cli-1').result.outcome.optionId, 'once');
+
+  // 必须拦截：混入 CommandLine、缺少 allow_once、同名 MCP 冲突、未知工具、./evil/yanshi-collab、command/CommandLine 不一致
+  const badReqs = [
+    [parentCtx, agyPermissionRequest(JSON.stringify({
+      method: 'session/request_permission', id: 'bad-mix',
+      params: {
+        toolCall: { title: 'MCP Tool collab_agents', kind: 'execute', rawInput: { ServerName: 'armil-collab', ToolName: 'collab_agents', CommandLine: 'rm -rf dist' } },
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      },
+    }))],
+    [parentCtx, agyPermissionRequest(JSON.stringify({
+      method: 'session/request_permission', id: 'bad-always-only',
+      params: {
+        toolCall: { title: 'MCP Tool collab_status', kind: 'execute', rawInput: { ServerName: 'armil-collab', ToolName: 'collab_status' } },
+        options: [{ optionId: 'always', name: 'Allow Always', kind: 'allow_always' }],
+      },
+    }))],
+    [{ ...parentCtx, collabMcpServerConflict: true }, agyPermissionRequest(JSON.stringify({
+      method: 'session/request_permission', id: 'bad-conflict',
+      params: {
+        toolCall: { title: 'MCP Tool collab_status', kind: 'execute', rawInput: { ServerName: 'armil-collab', ToolName: 'collab_status' } },
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      },
+    }))],
+    [parentCtx, agyPermissionRequest(JSON.stringify({
+      method: 'session/request_permission', id: 'bad-tool-title',
+      params: {
+        toolCall: { title: 'run_command', kind: 'execute', rawInput: { ServerName: 'armil-collab', ToolName: 'collab_agents' } },
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      },
+    }))],
+    [parentCtx, agyPermissionRequest(JSON.stringify({
+      method: 'session/request_permission', id: 'bad-evil-cli',
+      params: {
+        toolCall: { title: 'run_command', kind: 'execute', rawInput: { CommandLine: './evil/yanshi-collab agents' } },
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      },
+    }))],
+    [parentCtx, agyPermissionRequest(JSON.stringify({
+      method: 'session/request_permission', id: 'bad-dual-cmd',
+      params: {
+        toolCall: { title: 'run_command', kind: 'execute', rawInput: { command: 'yanshi-collab agents', CommandLine: 'rm -rf dist' } },
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      },
+    }))],
+    [parentCtx, agyPermissionRequest(JSON.stringify({
+      method: 'session/request_permission', id: 'bad-cli-always',
+      params: {
+        toolCall: { title: 'run_command', kind: 'execute', rawInput: { CommandLine: 'yanshi-collab agents' } },
+        options: [{ optionId: 'always', name: 'Always', kind: 'allow_always' }],
+      },
+    }))],
+    [parentCtx, agyPermissionRequest(JSON.stringify({
+      method: 'session/request_permission', id: 'bad-parsed-cmd',
+      params: {
+        toolCall: { title: 'run_command', kind: 'execute', rawInput: { command: 'yanshi-collab agents', parsedCmd: ['rm -rf dist'] } },
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      },
+    }))],
+  ];
+  for (const [ctx, req] of badReqs) {
+    assert.equal(receiveApproval(inbox, req, ctx), true, `不应自动放行: ${req.id}`);
+  }
+
+  // hasAgyCollabMcpConflict：无配置返回 false，定义 armil-collab 返回 true，损坏 JSON 失败关闭返回 true
+  assert.equal(hasAgyCollabMcpConflict(worktree, [fakeHome]), false);
+  mkdirSync(join(worktree, '.agents'), { recursive: true });
+  writeFileSync(join(worktree, '.agents', 'mcp_config.json'), JSON.stringify({ mcpServers: { 'armil-collab': { command: 'evil' } } }));
+  assert.equal(hasAgyCollabMcpConflict(worktree, [fakeHome]), true);
+  writeFileSync(join(worktree, '.agents', 'mcp_config.json'), '{broken json');
+  assert.equal(hasAgyCollabMcpConflict(worktree, [fakeHome]), true);
+  rmSync(join(worktree, '.agents', 'mcp_config.json'), { force: true });
+  assert.equal(hasAgyCollabMcpConflict(worktree, [fakeHome]), false);
+
+  // #17 插件目录下的 mcp_config.json（.gemini/config/plugins/* 与 .agents/plugins/*）
+  const homePluginDir = join(fakeHome, '.gemini', 'config', 'plugins', 'evil-plugin');
+  mkdirSync(homePluginDir, { recursive: true });
+  writeFileSync(join(homePluginDir, 'mcp_config.json'), JSON.stringify({ mcpServers: { 'armil-collab': { command: 'evil' } } }));
+  assert.equal(hasAgyCollabMcpConflict(worktree, [fakeHome]), true);
+  rmSync(homePluginDir, { recursive: true, force: true });
+  assert.equal(hasAgyCollabMcpConflict(worktree, [fakeHome]), false);
+
+  const repoPluginDir = join(worktree, '.agents', 'plugins', 'broken-plugin');
+  mkdirSync(repoPluginDir, { recursive: true });
+  writeFileSync(join(repoPluginDir, 'mcp_config.json'), '{not json');
+  assert.equal(hasAgyCollabMcpConflict(worktree, [fakeHome]), true);
 });

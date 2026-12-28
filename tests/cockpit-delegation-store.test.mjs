@@ -33,7 +33,9 @@ test('CD-01: isSafeYanshiCollabCommand strictly accepts single yanshi-collab cal
   assert.equal(isSafeYanshiCollabCommand('yanshi-collab receipt --reason x; echo ignored'), false);
   assert.equal(isSafeYanshiCollabCommand('yanshi-collab status --id d_01'), true);
   assert.equal(isSafeYanshiCollabCommand('yanshi-collab delegate --to codex --title "校验导出" --task "检查边界条件" --mode readonly'), true);
-  assert.equal(isSafeYanshiCollabCommand('/tmp/local-bin/yanshi-collab delegate --to claude --task \'audit\''), true);
+  assert.equal(isSafeYanshiCollabCommand('/tmp/local-bin/yanshi-collab delegate --to claude --task \'audit\'', '/tmp/local-bin/yanshi-collab'), true);
+  assert.equal(isSafeYanshiCollabCommand('./evil/yanshi-collab agents'), false);
+  assert.equal(isSafeYanshiCollabCommand('/tmp/other/yanshi-collab agents', '/tmp/local-bin/yanshi-collab'), false);
 
   // Reject all shell injection / chaining / redirection / subshell patterns
   assert.equal(isSafeYanshiCollabCommand('yanshi-collab agents; rm -rf /'), false);

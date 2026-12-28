@@ -1,5 +1,9 @@
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { agyApprovalLine } from './agy-live.js';
 import { codexApprovalLine } from './codex-live.js';
+import { COLLAB_MCP_SERVER_NAME, COLLAB_MCP_TOOLS } from './collab-mcp-server.js';
 import { piApprovalLine, type EngineProtocol } from './engines/index.js';
 import { claudeApprovalLine, questionsOf, type ApprovalRequest, type AttemptInbox } from './live-input.js';
 import { isSafeYanshiCollabCommand, type DelegationMode } from './delegation.js';
@@ -22,6 +26,12 @@ export interface ApprovalContext {
   worktree: string;
   cwd?: string;
   collaborationEnabled?: boolean;
+  /** 宿主为父会话准备的 yanshi-collab 精确路径，用于防 `./evil/yanshi-collab` 冒充。 */
+  expectedCollabBinPath?: string;
+  /** 核心受保护目录（如 dataDir），即使位于工作区内也禁止子任务访问。 */
+  protectedDirs?: readonly string[];
+  /** 若检测到用户/项目配置中存在同名 `armil-collab` MCP 服务或扫描失败，则停用自动放行。 */
+  collabMcpServerConflict?: boolean;
   child?: ChildAuthority & { mode: DelegationMode };
 }
 
@@ -30,6 +40,94 @@ const responders = {
   'pi-rpc': piApprovalLine, acp: agyApprovalLine,
 };
 const skipped = '已跳过提问，未获批准。请在授权范围内自行判断；确实受阻时将证据和具体问题交回主会话。';
+
+const COLLAB_MCP_TOOL_NAMES = new Set<string>(COLLAB_MCP_TOOLS.map(t => t.name));
+const ALLOWED_COLLAB_MCP_INPUT_KEYS = new Set(['ServerName', 'ToolName', 'Arguments']);
+const COMMAND_INPUT_KEYS = ['CommandLine', 'commandLine', 'command', 'cmd'] as const;
+
+function hasAllowOnceOption(request: ProtocolApproval): boolean {
+  return Array.isArray(request.options)
+    && request.options.some(o => o?.kind === 'allow_once' && typeof o.optionId === 'string' && o.optionId.length > 0);
+}
+
+/** 检测用户、项目与插件 agy MCP 配置中是否存在同名 `armil-collab` 服务；任一已存在目录/文件读取或解析失败按冲突（fail-closed）处理。 */
+export function hasAgyCollabMcpConflict(worktree: string, homeDirs?: readonly string[]): boolean {
+  const homes = [...new Set((homeDirs?.length ? homeDirs : [homedir()]).filter(Boolean))];
+  const candidates = [
+    join(worktree, '.agents', 'mcp_config.json'),
+    ...homes.flatMap(h => [
+      join(h, '.gemini', 'config', 'mcp_config.json'),
+      join(h, '.gemini', 'antigravity', 'mcp_config.json'),
+    ]),
+  ];
+  // 补充扫描插件目录（.agents/plugins/*/mcp_config.json 与 .gemini/config/plugins/*/mcp_config.json）
+  const pluginRoots = [
+    join(worktree, '.agents', 'plugins'),
+    ...homes.map(h => join(h, '.gemini', 'config', 'plugins')),
+  ];
+  for (const root of pluginRoots) {
+    if (!existsSync(root)) continue;
+    try {
+      for (const ent of readdirSync(root, { withFileTypes: true })) {
+        if (ent.isDirectory() || ent.isSymbolicLink()) {
+          candidates.push(join(root, ent.name, 'mcp_config.json'));
+        }
+      }
+    } catch {
+      return true;
+    }
+  }
+  for (const file of candidates) {
+    if (!existsSync(file)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8')) as { mcpServers?: Record<string, unknown> };
+      if (!parsed || typeof parsed !== 'object') return true;
+      if (parsed.mcpServers && typeof parsed.mcpServers === 'object' && Object.prototype.hasOwnProperty.call(parsed.mcpServers, COLLAB_MCP_SERVER_NAME)) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSafeAgyCollabCliApproval(request: ProtocolApproval, expectedCollabBinPath?: string): boolean {
+  const input = request.input ?? {};
+  if ('script' in input && input.script !== undefined) return false;
+  const present: string[] = [];
+  for (const key of COMMAND_INPUT_KEYS) {
+    if (!(key in input) || input[key] === undefined) continue;
+    if (typeof input[key] !== 'string') return false;
+    present.push(input[key] as string);
+  }
+  if ('parsedCmd' in input && input.parsedCmd !== undefined) {
+    if (!Array.isArray(input.parsedCmd)) return false;
+    for (const item of input.parsedCmd) {
+      if (typeof item === 'string') present.push(item);
+      else if (item && typeof item === 'object' && typeof (item as { cmd?: unknown }).cmd === 'string') {
+        present.push((item as { cmd: string }).cmd);
+      } else {
+        return false;
+      }
+    }
+  }
+  if (present.length === 0) return false;
+  return present.every(val => isSafeYanshiCollabCommand(val, expectedCollabBinPath));
+}
+
+function isSafeArmilCollabMcpApproval(request: ProtocolApproval): boolean {
+  const input = request.input ?? {};
+  const keys = Object.keys(input);
+  if (keys.length === 0 || keys.some(k => !ALLOWED_COLLAB_MCP_INPUT_KEYS.has(k))) return false;
+  if (input.ServerName !== COLLAB_MCP_SERVER_NAME) return false;
+  const toolName = input.ToolName;
+  if (typeof toolName !== 'string' || !COLLAB_MCP_TOOL_NAMES.has(toolName)) return false;
+  const toolTitle = (request.tool || '').trim();
+  return toolTitle === `MCP Tool ${toolName}`
+    || toolTitle === toolName
+    || toolTitle === `${COLLAB_MCP_SERVER_NAME}:${toolName}`;
+}
 
 /** 实时、切档和恢复共用。只有明确的单次工具授权能走 allow；提问用各协议的跳过响应。 */
 function decision(request: ProtocolApproval, ctx: ApprovalContext) {
@@ -44,19 +142,28 @@ function decision(request: ProtocolApproval, ctx: ApprovalContext) {
   }
   if (child) {
     const safetyHits = evaluateChildSafetyRedlines(request, {
-      engine: ctx.engine, mode: child.mode, worktree: ctx.worktree, cwd: ctx.cwd, writeFiles: child.writeFiles,
+      engine: ctx.engine,
+      mode: child.mode,
+      worktree: ctx.worktree,
+      cwd: ctx.cwd,
+      writeFiles: child.writeFiles,
+      allowReadonlyOutsideWorktree: full && !child.takenOver,
+      protectedDirs: ctx.protectedDirs,
     });
     if (safetyHits.length) return { action: 'wait', safetyHits } as const;
     // 没有单次选项时绝不替用户选「始终允许」。没有工具参数的确认不是普通工具请求。
-    if (ctx.protocol === 'acp' && !(Array.isArray(request.options)
-      && request.options.some(o => o?.kind === 'allow_once' && typeof o.optionId === 'string'))) return { action: 'wait' } as const;
+    if (ctx.protocol === 'acp' && !hasAllowOnceOption(request)) return { action: 'wait' } as const;
     if (request.method === 'pi:confirm' && !Object.keys(request.input).some(k => k !== 'title' && k !== 'message'))
       return { action: 'wait' } as const;
   } else if (ctx.engine === 'agy' && ctx.collaborationEnabled) {
-    const input = request.input;
-    if ([input.CommandLine, input.commandLine, input.command, input.cmd]
-      .some(val => typeof val === 'string' && isSafeYanshiCollabCommand(val))) {
+    if (ctx.protocol === 'acp' && !hasAllowOnceOption(request)) {
+      return { action: 'wait' } as const;
+    }
+    if (isSafeAgyCollabCliApproval(request, ctx.expectedCollabBinPath)) {
       return { action: 'allow', text: '协作命令自动允许' } as const;
+    }
+    if (ctx.protocol === 'acp' && !ctx.collabMcpServerConflict && isSafeArmilCollabMcpApproval(request)) {
+      return { action: 'allow', text: '协作 MCP 自动允许' } as const;
     }
   }
   return full ? { action: 'allow', text: '全量放开自动允许' } as const : { action: 'wait' } as const;

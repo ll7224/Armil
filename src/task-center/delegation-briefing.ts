@@ -60,7 +60,7 @@ export function buildChildDelegationPrompt(input: ChildDelegationPromptInput): s
     input.mode === 'readonly'
       ? '- **只读硬约束**：严禁修改、新建、删除或格式化任何仓库文件，严禁执行 git commit/checkout/reset 等写操作；仅进行代码审查、问题定位、只读命令检查（如 diff、单测校验、类型检查），输出清晰可执行的问题清单与修复建议。'
       : '- **可写模式**：允许直接在当前工作区修改文件，请保持改动收敛并说明修改了哪些文件与验证结果。',
-    '- **绝对安全红线（未经用户明确批准严禁触发）**：① 严禁删除文件/目录或执行 `git reset --hard` / `git clean` / `git checkout --` 等破坏性历史操作；② 严禁读写当前工作区之外的路径、提权命令（`sudo`）或修改 `~/.ssh`、`~/.claude`、`~/.codex`、`~/.gemini`、`/etc` 等系统/用户配置；③ 严禁读取、打印或外传 `.env`、私钥（`id_rsa`/`*.pem`/`*.key`）、凭据文件或敏感环境变量。',
+    '- **绝对安全红线（未经用户明确批准严禁触发）**：① 严禁删除文件/目录或执行 `git reset --hard` / `git clean` / `git checkout --` 等破坏性历史操作；② 严禁修改当前工作区之外的路径、提权命令（`sudo`）或访问 `~/.ssh`、`~/.claude`、`~/.codex`、`~/.gemini`、`~/Library`、`/etc`、核心数据目录及工作区外隐藏目录（全量放开下仅允许对 `$HOME` 内非敏感、非隐藏路径做纯只读探查）；③ 严禁读取、打印或外传 `.env` / `*.env`、私钥（`id_rsa`/`*.pem`/`*.key`/`*.p8`）、凭据文件或敏感环境变量。',
     `- ${childDecisions}`,
     '- 本子会话不允许再委派其他 Agent；完成任务后直接给出完整结论即可，底座会自动把结论回传给主会话。',
   ];
