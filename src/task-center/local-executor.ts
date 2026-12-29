@@ -3395,8 +3395,9 @@ export class LocalStageExecutor implements StageExecutor {
         ? [...command, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages',
           '--allow-dangerously-skip-permissions', '--permission-mode', claudeCliPermissionMode, '--permission-prompt-tool', 'stdio',
           ...(previousSessionId ? ['--resume', record.sessionId!] : ['--session-id', record.sessionId!]),
-          // 放开这个工作项的附件目录：读附件不用每次审批（Codex 的 workspace-write 本来就能读工作区外的文件）
+          // 放开这个工作项（以及协作父工作项）的附件目录：读附件不用每次审批（Codex 的 workspace-write 本来就能读工作区外的文件）
           '--add-dir', this.attachments.workItemDir(workItem.id),
+          ...(workItem.parentWorkItemId ? ['--add-dir', this.attachments.workItemDir(workItem.parentWorkItemId)] : []),
           ...(claudeDisallowed.length ? ['--disallowedTools', claudeDisallowed.join(',')] : []),
           ...(parentCollabAttachment ? ['--allowedTools', 'Bash(yanshi-collab *)'] : []),
           ...(requestedModel === 'default' ? [] : ['--model', requestedModel]),
@@ -9727,11 +9728,18 @@ export class LocalStageExecutor implements StageExecutor {
             : undefined,
         )
       : undefined;
+    const allowedReadonlyDirs = record.isDelegationChild
+      ? [...new Set([
+          this.attachments.workItemDir(stage.workItemId),
+          ...(record.delegationParentWorkItemId ? [this.attachments.workItemDir(record.delegationParentWorkItemId)] : []),
+        ])]
+      : undefined;
     return {
       engine: record.engine, protocol: this.protocolFor(record.engine, record.protocol), worktree: record.worktree, cwd: record.sessionCwd,
       permission, collaborationEnabled: record.collaborationEnabled,
       expectedCollabBinPath: join(this.options.dataDir, 'local-bin', 'yanshi-collab'),
       protectedDirs: [this.options.dataDir],
+      ...(allowedReadonlyDirs ? { allowedReadonlyDirs } : {}),
       ...(collabMcpServerConflict !== undefined ? { collabMcpServerConflict } : {}),
       child: record.isDelegationChild ? {
         mode: record.delegationMode ?? 'readonly',

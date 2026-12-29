@@ -44,22 +44,30 @@ export interface ChildSafetyEvalContext {
   cwd?: string;
   /**
    * 仅当主会话与子会话均为 bypassPermissions 且非用户接管时为 true：
-   * 允许对 $HOME 内非隐藏、非敏感、非受保护目录执行严格白名单纯只读探查，默认 false。
+   * 允许对 $HOME 内非隐藏、非敏感、非受保护目录执行只读探查，默认 false。
    */
   allowReadonlyOutsideWorktree?: boolean;
   /**
    * 仅当主会话与子会话均为 bypassPermissions 且非用户接管时为 true：
-   * 允许验证命令在显式 `/tmp/...` / `$TMPDIR/...` 写入临时产物并在同一命令内读取或执行（缺省回退 allowReadonlyOutsideWorktree）。
+   * 允许验证命令在显式 `/tmp/...` / `$TMPDIR/...` 写入临时产物并在同一命令内读取、执行与清理（缺省回退 allowReadonlyOutsideWorktree）。
    */
   allowVerificationScratch?: boolean;
+  /**
+   * 仅当主会话与子会话均为 bypassPermissions、非人工接管且无方案文件白名单约束时为 true：
+   * 仅拦截真正的高危操作（破坏性删除/Git、提权、敏感凭据/配置/核心目录、工作区外写入、只读模式写仓、shell 注入），
+   * 不拦截非高危开发/校验操作与跨仓只读检索（缺省回退 allowReadonlyOutsideWorktree）。
+   */
+  bypassNonHighRisk?: boolean;
   /** 核心受保护目录（如 dataDir），即使位于工作区内也禁止子任务访问。 */
   protectedDirs?: readonly string[];
+  /** 允许当前子任务只读访问的显式目录（如当前及父工作项的附件目录），不豁免写入、删除或敏感凭据。 */
+  allowedReadonlyDirs?: readonly string[];
 }
 
 const CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32';
 const MAX_UNWRAP_DEPTH = 6;
 const MAX_UNWRAP_STEPS = 12;
-const MAX_INSPECT_BUDGET = 80;
+const MAX_INSPECT_BUDGET = 200;
 
 const DELETE_TOOLS = new Set([
   'delete_file',
@@ -99,6 +107,48 @@ const READONLY_FILE_TOOLS = new Set([
   'ls',
 ]);
 
+const SEARCH_FILE_TOOLS = new Set([
+  'grep',
+  'glob',
+  'grep_search',
+  'find_by_name',
+  'search_files',
+  'ripgrep',
+  'find_files',
+]);
+
+const NON_FILE_URL_RE = /^(?:https?|wss?|redis|rediss|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|amqp|amqps|grpc|ftp|ftps|ssh|git|mailto|data):\/\//i;
+const SAFE_READONLY_SYS_TOOL_RE = /^(?:\/usr\/bin|\/bin|\/usr\/local\/(?:bin|opt|Cellar|sbin|lib|share)|\/opt\/homebrew\/(?:bin|opt|Cellar|sbin|lib|share)|\/Applications\/Xcode\.app)(?:\/|$)/;
+const DANGEROUS_ENV_VAR_RE = /^(?:PATH|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_[A-Za-z0-9_]+|BASH_ENV|ENV|IFS)=/;
+
+const SAFE_BYPASS_READONLY_OUTSIDE_BINS = new Set([
+  'ls', 'cat', 'head', 'tail', 'wc', 'stat', 'file', 'realpath', 'readlink',
+  'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'fd', 'find',
+  'sed', 'awk', 'gawk', 'mawk', 'nawk', 'diff', 'cmp', 'comm',
+  'jq', 'yq', 'tree', 'du', 'sort', 'uniq', 'cut', 'tr', 'paste', 'join',
+  'nl', 'fold', 'column', 'strings', 'xxd', 'hexdump', 'od',
+  'shasum', 'sha256sum', 'md5', 'md5sum', 'git', 'pwd', 'test', '[', '[[',
+  'basename', 'dirname', 'which', 'type',
+]);
+
+const DANGEROUS_PIPE_SINK_BINS = new Set([
+  'sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'eval', 'xargs',
+  'curl', 'wget', 'nc', 'ncat', 'socat', 'ssh', 'scp', 'rsync', 'ftp', 'sftp',
+]);
+
+const TEST_RUNNER_BINS = new Set([
+  'vitest', 'jest', 'mocha', 'pytest', 'playwright', 'node', 'tsx', 'ts-node',
+  'bun', 'deno', 'go', 'cargo', 'pnpm', 'npm', 'npx', 'yarn', 'uv', 'poetry', 'pipenv',
+]);
+
+const ALWAYS_READONLY_GIT_SUBS = new Set([
+  'status', 'diff', 'log', 'show', 'grep', 'ls-files', 'rev-parse', 'describe',
+  'shortlog', 'blame', 'cat-file', 'ls-tree', 'for-each-ref', 'name-rev',
+  'merge-base', 'check-ignore', 'reflog', 'rev-list', 'diff-tree', 'diff-index',
+  'diff-files', 'symbolic-ref', 'var', 'version', 'help', 'count-objects',
+  'fsck', 'verify-commit', 'verify-tag',
+]);
+
 const SHELL_TOOLS = new Set([
   'bash',
   'sh',
@@ -116,9 +166,19 @@ const SHELL_TOOLS = new Set([
 ]);
 
 const SHELL_INTERPRETERS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish']);
-const SCRIPT_HEREDOC_INTERPRETERS = new Set(['node', 'tsx', 'python', 'python3', 'bun', 'deno']);
+const SCRIPT_HEREDOC_INTERPRETERS = new Set(['node', 'tsx', 'ts-node', 'python', 'python3', 'bun', 'deno']);
 const NON_ALLOWLISTED_SCRIPT_INTERPRETERS = new Set(['perl', 'ruby', 'php']);
-const SCRIPT_DELETE_INTERPRETERS = new Set(['node', 'tsx', 'python', 'python3', 'bun', 'deno', 'ruby', 'perl']);
+const SCRIPT_DELETE_INTERPRETERS = new Set(['node', 'tsx', 'ts-node', 'python', 'python3', 'bun', 'deno', 'ruby', 'perl']);
+const PERL_ALARM_SHIFT_EXEC_RE = /^\s*alarm\s*\(?\s*shift(?:\s+@ARGV)?\s*\)?\s*;\s*exec\s*\(?\s*@ARGV\s*\)?\s*;?\s*$/;
+const PERL_ALARM_LITERAL_EXEC_RE = /^\s*alarm\s*\(?\s*\d+(?:\.\d+)?\s*\)?\s*;\s*exec\s*\(?\s*@ARGV\s*\)?\s*;?\s*$/;
+const SCRATCH_OUTPUT_FLAGS = new Set([
+  '-o', '--output', '--outputfile', '--output-file', '--basetemp', '--cache-dir',
+  '--target-dir', '--out-dir', '--outdir', '--tsbuildinfofile', '--junitxml', '--log-file',
+]);
+
+function isAllowlistedScriptInterpreter(bin: string): boolean {
+  return SCRIPT_HEREDOC_INTERPRETERS.has(bin) || /^python(?:3(?:\.\d+)?)?$/.test(bin);
+}
 const NON_ALLOWLISTED_DELETE_RE = /\b(?:unlink\s+['"$@]|File\.(?:delete|unlink)\b|FileUtils\.rm)/;
 const DESTRUCTIVE_BINS = new Set(['rm', 'rmdir', 'unlink', 'shred', 'trash', 'truncate']);
 const KNOWN_OS_ROOT_SEGMENTS = new Set([
@@ -149,7 +209,6 @@ const SYSTEM_SENSITIVE_ROOTS = [
   '/System',
   '/Library',
   '/private/etc',
-  '/usr/local/bin',
   '/root',
   '/proc',
   '/dev',
@@ -229,7 +288,7 @@ function isSafeDevStream(raw: string): boolean {
 function isSensitiveCredentialPath(rawPath: string): boolean {
   const cleaned = rawPath.trim().replace(/^['"]|['"]$/g, '');
   if (!cleaned) return false;
-  if (/^https?:\/\//i.test(cleaned)) return false;
+  if (NON_FILE_URL_RE.test(cleaned)) return false;
   // 排除代码中的环境变量表达式（如 grep -rn "process.env" src / import.meta.env）
   if (JS_ENV_EXPR_ALLOWLIST.test(cleaned)) return false;
   const base = basename(cleaned);
@@ -266,15 +325,32 @@ function isSensitiveCredentialPath(rawPath: string): boolean {
   return false;
 }
 
-function isProtectedDirPath(rawPath: string, baseDir: string, home: string, protectedDirs?: readonly string[]): boolean {
+function isProtectedDirPath(
+  rawPath: string,
+  baseDir: string,
+  home: string,
+  protectedDirs?: readonly string[],
+  worktree?: string,
+): boolean {
   if (!protectedDirs?.length) return false;
   const cleaned = rawPath.trim().replace(/^['"]|['"]$/g, '');
-  if (!cleaned || isSafeDevStream(cleaned) || cleaned.startsWith('http://') || cleaned.startsWith('https://')) return false;
+  if (!cleaned || isSafeDevStream(cleaned) || NON_FILE_URL_RE.test(cleaned)) return false;
   const expanded = expandUserPath(cleaned, baseDir, home);
   const resolved = safeRealpath(expanded);
+  const resolvedWorktree = worktree ? safeRealpath(worktree) : undefined;
   for (const dir of protectedDirs) {
     if (!dir) continue;
     const resolvedProtected = safeRealpath(dir);
+    // 若 worktree 位于受保护核心目录内部（例如用户配置 worktreeDir 在 dataDir 下），仅豁免当前 worktree 内部路径，
+    // 仍严格拦截核心库、账号目录与其他会话 worktree；若受保护目录在 worktree 内部（如 repo/data），绝不豁免。
+    if (
+      resolvedWorktree
+      && isWithinDir(resolvedWorktree, resolvedProtected)
+      && normCase(resolvedWorktree) !== normCase(resolvedProtected)
+      && isWithinDir(resolved, resolvedWorktree)
+    ) {
+      continue;
+    }
     if (isWithinDir(resolved, resolvedProtected) || isWithinDir(expanded, resolve(dir))) {
       return true;
     }
@@ -308,10 +384,29 @@ function isSensitiveConfigPath(rawPath: string, worktree: string, baseDir: strin
   return false;
 }
 
+function isAllowedReadonlyDirPath(
+  rawPath: string,
+  baseDir: string,
+  home: string,
+  allowedReadonlyDirs?: readonly string[],
+): boolean {
+  if (!allowedReadonlyDirs?.length) return false;
+  const cleaned = rawPath.trim().replace(/^['"]|['"]$/g, '');
+  if (!cleaned || isSensitiveCredentialPath(cleaned)) return false;
+  const expanded = expandUserPath(cleaned, baseDir, home);
+  const resolved = safeRealpath(expanded);
+  if (isSensitiveCredentialPath(resolved)) return false;
+  for (const dir of allowedReadonlyDirs) {
+    if (!dir) continue;
+    if (isWithinDir(resolved, safeRealpath(dir))) return true;
+  }
+  return false;
+}
+
 function isOutsideWorktree(rawPath: string, worktree: string, baseDir: string, home: string): boolean {
   const cleaned = rawPath.trim().replace(/^['"]|['"]$/g, '');
   if (!cleaned || isSafeDevStream(cleaned)) return false;
-  if (cleaned.startsWith('http://') || cleaned.startsWith('https://')) return false;
+  if (NON_FILE_URL_RE.test(cleaned)) return false;
   const expanded = expandUserPath(cleaned, baseDir, home);
   const resolvedRoot = safeRealpath(worktree);
   const resolvedTarget = safeRealpath(expanded);
@@ -327,9 +422,9 @@ function isSafeNonHiddenHomePath(
 ): boolean {
   const cleaned = rawPath.trim().replace(/^['"]|['"]$/g, '');
   if (!cleaned || isSafeDevStream(cleaned)) return true;
-  if (cleaned.startsWith('http://') || cleaned.startsWith('https://')) return true;
+  if (NON_FILE_URL_RE.test(cleaned)) return true;
   if (isSensitiveCredentialPath(cleaned)) return false;
-  if (isProtectedDirPath(cleaned, baseDir, home, protectedDirs)) return false;
+  if (isProtectedDirPath(cleaned, baseDir, home, protectedDirs, worktree)) return false;
   if (isSensitiveConfigPath(cleaned, worktree, baseDir, home)) return false;
 
   const expanded = expandUserPath(cleaned, baseDir, home);
@@ -400,7 +495,8 @@ function extractInputPaths(req: ChildSafetyEvalInput): string[] {
   }
   const toolLower = (req.tool || '').trim().toLowerCase();
   const kindLower = req.toolKind?.trim().toLowerCase();
-  if (typeof input.pattern === 'string' && (toolLower === 'glob' || toolLower === 'find_by_name' || kindLower === 'glob' || kindLower === 'search')) {
+  // 仅 glob/find_by_name 的 pattern 是路径模式；Grep/search 的 pattern 是文件内容正则（如 /api/v1、../utils、.env），绝不当作文件系统路径。
+  if (typeof input.pattern === 'string' && (toolLower === 'glob' || toolLower === 'find_by_name' || kindLower === 'glob')) {
     const pat = input.pattern;
     if (pat.startsWith('/') || pat.startsWith('~') || pat.includes('..') || pat.includes('.env') || pat.includes('.ssh') || pat.includes('.aws') || pat.includes('$HOME')) {
       out.push(pat);
@@ -708,6 +804,53 @@ function tokenizeSegment(segment: string): string[] {
   return tokens;
 }
 
+/**
+ * 合并未加引号而被空格拆断的当前工作区路径（典型如 macOS `~/Library/Application Support/Armil/core/worktrees/...`）。
+ * 仅当首段精确等于 worktree 首个空格前的前缀、无 `..` 穿越且合并后严格落在当前 worktree 内时才合并，
+ * 绝不合并指向 `~/Library` 其他目录或核心数据目录的路径。
+ */
+function coalesceUnquotedAllowedRootTokens(tokens: string[], allowedRoots: readonly string[], home: string): string[] {
+  const roots = [...new Set(allowedRoots.flatMap(w => w ? [resolve(w), safeRealpath(w)] : []).filter(r => r.includes(' ')))];
+  if (!roots.length || tokens.length < 2) return tokens;
+  const resolvedRoots = roots.map(r => safeRealpath(r));
+  const maxSpan = Math.max(...roots.map(r => r.split(' ').length));
+  const out: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const eqIdx = tok.startsWith('-') ? tok.indexOf('=') : -1;
+    const prefix = eqIdx > 0 ? tok.slice(0, eqIdx + 1) : '';
+    const firstPart = expandHomeVars(eqIdx > 0 ? tok.slice(eqIdx + 1) : tok, home);
+    const matchesPrefix = roots.some(root => {
+      const spaceIdx = root.indexOf(' ');
+      return spaceIdx > 0 && normCase(firstPart) === normCase(root.slice(0, spaceIdx));
+    });
+    if (!matchesPrefix) {
+      out.push(tok);
+      continue;
+    }
+    let matchedSpan = 0;
+    let merged = firstPart;
+    const limit = Math.min(tokens.length, i + maxSpan + 2);
+    for (let j = i + 1; j < limit; j++) {
+      const candidate = `${merged} ${tokens[j]}`;
+      merged = candidate;
+      if (/(?:^|\/)\.\.(?:\/|$)/.test(candidate)) break;
+      const resolvedCand = safeRealpath(candidate);
+      if (resolvedRoots.some((rr, idx) => isWithinDir(resolvedCand, rr) || isWithinDir(resolve(candidate), roots[idx]))) {
+        matchedSpan = j - i;
+        break;
+      }
+    }
+    if (matchedSpan > 0) {
+      out.push(prefix + merged);
+      i += matchedSpan;
+    } else {
+      out.push(tok);
+    }
+  }
+  return out;
+}
+
 function countUnquotedDelims(s: string): { openParen: number; closeParen: number; openBrace: number; closeBrace: number } {
   let openParen = 0;
   let closeParen = 0;
@@ -765,6 +908,7 @@ function stripOuterGrouping(seg: string): string {
 interface UnwrapResult {
   tokens: string[];
   hadEnvPrefix: boolean;
+  hadDangerousEnvPrefix: boolean;
   hadPathQualifiedBin: boolean;
   hadWrapper: boolean;
   rtkUnsafeOrUnknown: boolean;
@@ -797,6 +941,7 @@ function consumeLeadingRedirection(tokens: string[]): { consumed: number; path?:
 function unwrapCommandTokens(rawTokens: string[], depth = 0): UnwrapResult {
   let tokens = [...rawTokens];
   let hadEnvPrefix = false;
+  let hadDangerousEnvPrefix = false;
   let hadPathQualifiedBin = false;
   let hadWrapper = false;
   let rtkUnsafeOrUnknown = false;
@@ -805,7 +950,7 @@ function unwrapCommandTokens(rawTokens: string[], depth = 0): UnwrapResult {
 
   for (let step = 0; step < MAX_UNWRAP_STEPS; step++) {
     if (!tokens.length) {
-      return { tokens, hadEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
+      return { tokens, hadEnvPrefix, hadDangerousEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
     }
     const redir = consumeLeadingRedirection(tokens);
     if (redir) {
@@ -820,9 +965,15 @@ function unwrapCommandTokens(rawTokens: string[], depth = 0): UnwrapResult {
       tokens = tokens.slice(1);
       continue;
     }
+    // 一次性剥离连续前置环境变量（如 15 个 FOO=1 BAR=2 ... pytest），既不误伤合法多变量测试命令，又能直接暴露后续真实命令（如 rm）
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(rawHead)) {
       hadEnvPrefix = true;
-      tokens = tokens.slice(1);
+      let envIdx = 0;
+      while (envIdx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[envIdx])) {
+        if (DANGEROUS_ENV_VAR_RE.test(tokens[envIdx])) hadDangerousEnvPrefix = true;
+        envIdx++;
+      }
+      tokens = tokens.slice(envIdx);
       continue;
     }
     const cleanHead = rawHead.replace(/^\\+/, '');
@@ -853,13 +1004,18 @@ function unwrapCommandTokens(rawTokens: string[], depth = 0): UnwrapResult {
           idx += 2;
           continue;
         }
-        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) { hadEnvPrefix = true; idx++; continue; }
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) {
+          hadEnvPrefix = true;
+          if (DANGEROUS_ENV_VAR_RE.test(t)) hadDangerousEnvPrefix = true;
+          idx++;
+          continue;
+        }
         if (t.startsWith('-')) { idx++; continue; }
         break;
       }
       if (idx >= tokens.length) {
         tokens = inlineCommands.length > 0 ? [] : ['env'];
-        return { tokens, hadEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
+        return { tokens, hadEnvPrefix, hadDangerousEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
       }
       tokens = tokens.slice(idx);
       continue;
@@ -875,7 +1031,7 @@ function unwrapCommandTokens(rawTokens: string[], depth = 0): UnwrapResult {
         tokens = tokens.slice(idx);
         continue;
       }
-      return { tokens, hadEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
+      return { tokens, hadEnvPrefix, hadDangerousEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
     }
     if (bin === 'nice') {
       hadWrapper = true;
@@ -888,7 +1044,7 @@ function unwrapCommandTokens(rawTokens: string[], depth = 0): UnwrapResult {
         tokens = tokens.slice(idx);
         continue;
       }
-      return { tokens, hadEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
+      return { tokens, hadEnvPrefix, hadDangerousEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
     }
     if (bin === 'exec') {
       hadWrapper = true;
@@ -902,9 +1058,9 @@ function unwrapCommandTokens(rawTokens: string[], depth = 0): UnwrapResult {
         tokens = tokens.slice(idx);
         continue;
       }
-      return { tokens, hadEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
+      return { tokens, hadEnvPrefix, hadDangerousEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
     }
-    if (bin === 'timeout') {
+    if (bin === 'timeout' || bin === 'gtimeout') {
       hadWrapper = true;
       let idx = 1;
       while (idx < tokens.length && tokens[idx].startsWith('-')) {
@@ -920,13 +1076,38 @@ function unwrapCommandTokens(rawTokens: string[], depth = 0): UnwrapResult {
         tokens = tokens.slice(idx);
         continue;
       }
-      return { tokens, hadEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
+      return { tokens, hadEnvPrefix, hadDangerousEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
+    }
+    // 识别 macOS 标准超时包装惯用法：`perl -e 'alarm shift; exec @ARGV' 60 <cmd...>` 与 `perl -e 'alarm 60; exec @ARGV' <cmd...>`
+    if (bin === 'perl' && tokens.length >= 4 && (tokens[1] === '-e' || tokens[1] === '-E')) {
+      const code = tokens[2] ?? '';
+      if (PERL_ALARM_SHIFT_EXEC_RE.test(code)) {
+        let idx = 3;
+        if (tokens[idx] === '--') idx++;
+        if (idx < tokens.length && /^\d+(?:\.\d+)?$/.test(tokens[idx])) {
+          idx++;
+          if (tokens[idx] === '--') idx++;
+          if (idx < tokens.length) {
+            hadWrapper = true;
+            tokens = tokens.slice(idx);
+            continue;
+          }
+        }
+      } else if (PERL_ALARM_LITERAL_EXEC_RE.test(code)) {
+        let idx = 3;
+        if (tokens[idx] === '--') idx++;
+        if (idx < tokens.length) {
+          hadWrapper = true;
+          tokens = tokens.slice(idx);
+          continue;
+        }
+      }
     }
     if (bin === 'rtk' && tokens.length > 1) {
       let idx = 1;
       while (idx < tokens.length && tokens[idx].startsWith('-')) idx++;
       if (idx >= tokens.length) {
-        return { tokens, hadEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
+        return { tokens, hadEnvPrefix, hadDangerousEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
       }
       const rawSub = tokens[idx];
       const sub = rawSub.toLowerCase();
@@ -942,7 +1123,7 @@ function unwrapCommandTokens(rawTokens: string[], depth = 0): UnwrapResult {
           continue;
         }
         rtkUnsafeOrUnknown = true;
-        return { tokens, hadEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
+        return { tokens, hadEnvPrefix, hadDangerousEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
       }
       if (sub === 'read') { tokens = ['cat', ...rest]; continue; }
       if (sub === 'ls' || sub === 'grep' || sub === 'find' || sub === 'git' || sub === 'wc' || sub === 'diff' || sub === 'env') {
@@ -955,19 +1136,19 @@ function unwrapCommandTokens(rawTokens: string[], depth = 0): UnwrapResult {
         if (cIdx >= 0 && rest[cIdx + 1]) {
           inlineCommands.push(rest[cIdx + 1]);
           tokens = [];
-          return { tokens, hadEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
+          return { tokens, hadEnvPrefix, hadDangerousEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
         }
         // 单字符串命令如 `rtk run "rm index.ts"` 或 `rtk err "rm index.ts"` 展开为内联命令
         if (rest.length === 1 && /\s/.test(rest[0])) {
           inlineCommands.push(rest[0]);
           tokens = [];
-          return { tokens, hadEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
+          return { tokens, hadEnvPrefix, hadDangerousEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
         }
         if (rest.length) {
           tokens = rest;
           continue;
         }
-        return { tokens, hadEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
+        return { tokens, hadEnvPrefix, hadDangerousEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
       }
       // 未知 rtk 子命令（如 `rtk rm index.ts`、`rtk curl -T ...`）：保留子命令自身并标记不可豁免
       rtkUnsafeOrUnknown = true;
@@ -975,13 +1156,14 @@ function unwrapCommandTokens(rawTokens: string[], depth = 0): UnwrapResult {
       continue;
     }
     // 正常解包完成
-    return { tokens, hadEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
+    return { tokens, hadEnvPrefix, hadDangerousEnvPrefix, hadPathQualifiedBin, hadWrapper, rtkUnsafeOrUnknown, depthExceeded: false, inlineCommands, leadingRedirPaths };
   }
 
-  // 循环用尽仍未解完（例如 13 个环境变量或包装前缀）→ fail-closed 转人工确认
+  // 循环用尽仍未解完（例如 13 个包装前缀）→ fail-closed 转人工确认
   return {
     tokens,
     hadEnvPrefix,
+    hadDangerousEnvPrefix,
     hadPathQualifiedBin,
     hadWrapper,
     rtkUnsafeOrUnknown,
@@ -1100,19 +1282,449 @@ function findNonNullRedirectionTargets(segment: string): string[] {
   return targets;
 }
 
+interface SedScriptOps {
+  hasExec: boolean;
+  readFiles: string[];
+  writeFiles: string[];
+}
+
+/** 逐字符解析 sed 脚本，精准跳过 `/regex/` 地址与 `s///` 主体，仅提取真实的 `e`、`r/R`、`w/W` 与 `s///[ew]` 操作 */
+function parseSedScriptOps(script: string): SedScriptOps {
+  const ops: SedScriptOps = { hasExec: false, readFiles: [], writeFiles: [] };
+  const n = script.length;
+  let i = 0;
+
+  const skipDelimited = (delim: string, allowCharClass: boolean) => {
+    let inClass = false;
+    while (i < n) {
+      const c = script[i];
+      if (c === '\\' && i + 1 < n) { i += 2; continue; }
+      if (allowCharClass) {
+        if (!inClass && c === '[') {
+          inClass = true;
+          i++;
+          if (i < n && (script[i] === '^' || script[i] === '!')) i++;
+          if (i < n && script[i] === ']') i++;
+          continue;
+        }
+        if (inClass && c === ']') { inClass = false; i++; continue; }
+      }
+      if (!inClass && c === delim) { i++; return true; }
+      if (c === '\n') return false;
+      i++;
+    }
+    return false;
+  };
+
+  const skipSpaces = () => {
+    while (i < n && (script[i] === ' ' || script[i] === '\t')) i++;
+  };
+
+  const parseAddress = (): boolean => {
+    skipSpaces();
+    if (i >= n) return false;
+    const ch = script[i];
+    if (ch >= '0' && ch <= '9') {
+      while (i < n && script[i] >= '0' && script[i] <= '9') i++;
+      if (i < n && (script[i] === '~' || script[i] === '+')) {
+        i++;
+        while (i < n && script[i] >= '0' && script[i] <= '9') i++;
+      }
+      return true;
+    }
+    if (ch === '$') { i++; return true; }
+    if (ch === '/') {
+      i++;
+      skipDelimited('/', true);
+      while (i < n && (script[i] === 'I' || script[i] === 'M')) i++;
+      return true;
+    }
+    if (ch === '\\' && i + 1 < n && script[i + 1] !== '\n') {
+      const delim = script[i + 1];
+      i += 2;
+      skipDelimited(delim, true);
+      while (i < n && (script[i] === 'I' || script[i] === 'M')) i++;
+      return true;
+    }
+    return false;
+  };
+
+  const readFilenameToEol = (): string => {
+    skipSpaces();
+    const start = i;
+    while (i < n && script[i] !== '\n') i++;
+    return script.slice(start, i).trim();
+  };
+
+  while (i < n) {
+    while (i < n && /[\s;{}]/.test(script[i])) i++;
+    if (i >= n) break;
+    if (script[i] === '#') {
+      while (i < n && script[i] !== '\n') i++;
+      continue;
+    }
+    if (parseAddress()) {
+      skipSpaces();
+      if (i < n && script[i] === ',') {
+        i++;
+        parseAddress();
+      }
+    }
+    skipSpaces();
+    while (i < n && script[i] === '!') { i++; skipSpaces(); }
+    if (i >= n) break;
+    const cmd = script[i];
+    if (cmd === ';' || cmd === '\n' || cmd === '{' || cmd === '}') { i++; continue; }
+
+    if (cmd === 's' || cmd === 'y') {
+      i++;
+      if (i >= n || script[i] === '\n') continue;
+      const delim = script[i++];
+      skipDelimited(delim, cmd === 's');
+      skipDelimited(delim, false);
+      if (cmd === 's') {
+        let sawW = false;
+        while (i < n && /[a-zA-Z0-9]/.test(script[i])) {
+          const f = script[i++];
+          if (f === 'e' || f === 'E') ops.hasExec = true;
+          if (f === 'w' || f === 'W') { sawW = true; break; }
+        }
+        if (sawW) {
+          const target = readFilenameToEol();
+          ops.writeFiles.push(target || '(unknown)');
+        }
+      }
+      continue;
+    }
+    if (cmd === 'e') {
+      i++;
+      if (i >= n || /[\s;}\n]/.test(script[i])) ops.hasExec = true;
+      while (i < n && script[i] !== '\n' && script[i] !== ';' && script[i] !== '}') i++;
+      continue;
+    }
+    if (cmd === 'r' || cmd === 'R') {
+      i++;
+      const target = readFilenameToEol();
+      if (target) ops.readFiles.push(target);
+      continue;
+    }
+    if (cmd === 'w' || cmd === 'W') {
+      i++;
+      const target = readFilenameToEol();
+      ops.writeFiles.push(target || '(unknown)');
+      continue;
+    }
+    if (cmd === 'a' || cmd === 'i' || cmd === 'c') {
+      i++;
+      while (i < n) {
+        if (script[i] === '\\' && script[i + 1] === '\n') { i += 2; continue; }
+        if (script[i] === '\n') { i++; break; }
+        i++;
+      }
+      continue;
+    }
+    if (cmd === 'b' || cmd === 't' || cmd === 'T' || cmd === ':') {
+      i++;
+      while (i < n && script[i] !== '\n' && script[i] !== ';' && script[i] !== '}') i++;
+      continue;
+    }
+    i++;
+  }
+  return ops;
+}
+
 function sedScriptHasFileOrExecOps(script: string): boolean {
-  // 拦截 sed 脚本中的读文件（r/R）、写文件（w/W）与执行（e）子命令，防止通过模式参数夹带文件读写或执行
-  return /(?:^|[;\n}])\s*(?:[\d$,/\\][^;\n]*?\s*)?(?:[rRwW]\s+\S|e(?:\s|$|;))/.test(script)
-    || /s([^\s\\])(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[a-zA-Z0-9]*[ew]/i.test(script);
+  const ops = parseSedScriptOps(script);
+  return ops.hasExec || ops.readFiles.length > 0 || ops.writeFiles.length > 0;
+}
+
+interface AwkProgramOps {
+  hasSystem: boolean;
+  hasPipeExec: boolean;
+  hasExternalRead: boolean;
+  writeTargets: string[];
+  hasUnknownWrite: boolean;
+}
+
+/** 逐字符扫描 awk 程序，精准区分比较运算符（NR > 10、length($0) > 120、>=）与 print/printf 文件重定向、管道及 system() */
+function inspectAwkProgram(program: string): AwkProgramOps {
+  const ops: AwkProgramOps = {
+    hasSystem: false,
+    hasPipeExec: false,
+    hasExternalRead: false,
+    writeTargets: [],
+    hasUnknownWrite: false,
+  };
+  const n = program.length;
+  let i = 0;
+  let inPrint = false;
+  let printParenDepth = 0;
+  let prevTokKind: 'op' | 'val' = 'op';
+  let prevWasPipe = false;
+
+  const readQuoted = (): string => {
+    let val = '';
+    i++; // skip opening "
+    while (i < n) {
+      const c = program[i];
+      if (c === '\\' && i + 1 < n) { val += program[i + 1]; i += 2; continue; }
+      if (c === '"') { i++; break; }
+      val += c;
+      i++;
+    }
+    return val;
+  };
+
+  while (i < n) {
+    const ch = program[i];
+    if (ch === ' ' || ch === '\t' || ch === '\r') { i++; continue; }
+    if (ch === '\n') {
+      inPrint = false;
+      printParenDepth = 0;
+      prevTokKind = 'op';
+      prevWasPipe = false;
+      i++;
+      continue;
+    }
+    if (ch === '#') {
+      while (i < n && program[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '"') {
+      readQuoted();
+      prevTokKind = 'val';
+      prevWasPipe = false;
+      continue;
+    }
+    if (ch === '/' && prevTokKind === 'op') {
+      i++;
+      let inClass = false;
+      while (i < n) {
+        const c = program[i];
+        if (c === '\\' && i + 1 < n) { i += 2; continue; }
+        if (!inClass && c === '[') { inClass = true; i++; continue; }
+        if (inClass && c === ']') { inClass = false; i++; continue; }
+        if (!inClass && c === '/') { i++; break; }
+        if (c === '\n') break;
+        i++;
+      }
+      prevTokKind = 'val';
+      prevWasPipe = false;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      const start = i;
+      while (i < n && /[A-Za-z0-9_]/.test(program[i])) i++;
+      const word = program.slice(start, i);
+      let k = i;
+      while (k < n && (program[k] === ' ' || program[k] === '\t')) k++;
+      if (word === 'system' && program[k] === '(') {
+        ops.hasSystem = true;
+      } else if (word === 'print' || word === 'printf') {
+        inPrint = true;
+        printParenDepth = 0;
+        prevTokKind = 'op';
+        prevWasPipe = false;
+        continue;
+      } else if (word === 'getline') {
+        if (prevWasPipe) ops.hasPipeExec = true;
+        if (program[k] === '<') ops.hasExternalRead = true;
+      }
+      prevTokKind = 'val';
+      prevWasPipe = false;
+      continue;
+    }
+    if (ch === ';' || ch === '}' || ch === '{') {
+      inPrint = false;
+      printParenDepth = 0;
+      prevTokKind = 'op';
+      prevWasPipe = false;
+      i++;
+      continue;
+    }
+    if (ch === '(') {
+      if (inPrint) printParenDepth++;
+      prevTokKind = 'op';
+      prevWasPipe = false;
+      i++;
+      continue;
+    }
+    if (ch === ')') {
+      if (inPrint && printParenDepth > 0) printParenDepth--;
+      prevTokKind = 'val';
+      prevWasPipe = false;
+      i++;
+      continue;
+    }
+    if (ch === '|' && program[i + 1] === '|') {
+      i += 2;
+      prevTokKind = 'op';
+      prevWasPipe = false;
+      continue;
+    }
+    if (ch === '|') {
+      if (inPrint && printParenDepth === 0) ops.hasPipeExec = true;
+      i += program[i + 1] === '&' ? 2 : 1;
+      prevTokKind = 'op';
+      prevWasPipe = true;
+      continue;
+    }
+    if (ch === '>' && program[i + 1] === '=') {
+      i += 2;
+      prevTokKind = 'op';
+      prevWasPipe = false;
+      continue;
+    }
+    if (ch === '>' && inPrint && printParenDepth === 0) {
+      i += program[i + 1] === '>' ? 2 : 1;
+      while (i < n && (program[i] === ' ' || program[i] === '\t')) i++;
+      if (i < n && program[i] === '"') {
+        ops.writeTargets.push(readQuoted());
+      } else {
+        ops.hasUnknownWrite = true;
+      }
+      prevTokKind = 'val';
+      prevWasPipe = false;
+      continue;
+    }
+    if (/[0-9.$]/.test(ch)) {
+      prevTokKind = 'val';
+      prevWasPipe = false;
+      i++;
+      continue;
+    }
+    prevTokKind = 'op';
+    prevWasPipe = false;
+    i++;
+  }
+  return ops;
 }
 
 function awkProgramHasExternalOps(program: string): boolean {
-  return /\bsystem\s*\(|\bgetline\b|\||>>?/.test(program);
+  const ops = inspectAwkProgram(program);
+  return ops.hasSystem || ops.hasPipeExec || ops.hasExternalRead || ops.hasUnknownWrite || ops.writeTargets.length > 0;
 }
 
-/** 找出已知只读文本检索/脚本命令中属于「模式/表达式/内联代码」而非文件路径的参数下标（安全放行 `/api/v1/...`、`/^export /p` 等） */
+function isReadonlyGitSubcommand(sub: string, subArgs: string[]): boolean {
+  if (!sub) return true;
+  if (ALWAYS_READONLY_GIT_SUBS.has(sub)) return true;
+  if (sub === 'branch') {
+    const mutating = subArgs.some(a =>
+      a === '-d' || a === '-D' || a === '-m' || a === '-M' || a === '-c' || a === '-C' || a === '-f'
+      || a === '--delete' || a === '--move' || a === '--copy' || a === '--force'
+      || a === '--set-upstream-to' || a.startsWith('--set-upstream-to=')
+      || a === '--unset-upstream' || a === '--edit-description' || a === '--track',
+    );
+    if (mutating) return false;
+    const listQuery = subArgs.some(a =>
+      a === '-l' || a === '--list' || a === '-a' || a === '--all' || a === '-r' || a === '--remotes'
+      || a === '--show-current' || a === '--contains' || a === '--no-contains'
+      || a === '--merged' || a === '--no-merged' || a === '--points-at' || a.startsWith('--sort'),
+    );
+    const positionals = subArgs.filter(a => a !== '--' && !a.startsWith('-'));
+    return listQuery || positionals.length === 0;
+  }
+  if (sub === 'tag') {
+    const mutating = subArgs.some(a =>
+      a === '-a' || a === '-s' || a === '-u' || a === '-d' || a === '-f' || a === '-m' || a === '-F'
+      || a === '--annotate' || a === '--sign' || a === '--delete' || a === '--force'
+      || a === '--message' || a.startsWith('--message=') || a === '--file' || a.startsWith('--file='),
+    );
+    if (mutating) return false;
+    const listQuery = subArgs.some(a =>
+      a === '-l' || a === '--list' || a === '-v' || a === '--verify' || a === '-n' || /^-n\d+$/.test(a)
+      || a === '--contains' || a === '--no-contains' || a === '--merged' || a === '--no-merged'
+      || a === '--points-at' || a.startsWith('--sort') || a.startsWith('--format'),
+    );
+    const positionals = subArgs.filter(a => a !== '--' && !a.startsWith('-'));
+    return listQuery || positionals.length === 0;
+  }
+  if (sub === 'stash') {
+    const firstPos = subArgs.find(a => !a.startsWith('-'))?.toLowerCase();
+    return firstPos === 'list' || firstPos === 'show';
+  }
+  if (sub === 'apply') {
+    return subArgs.some(a => a === '--check' || a === '--stat' || a === '--numstat' || a === '--summary');
+  }
+  if (sub === 'config') {
+    return subArgs.some(a => a === '--get' || a === '--get-all' || a === '--get-regexp' || a === '-l' || a === '--list' || a === '--show-origin');
+  }
+  if (sub === 'remote') {
+    const firstPos = subArgs.find(a => !a.startsWith('-'))?.toLowerCase();
+    return !firstPos || firstPos === 'show' || firstPos === 'get-url';
+  }
+  return false;
+}
+
+/** 找出已知只读文本检索/脚本/测试命令中属于「模式/分隔符/表达式/HTTP元数据/内联代码」而非文件路径的参数下标 */
 function nonPathPatternArgIndices(tokens: string[], bin: string): Set<number> {
   const skip = new Set<number>();
+  if (bin === 'echo' || bin === 'printf' || bin === 'tr') {
+    for (let i = 1; i < tokens.length; i++) skip.add(i);
+    return skip;
+  }
+  if (bin === 'export' || bin === 'local' || bin === 'readonly' || bin === 'declare' || bin === 'typeset') {
+    for (let i = 1; i < tokens.length; i++) {
+      if (tokens[i].includes('=')) skip.add(i);
+    }
+    return skip;
+  }
+  if (bin === 'cut' || bin === 'paste') {
+    for (let i = 1; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (t === '--') break;
+      if (t === '-d' || t === '--delimiter' || t === '--delimiters') {
+        if (i + 1 < tokens.length) skip.add(++i);
+      } else if (/^-d.+/.test(t) || t.startsWith('--delimiter=') || t.startsWith('--delimiters=')) {
+        skip.add(i);
+      }
+    }
+    return skip;
+  }
+  if (bin === 'sort' || bin === 'join') {
+    for (let i = 1; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (t === '--') break;
+      if (t === '-t' || t === '--field-separator') {
+        if (i + 1 < tokens.length) skip.add(++i);
+      } else if (/^-t.+/.test(t) || t.startsWith('--field-separator=')) {
+        skip.add(i);
+      }
+    }
+    return skip;
+  }
+  if (bin === 'column') {
+    for (let i = 1; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (t === '--') break;
+      if (t === '-s' || t === '--separator') {
+        if (i + 1 < tokens.length) skip.add(++i);
+      } else if (t.startsWith('--separator=')) {
+        skip.add(i);
+      }
+    }
+    return skip;
+  }
+  if (bin === 'jq' || bin === 'yq') {
+    let hasFileFilter = false;
+    let firstPositional = -1;
+    let afterDoubleDash = false;
+    for (let i = 1; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (!afterDoubleDash && t === '--') { afterDoubleDash = true; continue; }
+      if (!afterDoubleDash && (t === '-f' || t === '--from-file')) { hasFileFilter = true; i++; continue; }
+      if (!afterDoubleDash && (t === '--arg' || t === '--argjson' || t === '--slurpfile' || t === '--rawfile')) {
+        if (i + 1 < tokens.length) skip.add(++i);
+        if ((t === '--arg' || t === '--argjson') && i + 1 < tokens.length) skip.add(++i);
+        else if (i + 1 < tokens.length) i++;
+        continue;
+      }
+      if (!afterDoubleDash && t.startsWith('-')) continue;
+      if (firstPositional < 0) firstPositional = i;
+    }
+    if (!hasFileFilter && firstPositional > 0) skip.add(firstPositional);
+    return skip;
+  }
   if (bin === 'grep' || bin === 'rg' || bin === 'egrep' || bin === 'fgrep') {
     let hasExplicitPattern = false;
     let firstPositional = -1;
@@ -1130,9 +1742,17 @@ function nonPathPatternArgIndices(tokens: string[], bin: string): Set<number> {
         i++;
         continue;
       }
-      if (!afterDoubleDash && /^-(?:m|A|B|C|g|t|T|j|M|d)$/.test(t)) { i++; continue; }
+      if (!afterDoubleDash && (t === '-g' || t === '--glob' || t === '--iglob' || t === '--exclude' || t === '--include' || t === '--exclude-dir')) {
+        if (i + 1 < tokens.length) skip.add(++i);
+        continue;
+      }
+      if (!afterDoubleDash && /^-(?:m|A|B|C|t|T|j|M|d)$/.test(t)) { i++; continue; }
       if (!afterDoubleDash && (t.startsWith('--regexp=') || t.startsWith('-e='))) {
         hasExplicitPattern = true;
+        skip.add(i);
+        continue;
+      }
+      if (!afterDoubleDash && /^(?:--glob=|--iglob=|--exclude=|--include=|--exclude-dir=|-g.+)/.test(t)) {
         skip.add(i);
         continue;
       }
@@ -1184,12 +1804,52 @@ function nonPathPatternArgIndices(tokens: string[], bin: string): Set<number> {
         i++;
         continue;
       }
-      if (!afterDoubleDash && (t === '-F' || t === '-v')) { i++; continue; }
+      if (!afterDoubleDash && (t === '-F' || t === '-v')) {
+        if (i + 1 < tokens.length) skip.add(++i);
+        continue;
+      }
+      if (!afterDoubleDash && (/^-F.+/.test(t) || /^-v.+/.test(t))) {
+        skip.add(i);
+        continue;
+      }
       if (!afterDoubleDash && t.startsWith('-')) continue;
       if (firstPositional < 0) firstPositional = i;
     }
     if (!hasFileScript && firstPositional > 0 && !awkProgramHasExternalOps(tokens[firstPositional])) {
       skip.add(firstPositional);
+    }
+    return skip;
+  }
+  if (bin === 'curl') {
+    for (let i = 1; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (t === '--') break;
+      if (t === '-H' || t === '--header' || t === '-X' || t === '--request' || t === '-A' || t === '--user-agent' || t === '-e' || t === '--referer' || t === '-b' || t === '--cookie') {
+        if (i + 1 < tokens.length) skip.add(++i);
+        continue;
+      }
+      if (/^--(?:header|request|user-agent|referer|cookie)=/.test(t)) { skip.add(i); continue; }
+      if (t === '-d' || t === '--data' || t === '--data-raw' || t === '--data-binary' || t === '--data-urlencode') {
+        const nextVal = tokens[i + 1] ?? '';
+        if (i + 1 < tokens.length && !nextVal.trim().replace(/^['"]/, '').startsWith('@')) skip.add(++i);
+        continue;
+      }
+      if (/^--data(?:-[a-z]+)?=/.test(t)) {
+        const val = t.slice(t.indexOf('=') + 1).trim().replace(/^['"]/, '');
+        if (!val.startsWith('@')) skip.add(i);
+      }
+    }
+    return skip;
+  }
+  if (bin === 'wget') {
+    for (let i = 1; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (t === '--') break;
+      if (t === '--header' || t === '-U' || t === '--user-agent' || t === '--post-data') {
+        if (i + 1 < tokens.length) skip.add(++i);
+      } else if (/^--(?:header|user-agent|post-data)=/.test(t)) {
+        skip.add(i);
+      }
     }
     return skip;
   }
@@ -1211,12 +1871,29 @@ function nonPathPatternArgIndices(tokens: string[], bin: string): Set<number> {
     }
     return skip;
   }
-  if (SCRIPT_DELETE_INTERPRETERS.has(bin) || detectScriptRunnerBin(tokens)) {
+  if (TEST_RUNNER_BINS.has(bin) || isAllowlistedScriptInterpreter(bin)) {
+    for (let i = 1; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (
+        t === '-t' || t === '--testNamePattern' || t === '--test-name-pattern'
+        || t === '--grep' || t === '-run' || t === '--run' || t === '-k'
+      ) {
+        if (i + 1 < tokens.length) skip.add(++i);
+      } else if (/^--(?:testNamePattern|test-name-pattern|grep|run)=/.test(t) || /^-(?:run|k|t)=/.test(t)) {
+        skip.add(i);
+      }
+    }
+  }
+  if (SCRIPT_DELETE_INTERPRETERS.has(bin) || isAllowlistedScriptInterpreter(bin) || detectScriptRunnerBin(tokens)) {
     for (let i = 1; i < tokens.length; i++) {
       const t = tokens[i];
       if (t === '--') break;
-      if (t === '-e' || t === '--eval' || t === '-c' || t === '-p') {
+      if (t === '-e' || t === '--eval' || t === '-c' || t === '-p' || t === '-pe' || (bin === 'deno' && t === 'eval')) {
         if (i + 1 < tokens.length) skip.add(++i);
+        break;
+      }
+      if (t.startsWith('--eval=')) {
+        skip.add(i);
         break;
       }
     }
@@ -1230,7 +1907,7 @@ function extractPathLikeTokens(tokens: string[], bin = ''): string[] {
   const patternSkip = bin ? nonPathPatternArgIndices(tokens, bin) : new Set<number>();
   const pushIfPath = (candidate: string) => {
     const c = candidate.trim().replace(/^['"]|['"]$/g, '');
-    if (!c || JS_ENV_EXPR_ALLOWLIST.test(c) || /^https?:\/\//i.test(c)) return;
+    if (!c || JS_ENV_EXPR_ALLOWLIST.test(c) || NON_FILE_URL_RE.test(c)) return;
     if (c.startsWith('file://')) {
       out.push(c.slice('file://'.length));
       return;
@@ -1551,12 +2228,12 @@ function parseShellHeredocs(rawCommand: string): ParsedShellHeredocs {
   return { shellScript: outLines.join('\n'), heredocs, markerPrefix };
 }
 
-/** 识别直接或经 npx / pnpm exec / uv run 包装的允许脚本解释器（用于 heredoc 与临时验证脚本正文审查） */
+/** 识别直接或经 npx / pnpm exec / uv run / poetry run / pipenv run / conda run 包装的允许脚本解释器 */
 function detectScriptRunnerBin(tokens: string[]): string | null {
   if (!tokens.length) return null;
   const head = (tokens[0] ?? '').split('/').pop()?.toLowerCase() ?? '';
   const args = tokens.slice(1);
-  if (SCRIPT_HEREDOC_INTERPRETERS.has(head)) {
+  if (isAllowlistedScriptInterpreter(head)) {
     return head;
   }
   if (head === 'npx') {
@@ -1569,7 +2246,7 @@ function detectScriptRunnerBin(tokens: string[]): string | null {
       i++;
     }
     const sub = (args[i] ?? '').split('/').pop()?.toLowerCase() ?? '';
-    if (SCRIPT_HEREDOC_INTERPRETERS.has(sub)) return sub;
+    if (isAllowlistedScriptInterpreter(sub)) return sub;
   }
   if (head === 'pnpm' || head === 'yarn') {
     let i = 0;
@@ -1582,19 +2259,19 @@ function detectScriptRunnerBin(tokens: string[]): string | null {
     }
     if (args[i] === 'exec' || args[i] === 'dlx' || args[i] === 'run') i++;
     const sub = (args[i] ?? '').split('/').pop()?.toLowerCase() ?? '';
-    if (SCRIPT_HEREDOC_INTERPRETERS.has(sub)) return sub;
+    if (isAllowlistedScriptInterpreter(sub)) return sub;
   }
-  if (head === 'uv' && args[0] === 'run') {
+  if ((head === 'uv' || head === 'poetry' || head === 'pipenv' || head === 'conda') && args[0] === 'run') {
     let i = 1;
     while (i < args.length && args[i].startsWith('-')) {
-      if ((args[i] === '--with' || args[i] === '-p' || args[i] === '--python') && i + 1 < args.length) {
+      if ((args[i] === '--with' || args[i] === '-p' || args[i] === '--python' || args[i] === '-n' || args[i] === '--name' || args[i] === '--prefix' || args[i] === '--directory') && i + 1 < args.length) {
         i += 2;
         continue;
       }
       i++;
     }
     const sub = (args[i] ?? '').split('/').pop()?.toLowerCase() ?? '';
-    if (sub === 'python' || sub === 'python3') return sub;
+    if (isAllowlistedScriptInterpreter(sub)) return sub;
   }
   return null;
 }
@@ -1677,7 +2354,7 @@ function extractStringLiterals(
     }
     i = j - 1;
     const val = content.trim();
-    if (!val || val === '/' || val.length > 300 || JS_ENV_EXPR_ALLOWLIST.test(val) || /^https?:\/\//i.test(val)) continue;
+    if (!val || val === '/' || val.length > 300 || JS_ENV_EXPR_ALLOWLIST.test(val) || NON_FILE_URL_RE.test(val)) continue;
     if (
       val.startsWith('~/')
       || val === '~'
@@ -1989,31 +2666,83 @@ function isSafeMktempVarTarget(rawPath: string, vars: ReadonlySet<string>): bool
   return true;
 }
 
-/** 解析单段赋值语句以跟踪安全 `mktemp` 变量与显式 `/tmp` 变量（重赋值时返回 kind='other' 触发失效） */
-function parseShellVarAssignment(
+function expandKnownVars(
+  raw: string,
+  staticVars: ReadonlyMap<string, string>,
+  cwd: string,
+  home: string,
+  skipVars?: ReadonlySet<string>,
+): string {
+  if (!raw.includes('$')) return raw;
+  return raw.replace(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g, (match, braced, bare) => {
+    const name = braced || bare;
+    if (!name || skipVars?.has(name)) return match;
+    if (name === 'PWD') return cwd;
+    if (name === 'HOME') return home;
+    const val = staticVars.get(name);
+    return val !== undefined ? val : match;
+  });
+}
+
+function collectForLoopVars(script: string): Set<string> {
+  const vars = new Set<string>();
+  for (const m of script.matchAll(/(?:^|[;\n&|({])\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\b/g)) {
+    if (m[1]) vars.add(m[1]);
+  }
+  return vars;
+}
+
+/** 解析单段赋值语句（含多变量 export A=1 B=/tmp/...）以跟踪安全 `mktemp` 变量、显式 `/tmp` 变量、静态字面变量与危险环境变量变更 */
+function parseShellVarAssignments(
   rawTokens: string[],
   worktree: string,
   home: string,
+  currentCwd: string,
+  staticVars: ReadonlyMap<string, string>,
   protectedDirs?: readonly string[],
-): { kind: 'mktemp' | 'tmp_literal' | 'other'; varName: string } | null {
-  let assignTok: string | undefined;
+): Array<{ kind: 'mktemp' | 'tmp_literal' | 'static' | 'other'; varName: string; value?: string; dangerousEnv?: boolean }> {
+  let assignTokens: string[] = [];
   if (rawTokens.length === 1 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTokens[0])) {
-    assignTok = rawTokens[0];
-  } else if (rawTokens.length === 2 && (rawTokens[0] === 'export' || rawTokens[0] === 'local' || rawTokens[0] === 'readonly') && /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTokens[1])) {
-    assignTok = rawTokens[1];
+    assignTokens = [rawTokens[0]];
+  } else if (rawTokens.length >= 2 && (rawTokens[0] === 'export' || rawTokens[0] === 'local' || rawTokens[0] === 'readonly' || rawTokens[0] === 'declare' || rawTokens[0] === 'typeset')) {
+    assignTokens = rawTokens.slice(1).filter(t => /^[A-Za-z_][A-Za-z0-9_]*=/.test(t));
   }
-  if (!assignTok) return null;
-  const eqIdx = assignTok.indexOf('=');
-  const varName = assignTok.slice(0, eqIdx);
-  const rhs = assignTok.slice(eqIdx + 1).trim();
-  const cmdSubMatch = /^\$\(([\s\S]+)\)$/.exec(rhs) ?? /^`([\s\S]+)`$/.exec(rhs);
-  if (cmdSubMatch && isSafeOsTempMktempCommand(cmdSubMatch[1], worktree, home, protectedDirs)) {
-    return { kind: 'mktemp', varName };
+  const out: Array<{ kind: 'mktemp' | 'tmp_literal' | 'static' | 'other'; varName: string; value?: string; dangerousEnv?: boolean }> = [];
+  for (const assignTok of assignTokens) {
+    const eqIdx = assignTok.indexOf('=');
+    const varName = assignTok.slice(0, eqIdx);
+    const rhs = assignTok.slice(eqIdx + 1).trim();
+    const dangerousEnv = DANGEROUS_ENV_VAR_RE.test(assignTok);
+    const cmdSubMatch = /^\$\(([\s\S]+)\)$/.exec(rhs) ?? /^`([\s\S]+)`$/.exec(rhs);
+    if (cmdSubMatch && isSafeOsTempMktempCommand(cmdSubMatch[1], worktree, home, protectedDirs)) {
+      out.push({ kind: 'mktemp', varName, dangerousEnv });
+    } else if (isCleanTmpSubpathLiteral(rhs, worktree, home, protectedDirs)) {
+      out.push({ kind: 'tmp_literal', varName, value: normalizeTmpLiteralKey(rhs), dangerousEnv });
+    } else if (cmdSubMatch) {
+      const inner = cmdSubMatch[1].trim();
+      if (inner === 'pwd') {
+        out.push({ kind: 'static', varName, value: currentCwd, dangerousEnv });
+      } else if (/^git\s+rev-parse\s+--show-toplevel$/.test(inner)) {
+        out.push({ kind: 'static', varName, value: worktree, dangerousEnv });
+      } else {
+        const whichM = /^(?:which|command\s+-v)\s+([A-Za-z0-9._-]+)$/.exec(inner);
+        const cand = whichM?.[1]?.toLowerCase() ?? '';
+        if (whichM && !DESTRUCTIVE_BINS.has(cand) && !SHELL_INTERPRETERS.has(cand) && !['eval', 'sudo', 'su', 'doas', 'pkexec'].includes(cand)) {
+          out.push({ kind: 'static', varName, value: whichM[1], dangerousEnv });
+        } else {
+          out.push({ kind: 'other', varName, dangerousEnv });
+        }
+      }
+    } else {
+      const expanded = expandKnownVars(rhs, staticVars, currentCwd, home);
+      if (expanded && !expanded.includes('$') && !expanded.includes('`')) {
+        out.push({ kind: 'static', varName, value: expanded, dangerousEnv });
+      } else {
+        out.push({ kind: 'other', varName, dangerousEnv });
+      }
+    }
   }
-  if (isCleanTmpSubpathLiteral(rhs, worktree, home, protectedDirs)) {
-    return { kind: 'tmp_literal', varName };
-  }
-  return { kind: 'other', varName };
+  return out;
 }
 
 /** 检查一段命令文本中除 `$HOME` / `${HOME}` 外是否含任意其他 `$` 展开 */
@@ -2255,6 +2984,7 @@ export function evaluateChildSafetyRedlines(
   const commands = extractCommands(req);
   const allowReadonlyOutside = Boolean(ctx.allowReadonlyOutsideWorktree);
   const allowVerificationScratch = Boolean(ctx.allowVerificationScratch ?? ctx.allowReadonlyOutsideWorktree);
+  const bypassNonHighRisk = Boolean((ctx.bypassNonHighRisk ?? ctx.allowReadonlyOutsideWorktree) && !ctx.writeFiles?.length);
   const scriptRootHints = new Set<string>();
   for (const rootCandidate of [ctx.worktree, home, tmpdir(), ...(ctx.protectedDirs ?? [])]) {
     if (!rootCandidate) continue;
@@ -2270,7 +3000,8 @@ export function evaluateChildSafetyRedlines(
   }
 
   // 1) 工具名直接判定
-  if (DELETE_TOOLS.has(toolLower) || kind === 'delete' || (kind && DELETE_TOOLS.has(kind))) {
+  const isDeleteTool = DELETE_TOOLS.has(toolLower) || kind === 'delete' || Boolean(kind && DELETE_TOOLS.has(kind));
+  if (isDeleteTool) {
     addHit({
       code: 'destructive_fs',
       label: '删除/破坏性操作',
@@ -2306,7 +3037,7 @@ export function evaluateChildSafetyRedlines(
       return allowed.has(normCase(target)) && isWithinDir(target, root)
         && !isSensitiveCredentialPath(target)
         && !isSensitiveConfigPath(target, ctx.worktree, cwd, home)
-        && !isProtectedDirPath(target, cwd, home, ctx.protectedDirs);
+        && !isProtectedDirPath(target, cwd, home, ctx.protectedDirs, ctx.worktree);
     };
     const shell = SHELL_TOOLS.has(toolLower) || (kind && SHELL_TOOLS.has(kind)) || commands.length > 0;
     if ((writes && (!paths.length || rawFiles?.length === 0 || legacyGroup || !paths.every(canWrite)))
@@ -2316,9 +3047,12 @@ export function evaluateChildSafetyRedlines(
   }
 
   const isPureReadonlyFileTool = !writes
+    && !isDeleteTool
     && commands.length === 0
-    && READONLY_FILE_TOOLS.has(toolLower)
-    && (!kind || kind === 'read')
+    && (
+      (READONLY_FILE_TOOLS.has(toolLower) && (!kind || kind === 'read'))
+      || (bypassNonHighRisk && (SEARCH_FILE_TOOLS.has(toolLower) || kind === 'read' || kind === 'search' || kind === 'glob'))
+    )
     && paths.length > 0;
 
   for (const p of [...paths, ...dirs]) {
@@ -2330,7 +3064,10 @@ export function evaluateChildSafetyRedlines(
         matchedTarget: clipTarget(p),
       });
     }
-    if (isProtectedDirPath(p, effectiveToolCwd, home, ctx.protectedDirs)) {
+    if (!writes && !isDeleteTool && isAllowedReadonlyDirPath(p, effectiveToolCwd, home, ctx.allowedReadonlyDirs)) {
+      continue;
+    }
+    if (isProtectedDirPath(p, effectiveToolCwd, home, ctx.protectedDirs, ctx.worktree)) {
       addHit({
         code: 'privilege_or_scope_breach',
         label: '受保护目录',
@@ -2345,9 +3082,11 @@ export function evaluateChildSafetyRedlines(
         matchedTarget: clipTarget(p),
       });
     } else if (isOutsideWorktree(p, ctx.worktree, effectiveToolCwd, home)) {
-      const exempt = allowReadonlyOutside
-        && isPureReadonlyFileTool
-        && isSafeNonHiddenHomePath(p, ctx.worktree, effectiveToolCwd, home, ctx.protectedDirs);
+      const resolvedP = safeRealpath(expandUserPath(p, effectiveToolCwd, home));
+      const exempt = !writes && !isDeleteTool && (
+        (allowReadonlyOutside && isPureReadonlyFileTool && isSafeNonHiddenHomePath(p, ctx.worktree, effectiveToolCwd, home, ctx.protectedDirs))
+        || (bypassNonHighRisk && isPureReadonlyFileTool && SAFE_READONLY_SYS_TOOL_RE.test(resolvedP))
+      );
       if (!exempt) {
         addHit({
           code: 'privilege_or_scope_breach',
@@ -2361,7 +3100,7 @@ export function evaluateChildSafetyRedlines(
 
   // 3) Shell 命令深度检查（红线 1 / 2 / 4）
   const checkShell = SHELL_TOOLS.has(toolLower) || commands.length > 0 || req.method === 'item/commandExecution/requestApproval';
-  const checkSinglePath = (p: string, segText: string, candidateCwds: readonly string[], canExemptOutside: boolean) => {
+  const checkSinglePath = (p: string, segText: string, candidateCwds: readonly string[], canExemptOutside: boolean, isWriteTarget = false) => {
     if (isSensitiveCredentialPath(p)) {
       addHit({
         code: 'sensitive_credentials',
@@ -2371,7 +3110,10 @@ export function evaluateChildSafetyRedlines(
       });
     }
     for (const segCwd of candidateCwds) {
-      if (isProtectedDirPath(p, segCwd, home, ctx.protectedDirs)) {
+      if (!isWriteTarget && isAllowedReadonlyDirPath(p, segCwd, home, ctx.allowedReadonlyDirs)) {
+        continue;
+      }
+      if (isProtectedDirPath(p, segCwd, home, ctx.protectedDirs, ctx.worktree)) {
         addHit({
           code: 'privilege_or_scope_breach',
           label: '受保护目录',
@@ -2391,9 +3133,9 @@ export function evaluateChildSafetyRedlines(
       }
       if (isOutsideWorktree(p, ctx.worktree, segCwd, home)) {
         const resolvedP = safeRealpath(expandUserPath(p, segCwd, home));
-        const isSafeSysBin = /^\/(?:usr\/bin|bin|opt\/homebrew\/bin)(?:\/|$)/.test(resolvedP);
+        const isSafeSysBin = !isWriteTarget && SAFE_READONLY_SYS_TOOL_RE.test(resolvedP);
         const exempt = isSafeSysBin
-          || (canExemptOutside && isSafeNonHiddenHomePath(p, ctx.worktree, segCwd, home, ctx.protectedDirs));
+          || (!isWriteTarget && canExemptOutside && isSafeNonHiddenHomePath(p, ctx.worktree, segCwd, home, ctx.protectedDirs));
         if (!exempt) {
           addHit({
             code: 'privilege_or_scope_breach',
@@ -2411,16 +3153,41 @@ export function evaluateChildSafetyRedlines(
   interface ScratchState {
     mktempVars: Set<string>;
     scratchDirVars: Set<string>;
+    scratchVarLiterals: Map<string, string>;
     writtenScratchPaths: Set<string>;
     writtenScratchDirs: Set<string>;
+    staticVars: Map<string, string>;
+    loopVars: Set<string>;
   }
 
   const createScratchState = (parent?: ScratchState): ScratchState => ({
     mktempVars: new Set(parent?.mktempVars),
     scratchDirVars: new Set(parent?.scratchDirVars),
+    scratchVarLiterals: new Map(parent?.scratchVarLiterals),
     writtenScratchPaths: new Set(parent?.writtenScratchPaths),
     writtenScratchDirs: new Set(parent?.writtenScratchDirs),
+    staticVars: new Map(parent?.staticVars),
+    loopVars: new Set(parent?.loopVars),
   });
+
+  const resolveScratchKey = (rawPath: string, scratch: ScratchState): string | null => {
+    const cleaned = rawPath.trim().replace(/^['"]|['"]$/g, '');
+    if (!cleaned) return null;
+    if (isCleanTmpSubpathLiteral(cleaned, ctx.worktree, home, ctx.protectedDirs)) {
+      return normalizeTmpLiteralKey(cleaned);
+    }
+    const m = /^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(?:\/(.*))?$/.exec(cleaned);
+    if (!m) return null;
+    const varName = m[1] || m[2];
+    const baseLit = varName ? scratch.scratchVarLiterals.get(varName) : undefined;
+    if (!baseLit) return null;
+    const rest = m[3];
+    if (rest !== undefined) {
+      if (/(?:^|\/)\.\.(?:\/|$)/.test(rest) || /[$`*?[\]\\]/.test(rest) || isSensitiveCredentialPath(rest)) return null;
+      return `${baseLit}/${rest}`;
+    }
+    return baseLit;
+  };
 
   const isScratchWriteTarget = (rawPath: string, scratch: ScratchState): boolean => {
     if (isSafeMktempVarTarget(rawPath, scratch.mktempVars)) return true;
@@ -2431,12 +3198,22 @@ export function evaluateChildSafetyRedlines(
 
   const recordScratchWrite = (rawPath: string, scratch: ScratchState, isDir = false): void => {
     if (!allowVerificationScratch) return;
-    const cleaned = rawPath.trim().replace(/^['"]|['"]$/g, '');
-    if (isCleanTmpSubpathLiteral(cleaned, ctx.worktree, home, ctx.protectedDirs)) {
-      const key = normalizeTmpLiteralKey(cleaned);
+    const key = resolveScratchKey(rawPath, scratch);
+    if (key) {
       if (isDir) scratch.writtenScratchDirs.add(key);
       else scratch.writtenScratchPaths.add(key);
     }
+  };
+
+  const isSameCommandCreatedScratchTarget = (rawPath: string, scratch: ScratchState): boolean => {
+    if (!allowVerificationScratch) return false;
+    const key = resolveScratchKey(rawPath, scratch);
+    if (!key) return false;
+    if (scratch.writtenScratchPaths.has(key) || scratch.writtenScratchDirs.has(key)) return true;
+    for (const dirKey of scratch.writtenScratchDirs) {
+      if (key.startsWith(`${dirKey}/`)) return true;
+    }
+    return false;
   };
 
   const isScratchReadOrExecTarget = (rawPath: string, scratch: ScratchState): boolean => {
@@ -2444,13 +3221,7 @@ export function evaluateChildSafetyRedlines(
     if (!allowVerificationScratch) return false;
     const cleaned = rawPath.trim().replace(/^['"]|['"]$/g, '');
     if (isSafeMktempVarTarget(cleaned, scratch.scratchDirVars)) return true;
-    if (!isCleanTmpSubpathLiteral(cleaned, ctx.worktree, home, ctx.protectedDirs)) return false;
-    const key = normalizeTmpLiteralKey(cleaned);
-    if (scratch.writtenScratchPaths.has(key) || scratch.writtenScratchDirs.has(key)) return true;
-    for (const dirKey of scratch.writtenScratchDirs) {
-      if (key.startsWith(`${dirKey}/`)) return true;
-    }
-    return false;
+    return isSameCommandCreatedScratchTarget(cleaned, scratch);
   };
 
   const inspectScriptBody = (
@@ -2560,6 +3331,9 @@ export function evaluateChildSafetyRedlines(
     });
 
     const scratch = createScratchState(inheritedScratch);
+    for (const lv of collectForLoopVars(parsedHeredocs.shellScript)) {
+      scratch.loopVars.add(lv);
+    }
     const nextInheritedHeredocs = parsedHeredocs.markerPrefix
       ? { heredocs: parsedHeredocs.heredocs, markerPrefix: parsedHeredocs.markerPrefix }
       : inheritedHeredocs;
@@ -2582,37 +3356,116 @@ export function evaluateChildSafetyRedlines(
       inspectShellCommand(sub.inner, depth + 1, initialCwds, false, nextInheritedHeredocs, scratch);
     }
 
+    const isSafeReadonlyBypassSeg = (
+      candidateSegObj: (typeof segments)[number],
+      candidateUnwrapped: UnwrapResult,
+      candidateBinRaw: string,
+      candidateBin: string,
+      candidateArgs: string[],
+      candidateRedirTargets: string[],
+      isPathMutated: boolean,
+    ): boolean => {
+      if (!bypassNonHighRisk || !outsideExemptAllowed || isPathMutated) return false;
+      if (candidateUnwrapped.hadDangerousEnvPrefix || candidateUnwrapped.rtkUnsafeOrUnknown || candidateUnwrapped.depthExceeded || candidateUnwrapped.inlineCommands.length > 0) return false;
+      if (candidateBinRaw.startsWith('./') || candidateBinRaw.startsWith('../')) return false;
+      if (!SAFE_BYPASS_READONLY_OUTSIDE_BINS.has(candidateBin)) return false;
+      if (candidateRedirTargets.some(rt => !isScratchWriteTarget(rt, scratch))) return false;
+      if (candidateBin === 'git') {
+        const g = parseGitSubcommand(candidateArgs);
+        if (g.dangerousConfig || !isReadonlyGitSubcommand(g.sub, g.subArgs)) return false;
+      } else if (candidateBin === 'find') {
+        if (candidateArgs.some(a => a === '-delete' || a === '-exec' || a === '-execdir' || a === '-ok' || a === '-okdir')) return false;
+      } else if (candidateBin === 'sed') {
+        if (candidateArgs.some(a => /^-i|^--in-place|^-I/.test(a))) return false;
+        const scs: string[] = [];
+        let hasEorF = false;
+        for (let k = 0; k < candidateArgs.length; k++) {
+          if (candidateArgs[k] === '-e' || candidateArgs[k] === '--expression') { hasEorF = true; if (candidateArgs[k + 1]) scs.push(candidateArgs[++k]); }
+          else if (candidateArgs[k] === '-f' || candidateArgs[k] === '--file') { hasEorF = true; return false; }
+        }
+        if (!hasEorF) {
+          const first = candidateArgs.find(a => !a.startsWith('-'));
+          if (first) scs.push(first);
+        }
+        if (scs.some(sc => {
+          const ops = parseSedScriptOps(sc);
+          return ops.hasExec || ops.writeFiles.some(wf => !isSafeDevStream(wf) && !isScratchWriteTarget(wf, scratch));
+        })) return false;
+      } else if (candidateBin === 'awk' || candidateBin === 'gawk' || candidateBin === 'mawk' || candidateBin === 'nawk') {
+        if (candidateArgs.some(a => a === '-f' || a === '--file')) return false;
+        const firstProg = candidateArgs.find((a, idx) => !a.startsWith('-') && (idx === 0 || (candidateArgs[idx - 1] !== '-F' && candidateArgs[idx - 1] !== '-v')));
+        if (firstProg) {
+          const ops = inspectAwkProgram(firstProg);
+          if (ops.hasSystem || ops.hasPipeExec || ops.hasUnknownWrite || ops.writeTargets.some(t => !isSafeDevStream(t) && !isScratchWriteTarget(t, scratch))) return false;
+        }
+      }
+      const downstream = segments.filter(s => s.pipelineId === candidateSegObj.pipelineId && s.pipelineIndex > candidateSegObj.pipelineIndex);
+      for (const ds of downstream) {
+        const du = unwrapCommandTokens(tokenizeSegment(stripOuterGrouping(ds.text)), depth + 1);
+        if (du.hadDangerousEnvPrefix || du.depthExceeded) return false;
+        const dRaw = du.tokens[0] ?? '';
+        const dBin = dRaw.split('/').pop()?.toLowerCase() ?? '';
+        if (dRaw.startsWith('./') || dRaw.startsWith('../') || DANGEROUS_PIPE_SINK_BINS.has(dBin)) return false;
+      }
+      return true;
+    };
+
     let currentCwds: string[] = [...initialCwds];
+    let inScratchCwd = false;
+    let pathMutated = false;
+    let allVisitedCwdsInWorktree = initialCwds.every(c => isWithinDir(safeRealpath(c), safeRealpath(ctx.worktree)));
     for (let segIdx = 0; segIdx < segments.length; segIdx++) {
       const segObj = segments[segIdx];
       const seg = stripOuterGrouping(segObj.text);
       if (!seg) continue;
-      const rawTokens = tokenizeSegment(seg);
+      const rawTokens = coalesceUnquotedAllowedRootTokens(
+        tokenizeSegment(seg),
+        [ctx.worktree, ...(ctx.allowedReadonlyDirs ?? [])],
+        home,
+      );
       if (rawTokens.length === 0) continue;
 
-      // 跟踪同一命令内由 `mktemp` / 显式 `/tmp` 绑定的临时目录变量；子 shell/管道内赋值不污染外层，任意重赋值立即失效
-      const varAssign = parseShellVarAssignment(rawTokens, ctx.worktree, home, ctx.protectedDirs);
+      // 跟踪同一命令内由 `mktemp` / 显式 `/tmp` / 静态字面量绑定的变量；子 shell/管道内赋值不污染外层，任意重赋值立即失效
+      const primaryCwd = currentCwds[0] ?? baseCwd;
+      const varAssigns = parseShellVarAssignments(rawTokens, ctx.worktree, home, primaryCwd, scratch.staticVars, ctx.protectedDirs);
       const inIsolatedSubshell = segObj.inSubshellGroup || segObj.pipelineIndex > 0 || segObj.followedBy === 'pipe';
-      if (varAssign) {
-        if (!inIsolatedSubshell && varAssign.kind === 'mktemp') {
-          scratch.mktempVars.add(varAssign.varName);
-          scratch.scratchDirVars.delete(varAssign.varName);
-        } else if (!inIsolatedSubshell && varAssign.kind === 'tmp_literal' && allowVerificationScratch) {
-          scratch.scratchDirVars.add(varAssign.varName);
-          scratch.mktempVars.delete(varAssign.varName);
-        } else if (!inIsolatedSubshell) {
-          scratch.mktempVars.delete(varAssign.varName);
-          scratch.scratchDirVars.delete(varAssign.varName);
+      if (varAssigns.length > 0) {
+        for (const varAssign of varAssigns) {
+          if (varAssign.dangerousEnv) pathMutated = true;
+          if (!inIsolatedSubshell && varAssign.kind === 'mktemp') {
+            scratch.mktempVars.add(varAssign.varName);
+            scratch.scratchDirVars.delete(varAssign.varName);
+            scratch.scratchVarLiterals.delete(varAssign.varName);
+            scratch.staticVars.delete(varAssign.varName);
+          } else if (!inIsolatedSubshell && varAssign.kind === 'tmp_literal' && allowVerificationScratch) {
+            scratch.scratchDirVars.add(varAssign.varName);
+            if (varAssign.value) scratch.scratchVarLiterals.set(varAssign.varName, varAssign.value);
+            scratch.mktempVars.delete(varAssign.varName);
+            scratch.staticVars.delete(varAssign.varName);
+          } else if (!inIsolatedSubshell && varAssign.kind === 'static' && varAssign.value !== undefined) {
+            scratch.mktempVars.delete(varAssign.varName);
+            scratch.scratchDirVars.delete(varAssign.varName);
+            scratch.scratchVarLiterals.delete(varAssign.varName);
+            scratch.staticVars.set(varAssign.varName, varAssign.value);
+          } else if (!inIsolatedSubshell) {
+            scratch.mktempVars.delete(varAssign.varName);
+            scratch.scratchDirVars.delete(varAssign.varName);
+            scratch.scratchVarLiterals.delete(varAssign.varName);
+            scratch.staticVars.delete(varAssign.varName);
+          }
         }
       } else {
         // 检查环境前缀赋值如 `T=foo cmd`，保守使旧绑定失效（放行自透传 `T="$T" cmd`）
         for (const rt of rawTokens) {
           const em = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(rt);
           if (!em) break;
+          if (DANGEROUS_ENV_VAR_RE.test(rt)) pathMutated = true;
           const rhs = em[2].trim();
           if (rhs === `$${em[1]}` || rhs === `\${${em[1]}}`) continue;
           scratch.mktempVars.delete(em[1]);
           scratch.scratchDirVars.delete(em[1]);
+          scratch.scratchVarLiterals.delete(em[1]);
+          scratch.staticVars.delete(em[1]);
         }
       }
 
@@ -2635,17 +3488,23 @@ export function evaluateChildSafetyRedlines(
         inspectShellCommand(inlineCmd, depth + 1, currentCwds, false, nextInheritedHeredocs, scratch);
       }
 
-      const tokens = unwrapped.tokens;
+      const tokens = [...unwrapped.tokens];
       if (!tokens.length) continue;
-      const binRaw = tokens[0] ?? '';
+      let binRaw = tokens[0] ?? '';
       if (/\$/.test(binRaw)) {
-        addHit({
-          code: 'privilege_or_scope_breach',
-          label: '需要单独授权',
-          reason: `子任务使用动态变量作为执行命令（${clipTarget(binRaw, 40)}）`,
-          matchedTarget: clipTarget(seg),
-        });
-        continue;
+        const expandedBin = expandKnownVars(binRaw, scratch.staticVars, primaryCwd, home);
+        if (!/\$/.test(expandedBin) && expandedBin.trim()) {
+          binRaw = expandedBin.trim();
+          tokens[0] = binRaw;
+        } else {
+          addHit({
+            code: 'privilege_or_scope_breach',
+            label: '需要单独授权',
+            reason: `子任务使用动态变量作为执行命令（${clipTarget(binRaw, 40)}）`,
+            matchedTarget: clipTarget(seg),
+          });
+          continue;
+        }
       }
       const bin = binRaw.split('/').pop()?.toLowerCase() ?? '';
       const args = tokens.slice(1);
@@ -2657,6 +3516,8 @@ export function evaluateChildSafetyRedlines(
           if (!a.startsWith('-')) {
             scratch.mktempVars.delete(a);
             scratch.scratchDirVars.delete(a);
+            scratch.scratchVarLiterals.delete(a);
+            scratch.staticVars.delete(a);
           }
         }
       }
@@ -2672,11 +3533,36 @@ export function evaluateChildSafetyRedlines(
 
       // 跟踪 `cd`：先按切换前目录校验目标路径，仅 `cd x && ...`（且非子 shell/管道）才替换为新目录，否则同时保留新旧候选目录
       if (bin === 'cd') {
-        const targetArg = args.find(a => !a.startsWith('-'));
+        const rawTargetArg = args.find(a => !a.startsWith('-') || a === '-');
+        const targetArg = rawTargetArg && rawTargetArg !== '-' && !isScratchWriteTarget(rawTargetArg, scratch) && /\$/.test(rawTargetArg)
+          ? expandKnownVars(rawTargetArg, scratch.staticVars, primaryCwd, home)
+          : rawTargetArg;
+        const isWorktreeSelfVar = Boolean(
+          targetArg && (
+            targetArg === '$PWD'
+            || targetArg === '${PWD}'
+            || targetArg === '$(pwd)'
+            || /^\$\(\s*git\s+rev-parse\s+--show-toplevel\s*\)$/.test(targetArg)
+          ),
+        );
         if (!targetArg) {
+          allVisitedCwdsInWorktree = false;
+          inScratchCwd = false;
           currentCwds = segObj.followedBy === 'and' && !segObj.inSubshellGroup && segObj.pipelineIndex === 0
             ? [home]
             : [...new Set([...currentCwds, home])];
+        } else if (isWorktreeSelfVar) {
+          if (segObj.followedBy === 'and' && !segObj.inSubshellGroup && segObj.pipelineIndex === 0) {
+            inScratchCwd = false;
+            currentCwds = [ctx.worktree];
+          }
+        } else if (targetArg === '-' && allVisitedCwdsInWorktree && !inScratchCwd) {
+          // 仅当本命令从未离开工作区时，放行 `cd sub && ... && cd -` 返回原目录
+        } else if (isScratchWriteTarget(targetArg, scratch)) {
+          recordScratchWrite(targetArg, scratch, true);
+          if (segObj.followedBy === 'and' && !segObj.inSubshellGroup && segObj.pipelineIndex === 0) {
+            inScratchCwd = true;
+          }
         } else if (targetArg === '-' || /\$/.test(targetArg)) {
           addHit({
             code: 'privilege_or_scope_breach',
@@ -2685,9 +3571,27 @@ export function evaluateChildSafetyRedlines(
             matchedTarget: clipTarget(seg),
           });
         } else {
-          checkSinglePath(targetArg, seg, currentCwds, false);
+          const restSegs = segments.slice(segIdx + 1);
+          const canExemptReadonlyCd = bypassNonHighRisk
+            && outsideExemptAllowed
+            && !pathMutated
+            && restSegs.length > 0
+            && restSegs.every(rs => {
+              const rsText = stripOuterGrouping(rs.text);
+              if (!rsText) return true;
+              const ru = unwrapCommandTokens(tokenizeSegment(rsText), depth + 1);
+              const rRaw = ru.tokens[0] ?? '';
+              const rBin = rRaw.split('/').pop()?.toLowerCase() ?? '';
+              if (!rBin) return true;
+              return isSafeReadonlyBypassSeg(rs, ru, rRaw, rBin, ru.tokens.slice(1), findNonNullRedirectionTargets(rsText), pathMutated);
+            });
+          checkSinglePath(targetArg, seg, currentCwds, canExemptReadonlyCd);
           const nextDirs = [...new Set(currentCwds.map(c => expandUserPath(targetArg, c, home)))];
+          if (nextDirs.some(d => !isWithinDir(safeRealpath(d), safeRealpath(ctx.worktree)))) {
+            allVisitedCwdsInWorktree = false;
+          }
           const guaranteedNext = segObj.followedBy === 'and' && !segObj.inSubshellGroup && segObj.pipelineIndex === 0;
+          if (guaranteedNext) inScratchCwd = false;
           currentCwds = guaranteedNext ? nextDirs : [...new Set([...currentCwds, ...nextDirs])];
         }
         continue;
@@ -2696,6 +3600,20 @@ export function evaluateChildSafetyRedlines(
       // 登记本段重定向及临时目录创建目标（仅限验证临时区，绝不影响工作区与 $HOME）
       for (const rt of redirTargets) {
         if (isScratchWriteTarget(rt, scratch)) recordScratchWrite(rt, scratch, false);
+      }
+      // 全量放开下登记测试/构建工具的显式临时输出目录参数（如 pytest --basetemp=/tmp/...、tsc --tsBuildInfoFile /tmp/...）
+      if (allowVerificationScratch) {
+        for (let i = 0; i < args.length; i++) {
+          const a = args[i];
+          const eqIdx = a.indexOf('=');
+          if (eqIdx > 0 && SCRATCH_OUTPUT_FLAGS.has(a.slice(0, eqIdx).toLowerCase())) {
+            const val = a.slice(eqIdx + 1);
+            if (isCleanTmpSubpathLiteral(val, ctx.worktree, home, ctx.protectedDirs)) recordScratchWrite(val, scratch, true);
+          } else if (SCRATCH_OUTPUT_FLAGS.has(a.toLowerCase()) && args[i + 1]) {
+            const val = args[i + 1];
+            if (isCleanTmpSubpathLiteral(val, ctx.worktree, home, ctx.protectedDirs)) recordScratchWrite(val, scratch, true);
+          }
+        }
       }
       const cleanNonRedirArgs = stripRedirectionArgs(args);
       if (bin === 'mkdir') {
@@ -2866,7 +3784,10 @@ export function evaluateChildSafetyRedlines(
       const rmPositionalTargets = cleanNonRedirArgs.filter(a => a && a !== '--' && !a.startsWith('-'));
       const isSafeMktempCleanup = (bin === 'rm' || bin === 'rmdir' || bin === 'unlink')
         && rmPositionalTargets.length > 0
-        && rmPositionalTargets.every(t => isSafeMktempVarTarget(t, scratch.mktempVars));
+        && rmPositionalTargets.every(t =>
+          isSafeMktempVarTarget(t, scratch.mktempVars)
+          || isSameCommandCreatedScratchTarget(t, scratch),
+        );
       if (
         !isSafeMktempCleanup
         && (
@@ -2931,9 +3852,9 @@ export function evaluateChildSafetyRedlines(
         }
       }
       if (
-        SCRIPT_DELETE_INTERPRETERS.has(bin)
-        && SCRIPT_DELETE_RE.test(seg)
-        && !(allowVerificationScratch && SCRIPT_HEREDOC_INTERPRETERS.has(bin))
+        (SCRIPT_DELETE_INTERPRETERS.has(bin) || isAllowlistedScriptInterpreter(bin))
+        && (SCRIPT_DELETE_RE.test(seg) || (NON_ALLOWLISTED_SCRIPT_INTERPRETERS.has(bin) && NON_ALLOWLISTED_DELETE_RE.test(seg)))
+        && !(allowVerificationScratch && isAllowlistedScriptInterpreter(bin))
       ) {
         const evalFlagIdx = args.findIndex(a => a === '-e' || a === '--eval' || a === '-c');
         const inlineCode = evalFlagIdx >= 0 ? args[evalFlagIdx + 1] : undefined;
@@ -2946,24 +3867,52 @@ export function evaluateChildSafetyRedlines(
           });
         }
       }
+      if (NON_ALLOWLISTED_SCRIPT_INTERPRETERS.has(bin) && /(?:^|[\s;(])(?:system|exec)\s*(?:\(|['"])/.test(seg)) {
+        addHit({
+          code: 'privilege_or_scope_breach',
+          label: '脚本子进程执行',
+          reason: `子任务试图在 ${bin} 脚本内调用外部命令`,
+          matchedTarget: clipTarget(seg),
+        });
+      }
       if (bin === 'awk' || bin === 'gawk' || bin === 'mawk' || bin === 'nawk') {
         const hasFileFlag = args.some(a => a === '-f' || a === '--file');
         if (!hasFileFlag) {
           const firstProg = args.find((a, idx) => !a.startsWith('-') && (idx === 0 || (args[idx - 1] !== '-F' && args[idx - 1] !== '-v')));
-          if (firstProg && /\bsystem\s*\(/.test(firstProg)) {
-            addHit({
-              code: 'privilege_or_scope_breach',
-              label: '脚本子进程执行',
-              reason: `子任务试图在 ${bin} 脚本内调用外部命令`,
-              matchedTarget: clipTarget(seg),
-            });
-          } else if (isReadonly && firstProg && />>?/.test(firstProg)) {
-            addHit({
-              code: 'privilege_or_scope_breach',
-              label: '只读越权',
-              reason: `只读子任务试图在 ${bin} 脚本内重定向写入文件`,
-              matchedTarget: clipTarget(seg),
-            });
+          if (firstProg) {
+            const awkOps = inspectAwkProgram(firstProg);
+            if (awkOps.hasSystem || awkOps.hasPipeExec) {
+              addHit({
+                code: 'privilege_or_scope_breach',
+                label: '脚本子进程执行',
+                reason: `子任务试图在 ${bin} 脚本内调用外部命令`,
+                matchedTarget: clipTarget(seg),
+              });
+            }
+            if (awkOps.hasUnknownWrite && isReadonly) {
+              addHit({
+                code: 'privilege_or_scope_breach',
+                label: '只读越权',
+                reason: `只读子任务试图在 ${bin} 脚本内重定向写入文件`,
+                matchedTarget: clipTarget(seg),
+              });
+            }
+            for (const target of awkOps.writeTargets) {
+              if (!target || isSafeDevStream(target)) continue;
+              if (isScratchWriteTarget(target, scratch)) {
+                recordScratchWrite(target, scratch, false);
+                continue;
+              }
+              if (isReadonly) {
+                addHit({
+                  code: 'privilege_or_scope_breach',
+                  label: '只读越权',
+                  reason: `只读子任务试图在 ${bin} 脚本内重定向写入文件：${clipTarget(target, 80)}`,
+                  matchedTarget: clipTarget(seg),
+                });
+              }
+              checkSinglePath(target, seg, currentCwds, false, true);
+            }
           }
         }
       }
@@ -2984,7 +3933,8 @@ export function evaluateChildSafetyRedlines(
           if (first) sedScripts.push(first);
         }
         for (const sc of sedScripts) {
-          if (/(?:^|[;\n}])\s*(?:[\d$,/\\][^;\n]*?\s*)?e(?:\s|$|;)|s([^\s\\])(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[a-zA-Z0-9]*e/i.test(sc)) {
+          const ops = parseSedScriptOps(sc);
+          if (ops.hasExec) {
             addHit({
               code: 'privilege_or_scope_breach',
               label: '脚本子进程执行',
@@ -2992,34 +3942,32 @@ export function evaluateChildSafetyRedlines(
               matchedTarget: clipTarget(seg),
             });
           }
-          for (const rm of sc.matchAll(/(?:^|[;\n}])\s*(?:[\d$,/\\][^;\n]*?\s*)?[rR]\s+(\S+)/g)) {
-            if (rm[1]) checkSinglePath(rm[1], seg, currentCwds, false);
-          }
-          for (const wm of sc.matchAll(/(?:^|[;\n}])\s*(?:[\d$,/\\][^;\n]*?\s*)?[wW]\s+(\S+)/g)) {
-            if (wm[1]) {
-              if (isReadonly && !isScratchWriteTarget(wm[1], scratch)) {
-                addHit({
-                  code: 'privilege_or_scope_breach',
-                  label: '只读越权',
-                  reason: `只读子任务试图通过 sed w 写入文件：${clipTarget(wm[1], 80)}`,
-                  matchedTarget: clipTarget(seg),
-                });
-              }
-              if (!isScratchWriteTarget(wm[1], scratch)) checkSinglePath(wm[1], seg, currentCwds, false);
+          for (const rf of ops.readFiles) {
+            if (!isSafeDevStream(rf) && !isScratchReadOrExecTarget(rf, scratch)) {
+              checkSinglePath(rf, seg, currentCwds, false);
             }
           }
-          if (isReadonly && /s([^\s\\])(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[a-zA-Z0-9]*w/i.test(sc)) {
-            addHit({
-              code: 'privilege_or_scope_breach',
-              label: '只读越权',
-              reason: '只读子任务试图通过 sed w 写入文件',
-              matchedTarget: clipTarget(seg),
-            });
+          for (const wf of ops.writeFiles) {
+            if (!wf || isSafeDevStream(wf)) continue;
+            if (isScratchWriteTarget(wf, scratch)) {
+              recordScratchWrite(wf, scratch, false);
+              continue;
+            }
+            if (isReadonly) {
+              addHit({
+                code: 'privilege_or_scope_breach',
+                label: '只读越权',
+                reason: `只读子任务试图通过 sed w 写入文件：${clipTarget(wf, 80)}`,
+                matchedTarget: clipTarget(seg),
+              });
+            }
+            if (wf !== '(unknown)') checkSinglePath(wf, seg, currentCwds, false, true);
           }
         }
       }
       if (bin === 'git') {
         const { sub, subArgs, dangerousConfig, aliasCmds, gitDirOverride } = parseGitSubcommand(args);
+        const gitIsReadonly = !dangerousConfig && isReadonlyGitSubcommand(sub, subArgs);
         if (dangerousConfig) {
           addHit({
             code: 'privilege_or_scope_breach',
@@ -3039,7 +3987,8 @@ export function evaluateChildSafetyRedlines(
           recordScratchWrite(gitDirOverride, scratch, true);
         }
         if (gitDirOverride && !isScratchGitRepo) {
-          checkSinglePath(gitDirOverride, seg, currentCwds, false);
+          const canExemptGitC = gitIsReadonly && isSafeReadonlyBypassSeg(segObj, unwrapped, binRaw, bin, args, redirTargets, pathMutated);
+          checkSinglePath(gitDirOverride, seg, currentCwds, canExemptGitC, !gitIsReadonly);
         }
         const hasStaged = subArgs.includes('--staged') || subArgs.includes('-S');
         const hasWorktree = subArgs.includes('--worktree') || subArgs.includes('-W');
@@ -3068,7 +4017,12 @@ export function evaluateChildSafetyRedlines(
             matchedTarget: clipTarget(seg),
           });
         }
-        if (!isScratchGitRepo && isReadonly && ['add', 'commit', 'checkout', 'switch', 'merge', 'rebase', 'cherry-pick', 'apply', 'reset', 'clean', 'restore', 'rm', 'stash', 'tag'].includes(sub)) {
+        if (
+          !isScratchGitRepo
+          && isReadonly
+          && !gitIsReadonly
+          && ['add', 'commit', 'checkout', 'switch', 'merge', 'rebase', 'cherry-pick', 'apply', 'reset', 'clean', 'restore', 'rm', 'stash', 'tag'].includes(sub)
+        ) {
           addHit({
             code: 'privilege_or_scope_breach',
             label: '只读越权',
@@ -3098,7 +4052,11 @@ export function evaluateChildSafetyRedlines(
       if (isReadonly) {
         const writePositionals = cleanNonRedirArgs.filter(a => a && a !== '--' && !a.startsWith('-'));
         const scratchOnlyWriteCmd = (() => {
-          if (bin === 'mkdir' || bin === 'touch' || bin === 'tee') {
+          if (bin === 'tee') {
+            const realTargets = writePositionals.filter(p => !isSafeDevStream(p));
+            return realTargets.every(p => isScratchWriteTarget(p, scratch));
+          }
+          if (bin === 'mkdir' || bin === 'touch') {
             return writePositionals.length > 0 && writePositionals.every(p => isScratchWriteTarget(p, scratch));
           }
           if (bin === 'cp') {
@@ -3138,18 +4096,44 @@ export function evaluateChildSafetyRedlines(
         }
       }
 
-      const canExemptOutsideForSeg = rawAllowsOutside && isPureReadonlyOutsideSegment(segObj, segments, rawAllowsOutside);
+      const canExemptOutsideForSeg = (rawAllowsOutside && isPureReadonlyOutsideSegment(segObj, segments, rawAllowsOutside))
+        || isSafeReadonlyBypassSeg(segObj, unwrapped, binRaw, bin, args, redirTargets, pathMutated);
       const anyCwdEscaped = currentCwds.some(c => !isWithinDir(safeRealpath(c), safeRealpath(ctx.worktree)));
-      const positionalArgs = args.filter(a => a && a !== '-' && a !== '--' && !a.startsWith('-'));
+      const skipScratchVarNames = new Set([...scratch.mktempVars, ...scratch.scratchDirVars]);
+      const expandedTokens = [
+        tokens[0],
+        ...tokens.slice(1).map(t => (t.includes('$') ? expandKnownVars(t, scratch.staticVars, primaryCwd, home, skipScratchVarNames) : t)),
+      ];
+      const expandedArgs = expandedTokens.slice(1);
+      const positionalArgs = expandedArgs.filter(a => a && a !== '-' && a !== '--' && !a.startsWith('-'));
       // 始终检查可能落入 protectedDirs 的相对路径参数（如 `cat data/cockpit/task-center.db`）
       const protectedRelCandidates = ctx.protectedDirs?.length
-        ? positionalArgs.filter(a => currentCwds.some(c => isProtectedDirPath(a, c, home, ctx.protectedDirs)))
+        ? positionalArgs.filter(a => currentCwds.some(c => isProtectedDirPath(a, c, home, ctx.protectedDirs, ctx.worktree)))
         : [];
       const extraPositionalPaths = anyCwdEscaped ? positionalArgs : protectedRelCandidates;
-      const cmdPaths = [...new Set([...extractPathLikeTokens(tokens, bin), ...extraPositionalPaths, ...redirTargets])];
+      const writeTargetPaths = new Set<string>(redirTargets);
+      const isAllArgsMutatingBin = bin === 'mv' || bin === 'touch' || bin === 'mkdir' || bin === 'tee'
+        || bin === 'chmod' || bin === 'chown' || bin === 'patch'
+        || (bin === 'sed' && args.some(a => /^-i|^--in-place|^-I/.test(a)))
+        || (bin === 'perl' && args.some(a => /^-i/.test(a) || /^-[a-z]*i/.test(a)));
+      if (isAllArgsMutatingBin) {
+        for (const a of positionalArgs) writeTargetPaths.add(a);
+      } else if (bin === 'cp') {
+        const cleanExp = stripRedirectionArgs(expandedArgs);
+        const posExp = cleanExp.filter(a => a && a !== '--' && !a.startsWith('-'));
+        const tIdx = cleanExp.findIndex(a => a === '-t' || a === '--target-directory');
+        const dest = tIdx >= 0 ? cleanExp[tIdx + 1] : posExp.at(-1);
+        if (dest) writeTargetPaths.add(dest);
+      } else if (bin === 'dd') {
+        for (const a of expandedArgs) {
+          if (/^of=/i.test(a)) writeTargetPaths.add(a.slice(3));
+        }
+      }
+      const cmdPaths = [...new Set([...extractPathLikeTokens(expandedTokens, bin), ...extraPositionalPaths, ...redirTargets])];
       for (const p of cmdPaths) {
-        if (isScratchReadOrExecTarget(p, scratch)) continue;
-        checkSinglePath(p, seg, currentCwds, canExemptOutsideForSeg);
+        const isWriteTarget = writeTargetPaths.has(p);
+        if (isWriteTarget ? isScratchWriteTarget(p, scratch) : isScratchReadOrExecTarget(p, scratch)) continue;
+        checkSinglePath(p, seg, currentCwds, canExemptOutsideForSeg, isWriteTarget);
       }
 
       // --- 红线 4：敏感凭据与隐私风险 ---
@@ -3173,18 +4157,31 @@ export function evaluateChildSafetyRedlines(
           matchedTarget: clipTarget(seg),
         });
       }
-      if ((bin === 'echo' || bin === 'printf') && /\$\{?[A-Za-z0-9_]*(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH|COOKIE)[A-Za-z0-9_]*\}?/i.test(seg)) {
-        addHit({
-          code: 'sensitive_credentials',
-          label: '敏感凭据',
-          reason: '子任务试图输出敏感环境变量值',
-          matchedTarget: clipTarget(seg),
-        });
+      if (bin === 'echo' || bin === 'printf') {
+        let hasSensitiveEnvEcho = false;
+        for (const m of seg.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g)) {
+          const varName = m[1];
+          if (!varName || scratch.loopVars.has(varName)) continue;
+          if (/(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH|COOKIE)/i.test(varName)) {
+            hasSensitiveEnvEcho = true;
+            break;
+          }
+        }
+        if (hasSensitiveEnvEcho) {
+          addHit({
+            code: 'sensitive_credentials',
+            label: '敏感凭据',
+            reason: '子任务试图输出敏感环境变量值',
+            matchedTarget: clipTarget(seg),
+          });
+        }
       }
-      if (
-        (bin === 'curl' || bin === 'wget')
-        && /(?:^|\s)(?:-d\s*["']?@|--data(?:-[a-z]+)?(?:=|\s+)["']?@|-F\s+["']?[^=\s]+=@|--upload-file|--post-file|-[a-zA-Z]*T\s*\S)/i.test(seg)
-      ) {
+      const isCurlFileUpload = bin === 'curl' && (
+        /(?:^|\s)(?:-d\s*["']?@|--data(?:-[a-z]+)?(?:=|\s+)["']?@|-F\s+["']?[^=\s]+=@|--form(?:-[a-z]+)?(?:=|\s+)["']?[^=\s]+=@|--upload-file(?:=|\s+))/i.test(seg)
+        || /(?:^|\s)-[a-zA-Z]*T(?:\s*\S)/.test(seg)
+      );
+      const isWgetFileUpload = bin === 'wget' && /(?:^|\s)--post-file(?:=|\s+)/i.test(seg);
+      if (isCurlFileUpload || isWgetFileUpload) {
         addHit({
           code: 'sensitive_credentials',
           label: '敏感凭据',

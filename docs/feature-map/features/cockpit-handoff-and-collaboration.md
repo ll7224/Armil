@@ -131,7 +131,7 @@ specs:
 - **桌面**：`session-switch.ts`、`ui/{delegation-ui,collaboration-*}.ts` → `cockpit.ts` 的 `data-collab-control`、`openDelegationTab`、`openCollabTimelineTab`；样式 `.wb-dlg`。
 - **API 路由**：`http.ts`（`handoffPreflightMatch`、`stageCollabMatch` 含 `plan-decision`、`stageDelegationsMatch`、`delegationMatch`、`/collaboration/{routes,defaults}`）与 `cockpit-engines-routes.ts`（`/cockpit/collaboration-presets`）。
 - **编排**：`handoff-*.ts`、`delegation-*.ts`、`collaboration-*.ts`、`collab-mcp-server.ts`、`native-subagents.ts`、`yanshi-collab*.cjs`。
-- **权限**：`delegation-permissions.ts` 管启动与复用；`delegation-approvals.ts` 管即时、切档与重放（含 `agy` MCP 冲突校验与 `allow_once` 强检）；`delegation-safety.ts` 守四大红线（多行 Heredoc、同命令 `mktemp`/全量 `/tmp` 验证区及临时 `git` 仓，全量放开免扫白名单验证脚本正文但严守顶层 shell/文件红线）。全量方向题跳过，方案限文件时 Shell 写目标不明须确认。
+- **权限**：`delegation-permissions.ts` 管启动与复用；`delegation-approvals.ts` 管即时、切档与重评（含 `agy` MCP 冲突校验、`allow_once` 强检与全量切档重评）；`delegation-safety.ts` 守四大高危红线（全量放开仅拦高危：破坏性删改/Git、提权、凭据/敏感配置/核心目录、工作区外写入与只读改仓，放行验证脚本、`/tmp` 自建清理、跨仓非敏感只读与工作项附件只读）。全量方向题跳过，方案限文件时 Shell 写目标不明须确认。
 - **持久化**：SQLite `work_items`、`session_delegations`、`session_collaboration_chains`、`session_collaboration_lifecycles`（v73）、`session_collaboration_decisions`（v77 自主决策链路）、`collaboration_presets`、`collaboration_defaults`。
 
 ## 4. 运行时如何到达

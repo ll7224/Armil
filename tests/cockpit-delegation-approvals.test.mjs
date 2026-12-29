@@ -321,6 +321,12 @@ test('全量放开下只读子会话执行 mktemp/heredoc 及 /tmp 验证命令�
     'pnpm exec tsx "$T/st06.ts"',
     'rm -rf "$T"',
   ].join('\n');
+  const perlAlarmPyCmd = [
+    "export PYTHONDONTWRITEBYTECODE=1 DB_HOST=127.0.0.1; perl -e 'alarm shift; exec @ARGV' 60 .venv/bin/python - <<'E'",
+    'import subprocess',
+    'print(subprocess.run(["git", "status"], capture_output=True, text=True).returncode)',
+    'E',
+  ].join('\n');
   const shellSingleQuote = s => `'${s.replaceAll("'", "'\\''")}'`;
   const engines = [
     ['claude-stream', 'claude-code', (id, command) => claude(String(id), 'Bash', { command })],
@@ -336,7 +342,8 @@ test('全量放开下只读子会话执行 mktemp/heredoc 及 /tmp 验证命令�
     assert.equal(receiveApproval(inbox, makeReq(1, mktempVerifyCmd), ctx), false, `${engine}: mktemp+heredoc 验证应自动放行`);
     assert.equal(receiveApproval(inbox, makeReq(2, tmpLogCmd), ctx), false, `${engine}: /tmp 验证日志应自动放行`);
     assert.equal(receiveApproval(inbox, makeReq(5, tsxFixtureCmd), ctx), false, `${engine}: 含夹具与子进程的 tsx 验证脚本应自动放行`);
-    assert.equal(inbox.entries().length, 3);
+    assert.equal(receiveApproval(inbox, makeReq(8, perlAlarmPyCmd), ctx), false, `${engine}: macOS perl alarm 超时包装 python heredoc 应自动放行`);
+    assert.equal(inbox.entries().length, 4);
     assert.ok(inbox.entries().every(e => e.allow === true));
     // 真实只读改仓、读凭据、破坏性 git 与读未创建 /tmp 文件仍必拦截
     assert.equal(receiveApproval(inbox, makeReq(3, 'echo hack > index.ts'), ctx), true, `${engine}: 只读改仓应拦截`);
@@ -345,4 +352,45 @@ test('全量放开下只读子会话执行 mktemp/heredoc 及 /tmp 验证命令�
     assert.equal(receiveApproval(inbox, makeReq(7, 'git reset --hard'), ctx), true, `${engine}: 破坏性 git 应拦截`);
     assert.ok(inbox.approvals().every(a => a.safetyHits?.length));
   }
+});
+
+test('全量切档自动重评历史非高危待决卡，同时保住真高危卡；跨仓检索与附件读取全量放行', t => {
+  const { ctx, inbox, wire } = fixture(t, 'claude-stream', 'claude-code');
+  const fakeData = mkdtempSync(join(tmpdir(), 'armil-data-'));
+  const attachDir = join(fakeData, 'attachments', 'work-items', 'wi-1');
+  mkdirSync(attachDir, { recursive: true });
+  writeFileSync(join(attachDir, 'err.log'), 'trace\n');
+  t.after(() => rmSync(fakeData, { recursive: true, force: true }));
+
+  ctx.child.mode = 'readonly';
+  ctx.protectedDirs = [fakeData];
+  ctx.allowedReadonlyDirs = [attachDir];
+
+  // 先在 auto 档收到 1 条非高危（/tmp 输出，在 strict 下会带 safetyHits）与 1 条真高危（rm）
+  const autoCtx = { ...ctx, permission: 'auto', child: { ...ctx.child, permission: 'auto' } };
+  assert.equal(receiveApproval(inbox, claude('tmp-1', 'Bash', { command: 'echo ok > /tmp/armil-reval.log && cat /tmp/armil-reval.log' }), autoCtx), true);
+  assert.equal(receiveApproval(inbox, claude('rm-1', 'Bash', { command: 'rm -rf dist' }), autoCtx), true);
+  assert.ok(inbox.approvals().find(a => a.id === 'tmp-1')?.safetyHits?.length, 'auto 模式下 /tmp 暂存命中 strict safetyHits');
+
+  // 切到 bypassPermissions 后，resolvePendingApprovals 按最新全量规则重评：放行 tmp-1，继续拦截 rm-1
+  assert.equal(resolvePendingApprovals(inbox, ctx, 'core'), true);
+  assert.equal(wire('tmp-1').response.response.behavior, 'allow');
+  assert.equal(inbox.approvals().find(a => a.id === 'tmp-1')?.status, 'allowed');
+  assert.equal(inbox.approvals().find(a => a.id === 'rm-1')?.status, 'pending');
+
+  // 全量放开下：Grep 内容正则、awk/sed/wget、工作项附件只读全部自动放行
+  for (const req of [
+    claude('g-1', 'Grep', { pattern: '/api/v1/health', path: ctx.worktree }),
+    claude('s-1', 'Bash', { command: "awk 'NR > 10 { print }' index.ts && sed -n '/file /p' index.ts" }),
+    claude('w-1', 'Bash', { command: 'wget -t 3 -T 5 -qO- http://127.0.0.1:8000/health' }),
+    claude('a-1', 'Read', { file_path: join(attachDir, 'err.log') }),
+  ]) {
+    assert.equal(receiveApproval(inbox, req, ctx), false, `全量放开下不应拦截: ${req.id}`);
+    assert.equal(wire(req.id).response.response.behavior, 'allow');
+  }
+  // 附件目录写入仍须拦截
+  assert.equal(
+    receiveApproval(inbox, claude('a-bad', 'Bash', { command: `echo hack > "${join(attachDir, 'hack.log')}"` }), { ...ctx, child: { ...ctx.child, mode: 'write' } }),
+    true,
+  );
 });
