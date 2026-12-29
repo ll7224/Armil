@@ -30,6 +30,8 @@ export interface ApprovalContext {
   expectedCollabBinPath?: string;
   /** 核心受保护目录（如 dataDir），即使位于工作区内也禁止子任务访问。 */
   protectedDirs?: readonly string[];
+  /** 允许当前子任务只读访问的显式目录（如当前与父工作项的附件目录）。 */
+  allowedReadonlyDirs?: readonly string[];
   /** 若检测到用户/项目配置中存在同名 `armil-collab` MCP 服务或扫描失败，则停用自动放行。 */
   collabMcpServerConflict?: boolean;
   child?: ChildAuthority & { mode: DelegationMode };
@@ -141,6 +143,7 @@ function decision(request: ProtocolApproval, ctx: ApprovalContext) {
       ? { action: 'skip' } as const : { action: 'wait' } as const;
   }
   if (child) {
+    const bypassNonHighRisk = full && !child.takenOver && !child.writeFiles?.length;
     const safetyHits = evaluateChildSafetyRedlines(request, {
       engine: ctx.engine,
       mode: child.mode,
@@ -149,7 +152,9 @@ function decision(request: ProtocolApproval, ctx: ApprovalContext) {
       writeFiles: child.writeFiles,
       allowReadonlyOutsideWorktree: full && !child.takenOver,
       allowVerificationScratch: full && !child.takenOver,
+      bypassNonHighRisk,
       protectedDirs: ctx.protectedDirs,
+      allowedReadonlyDirs: ctx.allowedReadonlyDirs,
     });
     if (safetyHits.length) return { action: 'wait', safetyHits } as const;
     // 没有单次选项时绝不替用户选「始终允许」。没有工具参数的确认不是普通工具请求。
@@ -193,13 +198,15 @@ export function receiveApproval(inbox: AttemptInbox, request: ProtocolApproval, 
   return false;
 }
 
-/** 老卡片可能没有 safetyHits，因此切到全量时也要重新过红线。answer 在写入前再次核对 pending。 */
+/** 老卡片可能没有 safetyHits，或是在更严格档位/旧规则下缓存的非高危 safetyHits；无方案文件白名单约束且切到全量时按最新规则重新过红线，避免历史误拦永久卡死。 */
 export function resolvePendingApprovals(inbox: AttemptInbox, ctx: ApprovalContext, actor: string): boolean {
   if (ctx.permission !== 'bypassPermissions' || ctx.child?.active === false || inbox.closed() || inbox.exited()) return false;
   let changed = false;
+  const canReevaluateStaleHits = Boolean(ctx.child && !ctx.child.takenOver && !ctx.child.writeFiles?.length);
   for (const request of inbox.approvals()) {
     if (request.status !== 'pending') continue;
-    const result = decision(request, ctx);
+    const reevaluated = canReevaluateStaleHits ? { ...request, safetyHits: undefined } : request;
+    const result = decision(reevaluated, ctx);
     if (result.action === 'wait') continue;
     const message = result.action === 'skip' ? skipped : result.action === 'reject' ? '驾驶舱暂不支持此 Codex 回调' : '';
     inbox.answer(request.id, result.action === 'allow', ctx.child ? 'core' : actor, message, responders[ctx.protocol]);

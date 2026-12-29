@@ -56,7 +56,7 @@ export function buildChildDelegationPrompt(input: ChildDelegationPromptInput): s
     input.instruction,
     '',
     `## 执行边界`,
-    `- 工作区目录：\`${input.worktree}\`（与主会话共享，可直接查看最新未提交改动）。`,
+    `- 工作区目录：\`${input.worktree}\`（与主会话共享，可直接查看最新未提交改动${/\s/.test(input.worktree) ? '；路径含空格，Shell 命令优先用相对路径或双引号包裹路径' : ''}）。`,
     input.mode === 'readonly'
       ? '- **只读硬约束**：严禁修改、新建、删除或格式化任何仓库文件，严禁执行 git commit/checkout/reset 等写操作；仅进行代码审查、问题定位、只读命令检查（如 diff、单测校验、类型检查），输出清晰可执行的问题清单与修复建议。'
       : '- **可写模式**：允许直接在当前工作区修改文件，请保持改动收敛并说明修改了哪些文件与验证结果。',
