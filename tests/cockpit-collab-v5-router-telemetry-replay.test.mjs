@@ -108,7 +108,7 @@ test('真实回归：standard 和 full_cycle 均走 L0，覆盖历史指令并�
       assert.equal(result.fastPathExempt, true);
       assert.equal(result.exposeLifecycleTools, false);
       assert.equal(result.exposeDelegateTools, false);
-      assert.deepEqual(filterCollabToolsForTier(COLLAB_MCP_TOOLS, result.tier).map(t => t.name), ['collab_agents', 'collab_status']);
+      assert.deepEqual(filterCollabToolsForTier(COLLAB_MCP_TOOLS, result.tier).map(t => t.name), ['collab_agents', 'collab_status', 'collab_decide']);
       const stamp = buildTurnRoutingStamp(result);
       assert.match(stamp, /L0.*禁止委派.*禁止提交.*方案/);
       assert.match(stamp, /安全红线.*不得自动推送/);
@@ -142,7 +142,7 @@ test('显式点名、单轮锁和手工策略下限不受 tier_cap 影响', () =
   assert.equal(turn('新增功能', { policy: { ...full, lifecycleScope: 'turn' }, rules }).tier, 'L3');
   for (const tier of ['L1', 'L2']) {
     const names = filterCollabToolsForTier(COLLAB_MCP_TOOLS, tier).map(t => t.name);
-    assert.deepEqual(names, ['collab_agents', 'collab_delegate', 'collab_continue', 'collab_status', 'collab_receipt']);
+    assert.deepEqual(names, ['collab_agents', 'collab_delegate', 'collab_continue', 'collab_status', 'collab_decide', 'collab_receipt']);
     assert.deepEqual(filterCollabToolsForTier(COLLAB_MCP_TOOLS, 'L0', { explicitNamedAgent: true }).map(t => t.name), names);
   }
   assert.deepEqual(filterCollabToolsForTier(COLLAB_MCP_TOOLS, 'L3'), COLLAB_MCP_TOOLS);

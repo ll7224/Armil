@@ -6818,7 +6818,7 @@ export class CockpitApp {
   private openCollabSettings(scope: Scope, page: 'root' | 'review' | 'all'): void {
     const panel = this.panelFor(scope);
     const openingSheet = page === 'all' && scope === 'session' && this.current;
-    const same = this.collabPopoverScope === scope && panel.page === page;
+    const same = page === 'root' ? this.collabPopoverScope === scope : (this.collabPopoverScope === scope && panel.page === page);
     this.closeComposerAddPopover();
     panel.page = page;
     if (!same) panel.expandedGroup = '';
@@ -6836,10 +6836,10 @@ export class CockpitApp {
 
   private leaveCollabPage(panel: CollaborationPanel, close = false): void {
     const from = panel.page;
-    if (close || from === 'root' || from === 'review') {
+    if (close || from === 'root') {
       this.collabPopoverScope = null;
       this.refreshPanel(panel);
-      this.root.querySelector<HTMLElement>(`[data-collab-control="${panel.scope}"] [data-cv-open="${from === 'review' ? 'review' : 'root'}"]`)?.focus({ preventScroll: true });
+      this.root.querySelector<HTMLElement>(`[data-collab-control="${panel.scope}"] [data-cv-open="root"]`)?.focus({ preventScroll: true });
       return;
     }
     panel.back();
@@ -12631,6 +12631,7 @@ export class CockpitApp {
         ...(incoming.envReady !== undefined ? { envReady: incoming.envReady } : {}),
         ...(incoming.pendingRestartNotice !== undefined ? { pendingRestartNotice: incoming.pendingRestartNotice } : {}),
         delegations: incoming.delegations ?? [],
+        ...(incoming.decisions !== undefined ? { decisions: incoming.decisions } : {}),
         ...(incoming.pendingApprovals !== undefined ? { pendingApprovals: incoming.pendingApprovals } : {}),
       };
     }
@@ -12638,6 +12639,7 @@ export class CockpitApp {
       ...current,
       policy: incoming.policy,
       activeChainLimit: Math.max(current.activeChainUsed, incoming.policy.maxDelegationsPerChain),
+      ...(incoming.decisions !== undefined ? { decisions: incoming.decisions } : {}),
     };
     if (incoming.envReady !== undefined) next.envReady = incoming.envReady;
     if (incoming.pendingRestartNotice !== undefined) next.pendingRestartNotice = incoming.pendingRestartNotice;

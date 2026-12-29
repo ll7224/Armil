@@ -19,7 +19,7 @@ const PROTOCOL_VERSION = '2024-11-05';
 const TOOLS = [
   {
     name: 'collab_agents',
-    description: '列出当前会话可委派的本地协作 Agent 列表、协议、安全防护等级及默认角色偏好。',
+    description: '列出当前会话可委派的本地协作 Agent 能力画像（引擎、默认与可用模型、权限、历史可靠性/命中率/冷却状态及复核偏好），作为主 Agent 自主选人与分工的真实依据。',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -73,6 +73,40 @@ const TOOLS = [
         delegationId: { type: 'string', description: '可选，只查询指定子任务' },
       },
       additionalProperties: false,
+    },
+  },
+  {
+    name: 'collab_decide',
+    description: '记录主 Agent 的自主决策节点（任务复杂度研判、为何独立直通或拆解协作、为何选择某本地 Agent 及具体依据），立即落盘并实时渲染到右侧协作决策链路图，绝不阻塞执行。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['stage', 'decision', 'rationale'],
+      properties: {
+        stage: { type: 'string', enum: ['assess', 'plan', 'delegate', 'execute', 'verify', 'deliver', 'skip'], description: '决策阶段' },
+        decision: { type: 'string', description: '一句话决策结论' },
+        rationale: { type: 'string', description: '做出该决策的具体依据' },
+        complexity: { type: 'string', enum: ['simple', 'moderate', 'complex'], description: '主模型判定的任务复杂度（可选）' },
+        agentChoices: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['agentId', 'reason'],
+            properties: {
+              agentId: { type: 'string' },
+              agentName: { type: 'string' },
+              engine: { type: 'string' },
+              model: { type: 'string' },
+              role: { type: 'string' },
+              reason: { type: 'string' },
+              selected: { type: 'boolean' },
+            },
+          },
+        },
+        evidence: { type: 'array', items: { type: 'string' }, description: '支撑依据标签' },
+        delegationId: { type: 'string', description: '可选关联的子任务 delegationId' },
+      },
     },
   },
   {
@@ -282,6 +316,10 @@ async function handleToolCall(name, args) {
   if (name === 'collab_status') {
     const delegationId = typeof input.delegationId === 'string' && input.delegationId.trim() ? input.delegationId.trim() : undefined;
     const res = await sendFileBox(collabDir, nonce, stageId, 'status', delegationId ? { delegationId } : undefined, timeoutMs);
+    return toolResult(res, !res.ok);
+  }
+  if (name === 'collab_decide') {
+    const res = await sendFileBox(collabDir, nonce, stageId, 'decide', input, timeoutMs);
     return toolResult(res, !res.ok);
   }
   if (name === 'collab_receipt') {

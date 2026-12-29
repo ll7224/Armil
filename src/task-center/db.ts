@@ -2256,6 +2256,34 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       );
     `,
   },
+  {
+    // v77：主 Agent 自主决策链路持久化表（记录复杂度研判、选人依据、策略选择与闭环决策节点，供驾驶舱可视化）
+    version: 77,
+    sql: `
+      CREATE TABLE IF NOT EXISTS session_collaboration_decisions (
+        id TEXT PRIMARY KEY,
+        chain_id TEXT NOT NULL,
+        parent_work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        round_number INTEGER NOT NULL DEFAULT 1,
+        seq INTEGER NOT NULL,
+        stage TEXT NOT NULL CHECK (stage IN ('assess', 'plan', 'delegate', 'execute', 'verify', 'deliver', 'skip')),
+        decision TEXT NOT NULL,
+        complexity TEXT CHECK (complexity IS NULL OR complexity IN ('simple', 'moderate', 'complex')),
+        rationale TEXT NOT NULL,
+        agent_choices_json TEXT,
+        evidence_json TEXT,
+        delegation_id TEXT,
+        source TEXT NOT NULL DEFAULT 'model' CHECK (source IN ('model', 'auto')),
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_session_collab_decisions_parent
+        ON session_collaboration_decisions(parent_work_item_id, created_at ASC, seq ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_session_collab_decisions_chain
+        ON session_collaboration_decisions(chain_id, seq ASC);
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */

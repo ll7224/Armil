@@ -9,7 +9,7 @@ import { esc } from './dom.js';
 import { agentEngineClass, agentEngineIcon, ICONS } from './icons.js';
 
 export type Scope = 'session' | 'new';
-const titles = { root: '自主协作', lifecycle: '全流程闭环', agents: '可调用', agent: '可调用组合', relay: '故障接力', confirm: '委派前确认', limits: '上限', review: '交付复核', all: '全部设置' };
+const titles = { root: '自主协作', lifecycle: '全流程闭环', agents: '可调用', agent: '可调用组合', relay: '故障接力', confirm: '委派前确认', limits: '上限', review: '复核偏好', all: '全部设置' };
 type Page = keyof typeof titles;
 const confirms = { never: '不额外确认', next: '下一次委派', model: '用到指定模型时', always: '每次委派' };
 const strategies = { auto: '自主判断', verify: '指定复核', dual_review: '双引擎复核' };
@@ -252,7 +252,12 @@ export class CollaborationPanel {
     const route = routes.find(r => r.id === value);
     const flip = (list: string[], item: string) => list.includes(item) ? list.filter(x => x !== item) : [...list, item];
     switch (key) {
-      case 'process': return { processEnabled: !processOn(p) };
+      case 'process': {
+        const masterOn = processOn(p) || p.lifecycleMode === 'full_cycle' || Boolean(p.strategy && p.strategy !== 'auto');
+        return masterOn
+          ? { processEnabled: false, lifecycleMode: 'standard', strategy: 'auto' }
+          : { processEnabled: true };
+      }
       case 'lifecycleMode': {
         const nextOn = p.lifecycleMode !== 'full_cycle';
         return nextOn
@@ -439,7 +444,7 @@ export class CollaborationPanel {
     const coldEmpty = !rows && this.loading && !this.routes.length ? this.skeletonRows() : '';
     return `${link('agents', '默认请求', `可调用 · ${agents.length} 个 Agent`)}${rows || coldEmpty || (!this.loading ? '<p>没有已允许的 Agent。</p>' : '')}${more}
       ${skip.length ? `<small class="cv-skip" title="${esc(skip.join('；'))}">跳过 ${esc(skip.join('；'))}</small>` : ''}
-      <div class="cv-rule">${link('lifecycle', '全流程闭环', lifecycleLabel(p))}${link('relay', '故障接力', relayLabel(p))}${link('confirm', '委派前确认', confirms[p.confirmation ?? 'never'])}${link('limits', '上限', `每链 ${p.maxDelegationsPerChain ?? 6} 次 · 只读并发 ${p.maxParallelReadonly ?? 3}`)}${this.brainEntry ? '<button type="button" class="cv-line" data-brain-act="open"><span>协作认知 · Dream</span><span>›</span></button>' : ''}</div>`;
+      <div class="cv-rule">${link('review', '复核偏好', reviewLabel(p))}${link('relay', '故障接力', relayLabel(p))}${link('confirm', '委派前确认', confirms[p.confirmation ?? 'never'])}${link('limits', '上限', `每链 ${p.maxDelegationsPerChain ?? 6} 次 · 只读并发 ${p.maxParallelReadonly ?? 3}`)}${this.brainEntry ? '<button type="button" class="cv-line" data-brain-act="open"><span>协作认知 · Dream</span><span>›</span></button>' : ''}</div>`;
   }
 
   private lifecycle(p: Policy) {
@@ -521,11 +526,13 @@ export class CollaborationPanel {
       : '主会话选「全量放开」时，授权内的写任务可直接启动，执行方向由 Agent 自行判断。';
     const header = page === 'agent' ? this.routes.find(r => r.agentId === this.agent)?.name : titles[page];
     const coldLoading = this.loading && !this.routes.length;
+    const masterOn = processOn(p) || p.lifecycleMode === 'full_cycle' || Boolean(p.strategy && p.strategy !== 'auto');
+    const showLifecycleInAll = all && p.lifecycleMode === 'full_cycle';
     return `<div class="cv-settings${all ? ' cv-sheet' : ''}" data-cv-settings="${page}">
-      <div class="cv-line cv-title">${!sheet && page !== 'root' && page !== 'review' ? '<button type="button" data-cv-page="back" aria-label="上一级">‹</button>' : ''}<strong>${esc(header)}</strong>${page === 'root' || all ? toggle('process','自主协作', processOn(p)) : ''}${sheet ? '' : '<button type="button" data-cv-page="close" aria-label="关闭设置">×</button>'}</div>
+      <div class="cv-line cv-title">${!sheet && page !== 'root' ? '<button type="button" data-cv-page="back" aria-label="上一级">‹</button>' : ''}<strong>${esc(header)}</strong>${page === 'root' || all ? toggle('process','自主协作', masterOn) : ''}${sheet ? '' : '<button type="button" data-cv-page="close" aria-label="关闭设置">×</button>'}</div>
       ${coldLoading ? '<small role="status">正在读取可用组合…</small>' : ''}${this.error ? `<p role="alert">${esc(this.error)} <button type="button" data-cv-page="reload">刷新</button></p>` : ''}
       <fieldset${disabled(coldLoading)}>
-      ${section('root',()=>this.root(p))}${section('lifecycle',()=>this.lifecycle(p))}${section('agents',()=>this.resources(p,all))}${section('agent',()=>this.combinations(p,this.agent))}${section('relay',()=>this.relay(p))}
+      ${section('root',()=>this.root(p))}${page === 'lifecycle' || showLifecycleInAll ? `<section>${all ? `<h4>${titles.lifecycle}</h4>` : ''}${this.lifecycle(p)}</section>` : ''}${section('agents',()=>this.resources(p,all))}${section('agent',()=>this.combinations(p,this.agent))}${section('relay',()=>this.relay(p))}
       ${section('confirm',()=>`<label class="cv-line">只读与可写委派<select data-cv-edit="confirmation">${entries(confirms).map(([k,v])=>option(k,v,confirmation === k)).join('')}</select></label>${confirmation === 'model' ? models.map(m=>check('model',m,esc(m),p.confirmModels?.includes(m) ?? false)).join('') : ''}<small>${writeRule} 这里指定的确认和安全检查仍生效。</small>`)}
       ${section('limits',()=>`${numberInput('maxDelegationsPerChain','每链委派次数',p.maxDelegationsPerChain ?? 6,1,50)}${numberInput('maxParallelReadonly','同时只读任务',p.maxParallelReadonly ?? 3,1,3)}${numberInput('longRunRemindMinutes','长时提醒（分钟，0 关闭）',p.longRunRemindMinutes ?? 30,0,1440)}<small>委派仅一层，子任务不能继续委派。</small>`)}
       ${section('review',()=>this.review(p,presets))}</fieldset>
@@ -536,6 +543,11 @@ export class CollaborationPanel {
 function numberInput(key: string, label: string, v: number, min: number, max: number) {
   return `<label class="cv-line">${label}<input type="number" data-cv-edit="${key}" value="${v}" min="${min}" max="${max}" required></label>`;
 }
+export function reviewLabel(p: Policy) {
+  if (!p.strategy || p.strategy === 'auto') return '自主判断';
+  const scope = p.strategyScope === 'session' ? '持续' : '仅本轮';
+  return `${strategies[p.strategy]} · ${scope}`;
+}
 export function lifecycleLabel(p: Policy) {
   if (p.lifecycleMode !== 'full_cycle') return '关闭（轻量模式）';
   return p.lifecycleScope === 'session' ? '开启 · 持续生效' : '开启 · 仅本轮';
@@ -545,10 +557,9 @@ export function relayLabel(p: Policy) {
 }
 export function settingsButtons(p: Policy, scope: Scope, open: boolean, panel: CollaborationPanel, presets: CollaborationPresetRecord[], off: boolean) {
   const review = p.strategy && p.strategy !== 'auto';
-  const reviewOpen = panel.page === 'review';
-  const fullCycle = p.lifecycleMode === 'full_cycle';
+  const active = processOn(p) || p.lifecycleMode === 'full_cycle' || Boolean(review);
+  const label = review ? `自主协作 · ${strategies[p.strategy!]}` : '自主协作';
   return `<div class="cv-buttons" data-collab-control="${scope}">
-    <button type="button" data-cv-open="root" data-collab-open-popover="${scope}" aria-pressed="${processOn(p) || fullCycle}" aria-expanded="${open && !reviewOpen}"${disabled(off)}>${ICONS.collab}${fullCycle ? '全流程闭环' : '自主协作'}</button>
-    <button type="button" data-cv-open="review" aria-pressed="${!!review}" aria-expanded="${open && reviewOpen}"${disabled(off)}>${review ? strategies[p.strategy!] : '交付复核'}</button>
+    <button type="button" data-cv-open="root" data-collab-open-popover="${scope}" aria-pressed="${active}" aria-expanded="${open}"${disabled(off)}>${ICONS.collab}${esc(label)}</button>
     ${open ? `<div class="collab-popover cv-popover" role="dialog" aria-label="协作设置" data-collab-popover="${scope}">${panel.html(p,presets)}</div>` : ''}</div>`;
 }

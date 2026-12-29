@@ -214,7 +214,7 @@ test('设置面板规则区按能力显示「协作认知 · Dream」，原有�
   panel.brainEntry = true;
   const html = panel.html(policy, []);
   assert.match(html, /data-brain-act="open"><span>协作认知 · Dream/);
-  assert.match(html, /data-cv-page="lifecycle"/);
+  assert.match(html, /data-cv-page="review"/);
 });
 
 test('就地更新按键匹配：保留焦点、未提交文本，删除一行不会把焦点串到下一行', () => {

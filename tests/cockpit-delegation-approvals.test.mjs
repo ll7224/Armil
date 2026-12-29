@@ -308,6 +308,19 @@ test('全量放开下只读子会话执行 mktemp/heredoc 及 /tmp 验证命令�
     'rm -rf "$T"',
   ].join('\n');
   const tmpLogCmd = 'pnpm test > /tmp/armil-full-cycle-verify.log 2>&1 && tail -40 /tmp/armil-full-cycle-verify.log';
+  const tsxFixtureCmd = [
+    'T=$(mktemp -d)',
+    `cat <<'EOF' > "$T/st06.ts"`,
+    `import { execFileSync } from 'node:child_process';`,
+    `import { rmSync } from 'node:fs';`,
+    `const names = ['secrets.json', 'secrets.yml', 'prod.env', '.env', 'a/.npmrc', 'id_rsa', 'x.pem'];`,
+    `execFileSync('node', ['-v']);`,
+    `rmSync('/tmp/nonexistent-st06', { force: true });`,
+    `console.log(names.length);`,
+    `EOF`,
+    'pnpm exec tsx "$T/st06.ts"',
+    'rm -rf "$T"',
+  ].join('\n');
   const shellSingleQuote = s => `'${s.replaceAll("'", "'\\''")}'`;
   const engines = [
     ['claude-stream', 'claude-code', (id, command) => claude(String(id), 'Bash', { command })],
@@ -322,11 +335,14 @@ test('全量放开下只读子会话执行 mktemp/heredoc 及 /tmp 验证命令�
     ctx.child.mode = 'readonly';
     assert.equal(receiveApproval(inbox, makeReq(1, mktempVerifyCmd), ctx), false, `${engine}: mktemp+heredoc 验证应自动放行`);
     assert.equal(receiveApproval(inbox, makeReq(2, tmpLogCmd), ctx), false, `${engine}: /tmp 验证日志应自动放行`);
-    assert.equal(inbox.entries().length, 2);
+    assert.equal(receiveApproval(inbox, makeReq(5, tsxFixtureCmd), ctx), false, `${engine}: 含夹具与子进程的 tsx 验证脚本应自动放行`);
+    assert.equal(inbox.entries().length, 3);
     assert.ok(inbox.entries().every(e => e.allow === true));
-    // 真实只读改仓与读未创建 /tmp 文件仍必拦截
+    // 真实只读改仓、读凭据、破坏性 git 与读未创建 /tmp 文件仍必拦截
     assert.equal(receiveApproval(inbox, makeReq(3, 'echo hack > index.ts'), ctx), true, `${engine}: 只读改仓应拦截`);
     assert.equal(receiveApproval(inbox, makeReq(4, 'cat /tmp/other-secret.txt'), ctx), true, `${engine}: 读外部 /tmp 应拦截`);
+    assert.equal(receiveApproval(inbox, makeReq(6, 'cat .env'), ctx), true, `${engine}: 直接读 .env 应拦截`);
+    assert.equal(receiveApproval(inbox, makeReq(7, 'git reset --hard'), ctx), true, `${engine}: 破坏性 git 应拦截`);
     assert.ok(inbox.approvals().every(a => a.safetyHits?.length));
   }
 });

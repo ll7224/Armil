@@ -2437,13 +2437,16 @@ test('AC-08: settings drill down returns to the actual entry, previews the fallb
   assert.equal(el('.cv-popover'), null);
   assert.ok(el('.cv-sheet [data-cv-edit="relayLimit"][value="2"][aria-pressed="true"]'));
   await click('.cv-sheet [data-cv-edit="process"]');
-  await click('[data-cv-open="review"]');
+  await click('[data-cv-open="root"]');
+  assert.equal(el('[data-cv-open="review"]'), null, 'unified composer must only expose a single 自主协作 button');
   assert.equal(el('.cv-sheet:not([hidden])')?.closest('[data-session-delegation]:not([hidden])') ?? null, null);
+  await click('.cv-popover [data-cv-page="review"]');
   await click('.cv-popover [data-cv-edit="strategy"][value="dual_review"]');
   assert.equal(collab.policy.processEnabled, false);
   assert.deepEqual(collab.policy.reviewers.map(r => r.agentId), ['codex', 'claude']);
   assert.equal(collab.policy.strategyScope, 'turn');
-  esc(); assert.equal(dom.window.document.activeElement, el('[data-cv-open="review"]'));
+  esc(); assert.ok(el('[data-cv-settings="root"]'), 'Esc from review page returns to root');
+  esc(); assert.equal(dom.window.document.activeElement, el('[data-cv-open="root"]'));
   assert.deepEqual(calls.filter(c => c.method === 'PATCH').map(c => c.body.revision), [1,2,3,4]);
 });
 
@@ -2793,8 +2796,9 @@ test('Scheme A inline accordion caliper: groups models, orders efforts canonical
   assert.match(el('.cv-sheet').textContent, /3 可用 · L1/);
   assert.equal(el('.cv-sheet [data-cv-drawer]'), null, 'all-settings sheet drawers should start collapsed');
 
-  // 8) 交付复核 <select> deduplicates multi-effort models and shows caliper below for Codex (4 efforts allowed)
-  await click('[data-cv-open="review"]');
+  // 8) 复核偏好（从统一自主协作弹层进入）<select> deduplicates multi-effort models and shows caliper below for Codex (4 efforts allowed)
+  await click('[data-cv-open="root"]');
+  await click('.cv-popover [data-cv-page="review"]');
   await click('.cv-popover [data-cv-edit="strategy"][value="verify"]');
   const reviewSelect = el('.cv-popover select[data-cv-edit="review0"]');
   assert.ok(reviewSelect);
@@ -2815,8 +2819,9 @@ test('Scheme A inline accordion caliper: groups models, orders efforts canonical
 
   // 8b) Reviewer slot with focus metadata still matches its route and keeps caliper visible
   collab.policy.reviewers = [{ ...collab.policy.reviewers[0], focus: '边界校验' }];
-  await click('[data-cv-open="review"]');
-  await click('[data-cv-open="review"]');
+  await click('[data-cv-open="root"]');
+  await click('[data-cv-open="root"]');
+  await click('.cv-popover [data-cv-page="review"]');
   assert.equal(el('.cv-popover [data-cv-caliper="reviewEffort0"]')?.getAttribute('aria-valuetext'), 'xhigh');
 
   // 9) 本次改派 in inspector groups candidates and adjusts effort via replace-effort caliper
@@ -2862,13 +2867,14 @@ test('Collaboration defaults: session edits auto-sync to global defaults for new
   assert.equal(putCalls()[0].body.preferredRoutes?.claude, 'claude|opus|max');
   assert.equal(putCalls()[0].body.processEnabled, true);
 
-  // 3) Selecting single-turn 交付复核（仅本轮） must NOT overwrite global default
-  await click('[data-cv-open="review"]');
+  // 3) Selecting single-turn 复核偏好（仅本轮） must NOT overwrite global default
+  await click('.cv-popover [data-cv-page="back"]');
+  await click('.cv-popover [data-cv-page="review"]');
   await click('.cv-popover [data-cv-edit="strategy"][value="verify"]');
   assert.equal(putCalls().length, 1, 'single-turn review must not overwrite global default');
 
   // 4) Unchecking 同步为新会话默认 makes subsequent edits session-only
-  await click('[data-cv-open="root"]');
+  await click('.cv-popover [data-cv-page="back"]');
   const cbNow = el('input[data-cv-edit="defaults"]');
   cbNow.checked = false;
   cbNow.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
@@ -3195,8 +3201,9 @@ test('Collaboration defaults edge regressions: serialized PUTs, double-500 confi
   app.selectNewProject('p1');
   await flush();
   const putsBeforeCrossScope = putPayloads.length;
-  // Choose temporary turn-scoped dual_review in Project p1
-  await click('[data-new-collab-wrap] [data-cv-open="review"]');
+  // Choose temporary turn-scoped dual_review in Project p1 via unified 自主协作 -> 复核偏好
+  await click('[data-new-collab-wrap] [data-cv-open="root"]');
+  await click('[data-new-collab-wrap] [data-cv-page="review"]');
   await click('[data-new-collab-wrap] [data-cv-edit="strategy"][value="dual_review"]');
   assert.equal(putPayloads.length, putsBeforeCrossScope, 'temporary turn dual_review must NOT trigger default PUT');
   await click('[data-new-collab-wrap] [data-cv-page="close"]');
@@ -3572,4 +3579,115 @@ test('Composer collaboration slot: single-slot mutual exclusion, zero dead butto
   assert.equal(dismissCall.body.kind, 'consecutive_failures');
   assert.deepEqual(dismissCall.body.delegationIds, ['d_fail2']);
   assert.equal(barSlot.hidden, true, 'after dismiss completes, composer slot must remain empty');
+});
+
+test('Visual autonomous decision chain renders assess/delegate/agentChoices/evidence/linked delegation and solo skip pill', () => {
+  const linkedDelegation = {
+    id: 'd_vis_1',
+    parentWorkItemId: 'wi_p',
+    parentStageId: 'st_p',
+    parentAttempt: 1,
+    parentRoundNumber: 1,
+    chainId: 'ch_vis',
+    chainSeq: 1,
+    depth: 1,
+    childWorkItemId: 'wi_c1',
+    childStageId: 'st_c1',
+    targetAgentId: 'local-codex',
+    targetEngine: 'codex',
+    targetModel: 'gpt-5.3-codex',
+    effectivePermissionMode: 'bypassPermissions',
+    mode: 'readonly',
+    title: '边界与并发回归核验',
+    instruction: '核查状态机并发',
+    status: 'completed',
+    deliveredToParent: true,
+    changedFilesCount: 0,
+    conclusion: '已核查 3 处边界条件，无阻塞问题',
+    consecutiveFailures: 0,
+    continuedFromRun: 0,
+    clientRequestId: 'req_1',
+    createdAt: '2026-12-29T09:00:05.000Z',
+    startedAt: '2026-12-29T09:00:05.000Z',
+    finishedAt: '2026-12-29T09:00:25.000Z',
+  };
+  const collab = {
+    policy: { enabled: true, version: 3, processEnabled: true, strategy: 'auto', maxDelegationsPerChain: 6, maxParallelReadonly: 3, maxDepth: 1, longRunRemindMinutes: 30 },
+    activeChainId: 'ch_vis',
+    activeChainUsed: 1,
+    activeChainLimit: 6,
+    waitingForDelegations: false,
+    autoResumePaused: false,
+    delegations: [linkedDelegation],
+    decisions: [
+      {
+        id: 'dec_1',
+        chainId: 'ch_vis',
+        parentWorkItemId: 'wi_p',
+        roundNumber: 1,
+        seq: 1,
+        stage: 'assess',
+        complexity: 'complex',
+        decision: '主 Agent 实现核心状态机，由 Codex 做只读边界核验',
+        rationale: '任务涉及 SQLite 迁移与并发控制，Codex 历史命中率 88%',
+        agentChoices: [
+          { agentId: 'local-codex', agentName: 'Codex', engine: 'codex', model: 'gpt-5.3-codex', role: '只读校验', reason: '历史命中率 88%', selected: true },
+          { agentId: 'local-claude', agentName: 'Claude', engine: 'claude-code', reason: '暂不需要双路并行', selected: false },
+        ],
+        evidence: ['src/task-center/db.ts', 'codex 命中率 88%'],
+        source: 'model',
+        createdAt: '2026-12-29T09:00:01.000Z',
+      },
+      {
+        id: 'dec_2',
+        chainId: 'ch_vis',
+        parentWorkItemId: 'wi_p',
+        roundNumber: 1,
+        seq: 2,
+        stage: 'delegate',
+        decision: '委派 Codex：边界与并发回归核验',
+        rationale: '核心状态机改动需独立视角核查竞态',
+        agentChoices: [
+          { agentId: 'local-codex', agentName: 'Codex', engine: 'codex', model: 'gpt-5.3-codex', role: '只读校验', reason: '独立视角核查', selected: true },
+        ],
+        evidence: ['src/task-center/store.ts'],
+        delegationId: 'd_vis_1',
+        source: 'auto',
+        createdAt: '2026-12-29T09:00:05.000Z',
+      },
+    ],
+  };
+  const html = collaborationTimelineWorkbenchHtml({ collab, agents: AGENTS, parentRoundsCount: 1 });
+  const doc = new JSDOM(html).window.document;
+  assert.equal(doc.querySelectorAll('[data-wb-dec-node]').length, 2, 'should render both decision nodes');
+  assert.equal(doc.querySelectorAll('[data-wb-tl-node="d_vis_1"]').length, 1, 'linked delegation must be deduplicated into its decision node');
+  assert.match(doc.querySelector('[data-wb-dec-node="dec_1"]').textContent, /研判.*复杂.*Codex.*gpt-5\.3-codex.*选定.*Claude.*跳过/s);
+  assert.match(doc.querySelector('[data-wb-dec-node="dec_1"] [data-wb-dec-evidence]').textContent, /src\/task-center\/db\.ts/);
+  assert.ok(doc.querySelector('[data-wb-dec-node="dec_2"] [data-dlg-open="d_vis_1"]'), 'linked decision node exposes 透视子会话 action');
+
+  // Solo skip decision (0 delegations, 1 decision) still surfaces clickable header pill & drawer node
+  const soloCollab = {
+    ...collab,
+    activeChainUsed: 0,
+    delegations: [],
+    decisions: [{
+      id: 'dec_solo',
+      chainId: 'ch_solo',
+      parentWorkItemId: 'wi_p',
+      roundNumber: 1,
+      seq: 1,
+      stage: 'skip',
+      complexity: 'simple',
+      decision: '单文件文案修正，主 Agent 直接独立完成',
+      rationale: '改动仅 1 处文案，无跨模块风险',
+      evidence: ['desktop/src/ui/collaboration-settings.ts'],
+      source: 'model',
+      createdAt: '2026-12-29T09:05:00.000Z',
+    }],
+  };
+  const soloPill = sessionCollabHeaderPillHtml({ collab: soloCollab, agents: AGENTS, sessionRunning: false, timelineOpen: false });
+  assert.match(soloPill, /决策链路 · 1 步/);
+  const soloDrawer = new JSDOM(collaborationTimelineWorkbenchHtml({ collab: soloCollab, agents: AGENTS, parentRoundsCount: 1 })).window.document;
+  assert.equal(soloDrawer.querySelector('[data-wb-tl-empty]'), null, 'solo decision should render decision chain rather than empty state');
+  assert.match(soloDrawer.querySelector('[data-wb-dec-node="dec_solo"]').textContent, /独立直通.*简单/s);
 });
