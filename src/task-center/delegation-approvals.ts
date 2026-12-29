@@ -148,6 +148,7 @@ function decision(request: ProtocolApproval, ctx: ApprovalContext) {
       cwd: ctx.cwd,
       writeFiles: child.writeFiles,
       allowReadonlyOutsideWorktree: full && !child.takenOver,
+      allowVerificationScratch: full && !child.takenOver,
       protectedDirs: ctx.protectedDirs,
     });
     if (safetyHits.length) return { action: 'wait', safetyHits } as const;

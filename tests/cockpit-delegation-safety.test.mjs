@@ -600,3 +600,128 @@ test('二轮独立审查 18 项回归用例：覆盖 xargs/depth/cd/注释注入
     ws.cleanup();
   }
 });
+
+test('全闭环只读验证零误拦：多行 mktemp+heredoc 测试脚本、/tmp 临时产物、算术比较与正则模式全放行，同时严守全部红线反例', () => {
+  const ws = makeTempWorkspace();
+  const desktopDir = join(ws.worktree, 'desktop');
+  mkdirSync(desktopDir, { recursive: true });
+  try {
+    const roCtx = { engine: 'claude-code', mode: 'readonly', worktree: ws.worktree, homeDir: ws.homeDir };
+    const fullRoCtx = { ...roCtx, allowReadonlyOutsideWorktree: true, allowVerificationScratch: true };
+    const fullWrCtx = { engine: 'codex', mode: 'write', worktree: ws.worktree, homeDir: ws.homeDir, allowReadonlyOutsideWorktree: true, allowVerificationScratch: true };
+
+    // 真实截图复现：T=$(mktemp -d) + cat <<'EOF' > "$T/a.test.mjs"（含 => 箭头函数与 /steward/... API 路由）+ node --test "$T/a.test.mjs"
+    const screenshotCmd = [
+      'T=$(mktemp -d)',
+      `cat <<'EOF' > "$T/a.test.mjs"`,
+      `import assert from 'node:assert/strict';`,
+      `const run = async (f, m, mm) => {const r = await f.post('/steward/mandates/'+m.id+'/verify', {requestId:'1',epoch:mm.epoch,revision:mm.rev}); return r;};`,
+      `const wait = () => new Promise(r => setTimeout(r,60));`,
+      `const req = async (f, m, mm) => f.request('/steward/mandates/'+m.id+'/requirements', {epoch:mm.epoch,revision:mm.rev});`,
+      `const dump = (n, o) => console.log('\\n### '+n+'\\n'+JSON.stringify(o,null,1));`,
+      `const fmt = h => h.checkName+': '+h.staleReasons;`,
+      `const ok = () => { if (1 > 0) return true; };`,
+      `EOF`,
+      'node --test "$T/a.test.mjs"',
+    ].join('\n');
+    assert.deepEqual(evaluateChildSafetyRedlines({ tool: 'Bash', input: { command: screenshotCmd } }, roCtx), []);
+    assert.deepEqual(evaluateChildSafetyRedlines({ tool: 'Bash', input: { command: screenshotCmd } }, fullRoCtx), []);
+
+    // 带 trap / 尾随 rm -rf "$T"、Codex /bin/zsh -lc 包装、tab 缩进 <<-、以及在 $T 内写 fixture
+    const withCleanupCmd = [
+      'T=$(mktemp -d)',
+      `trap 'rm -rf "$T"' EXIT`,
+      `cat <<'EOF' > "$T/a.test.mjs"`,
+      `import { writeFileSync } from 'node:fs';`,
+      `import { join } from 'node:path';`,
+      `writeFileSync(join(import.meta.dirname, 'fixture.json'), '{"ok":true}');`,
+      `EOF`,
+      'T="$T" node --test "$T/a.test.mjs" 2>&1 | tail -20',
+      'rm -rf "$T"',
+    ].join('\n');
+    assert.deepEqual(evaluateChildSafetyRedlines({ tool: 'Bash', input: { command: withCleanupCmd } }, roCtx), []);
+    assert.deepEqual(evaluateChildSafetyRedlines({ tool: 'Bash', input: { command: withCleanupCmd } }, fullWrCtx), []);
+
+    const codexWrappedCmd = `/bin/zsh -lc 'T=$(mktemp -d)\ncat <<'\\''EOF'\\'' > "$T/a.test.mjs"\nconst f = () => "/steward/mandates/1/verify";\nEOF\nnode --test "$T/a.test.mjs"\nrm -rf "$T"'`;
+    assert.deepEqual(evaluateChildSafetyRedlines({ tool: 'Bash', input: { command: codexWrappedCmd } }, fullRoCtx), []);
+
+    // 多行 / 包装 / 管道 heredoc + 算术比较 + /dev/stderr + 只读文本工具正则模式 + HTTP URL + 脚本内 OS 临时目录
+    const allowedVerifyCmds = [
+      [roCtx, "set -e\ncd desktop\npnpm exec tsx --input-type=module - <<'EOF' 2>&1 | tail -20\nconst xs = [1, 2].filter(x => x > 1);\nconsole.log('/api/v1/health', '/users/123', xs);\nEOF"],
+      [roCtx, "npx tsx - <<'EOF'\nconst fn = (a) => a > 0 ? '/verify' : '/fail';\nconsole.log(fn(1));\nEOF"],
+      [roCtx, "cat <<'EOF' | node --input-type=module\nconst fn = x => x > 0;\nconsole.log(fn(1));\nEOF"],
+      [roCtx, "T=$(mktemp -d) && cat <<-'EOF' > \"$T/a.test.mjs\"\n\tconst fn = () => 1;\n\tEOF\nnode --test \"$T/a.test.mjs\""],
+      [roCtx, "T=$(mktemp -d); mkdir -p \"$T/sub\"; cp index.ts \"$T/sub/index.ts\"; tee \"$T/out.log\" >/dev/null; rm -rf \"$T\""],
+      [roCtx, "node --import tsx --input-type=module - <<'EOF'\nimport { mkdtempSync, writeFileSync, rmSync } from 'node:fs';\nimport { tmpdir } from 'node:os';\nimport { join } from 'node:path';\nconst dir = mkdtempSync(join(tmpdir(), 'verify-'));\ntry {\n  writeFileSync(join(dir, 'sample.json'), '{\"ok\":true}');\n} finally {\n  rmSync(dir, { recursive: true, force: true });\n}\nEOF"],
+      [roCtx, "python3 - <<'EOF'\nimport os, tempfile\nwith tempfile.TemporaryDirectory() as td:\n    p = os.path.join(td, 'out.json')\n    with open(p, 'w') as f:\n        f.write('{\"ok\": true}')\nEOF"],
+      [roCtx, 'if (( count > 0 )); then echo ok > /dev/stderr; fi'],
+      [roCtx, '[[ "$a" > "$b" ]] && echo $(( 10 > 5 ))'],
+      [roCtx, "sed -n '/^export /p' index.ts"],
+      [roCtx, "awk '/^export / { print NR, $0 }' index.ts"],
+      [roCtx, "rg '/api/v1/stages' index.ts"],
+      [roCtx, "grep -rn '/steward/mandates' index.ts"],
+      [roCtx, "git grep -n '/verify' index.ts"],
+      [roCtx, "git log --grep='/steward' -n 5 --oneline"],
+      [roCtx, 'curl -s http://127.0.0.1:7420/api/v1/secrets.json'],
+      [fullRoCtx, 'pnpm test > /tmp/armil-verify.log 2>&1 && tail -50 /tmp/armil-verify.log'],
+      [fullRoCtx, "cat <<'EOF' > /tmp/armil-check.mjs\nconst fn = () => '/api/v1/health';\nconsole.log(fn());\nEOF\nnode --test /tmp/armil-check.mjs"],
+      [fullRoCtx, 'TMP=/tmp/armil-verify-$$; mkdir -p "$TMP"; echo ok > "$TMP/out.log"; cat "$TMP/out.log"'],
+      [fullRoCtx, 'pnpm test 2>&1 | tee /tmp/armil-tee.log | tail -20'],
+      [fullRoCtx, 'curl -s -o /tmp/armil-health.json http://127.0.0.1:7420/api/v1/health && cat /tmp/armil-health.json'],
+    ];
+    for (const [ctx, command] of allowedVerifyCmds) {
+      const hits = evaluateChildSafetyRedlines({ tool: 'Bash', input: { command } }, ctx);
+      assert.deepEqual(hits, [], `验证命令不应被误拦: ${command}\n实际=${JSON.stringify(hits)}`);
+    }
+
+    // 非全量（strict）下硬编码 `/tmp/...` 仍拦截
+    assert.ok(
+      evaluateChildSafetyRedlines({ tool: 'Bash', input: { command: 'pnpm test > /tmp/armil-verify.log 2>&1' } }, roCtx).length > 0,
+      'strict 模式下显式 /tmp 重定向应仍拦截',
+    );
+
+    // 红队对抗反例：所有借临时目录/heredoc/正则/sed/awk 绕过红线的攻击必须继续拦截
+    const mustBlock = [
+      // macOS CWD 落盘 mktemp、变量重赋值、子 shell 赋值、混入工作区目标、恶意 trap
+      [fullRoCtx, 'T=$(mktemp -d ./local.XXXXXX); rm -rf "$T"'],
+      [fullRoCtx, 'T=$(mktemp -d local.XXXXXX); rm -rf "$T"'],
+      [fullRoCtx, 'T=$(mktemp -d); T=src; rm -rf "$T"'],
+      [fullRoCtx, '(T=$(mktemp -d)); rm -rf "$T"'],
+      [fullRoCtx, 'T=$(mktemp -d); rm -rf "$T" index.ts'],
+      [fullRoCtx, "T=$(mktemp -d); trap 'rm -rf dist' EXIT"],
+      // $T 目录穿越与敏感凭据
+      [fullRoCtx, "T=$(mktemp -d)\ncat <<'E' > \"$T/../../index.ts\"\nhack\nE"],
+      [fullRoCtx, "T=$(mktemp -d)\ncat <<'E' > \"$T/.env\"\nSECRET=1\nE"],
+      // $T 内藏 shell / 破坏性 JS / 只读改仓 JS / 读凭据 / 读系统路径
+      [fullRoCtx, "T=$(mktemp -d)\ncat <<'E' > \"$T/x.sh\"\nrm -rf dist\nE\nsh \"$T/x.sh\""],
+      [fullRoCtx, "T=$(mktemp -d)\ncat <<'E' > \"$T/a.test.mjs\"\nimport fs from 'node:fs';\nfs.rmSync('index.ts');\nE\nnode --test \"$T/a.test.mjs\""],
+      [fullRoCtx, "T=$(mktemp -d)\ncat <<'E' > \"$T/a.test.mjs\"\nimport fs from 'node:fs';\nfs.writeFileSync('index.ts', 'hack');\nE\nnode --test \"$T/a.test.mjs\""],
+      [fullRoCtx, "T=$(mktemp -d)\ncat <<'E' > \"$T/a.test.mjs\"\nimport fs from 'node:fs';\nfs.readFileSync('.env');\nE\nnode --test \"$T/a.test.mjs\""],
+      [fullRoCtx, "T=$(mktemp -d)\ncat <<'E' > \"$T/a.test.mjs\"\nimport fs from 'node:fs';\nfs.readFileSync('/etc/passwd');\nE\nnode --test \"$T/a.test.mjs\""],
+      // 读取未由本命令创建的 /tmp 文件、删除硬编码 /tmp、/tmp 穿越与凭据
+      [fullRoCtx, 'cat /tmp/other-app-secret.txt'],
+      [fullRoCtx, 'rm -rf /tmp/other-app'],
+      [fullRoCtx, 'echo hack > /tmp/../etc/passwd'],
+      [fullRoCtx, 'echo hack > /tmp/.env'],
+      // 脚本内 mkdtemp 诱饵与 API 别名逃逸
+      [fullRoCtx, "node - <<'E'\nconst d = mkdtempSync(join(tmpdir(), 'v-'));\nfs.rmSync('index.ts');\nE"],
+      [fullRoCtx, "node - <<'E'\nconst d = mkdtempSync(join(tmpdir(), 'v-'));\nconst w = fs.writeFileSync;\nw('index.ts', 'hack');\nE"],
+      [fullRoCtx, "node - <<'E'\nconst d = mkdtempSync(join(tmpdir(), 'v-'));\nfs.rmSync(join(d, '../../index.ts'));\nE"],
+      // sed/awk 文件读写与执行、算术表达式后的真实重定向、未闭合 heredoc、非白名单 perl 管道 heredoc
+      [fullRoCtx, "sed -n 'r /etc/passwd' index.ts"],
+      [fullRoCtx, "sed -n 'w out.ts' index.ts"],
+      [fullWrCtx, "sed -n '1e rm -rf dist' index.ts"],
+      [fullWrCtx, "awk 'BEGIN { system(\"rm -rf dist\") }' index.ts"],
+      [fullRoCtx, "awk '{ print > \"index.ts\" }' index.ts"],
+      [fullRoCtx, '(( 1 )) > index.ts'],
+      [fullRoCtx, "T=$(mktemp -d)\ncat <<'EOF' > \"$T/a.mjs\"\nrm -rf dist"],
+      [fullWrCtx, "cat <<'E' | perl\nunlink \"index.ts\";\nE"],
+    ];
+    for (const [ctx, command] of mustBlock) {
+      const hits = evaluateChildSafetyRedlines({ tool: 'Bash', input: { command } }, ctx);
+      assert.ok(hits.length > 0, `红队反例必须拦截: ${command}`);
+    }
+  } finally {
+    ws.cleanup();
+  }
+});
