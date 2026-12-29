@@ -12319,7 +12319,10 @@ export class CockpitApp {
   private async runBrainRequest(cmd: BrainCommand, projectId: string): Promise<void> {
     const key = `${cmd.act}:${cmd.id}:${cmd.value}`;
     if (!this.online || this.collabBrainPending.has(key)) return;
-    const request = brainRequest(this.client, cmd, { projectId, routes: this.cachedCollabRoutes('new', projectId) ?? [] });
+    const request = brainRequest(this.client, cmd, {
+      projectId, routes: this.cachedCollabRoutes('new', projectId) ?? [],
+      subscriptionRoutes: this.collabBrainData?.projectId === projectId ? this.collabBrainData.brain?.subscriptionRoutes : undefined,
+    });
     if (!request) return;
     this.collabBrainPending.add(key);
     this.collabBrainStatusMsg = undefined;

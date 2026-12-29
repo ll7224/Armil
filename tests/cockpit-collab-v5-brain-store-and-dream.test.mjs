@@ -22,10 +22,11 @@ function setupDb() {
   return { dir, db, cleanup: () => { try { db.close(); } catch {} rmSync(dir, { recursive: true, force: true }); } };
 }
 
-test('SQLite v76+ 迁移创建全部 6 张协作大脑表及决策链路表并保持幂等', () => {
+test('SQLite v78 保留 6 张协作大脑表及决策链路表，支持指定反思账号', () => {
   const { db, cleanup } = setupDb();
   try {
-    assert.equal(LATEST_SCHEMA_VERSION, 77);
+    assert.equal(LATEST_SCHEMA_VERSION, 78);
+    assert.ok(db.prepare('PRAGMA table_info(collab_brain_settings)').all().some(c => c.name === 'reflector_account_id'));
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'collab\\_%' ESCAPE '\\' ORDER BY name").all()
       .map(r => r.name);
     assert.deepEqual(tables, [

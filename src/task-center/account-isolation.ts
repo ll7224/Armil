@@ -390,6 +390,14 @@ function prepareGenericEnvProfileAccount(params: {
   return { isolated: false, envOverrides, unsetEnvKeys: [] };
 }
 
+/** 仅读取现有登录槽的调用不应重写 settings/config，也不能经符号链接落回其他账号。 */
+export function managedAccountDir(dataDir: string, account: AccountEnvironmentSpec): string {
+  const dir = accountIsolationDir(dataDir, account.engine, account.credentialSlot ?? account.id);
+  assertInsideAccountsRoot(dataDir, dir);
+  if (existsSync(dir) && lstatSync(dir).isSymbolicLink()) throw new Error('账号隔离目录不能是符号链接');
+  return dir;
+}
+
 /** 统一准备各引擎账号的运行/登录环境；老三家走完整目录隔离，其他引擎走无侵入 env-profile 注入 */
 export function prepareAccountEnvironment(params: PrepareAccountEnvParams): PreparedAccountEnv {
   const hostEnv = params.hostEnv ?? process.env;
@@ -412,9 +420,7 @@ export function prepareAccountEnvironment(params: PrepareAccountEnvParams): Prep
     });
   }
   const hostHome = hostEnv.HOME || homedir();
-  const dir = accountIsolationDir(params.dataDir, params.account.engine, params.account.credentialSlot ?? params.account.id);
-  assertInsideAccountsRoot(params.dataDir, dir);
-  if (existsSync(dir) && lstatSync(dir).isSymbolicLink()) throw new Error('账号隔离目录不能是符号链接');
+  const dir = managedAccountDir(params.dataDir, params.account);
 
   if (params.account.engine === 'claude-code') {
     const hostClaudeDir = hostEnv.CLAUDE_CONFIG_DIR || join(hostHome, '.claude');

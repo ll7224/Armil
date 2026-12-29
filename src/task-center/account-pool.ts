@@ -147,6 +147,18 @@ export class AccountPoolSelector {
     this.now = options.now ?? (() => Date.now());
   }
 
+  /** 后台任务只读现有额度快照，不触发探测，也不为未知额度伪造百分比。 */
+  remainingQuota(engine: SessionModelEngine, accountId: string, modelHint?: string) {
+    const quota = this.getQuota?.(engine, accountId);
+    const windows = relevantWindowsForModel(quota, engine, modelHint)
+      .filter(w => !w.resetsAt || !(Date.parse(w.resetsAt) <= this.now()));
+    return {
+      ...quotaScore({ windows }, engine),
+      exhausted: quota?.ordinaryUsageAllowed === false || quota?.spendControlReached === true
+        || windows.some(w => w.usedPercent >= 100),
+    };
+  }
+
   /** 判断某账号是否已达到引擎配置的预切阈值（仅对有精确额度的 agy / Codex 生效） */
   exceedsPreemptThreshold(engine: SessionModelEngine, accountId: string, modelHint?: string): boolean {
     const eng = this.registry.getEngine(engine);

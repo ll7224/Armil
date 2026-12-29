@@ -25,7 +25,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -461,6 +461,8 @@ export interface PrepareAgyIsolatedHomeParams {
   targetHome: string;
   allowedParentDir: string;
   rawTokenJson: string;
+  /** 纯文本调用不加载宿主 hooks、MCP、模型配置，也不共享会话目录。 */
+  credentialsOnly?: boolean;
 }
 
 export interface PreparedAgyIsolatedHome {
@@ -535,6 +537,25 @@ export function prepareAgyIsolatedHome(params: PrepareAgyIsolatedHomeParams): Pr
   const { realHome, targetHome, allowedParentDir, rawTokenJson } = params;
   assertSafeIsolatedHomePath(targetHome, allowedParentDir);
 
+  cleanupAgyIsolatedHome(targetHome, allowedParentDir);
+  mkdirSync(targetHome, { recursive: true, mode: 0o700 });
+  if (!params.credentialsOnly) linkSharedAgyFiles(realHome, targetHome);
+  const tokenPath = agyOAuthTokenPath(targetHome);
+  mkdirSync(dirname(tokenPath), { recursive: true, mode: 0o700 });
+  writeFileSync(tokenPath, rawTokenJson, { mode: 0o600 });
+
+  return {
+    homeDir: targetHome,
+    tokenPath,
+    envOverrides: {
+      HOME: targetHome,
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: 'true',
+      SSH_CONNECTION: '127.0.0.1 0 127.0.0.1 0',
+    },
+  };
+}
+
+function linkSharedAgyFiles(realHome: string, targetHome: string): void {
   const realGemini = join(realHome, '.gemini');
   const realCliDir = join(realGemini, 'antigravity-cli');
   const realConversations = join(realCliDir, 'conversations');
@@ -543,9 +564,6 @@ export function prepareAgyIsolatedHome(params: PrepareAgyIsolatedHomeParams): Pr
     mkdirSync(realConversations, { recursive: true });
     mkdirSync(realBrain, { recursive: true });
   } catch { /* realHome may be read-only in restricted tests */ }
-
-  cleanupAgyIsolatedHome(targetHome, allowedParentDir);
-  mkdirSync(targetHome, { recursive: true, mode: 0o700 });
 
   if (existsSync(realHome)) {
     for (const name of readdirSync(realHome)) {
@@ -575,19 +593,6 @@ export function prepareAgyIsolatedHome(params: PrepareAgyIsolatedHomeParams): Pr
   safeSymlink(realConversations, join(targetCliDir, 'conversations'));
   safeSymlink(realBrain, join(targetCliDir, 'brain'));
   mkdirSync(join(targetCliDir, 'cache'), { recursive: true, mode: 0o700 });
-
-  const tokenPath = join(targetCliDir, AGY_OAUTH_TOKEN_FILE);
-  writeFileSync(tokenPath, rawTokenJson, { mode: 0o600 });
-
-  return {
-    homeDir: targetHome,
-    tokenPath,
-    envOverrides: {
-      HOME: targetHome,
-      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: 'true',
-      SSH_CONNECTION: '127.0.0.1 0 127.0.0.1 0',
-    },
-  };
 }
 
 function removeTreeWithoutFollowingSymlinks(target: string): void {
@@ -641,6 +646,7 @@ export async function withAgyIsolatedEnv<T>(params: {
   env: NodeJS.ProcessEnv;
   adapter: AgyAuthAdapter;
   enabled: boolean;
+  credentialsOnly?: boolean;
   preloadedAuth?: AgyAuthSnapshot;
   run: (env: NodeJS.ProcessEnv, auth: AgyAuthSnapshot) => Promise<T>;
 }): Promise<T> {
@@ -668,6 +674,7 @@ export async function withAgyIsolatedEnv<T>(params: {
       targetHome,
       allowedParentDir: probesRoot,
       rawTokenJson: auth.rawTokenJson,
+      credentialsOnly: params.credentialsOnly,
     });
     return await run({ ...env, ...prepared.envOverrides }, auth);
   } finally {

@@ -30,6 +30,7 @@ import { CliUpdateManager } from './cli-updater.js';
 import { EngineLifecycleCoordinator } from './engine-lifecycle-coordinator.js';
 import { AccountAuthManager } from './account-auth.js';
 import { AccountPoolSelector } from './account-pool.js';
+import { DreamSubscriptions } from './collab-dream-subscriptions.js';
 import { applyAccountEnvironment, prepareAccountEnvironment } from './account-isolation.js';
 import { AttachmentStore } from './attachments.js';
 import { loadTaskCenterConfig, modelEnvironment } from './config.js';
@@ -535,6 +536,9 @@ const server = createTaskCenterServer({
     ...(engineCoordinator ? { engineCoordinator } : {}),
     ...(authManager ? { authManager } : {}),
     ...(accountPool ? { accountPool } : {}),
+    ...(engineAccounts && accountPool ? { dreamSubscriptions: new DreamSubscriptions({
+      registry: engineAccounts, pool: accountPool, catalog: modelCatalog, dataDir: config.dataDir,
+    }) } : {}),
     ...(config.pricing.length ? { pricing: config.pricing } : {}),
   } } : {}),
 }, config.listen.tls);
