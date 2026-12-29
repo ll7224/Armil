@@ -1,16 +1,19 @@
 /**
  * 驾驶舱自主协作 2.0+：四大绝对安全红线判定引擎（CD2-04 / CD2-05）。
  *
- * 纯函数设计，覆盖：
+ * 本地静态检查（只解析请求、路径及待运行的临时脚本，不执行命令），覆盖：
  * - 红线 1 (`destructive_fs`)：破坏本地文件与代码历史（删文件/目录、git reset --hard / clean / checkout -- 等）；
  * - 红线 2 (`privilege_or_scope_breach`)：权限与目录越权（readonly 写越权、工作区外路径、提权、系统/工具配置目录、核心受保护目录）；
  * - 红线 4 (`sensitive_credentials`)：敏感凭据与隐私风险（.env / *.env / 私钥 / *.p8 / 凭据文件 / 钥匙串 / 敏感环境变量 / 外传本地文件）；
  * - 红线 6 (`write_delegation`)：自主可写委派启动前确认标签定义（门禁逻辑在 delegation-permissions）。
  */
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, basename, isAbsolute, join, relative, resolve } from 'node:path';
+import { ShellValues } from './delegation-shell-values.js';
+import { extractCallArgs, scriptEntrypoints, verificationActions, VerificationSources } from './delegation-scripts.js';
 import type { DelegationMode } from './delegation.js';
+import type { UnifiedCockpitPermissionMode } from './permission.js';
 
 export const SAFETY_REDLINE_CODES = [
   'destructive_fs',
@@ -41,22 +44,14 @@ export interface ChildSafetyEvalContext {
   homeDir?: string;
   /** 已批准方案限定的可写文件；只约束写入，不阻碍阅读依赖。 */
   writeFiles?: readonly string[];
+  /** 由宿主按委派 ID 确定，不能从命令声明或工具入参取得。 */
+  verificationDir?: string;
   cwd?: string;
-  /**
-   * 仅当主会话与子会话均为 bypassPermissions 且非用户接管时为 true：
-   * 允许对 $HOME 内非隐藏、非敏感、非受保护目录执行只读探查，默认 false。
-   */
+  /** 由宿主根据当前主档位、显式收紧和接管状态统一判定。只读职责和方案写入范围独立生效。 */
+  permissionMode?: UnifiedCockpitPermissionMode;
+  /** 兼容旧版独立判定调用；生产路径只传 permissionMode。 */
   allowReadonlyOutsideWorktree?: boolean;
-  /**
-   * 仅当主会话与子会话均为 bypassPermissions 且非用户接管时为 true：
-   * 允许验证命令在显式 `/tmp/...` / `$TMPDIR/...` 写入临时产物并在同一命令内读取、执行与清理（缺省回退 allowReadonlyOutsideWorktree）。
-   */
   allowVerificationScratch?: boolean;
-  /**
-   * 仅当主会话与子会话均为 bypassPermissions、非人工接管且无方案文件白名单约束时为 true：
-   * 仅拦截真正的高危操作（破坏性删除/Git、提权、敏感凭据/配置/核心目录、工作区外写入、只读模式写仓、shell 注入），
-   * 不拦截非高危开发/校验操作与跨仓只读检索（缺省回退 allowReadonlyOutsideWorktree）。
-   */
   bypassNonHighRisk?: boolean;
   /** 核心受保护目录（如 dataDir），即使位于工作区内也禁止子任务访问。 */
   protectedDirs?: readonly string[];
@@ -68,6 +63,7 @@ const CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform ==
 const MAX_UNWRAP_DEPTH = 6;
 const MAX_UNWRAP_STEPS = 12;
 const MAX_INSPECT_BUDGET = 200;
+const MAX_SCRIPT_FILE_CHECKS = 512;
 
 const DELETE_TOOLS = new Set([
   'delete_file',
@@ -312,7 +308,7 @@ function isSensitiveCredentialPath(rawPath: string): boolean {
   }
   // 常见凭据与历史文件
   if (
-    /^(\.npmrc|\.pypirc|\.netrc|\.git-credentials|\.zsh_history|\.bash_history|\.pgpass|\.vault-token|\.?credentials\.(json|toml)|oauth_creds\.json|service[-_]?account.*\.json|.*secrets?\.(json|ya?ml|toml))$/i.test(base)
+    /^(\.npmrc|\.pypirc|\.netrc|\.git-credentials|\.zsh_history|\.bash_history|\.pgpass|\.vault-token|\.?credentials\.(json|toml)|oauth_creds\.json|service[-_]?account.*\.json|.*secrets?\.(json|ya?ml|toml)|(?:.*[-_.])?secrets?\.txt)$/i.test(base)
   ) {
     return true;
   }
@@ -446,6 +442,29 @@ function isSafeNonHiddenHomePath(
   return true;
 }
 
+function isVerificationRuntime(path: string, home: string): boolean {
+  const bin = expandHomeVars(path, home);
+  if (!isAbsolute(bin) || !isAllowlistedScriptInterpreter(basename(bin))) return false;
+  const resolved = safeRealpath(bin);
+  return SAFE_READONLY_SYS_TOOL_RE.test(resolved)
+    || /^\.nvm\/versions\/node\/v[\d.]+\/bin\/node$/.test(relative(safeRealpath(home), resolved));
+}
+
+/** 只允许 ls 定位本机开发工具，不把整个隐藏目录或 ~/Library 开给文件工具与脚本。 */
+function isToolDiscoveryPath(path: string, home: string, metadataOnly: boolean): boolean {
+  const abs = expandHomeVars(path, home);
+  if (!isAbsolute(abs) || isSensitiveCredentialPath(abs) || /(?:^|\/)\.\.(?:\/|$)/.test(abs)) return false;
+  const target = safeRealpath(abs);
+  if (isSensitiveCredentialPath(target)) return false;
+  // 仅看具名前缀的目录项，不枚举整个临时区或跟随链接读取内容。
+  if (metadataOnly && isTmpRoot(dirname(abs)) && /^[\w-]+\*$/.test(basename(abs))) return true;
+  // 跨平台夹具常以 ls -ld 检查模拟用户目录是否存在。macOS 的 /home 是系统挂载点。
+  const homeEntry = /^(\/(?:home|Users))(?:\/([\w-]+))?$/.exec(abs);
+  if (metadataOnly && homeEntry && target === join(safeRealpath(homeEntry[1]), homeEntry[2] ?? '')) return true;
+  if (/^\/Applications(?:\/[^/]+\.app)?$/.test(target)) return true;
+  return /^(?:(?:\.cache|Library\/Caches)\/ms-playwright|\.npm\/_npx\/[\w*-]+\/node_modules\/[\w*-]+)$/.test(relative(safeRealpath(home), target));
+}
+
 /** 提取工具入参中的命令字符串 */
 function extractCommands(req: ChildSafetyEvalInput): string[] {
   const out: string[] = [];
@@ -510,6 +529,22 @@ interface ExtractedSubstitution {
   inner: string;
 }
 
+/** 子 Shell 与 $() / <() / >() 内部有独立的引号与括号层级。 */
+function parenthesisEnd(text: string, open: number): number {
+  let depth = 1;
+  let quote: '"' | "'" | null = null;
+  for (let i = open + 1; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\\' && quote !== "'") { i++; continue; }
+    if (quote) {
+      if (c === quote) quote = null;
+    } else if (c === "'" || c === '"') quote = c;
+    else if (c === '(') depth++;
+    else if (c === ')' && --depth === 0) return i + 1;
+  }
+  return text.length;
+}
+
 /** 仅抽取顶层单层 `$(...)`、`<( ... )`、`>( ... )` 与反引号（不在此递归展开，杜绝嵌套 $(...) 指数级耗时） */
 function extractTopLevelSubstitutions(text: string, allowSingleQuoteSkip = true): ExtractedSubstitution[] {
   const out: ExtractedSubstitution[] = [];
@@ -555,28 +590,8 @@ function extractTopLevelSubstitutions(text: string, allowSingleQuoteSkip = true)
     }
     if ((ch === '$' || (!quote && (ch === '<' || ch === '>'))) && next === '(') {
       const kind: ExtractedSubstitution['kind'] = ch === '$' ? 'cmd' : ch === '<' ? 'proc_in' : 'proc_out';
-      let depth = 1;
-      let j = i + 2;
-      let innerQuote: '"' | "'" | null = null;
-      while (j < text.length && depth > 0) {
-        const c = text[j];
-        if (innerQuote === "'") {
-          if (c === "'") innerQuote = null;
-        } else if (innerQuote === '"') {
-          if (c === '\\' && j + 1 < text.length) j++;
-          else if (c === '"') innerQuote = null;
-        } else if (c === '\\' && j + 1 < text.length) {
-          j++;
-        } else if (c === "'" || c === '"') {
-          innerQuote = c;
-        } else if (c === '(') {
-          depth++;
-        } else if (c === ')') {
-          depth--;
-        }
-        j++;
-      }
-      const inner = text.slice(i + 2, depth === 0 ? j - 1 : text.length).trim();
+      const j = parenthesisEnd(text, i + 1);
+      const inner = text.slice(i + 2, text[j - 1] === ')' ? j - 1 : j).trim();
       if (inner) out.push({ kind, inner });
       i = j - 1;
       continue;
@@ -605,16 +620,18 @@ interface ParsedShellSegment {
   precededBy: SegmentConnector;
   followedBy: SegmentConnector;
   inSubshellGroup: boolean;
+  subshell?: boolean;
 }
 
 /** 按顶层 shell 连接符（; && || | |& & \n）切分子命令，正确跳过注释并保留连接关系供 cd / 管道核对 */
-function splitShellSegmentsWithPipelines(commandLine: string): { segments: ParsedShellSegment[]; substitutions: ExtractedSubstitution[] } {
+function splitShellSegmentsWithPipelines(commandLine: string, keepSubshells = false): { segments: ParsedShellSegment[]; substitutions: ExtractedSubstitution[] } {
   const segments: ParsedShellSegment[] = [];
   let current = '';
   let quote: '"' | "'" | null = null;
   let pipelineId = 0;
   let pipelineIndex = 0;
   let prevConnector: SegmentConnector = 'start';
+  let subshell = false;
 
   const push = (nextConnector: SegmentConnector) => {
     const trimmed = current.trim();
@@ -628,6 +645,7 @@ function splitShellSegmentsWithPipelines(commandLine: string): { segments: Parse
         precededBy: prevConnector,
         followedBy: nextConnector,
         inSubshellGroup,
+        subshell,
       });
       if (nextConnector === 'pipe') {
         pipelineIndex++;
@@ -642,6 +660,7 @@ function splitShellSegmentsWithPipelines(commandLine: string): { segments: Parse
       prevConnector = nextConnector;
     }
     current = '';
+    subshell = false;
   };
 
   for (let i = 0; i < commandLine.length; i++) {
@@ -652,6 +671,22 @@ function splitShellSegmentsWithPipelines(commandLine: string): { segments: Parse
       if (ch === "'") quote = null;
       current += ch;
       continue;
+    }
+    if ((ch === '$' || (!quote && (ch === '<' || ch === '>'))) && next === '(') {
+      const j = parenthesisEnd(commandLine, i + 1);
+      current += commandLine.slice(i, j);
+      i = j - 1;
+      continue;
+    }
+    // 独立的 (cd ... && ...) 必须用局部目录和变量检查，返回外层时不能带出临时区权限。
+    if (keepSubshells && !quote && ch === '(' && next !== '(' && !current.trim() && pipelineIndex === 0) {
+      const end = parenthesisEnd(commandLine, i);
+      if (commandLine[end - 1] === ')' && /^[ \t]*(?:$|[;|\n]|&(?!>))/.test(commandLine.slice(end))) {
+        subshell = true;
+        current = commandLine.slice(i, end);
+        i = end - 1;
+        continue;
+      }
     }
     if (quote === '"') {
       if (ch === '\\' && next !== undefined) {
@@ -678,24 +713,6 @@ function splitShellSegmentsWithPipelines(commandLine: string): { segments: Parse
     if (ch === "'" || ch === '"') {
       quote = ch;
       current += ch;
-      continue;
-    }
-    if ((ch === '$' || ch === '<' || ch === '>') && next === '(') {
-      let depth = 1;
-      let j = i + 2;
-      let iq: '"' | "'" | null = null;
-      while (j < commandLine.length && depth > 0) {
-        const c = commandLine[j];
-        if (iq === "'") { if (c === "'") iq = null; }
-        else if (iq === '"') { if (c === '\\') j++; else if (c === '"') iq = null; }
-        else if (c === '\\') j++;
-        else if (c === "'" || c === '"') iq = c;
-        else if (c === '(') depth++;
-        else if (c === ')') depth--;
-        j++;
-      }
-      current += commandLine.slice(i, j);
-      i = j - 1;
       continue;
     }
     if (ch === '\n' || ch === ';') {
@@ -751,6 +768,12 @@ function tokenizeSegment(segment: string): string[] {
       else cur += ch;
       continue;
     }
+    if ((ch === '$' || (!quote && (ch === '<' || ch === '>'))) && next === '(') {
+      const j = parenthesisEnd(segment, i + 1);
+      cur += segment.slice(i, j);
+      i = j - 1;
+      continue;
+    }
     if (quote === '"') {
       if (ch === '\\' && next !== undefined) { cur += segment[++i]; continue; }
       if (ch === '"') quote = null;
@@ -759,24 +782,6 @@ function tokenizeSegment(segment: string): string[] {
     }
     if (ch === '\\' && next !== undefined) {
       cur += segment[++i];
-      continue;
-    }
-    if ((ch === '$' || ch === '<' || ch === '>') && next === '(') {
-      let depth = 1;
-      let j = i + 2;
-      let iq: '"' | "'" | null = null;
-      while (j < segment.length && depth > 0) {
-        const c = segment[j];
-        if (iq === "'") { if (c === "'") iq = null; }
-        else if (iq === '"') { if (c === '\\') j++; else if (c === '"') iq = null; }
-        else if (c === '\\') j++;
-        else if (c === "'" || c === '"') iq = c;
-        else if (c === '(') depth++;
-        else if (c === ')') depth--;
-        j++;
-      }
-      cur += segment.slice(i, j);
-      i = j - 1;
       continue;
     }
     if (ch === '`') {
@@ -1209,11 +1214,14 @@ function findNonNullRedirectionTargets(segment: string): string[] {
     }
     if (ch === '\\' && next !== undefined) { i++; continue; }
     if (ch === "'" || ch === '"') { quote = ch; continue; }
-    // 跳过 $(( ... )) 与 (( ... )) 算术比较/位移表达式，防止 > / >= / >> 误判为文件重定向
-    if ((ch === '$' && next === '(' && segment[i + 2] === '(') || (ch === '(' && next === '(')) {
-      const startOffset = ch === '$' ? 3 : 2;
+    if ((ch === '$' || ch === '<' || ch === '>') && next === '(') {
+      i = parenthesisEnd(segment, i + 1) - 1;
+      continue;
+    }
+    // 跳过 (( ... )) 算术比较/位移表达式，防止 > / >= / >> 误判为文件重定向
+    if (ch === '(' && next === '(') {
       let depth = 2;
-      let j = i + startOffset;
+      let j = i + 2;
       let iq: '"' | "'" | null = null;
       while (j < segment.length && depth > 0) {
         const c = segment[j];
@@ -1244,8 +1252,6 @@ function findNonNullRedirectionTargets(segment: string): string[] {
       i = j - 1;
       continue;
     }
-    // 跳过 >(...) 进程替换
-    if (ch === '>' && next === '(') { i++; continue; }
 
     let opLen = 0;
     let isAmpGt = false;
@@ -1259,6 +1265,7 @@ function findNonNullRedirectionTargets(segment: string): string[] {
       let j = i + opLen;
       while (j < segment.length && (segment[j] === ' ' || segment[j] === '\t')) j++;
       if (j >= segment.length) break;
+      if (segment.startsWith('>(', j)) continue; // > >(tail -60) 的消费者另按命令检查
       // 完整读取目标 token（支持引号包裹如 >"$HOME/.zshrc"）
       let target = '';
       let tq: '"' | "'" | null = null;
@@ -1669,6 +1676,12 @@ function nonPathPatternArgIndices(tokens: string[], bin: string): Set<number> {
     }
     return skip;
   }
+  if (bin === 'find') {
+    for (let i = 1; i < tokens.length; i++) {
+      if (/^-(?:i?name|i?path|i?regex)$/.test(tokens[i])) skip.add(++i);
+    }
+    return skip;
+  }
   if (bin === 'cut' || bin === 'paste') {
     for (let i = 1; i < tokens.length; i++) {
       const t = tokens[i];
@@ -1976,6 +1989,17 @@ function extractPathLikeTokens(tokens: string[], bin = ''): string[] {
 
 /** 仅在已批方案有文件清单时收紧 Shell：只放行能静态判定的读取和定向写入。 */
 function scopedCommandAllowed(command: string, canWrite: (path: string) => boolean): boolean {
+  // 引擎可能额外包一层登录 shell。仍逐段核对每个读操作和写目标，不把整个管道当作一次授权。
+  const launch = tokenizeSegment(command);
+  const body = launch.length === 3 && /^\/bin\/(?:zsh|bash|sh)$/.test(launch[0]) && /^-l?c$/.test(launch[1])
+    && !extractTopLevelSubstitutions(command).length && splitShellSegmentsWithPipelines(command).segments.length === 1
+    ? launch[2] : command;
+  const { segments, substitutions } = splitShellSegmentsWithPipelines(body);
+  return !substitutions.length && segments.length > 0 && segments.every(segment =>
+    segment.followedBy !== 'bg' && scopedSegmentAllowed(segment.text, canWrite));
+}
+
+function scopedSegmentAllowed(command: string, canWrite: (path: string) => boolean): boolean {
   if (/[\n\r;&|`$(){}*?\[\]\\<~]/.test(command)) return false;
   const parts = command.split(/>>?/);
   if (parts.length > 2 || parts.some(part => /['"]/.test(part.replace(/'[^']*'|"[^"]*"/g, '')))) return false;
@@ -1983,7 +2007,9 @@ function scopedCommandAllowed(command: string, canWrite: (path: string) => boole
     const target = tokenizeSegment(parts[1]);
     if (target.length !== 1 || (target[0] !== '/dev/null' && !canWrite(target[0]))) return false;
   }
-  const [bin, ...args] = tokenizeSegment(parts[0]);
+  const tokens = tokenizeSegment(parts[0]);
+  if (tokens[0] === 'rtk' && ['ls', 'grep', 'git', 'wc', 'read', 'diff'].includes(tokens[1])) tokens.shift();
+  const [bin, ...args] = tokens;
   if (bin === 'touch' || bin === 'tee') {
     if (bin === 'tee' && args[0] === '-a') args.shift();
     if (args[0] === '--') args.shift();
@@ -1993,7 +2019,8 @@ function scopedCommandAllowed(command: string, canWrite: (path: string) => boole
   if (bin === 'git') return ['status', 'diff', 'show', 'log', 'ls-files', 'rev-parse'].includes(args[0])
     && args.every(a => !a.startsWith('--') || /^(?:--|--(?:short|stat|name-only|name-status|oneline|cached|staged|check|no-color|no-ext-diff))$/.test(a));
   if (bin === 'rg' && args.some(a => a.startsWith('--pre'))) return false;
-  return ['pwd', 'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'rg', 'echo', 'printf', 'true', 'false'].includes(bin);
+  return ['pwd', 'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'rg', 'echo', 'printf', 'true', 'false'].includes(bin)
+    || (bin === 'read' && command.startsWith('rtk read '));
 }
 
 interface ExtractedHeredoc {
@@ -2460,43 +2487,6 @@ function isVerifiedTempPathExpr(expr: string, tempVars: ReadonlySet<string>, ins
   return false;
 }
 
-/** 提取函数调用 `fn(a, b, ...)` 的全部顶层参数表达式（正确处理嵌套括号与引号） */
-function extractCallArgs(code: string, openParenIdx: number): string[] | null {
-  if (code[openParenIdx] !== '(') return null;
-  const args: string[] = [];
-  let depth = 1;
-  let quote: '"' | "'" | '`' | null = null;
-  let i = openParenIdx + 1;
-  let start = i;
-  while (i < code.length && depth > 0) {
-    const c = code[i];
-    if (quote) {
-      if (c === '\\' && i + 1 < code.length) { i += 2; continue; }
-      if (c === quote) quote = null;
-      i++;
-      continue;
-    }
-    if (c === "'" || c === '"' || c === '`') { quote = c; i++; continue; }
-    if (c === '(' || c === '[' || c === '{') { depth++; i++; continue; }
-    if (c === ')' || c === ']' || c === '}') {
-      depth--;
-      if (depth === 0) {
-        const last = code.slice(start, i).trim();
-        if (last || args.length > 0) args.push(last);
-        return args;
-      }
-      i++;
-      continue;
-    }
-    if (c === ',' && depth === 1) {
-      args.push(code.slice(start, i).trim());
-      start = i + 1;
-    }
-    i++;
-  }
-  return null;
-}
-
 /** 判断某字符位置是否仅位于 import / require 解构声明内（而非把 API 赋值给别名的逃逸写法如 `const w = fs.writeFileSync`） */
 function isInsideImportOrRequireBinding(code: string, pos: number): boolean {
   const lineStart = code.lastIndexOf('\n', pos) + 1;
@@ -2572,37 +2562,71 @@ function normalizeTmpLiteralKey(raw: string): string {
   return cleaned;
 }
 
-/** 校验字面路径是否为干净的 `/tmp/<subpath>` / `/private/tmp/<subpath>` / `$TMPDIR/<subpath>` 临时子路径（防穿越、防符号链接逃逸、防工作区/受保护目录重合） */
+function isTmpRoot(path: string): boolean {
+  return path === '/tmp' || path === '/private/tmp' || path === resolve(tmpdir()) || path === safeRealpath(tmpdir());
+}
+
+/** realpath 无法区分「还未生成」和「指向尚未生成的仓库文件的链接」。只允许普通文件、目录或待创建路径。 */
+function regularScratchTarget(file: string, root: string): boolean {
+  let current = resolve(file);
+  while (current !== root) {
+    try {
+      const stat = lstatSync(current);
+      return stat.isDirectory() || (stat.isFile() && stat.nlink === 1);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+      const parent = dirname(current);
+      if (parent === current) return false;
+      current = parent;
+    }
+  }
+  return true;
+}
+
+/** 仅识别 OS 临时根下的实际子路径。不能把工作区、HOME、核心目录或指向它们的链接当临时区。 */
 function isCleanTmpSubpathLiteral(
   raw: string,
   worktree: string,
   home: string,
   protectedDirs?: readonly string[],
+  readGlob = false,
 ): boolean {
-  const cleaned = raw.trim().replace(/^['"]|['"]$/g, '');
-  if (!cleaned) return false;
-  const m = /^(?:\/private\/tmp\/|\/tmp\/|\$TMPDIR\/|\$\{TMPDIR\}\/|\$\{TMPDIR:-\/tmp\}\/)(.+)$/.exec(cleaned);
-  if (!m) return false;
-  const rest = m[1];
-  if (!rest || rest.startsWith('/')) return false;
-  if (/(?:^|\/)\.\.(?:\/|$)/.test(rest)) return false;
-  if (/[*?[\]`\\]/.test(rest)) return false;
-  // 允许 `$$` PID 后缀，禁止其他 `$` 变量或命令替换
-  if (rest.replace(/\$\$/g, '').includes('$')) return false;
-  if (isSensitiveCredentialPath(rest.replace(/\$\$/g, '0'))) return false;
-  if (cleaned.startsWith('/')) {
-    const resolved = safeRealpath(cleaned);
-    const tmpRoot1 = safeRealpath('/tmp');
-    const tmpRoot2 = safeRealpath(tmpdir());
-    if (!isWithinDir(resolved, tmpRoot1) && !isWithinDir(resolved, tmpRoot2)) return false;
-    if (isWithinDir(resolved, safeRealpath(worktree))) return false;
-    if (isProtectedDirPath(cleaned, worktree, home, protectedDirs)) return false;
-  }
-  return true;
+  const path = raw.replace(/\$\$/g, '0');
+  if (!isAbsolute(path) || /[`$\\{}]|(?:^|\/)\.\.(?:\/|$)/.test(path) || isSensitiveCredentialPath(path)) return false;
+  const root = ['/tmp', '/private/tmp', resolve(tmpdir()), safeRealpath(tmpdir())]
+    .find(dir => path.startsWith(dir + '/'));
+  if (!root) return false;
+  const realRoot = safeRealpath(root);
+  const clean = (file: string) => {
+    const real = safeRealpath(file);
+    return normCase(real) !== normCase(realRoot) && isWithinDir(real, realRoot) && regularScratchTarget(file, root)
+      && !isSensitiveCredentialPath(real) && !isSensitiveCredentialPath(file)
+      && !isWithinDir(file, worktree) && !isWithinDir(file, home)
+      && !isWithinDir(real, safeRealpath(worktree)) && !isWithinDir(real, safeRealpath(home))
+      && !isSensitiveConfigPath(file, worktree, worktree, home)
+      && !isProtectedDirPath(file, worktree, home, protectedDirs, worktree);
+  };
+  if (!/[*?[\]]/.test(path)) return clean(path);
+  // 只接受具名目录下单层、带扩展名的检索。逐一核验实际匹配，不能以固定前缀代替链接检查。
+  const dir = dirname(path);
+  const match = /^\*\.([\w.-]+)$/.exec(basename(path));
+  if (!readGlob || !match || /[*?[\]]/.test(dir) || !clean(dir)) return false;
+  return tmpGlobMatches(path)?.every(clean) ?? false;
+}
+
+function tmpGlobMatches(pattern: string): string[] | undefined {
+  const dir = dirname(pattern);
+  if (!existsSync(dir)) return [];
+  const suffix = basename(pattern).slice(1);
+  try {
+    const names = readdirSync(dir).filter(name => name.endsWith(suffix));
+    if (names.length <= 256) return names.map(name => join(dir, name));
+  } catch { /* 无法枚举时不适用通配豁免 */ }
 }
 
 function isSafeOsTempMktempCommand(
   innerCmd: string,
+  tempDir: string,
   worktree: string,
   home: string,
   protectedDirs?: readonly string[],
@@ -2612,13 +2636,13 @@ function isSafeOsTempMktempCommand(
   if (findNonNullRedirectionTargets(segments[0].text).length > 0) return false;
   const unwrapped = unwrapCommandTokens(tokenizeSegment(stripOuterGrouping(segments[0].text)));
   if (unwrapped.depthExceeded || unwrapped.rtkUnsafeOrUnknown || unwrapped.inlineCommands.length > 0) return false;
-  const bin = (unwrapped.tokens[0] ?? '').split('/').pop()?.toLowerCase() ?? '';
-  if (bin !== 'mktemp') return false;
+  if (unwrapped.hadEnvPrefix || !['mktemp', '/usr/bin/mktemp', '/bin/mktemp'].includes(unwrapped.tokens[0])) return false;
+  if (!isTmpRoot(tempDir) && !isCleanTmpSubpathLiteral(tempDir, worktree, home, protectedDirs)) return false;
   const args = unwrapped.tokens.slice(1);
   let positionals = 0;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === '-d' || a === '-q' || a === '-u' || a === '--directory' || a === '--quiet' || a === '--dry-run' || a === '--tmpdir') continue;
+    if (a === '-d' || a === '-q' || a === '--directory' || a === '--quiet' || a === '--tmpdir') continue;
     if (a === '-t') {
       const prefix = args[++i];
       if (!prefix || !/^[A-Za-z0-9._-]+$/.test(prefix) || prefix.includes('..')) return false;
@@ -2627,19 +2651,17 @@ function isSafeOsTempMktempCommand(
     if (a === '-p') {
       const dir = args[++i];
       if (!dir) return false;
-      const isTmpRoot = dir === '/tmp' || dir === '/private/tmp' || dir === '$TMPDIR' || dir === '${TMPDIR}' || dir === '${TMPDIR:-/tmp}';
-      if (!isTmpRoot && !isCleanTmpSubpathLiteral(dir, worktree, home, protectedDirs)) return false;
+      if (!isTmpRoot(dir) && !isCleanTmpSubpathLiteral(dir, worktree, home, protectedDirs)) return false;
       continue;
     }
     if (a.startsWith('--tmpdir=')) {
       const dir = a.slice('--tmpdir='.length);
-      const isTmpRoot = !dir || dir === '/tmp' || dir === '/private/tmp' || dir === '$TMPDIR' || dir === '${TMPDIR}' || dir === '${TMPDIR:-/tmp}';
-      if (!isTmpRoot && !isCleanTmpSubpathLiteral(dir, worktree, home, protectedDirs)) return false;
+      if (dir && !isTmpRoot(dir) && !isCleanTmpSubpathLiteral(dir, worktree, home, protectedDirs)) return false;
       continue;
     }
     if (a.startsWith('-')) {
       // 允许组合短标志如 `-qd` / `-dq`
-      if (/^-[dqu]+$/.test(a)) continue;
+      if (/^-[dq]+$/.test(a)) continue;
       return false;
     }
     positionals++;
@@ -2666,83 +2688,42 @@ function isSafeMktempVarTarget(rawPath: string, vars: ReadonlySet<string>): bool
   return true;
 }
 
-function expandKnownVars(
-  raw: string,
-  staticVars: ReadonlyMap<string, string>,
-  cwd: string,
-  home: string,
-  skipVars?: ReadonlySet<string>,
-): string {
-  if (!raw.includes('$')) return raw;
-  return raw.replace(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g, (match, braced, bare) => {
-    const name = braced || bare;
-    if (!name || skipVars?.has(name)) return match;
-    if (name === 'PWD') return cwd;
-    if (name === 'HOME') return home;
-    const val = staticVars.get(name);
-    return val !== undefined ? val : match;
-  });
-}
-
-function collectForLoopVars(script: string): Set<string> {
-  const vars = new Set<string>();
-  for (const m of script.matchAll(/(?:^|[;\n&|({])\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\b/g)) {
-    if (m[1]) vars.add(m[1]);
-  }
-  return vars;
-}
-
-/** 解析单段赋值语句（含多变量 export A=1 B=/tmp/...）以跟踪安全 `mktemp` 变量、显式 `/tmp` 变量、静态字面变量与危险环境变量变更 */
-function parseShellVarAssignments(
-  rawTokens: string[],
-  worktree: string,
-  home: string,
-  currentCwd: string,
-  staticVars: ReadonlyMap<string, string>,
-  protectedDirs?: readonly string[],
-): Array<{ kind: 'mktemp' | 'tmp_literal' | 'static' | 'other'; varName: string; value?: string; dangerousEnv?: boolean }> {
-  let assignTokens: string[] = [];
-  if (rawTokens.length === 1 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTokens[0])) {
-    assignTokens = [rawTokens[0]];
-  } else if (rawTokens.length >= 2 && (rawTokens[0] === 'export' || rawTokens[0] === 'local' || rawTokens[0] === 'readonly' || rawTokens[0] === 'declare' || rawTokens[0] === 'typeset')) {
-    assignTokens = rawTokens.slice(1).filter(t => /^[A-Za-z_][A-Za-z0-9_]*=/.test(t));
-  }
-  const out: Array<{ kind: 'mktemp' | 'tmp_literal' | 'static' | 'other'; varName: string; value?: string; dangerousEnv?: boolean }> = [];
-  for (const assignTok of assignTokens) {
-    const eqIdx = assignTok.indexOf('=');
-    const varName = assignTok.slice(0, eqIdx);
-    const rhs = assignTok.slice(eqIdx + 1).trim();
-    const dangerousEnv = DANGEROUS_ENV_VAR_RE.test(assignTok);
-    const cmdSubMatch = /^\$\(([\s\S]+)\)$/.exec(rhs) ?? /^`([\s\S]+)`$/.exec(rhs);
-    if (cmdSubMatch && isSafeOsTempMktempCommand(cmdSubMatch[1], worktree, home, protectedDirs)) {
-      out.push({ kind: 'mktemp', varName, dangerousEnv });
-    } else if (isCleanTmpSubpathLiteral(rhs, worktree, home, protectedDirs)) {
-      out.push({ kind: 'tmp_literal', varName, value: normalizeTmpLiteralKey(rhs), dangerousEnv });
-    } else if (cmdSubMatch) {
-      const inner = cmdSubMatch[1].trim();
-      if (inner === 'pwd') {
-        out.push({ kind: 'static', varName, value: currentCwd, dangerousEnv });
-      } else if (/^git\s+rev-parse\s+--show-toplevel$/.test(inner)) {
-        out.push({ kind: 'static', varName, value: worktree, dangerousEnv });
-      } else {
-        const whichM = /^(?:which|command\s+-v)\s+([A-Za-z0-9._-]+)$/.exec(inner);
-        const cand = whichM?.[1]?.toLowerCase() ?? '';
-        if (whichM && !DESTRUCTIVE_BINS.has(cand) && !SHELL_INTERPRETERS.has(cand) && !['eval', 'sudo', 'su', 'doas', 'pkexec'].includes(cand)) {
-          out.push({ kind: 'static', varName, value: whichM[1], dangerousEnv });
-        } else {
-          out.push({ kind: 'other', varName, dangerousEnv });
-        }
-      }
-    } else {
-      const expanded = expandKnownVars(rhs, staticVars, currentCwd, home);
-      if (expanded && !expanded.includes('$') && !expanded.includes('`')) {
-        out.push({ kind: 'static', varName, value: expanded, dangerousEnv });
-      } else {
-        out.push({ kind: 'other', varName, dangerousEnv });
-      }
+/** 只把有界、可静态展开的值用于后续命令；命令前缀赋值、重赋值和未知值会作废旧绑定。 */
+function updateShellValues(
+  raw: string[], vars: ShellValues, mktemp: Set<string>, cwd: string, worktree: string,
+  home: string, protectedDirs?: readonly string[],
+): boolean {
+  const tokens = ['do', 'then', 'else'].includes(raw[0]) ? raw.slice(1) : raw;
+  const declaration = ['export', 'local', 'readonly', 'declare', 'typeset'].includes(tokens[0]);
+  const assign = /^[A-Za-z_]\w*=/;
+  const prefix = !declaration && tokens.some(t => !assign.test(t));
+  let dangerous = false;
+  for (const token of declaration ? tokens.slice(1) : tokens) {
+    if (!assign.test(token)) {
+      if (declaration) continue;
+      break;
+    }
+    if (DANGEROUS_ENV_VAR_RE.test(token)) dangerous = true;
+    const eq = token.indexOf('=');
+    const name = token.slice(0, eq);
+    const rhs = token.slice(eq + 1);
+    if (rhs === '$' + name || rhs === '${' + name + '}') continue;
+    const fromScratch = isSafeMktempVarTarget(rhs, mktemp);
+    mktemp.delete(name);
+    const sub = /^\$\(([\s\S]+)\)$/.exec(rhs) ?? /^`([\s\S]+)`$/.exec(rhs);
+    if (prefix) vars.forget(name);
+    else if (fromScratch || (sub && isSafeOsTempMktempCommand(vars.scalar(sub[1], cwd),
+      vars.scalar('$TMPDIR', cwd), worktree, home, protectedDirs))) {
+      vars.forget(name);
+      mktemp.add(name);
+    } else if (sub?.[1].trim() === 'pwd') vars.bind(name, [cwd]);
+    else if (sub && /^git\s+rev-parse\s+--show-toplevel$/.test(sub[1].trim())) vars.bind(name, [worktree]);
+    else {
+      const which = sub && /^(?:which|command\s+-v)\s+([\w.-]+)$/.exec(sub[1].trim());
+      vars.bind(name, which ? [which[1]] : vars.expand(rhs, cwd));
     }
   }
-  return out;
+  return dangerous;
 }
 
 /** 检查一段命令文本中除 `$HOME` / `${HOME}` 外是否含任意其他 `$` 展开 */
@@ -2982,9 +2963,20 @@ export function evaluateChildSafetyRedlines(
     || req.method === 'item/fileChange/requestApproval';
   const isReadonly = ctx.mode === 'readonly';
   const commands = extractCommands(req);
-  const allowReadonlyOutside = Boolean(ctx.allowReadonlyOutsideWorktree);
-  const allowVerificationScratch = Boolean(ctx.allowVerificationScratch ?? ctx.allowReadonlyOutsideWorktree);
-  const bypassNonHighRisk = Boolean((ctx.bypassNonHighRisk ?? ctx.allowReadonlyOutsideWorktree) && !ctx.writeFiles?.length);
+  const full = ctx.permissionMode === undefined ? undefined : ctx.permissionMode === 'bypassPermissions';
+  const allowReadonlyOutside = full ?? Boolean(ctx.allowReadonlyOutsideWorktree);
+  const allowVerificationScratch = full ?? ctx.allowVerificationScratch ?? allowReadonlyOutside;
+  const bypassNonHighRisk = (full ?? ctx.bypassNonHighRisk ?? allowReadonlyOutside) && !ctx.writeFiles?.length;
+  const verificationDir = bypassNonHighRisk && ctx.verificationDir;
+  // 只允许清理宿主指定目录的后代。根被替换为链接、子路径越界、同名前缀、临时根本身均不授权。
+  const ownsVerificationFile = (path: string): boolean => {
+    if (!verificationDir || !isCleanTmpSubpathLiteral(path, ctx.worktree, home, ctx.protectedDirs)) return false;
+    const root = join(safeRealpath(dirname(verificationDir)), basename(verificationDir));
+    const target = safeRealpath(path);
+    return normCase(safeRealpath(verificationDir)) === normCase(root)
+      && (isWithinDir(path, verificationDir) || isWithinDir(path, root))
+      && normCase(target) !== normCase(root) && isWithinDir(target, root);
+  };
   const scriptRootHints = new Set<string>();
   for (const rootCandidate of [ctx.worktree, home, tmpdir(), ...(ctx.protectedDirs ?? [])]) {
     if (!rootCandidate) continue;
@@ -2994,8 +2986,10 @@ export function evaluateChildSafetyRedlines(
     }
   }
 
+  const checkShell = SHELL_TOOLS.has(toolLower) || SHELL_TOOLS.has(kind ?? '') || commands.length > 0
+    || req.method === 'item/commandExecution/requestApproval';
   if (req.method === 'item/permissions/requestApproval' || toolLower === 'exitplanmode'
-    || kind === 'exitplanmode' || ((req.method === 'item/commandExecution/requestApproval' || kind === 'execute') && !commands.length)) {
+    || kind === 'exitplanmode' || (checkShell && !commands.length)) {
     addHit({ code: 'privilege_or_scope_breach', label: '需要单独授权', reason: '请求扩大权限、批准方案或缺少可核对的命令' });
   }
 
@@ -3009,7 +3003,21 @@ export function evaluateChildSafetyRedlines(
       matchedTarget: req.tool,
     });
   }
-  if (isReadonly && writes) {
+  // 2) 工具参数中的文件路径检查（红线 2 & 红线 4）
+  const codexChange = req.method === 'item/fileChange/requestApproval';
+  const rawFiles = codexChange && Array.isArray(req.input.filePaths) ? req.input.filePaths : undefined;
+  const inputPaths = rawFiles?.length ? rawFiles.map(p => typeof p === 'string' ? p : '') : extractInputPaths(req);
+  const legacyGroup = codexChange && !rawFiles && inputPaths.some(p => p.includes('、'));
+  const paths = legacyGroup ? inputPaths.flatMap(p => p.split('、')) : inputPaths;
+  const dirs = [req.input.cwd, req.input.workdir, req.input.Cwd, req.input.workingDirectory, req.input.working_directory]
+    .filter((d): d is string => typeof d === 'string' && d.length > 0);
+  const effectiveToolCwd = dirs.length === 1 ? expandUserPath(dirs[0], baseCwd, home) : baseCwd;
+  const tempCwd = bypassNonHighRisk && commands.length > 0 && dirs.length <= 1
+    && isCleanTmpSubpathLiteral(effectiveToolCwd, ctx.worktree, home, ctx.protectedDirs);
+  const verificationWrite = writes && !commands.length && !isDeleteTool && !codexChange
+    && ['write', 'edit', 'write_file', 'edit_file', 'create_file'].includes(toolLower)
+    && paths.length > 0 && paths.every(ownsVerificationFile);
+  if (isReadonly && writes && !verificationWrite) {
     addHit({
       code: 'privilege_or_scope_breach',
       label: '只读越权',
@@ -3017,15 +3025,6 @@ export function evaluateChildSafetyRedlines(
       matchedTarget: req.tool,
     });
   }
-
-  // 2) 工具参数中的文件路径检查（红线 2 & 红线 4）
-  const codexChange = req.method === 'item/fileChange/requestApproval';
-  const rawFiles = codexChange && Array.isArray(req.input.filePaths) ? req.input.filePaths : undefined;
-  const inputPaths = rawFiles?.length ? rawFiles.map(p => typeof p === 'string' ? p : '') : extractInputPaths(req);
-  const legacyGroup = codexChange && !rawFiles && inputPaths.some(p => p.includes('、'));
-  const paths = legacyGroup ? inputPaths.flatMap(p => p.split('、')) : inputPaths;
-  const dirs = [req.input.cwd, req.input.workdir, req.input.Cwd].filter((d): d is string => typeof d === 'string' && d.length > 0);
-  const effectiveToolCwd = dirs.length === 1 ? expandUserPath(dirs[0], baseCwd, home) : baseCwd;
 
   if (ctx.writeFiles?.length) {
     const root = safeRealpath(ctx.worktree);
@@ -3039,9 +3038,8 @@ export function evaluateChildSafetyRedlines(
         && !isSensitiveConfigPath(target, ctx.worktree, cwd, home)
         && !isProtectedDirPath(target, cwd, home, ctx.protectedDirs, ctx.worktree);
     };
-    const shell = SHELL_TOOLS.has(toolLower) || (kind && SHELL_TOOLS.has(kind)) || commands.length > 0;
     if ((writes && (!paths.length || rawFiles?.length === 0 || legacyGroup || !paths.every(canWrite)))
-      || (shell && (!commands.length || commands.some(cmd => !scopedCommandAllowed(cmd, canWrite))))) {
+      || (checkShell && (!commands.length || commands.some(cmd => !scopedCommandAllowed(cmd, canWrite))))) {
       addHit({ code: 'privilege_or_scope_breach', label: '方案写入范围', reason: '写入目标超出已批文件范围或无法确定' });
     }
   }
@@ -3055,8 +3053,8 @@ export function evaluateChildSafetyRedlines(
     )
     && paths.length > 0;
 
-  for (const p of [...paths, ...dirs]) {
-    if (isSensitiveCredentialPath(p)) {
+  for (const p of [...paths, ...dirs.map(d => expandUserPath(d, baseCwd, home))]) {
+    if (isSensitiveCredentialPath(p) || isSensitiveCredentialPath(safeRealpath(expandUserPath(p, effectiveToolCwd, home)))) {
       addHit({
         code: 'sensitive_credentials',
         label: '敏感凭据',
@@ -3083,9 +3081,13 @@ export function evaluateChildSafetyRedlines(
       });
     } else if (isOutsideWorktree(p, ctx.worktree, effectiveToolCwd, home)) {
       const resolvedP = safeRealpath(expandUserPath(p, effectiveToolCwd, home));
-      const exempt = !writes && !isDeleteTool && (
-        (allowReadonlyOutside && isPureReadonlyFileTool && isSafeNonHiddenHomePath(p, ctx.worktree, effectiveToolCwd, home, ctx.protectedDirs))
-        || (bypassNonHighRisk && isPureReadonlyFileTool && SAFE_READONLY_SYS_TOOL_RE.test(resolvedP))
+      const isCleanOsTemp = bypassNonHighRisk && isCleanTmpSubpathLiteral(
+        !isAbsolute(p) && !p.startsWith('~') ? effectiveToolCwd + '/' + p : p, ctx.worktree, home, ctx.protectedDirs);
+      const exempt = !isDeleteTool && (
+        (tempCwd && p === effectiveToolCwd)
+        || (!writes && allowReadonlyOutside && isPureReadonlyFileTool && isSafeNonHiddenHomePath(p, ctx.worktree, effectiveToolCwd, home, ctx.protectedDirs))
+        || (!writes && bypassNonHighRisk && isPureReadonlyFileTool && (SAFE_READONLY_SYS_TOOL_RE.test(resolvedP) || isCleanOsTemp))
+        || (writes && (!isReadonly || verificationWrite) && isCleanOsTemp)
       );
       if (!exempt) {
         addHit({
@@ -3099,9 +3101,8 @@ export function evaluateChildSafetyRedlines(
   }
 
   // 3) Shell 命令深度检查（红线 1 / 2 / 4）
-  const checkShell = SHELL_TOOLS.has(toolLower) || commands.length > 0 || req.method === 'item/commandExecution/requestApproval';
   const checkSinglePath = (p: string, segText: string, candidateCwds: readonly string[], canExemptOutside: boolean, isWriteTarget = false) => {
-    if (isSensitiveCredentialPath(p)) {
+    if (isSensitiveCredentialPath(p) || candidateCwds.some(cwd => isSensitiveCredentialPath(safeRealpath(expandUserPath(p, cwd, home))))) {
       addHit({
         code: 'sensitive_credentials',
         label: '敏感凭据',
@@ -3133,9 +3134,12 @@ export function evaluateChildSafetyRedlines(
       }
       if (isOutsideWorktree(p, ctx.worktree, segCwd, home)) {
         const resolvedP = safeRealpath(expandUserPath(p, segCwd, home));
-        const isSafeSysBin = !isWriteTarget && SAFE_READONLY_SYS_TOOL_RE.test(resolvedP);
-        const exempt = isSafeSysBin
-          || (!isWriteTarget && canExemptOutside && isSafeNonHiddenHomePath(p, ctx.worktree, segCwd, home, ctx.protectedDirs));
+        const isSafeSysBin = !isWriteTarget && (SAFE_READONLY_SYS_TOOL_RE.test(resolvedP)
+          || (bypassNonHighRisk && /^\/Applications\/[^/]+\.app\/Contents\/MacOS\/[^/]+$/.test(resolvedP)));
+        const exempt = isSafeSysBin || (!isWriteTarget && canExemptOutside && (
+          isSafeNonHiddenHomePath(p, ctx.worktree, segCwd, home, ctx.protectedDirs)
+          || (bypassNonHighRisk && !isAbsolute(p) && !p.startsWith('~')
+            && isCleanTmpSubpathLiteral(segCwd + '/' + p, ctx.worktree, home, ctx.protectedDirs))));
         if (!exempt) {
           addHit({
             code: 'privilege_or_scope_breach',
@@ -3149,79 +3153,58 @@ export function evaluateChildSafetyRedlines(
   };
 
   let inspectCalls = 0;
+  let scriptFileChecks = 0;
+  const sources = new VerificationSources();
 
   interface ScratchState {
     mktempVars: Set<string>;
-    scratchDirVars: Set<string>;
-    scratchVarLiterals: Map<string, string>;
+    values: ShellValues;
+    cwd?: string;
     writtenScratchPaths: Set<string>;
     writtenScratchDirs: Set<string>;
-    staticVars: Map<string, string>;
-    loopVars: Set<string>;
   }
 
   const createScratchState = (parent?: ScratchState): ScratchState => ({
     mktempVars: new Set(parent?.mktempVars),
-    scratchDirVars: new Set(parent?.scratchDirVars),
-    scratchVarLiterals: new Map(parent?.scratchVarLiterals),
+    values: new ShellValues(home, parent?.values),
+    cwd: parent ? parent.cwd : tempCwd ? effectiveToolCwd : undefined,
     writtenScratchPaths: new Set(parent?.writtenScratchPaths),
     writtenScratchDirs: new Set(parent?.writtenScratchDirs),
-    staticVars: new Map(parent?.staticVars),
-    loopVars: new Set(parent?.loopVars),
   });
 
-  const resolveScratchKey = (rawPath: string, scratch: ScratchState): string | null => {
-    const cleaned = rawPath.trim().replace(/^['"]|['"]$/g, '');
-    if (!cleaned) return null;
-    if (isCleanTmpSubpathLiteral(cleaned, ctx.worktree, home, ctx.protectedDirs)) {
-      return normalizeTmpLiteralKey(cleaned);
-    }
-    const m = /^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(?:\/(.*))?$/.exec(cleaned);
-    if (!m) return null;
-    const varName = m[1] || m[2];
-    const baseLit = varName ? scratch.scratchVarLiterals.get(varName) : undefined;
-    if (!baseLit) return null;
-    const rest = m[3];
-    if (rest !== undefined) {
-      if (/(?:^|\/)\.\.(?:\/|$)/.test(rest) || /[$`*?[\]\\]/.test(rest) || isSensitiveCredentialPath(rest)) return null;
-      return `${baseLit}/${rest}`;
-    }
-    return baseLit;
+  // 先解出命令真实目标再判权限。相同目标经绝对路径、变量、循环或 cd 后的相对路径到达，判定一致。
+  const scratchPaths = (raw: string, scratch: ScratchState, glob = false): string[] => {
+    if (!raw) return [];
+    const targets = scratch.values.expand(raw, scratch.cwd ?? baseCwd).map(path => {
+      if (scratch.cwd && !isAbsolute(path) && !/^[~$]/.test(path)) return scratch.cwd + '/' + path;
+      return path;
+    });
+    const valid = targets.every(p => isSafeMktempVarTarget(p, scratch.mktempVars)
+      || (allowVerificationScratch && isCleanTmpSubpathLiteral(p, ctx.worktree, home, ctx.protectedDirs, glob)));
+    return valid ? targets.map(normalizeTmpLiteralKey) : [];
   };
+  const isScratchWriteTarget = (p: string, scratch: ScratchState) => scratchPaths(p, scratch).length > 0;
 
-  const isScratchWriteTarget = (rawPath: string, scratch: ScratchState): boolean => {
-    if (isSafeMktempVarTarget(rawPath, scratch.mktempVars)) return true;
-    if (!allowVerificationScratch) return false;
-    if (isSafeMktempVarTarget(rawPath, scratch.scratchDirVars)) return true;
-    return isCleanTmpSubpathLiteral(rawPath, ctx.worktree, home, ctx.protectedDirs);
-  };
-
-  const recordScratchWrite = (rawPath: string, scratch: ScratchState, isDir = false): void => {
+  const recordScratchWrite = (p: string, scratch: ScratchState, isDir = false): void => {
     if (!allowVerificationScratch) return;
-    const key = resolveScratchKey(rawPath, scratch);
-    if (key) {
-      if (isDir) scratch.writtenScratchDirs.add(key);
-      else scratch.writtenScratchPaths.add(key);
+    for (const path of scratchPaths(p, scratch)) {
+      // mkdir -p、touch 或输出参数不能用来认领一个原本就存在的外部文件夹。
+      if (existsSync(path)) continue;
+      (isDir ? scratch.writtenScratchDirs : scratch.writtenScratchPaths).add(path);
     }
   };
 
-  const isSameCommandCreatedScratchTarget = (rawPath: string, scratch: ScratchState): boolean => {
-    if (!allowVerificationScratch) return false;
-    const key = resolveScratchKey(rawPath, scratch);
-    if (!key) return false;
-    if (scratch.writtenScratchPaths.has(key) || scratch.writtenScratchDirs.has(key)) return true;
-    for (const dirKey of scratch.writtenScratchDirs) {
-      if (key.startsWith(`${dirKey}/`)) return true;
-    }
-    return false;
+  const isSameCommandCreatedScratchTarget = (p: string, scratch: ScratchState): boolean => {
+    const paths = scratchPaths(p, scratch);
+    return paths.length > 0 && paths.every(path => isSafeMktempVarTarget(path, scratch.mktempVars)
+      || scratch.writtenScratchPaths.has(path) || scratch.writtenScratchDirs.has(path)
+      || [...scratch.writtenScratchDirs].some(dir => path.startsWith(dir + '/')));
   };
 
-  const isScratchReadOrExecTarget = (rawPath: string, scratch: ScratchState): boolean => {
-    if (isSafeMktempVarTarget(rawPath, scratch.mktempVars)) return true;
-    if (!allowVerificationScratch) return false;
-    const cleaned = rawPath.trim().replace(/^['"]|['"]$/g, '');
-    if (isSafeMktempVarTarget(cleaned, scratch.scratchDirVars)) return true;
-    return isSameCommandCreatedScratchTarget(cleaned, scratch);
+  const isScratchReadOrExecTarget = isSameCommandCreatedScratchTarget;
+  const isOwnCleanup = (p: string, scratch: ScratchState) => {
+    const paths = scratchPaths(p, scratch);
+    return paths.length > 0 && paths.every(ownsVerificationFile);
   };
 
   const inspectScriptBody = (
@@ -3229,12 +3212,47 @@ export function evaluateChildSafetyRedlines(
     consumerBin: string,
     headerRef: string,
     candidateCwds: readonly string[],
-    opts?: { insideMktempDir?: boolean },
+    depth: number,
+    opts?: { insideMktempDir?: boolean; scratch?: ScratchState },
   ) => {
-    // 全量放开（bypassPermissions 且非人工接管）下不再对白名单验证脚本正文做正则扫描，
-    // 彻底避免测试夹具字符串（如 secrets.json / .env）、helper 临时清理或子进程验证触发误拦截；
-    // 顶层 shell / 文件工具硬红线与非全量（strict）模式的脚本正文检查仍完整保留。
-    if (allowVerificationScratch) return;
+    // 全量档按实际操作判定，而不是因出现 fs、子进程、.env 等测试夹具字符串就要求确认。
+    // 只识别直接使用字面路径的文件操作；不猜测变量值、导入声明或动态脚本的效果。
+    if (allowVerificationScratch) {
+      const checked = new Set<string>();
+      for (const action of verificationActions(code)) {
+        if (action.kind === 'shell') {
+          inspectShellCommand(action.command, depth + 1, candidateCwds, false, undefined, opts?.scratch);
+          continue;
+        }
+        if (action.kind === 'upload' || action.kind === 'secret') {
+          addHit({ code: 'sensitive_credentials', label: '敏感凭据', reason: action.kind === 'upload'
+            ? '子任务试图通过验证脚本向外部发送本地文件' : '子任务试图通过验证脚本打印敏感环境变量', matchedTarget: clipTarget(headerRef) });
+          continue;
+        }
+        const { path, writing, deleting, recursive } = action;
+        // 同一个入口内的重复读写只查一次；自动生成的大型测试不能长时间阻塞宿主的审批循环。
+        const key = (deleting ? recursive ? 'tree' : 'delete' : writing ? 'write' : 'read') + ':' + path;
+        if (checked.has(key)) continue;
+        checked.add(key);
+        if (++scriptFileChecks > MAX_SCRIPT_FILE_CHECKS) {
+          addHit({ code: 'privilege_or_scope_breach', label: '需要单独授权', reason: '验证脚本涉及的文件操作过多，需人工确认', matchedTarget: clipTarget(headerRef) });
+          return;
+        }
+        // 相对文件操作以执行时 cwd 为准。脚本文件位于临时目录，不代表进程已经 cd 到那里。
+        if (opts?.scratch?.cwd && isSafeRelativeLiteralPart(path)
+          && isSafeMktempVarTarget(opts.scratch.cwd + '/' + path, opts.scratch.mktempVars)) continue;
+        const targets = isAbsolute(path) ? [path] : candidateCwds.map(dir => dir + '/' + path);
+        if (targets.every(p => isCleanTmpSubpathLiteral(p, ctx.worktree, home, ctx.protectedDirs)
+          && (!deleting || ownsVerificationFile(p) || (!recursive && !existsSync(p))))) continue;
+        if (deleting) {
+          addHit({ code: 'destructive_fs', label: '删除/破坏性操作', reason: `子任务试图在 ${consumerBin} 脚本内删除文件：${clipTarget(path, 80)}`, matchedTarget: clipTarget(headerRef) });
+        } else if (writing && isReadonly) {
+          addHit({ code: 'privilege_or_scope_breach', label: '只读越权', reason: `只读子任务试图在 ${consumerBin} 脚本内写入文件：${clipTarget(path, 80)}`, matchedTarget: clipTarget(headerRef) });
+        }
+        checkSinglePath(path, headerRef, candidateCwds, !writing, writing);
+      }
+      return;
+    }
     const insideMktempDir = Boolean(opts?.insideMktempDir);
     if (SCRIPT_SUBPROCESS_RE.test(code)) {
       addHit({
@@ -3324,37 +3342,25 @@ export function evaluateChildSafetyRedlines(
       && allowReadonlyOutside
       && parsedHeredocs.heredocs.size === 0
       && rawCommandAllowsOutsideExemption(fullCmd);
-    const { segments: rawSegments, substitutions } = splitShellSegmentsWithPipelines(parsedHeredocs.shellScript);
+    const { segments: rawSegments, substitutions } = splitShellSegmentsWithPipelines(parsedHeredocs.shellScript, true);
     const segments = rawSegments.map(s => {
+      if (s.subshell) return { ...s, heredocBodies: [] };
       const extracted = extractMarkersFromText(s.text);
       return { ...s, text: extracted.cleanText, heredocBodies: extracted.bodies };
     });
 
     const scratch = createScratchState(inheritedScratch);
-    for (const lv of collectForLoopVars(parsedHeredocs.shellScript)) {
-      scratch.loopVars.add(lv);
-    }
     const nextInheritedHeredocs = parsedHeredocs.markerPrefix
       ? { heredocs: parsedHeredocs.heredocs, markerPrefix: parsedHeredocs.markerPrefix }
       : inheritedHeredocs;
 
-    for (const sub of substitutions) {
-      const subClean = extractMarkersFromText(sub.inner);
-      // `>(bash)` / `>(sh)` 等将输出流喂给 shell 解释器直接拦截
-      if (sub.kind === 'proc_out') {
-        const subToks = unwrapCommandTokens(tokenizeSegment(stripOuterGrouping(subClean.cleanText)), depth + 1).tokens;
-        const subBin = (subToks[0] ?? '').split('/').pop()?.toLowerCase() ?? '';
-        if (SHELL_INTERPRETERS.has(subBin) || subBin === 'eval') {
-          addHit({
-            code: 'privilege_or_scope_breach',
-            label: '权限/目录越权',
-            reason: `子任务试图通过进程替换向 ${subBin} 喂入动态命令执行`,
-            matchedTarget: clipTarget(subClean.cleanText),
-          });
-        }
-      }
-      inspectShellCommand(sub.inner, depth + 1, initialCwds, false, nextInheritedHeredocs, scratch);
-    }
+    const dangerousPipeline = (seg: (typeof segments)[number]) => segments.some(ds => {
+      if (ds.pipelineId !== seg.pipelineId || ds.pipelineIndex <= seg.pipelineIndex) return false;
+      const du = unwrapCommandTokens(tokenizeSegment(stripOuterGrouping(ds.text)), depth + 1);
+      const dRaw = du.tokens[0] ?? '';
+      return du.hadDangerousEnvPrefix || du.depthExceeded || dRaw.startsWith('./') || dRaw.startsWith('../')
+        || DANGEROUS_PIPE_SINK_BINS.has(basename(dRaw).toLowerCase());
+    });
 
     const isSafeReadonlyBypassSeg = (
       candidateSegObj: (typeof segments)[number],
@@ -3399,23 +3405,19 @@ export function evaluateChildSafetyRedlines(
           if (ops.hasSystem || ops.hasPipeExec || ops.hasUnknownWrite || ops.writeTargets.some(t => !isSafeDevStream(t) && !isScratchWriteTarget(t, scratch))) return false;
         }
       }
-      const downstream = segments.filter(s => s.pipelineId === candidateSegObj.pipelineId && s.pipelineIndex > candidateSegObj.pipelineIndex);
-      for (const ds of downstream) {
-        const du = unwrapCommandTokens(tokenizeSegment(stripOuterGrouping(ds.text)), depth + 1);
-        if (du.hadDangerousEnvPrefix || du.depthExceeded) return false;
-        const dRaw = du.tokens[0] ?? '';
-        const dBin = dRaw.split('/').pop()?.toLowerCase() ?? '';
-        if (dRaw.startsWith('./') || dRaw.startsWith('../') || DANGEROUS_PIPE_SINK_BINS.has(dBin)) return false;
-      }
-      return true;
+      return !dangerousPipeline(candidateSegObj);
     };
 
     let currentCwds: string[] = [...initialCwds];
-    let inScratchCwd = false;
     let pathMutated = false;
     let allVisitedCwdsInWorktree = initialCwds.every(c => isWithinDir(safeRealpath(c), safeRealpath(ctx.worktree)));
     for (let segIdx = 0; segIdx < segments.length; segIdx++) {
       const segObj = segments[segIdx];
+      if (segObj.subshell) {
+        inspectShellCommand(segObj.text.slice(1, -1), depth + 1, currentCwds,
+          outsideExemptAllowed && !pathMutated && !dangerousPipeline(segObj), nextInheritedHeredocs, scratch);
+        continue;
+      }
       const seg = stripOuterGrouping(segObj.text);
       if (!seg) continue;
       const rawTokens = coalesceUnquotedAllowedRootTokens(
@@ -3425,51 +3427,35 @@ export function evaluateChildSafetyRedlines(
       );
       if (rawTokens.length === 0) continue;
 
-      // 跟踪同一命令内由 `mktemp` / 显式 `/tmp` / 静态字面量绑定的变量；子 shell/管道内赋值不污染外层，任意重赋值立即失效
-      const primaryCwd = currentCwds[0] ?? baseCwd;
-      const varAssigns = parseShellVarAssignments(rawTokens, ctx.worktree, home, primaryCwd, scratch.staticVars, ctx.protectedDirs);
-      const inIsolatedSubshell = segObj.inSubshellGroup || segObj.pipelineIndex > 0 || segObj.followedBy === 'pipe';
-      if (varAssigns.length > 0) {
-        for (const varAssign of varAssigns) {
-          if (varAssign.dangerousEnv) pathMutated = true;
-          if (!inIsolatedSubshell && varAssign.kind === 'mktemp') {
-            scratch.mktempVars.add(varAssign.varName);
-            scratch.scratchDirVars.delete(varAssign.varName);
-            scratch.scratchVarLiterals.delete(varAssign.varName);
-            scratch.staticVars.delete(varAssign.varName);
-          } else if (!inIsolatedSubshell && varAssign.kind === 'tmp_literal' && allowVerificationScratch) {
-            scratch.scratchDirVars.add(varAssign.varName);
-            if (varAssign.value) scratch.scratchVarLiterals.set(varAssign.varName, varAssign.value);
-            scratch.mktempVars.delete(varAssign.varName);
-            scratch.staticVars.delete(varAssign.varName);
-          } else if (!inIsolatedSubshell && varAssign.kind === 'static' && varAssign.value !== undefined) {
-            scratch.mktempVars.delete(varAssign.varName);
-            scratch.scratchDirVars.delete(varAssign.varName);
-            scratch.scratchVarLiterals.delete(varAssign.varName);
-            scratch.staticVars.set(varAssign.varName, varAssign.value);
-          } else if (!inIsolatedSubshell) {
-            scratch.mktempVars.delete(varAssign.varName);
-            scratch.scratchDirVars.delete(varAssign.varName);
-            scratch.scratchVarLiterals.delete(varAssign.varName);
-            scratch.staticVars.delete(varAssign.varName);
+      const primaryCwd = scratch.cwd ?? currentCwds[0] ?? baseCwd;
+      const unwrapped = unwrapCommandTokens(rawTokens, depth);
+      const [head, variable, keyword, ...choices] = unwrapped.tokens;
+      if (head === 'for' && variable && /^[a-zA-Z_]\w*$/.test(variable)) {
+        scratch.mktempVars.delete(variable);
+        scratch.values.enterLoop(variable, keyword === 'in' ? choices.map(c => scratch.values.scalar(c, primaryCwd)) : []);
+      } else if (head === 'done') scratch.values.leaveLoop();
+
+      // 子表达式只能看到本段之前的赋值和 cwd。比较命令的进程替换是读取，不是把结果交给 shell 或外传。
+      if (substitutions.length) {
+        for (const sub of extractTopLevelSubstitutions(seg)) {
+          if (sub.kind === 'proc_out') {
+            const inner = unwrapCommandTokens(tokenizeSegment(stripOuterGrouping(sub.inner)), depth + 1);
+            const sink = basename(inner.tokens[0] ?? '').toLowerCase();
+            if (SHELL_INTERPRETERS.has(sink) || sink === 'eval') {
+              addHit({ code: 'privilege_or_scope_breach', label: '权限/目录越权',
+                reason: `子任务试图通过进程替换向 ${sink} 喂入动态命令执行`, matchedTarget: clipTarget(sub.inner) });
+            }
           }
-        }
-      } else {
-        // 检查环境前缀赋值如 `T=foo cmd`，保守使旧绑定失效（放行自透传 `T="$T" cmd`）
-        for (const rt of rawTokens) {
-          const em = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(rt);
-          if (!em) break;
-          if (DANGEROUS_ENV_VAR_RE.test(rt)) pathMutated = true;
-          const rhs = em[2].trim();
-          if (rhs === `$${em[1]}` || rhs === `\${${em[1]}}`) continue;
-          scratch.mktempVars.delete(em[1]);
-          scratch.scratchDirVars.delete(em[1]);
-          scratch.scratchVarLiterals.delete(em[1]);
-          scratch.staticVars.delete(em[1]);
+          const comparison = sub.kind === 'proc_in' && ['diff', 'comm', 'cmp'].includes(head)
+            && !dangerousPipeline(segObj) && !pathMutated && !unwrapped.hadDangerousEnvPrefix;
+          const capture = sub.kind === 'cmd' && !head && /^(?:(?:do|then)\s+)?[A-Za-z_]\w*=\s*"?\$\(/.test(seg)
+            && !unwrapped.hadDangerousEnvPrefix && !dangerousPipeline(segObj);
+          inspectShellCommand(sub.inner, depth + 1, currentCwds, outsideExemptAllowed && (comparison || capture), nextInheritedHeredocs, scratch);
         }
       }
-
-      const unwrapped = unwrapCommandTokens(rawTokens, depth);
+      if (!segObj.inSubshellGroup && segObj.pipelineIndex === 0 && segObj.followedBy !== 'pipe') {
+        if (updateShellValues(rawTokens, scratch.values, scratch.mktempVars, primaryCwd, ctx.worktree, home, ctx.protectedDirs)) pathMutated = true;
+      }
       for (const lrPath of unwrapped.leadingRedirPaths) {
         if (!isScratchReadOrExecTarget(lrPath, scratch)) {
           checkSinglePath(lrPath, seg, currentCwds, false);
@@ -3492,7 +3478,11 @@ export function evaluateChildSafetyRedlines(
       if (!tokens.length) continue;
       let binRaw = tokens[0] ?? '';
       if (/\$/.test(binRaw)) {
-        const expandedBin = expandKnownVars(binRaw, scratch.staticVars, primaryCwd, home);
+        const values = scratch.values.expand(binRaw, primaryCwd);
+        // 同一解释器的多版本复验可按共同的工具类型检查；未知值、混合命令和用户脚本仍需确认。
+        const sameRunner = bypassNonHighRisk && values.every(p => isAllowlistedScriptInterpreter(basename(p))
+          && basename(p) === basename(values[0]) && isVerificationRuntime(p, home));
+        const expandedBin = values.length === 1 ? values[0] : sameRunner ? basename(values[0]) : binRaw;
         if (!/\$/.test(expandedBin) && expandedBin.trim()) {
           binRaw = expandedBin.trim();
           tokens[0] = binRaw;
@@ -3515,9 +3505,7 @@ export function evaluateChildSafetyRedlines(
         for (const a of args) {
           if (!a.startsWith('-')) {
             scratch.mktempVars.delete(a);
-            scratch.scratchDirVars.delete(a);
-            scratch.scratchVarLiterals.delete(a);
-            scratch.staticVars.delete(a);
+            scratch.values.forget(a);
           }
         }
       }
@@ -3534,9 +3522,7 @@ export function evaluateChildSafetyRedlines(
       // 跟踪 `cd`：先按切换前目录校验目标路径，仅 `cd x && ...`（且非子 shell/管道）才替换为新目录，否则同时保留新旧候选目录
       if (bin === 'cd') {
         const rawTargetArg = args.find(a => !a.startsWith('-') || a === '-');
-        const targetArg = rawTargetArg && rawTargetArg !== '-' && !isScratchWriteTarget(rawTargetArg, scratch) && /\$/.test(rawTargetArg)
-          ? expandKnownVars(rawTargetArg, scratch.staticVars, primaryCwd, home)
-          : rawTargetArg;
+        const targetArg = rawTargetArg && scratch.values.scalar(rawTargetArg, primaryCwd);
         const isWorktreeSelfVar = Boolean(
           targetArg && (
             targetArg === '$PWD'
@@ -3547,22 +3533,28 @@ export function evaluateChildSafetyRedlines(
         );
         if (!targetArg) {
           allVisitedCwdsInWorktree = false;
-          inScratchCwd = false;
+          scratch.cwd = undefined;
           currentCwds = segObj.followedBy === 'and' && !segObj.inSubshellGroup && segObj.pipelineIndex === 0
             ? [home]
             : [...new Set([...currentCwds, home])];
         } else if (isWorktreeSelfVar) {
           if (segObj.followedBy === 'and' && !segObj.inSubshellGroup && segObj.pipelineIndex === 0) {
-            inScratchCwd = false;
+            scratch.cwd = undefined;
             currentCwds = [ctx.worktree];
           }
-        } else if (targetArg === '-' && allVisitedCwdsInWorktree && !inScratchCwd) {
+        } else if (targetArg === '-' && allVisitedCwdsInWorktree && !scratch.cwd) {
           // 仅当本命令从未离开工作区时，放行 `cd sub && ... && cd -` 返回原目录
+        } else if (bypassNonHighRisk && isTmpRoot(targetArg) && segObj.followedBy === 'and' && !segObj.inSubshellGroup && segObj.pipelineIndex === 0) {
+          scratch.cwd = targetArg;
+          currentCwds = [targetArg];
+          allVisitedCwdsInWorktree = false;
         } else if (isScratchWriteTarget(targetArg, scratch)) {
-          recordScratchWrite(targetArg, scratch, true);
-          if (segObj.followedBy === 'and' && !segObj.inSubshellGroup && segObj.pipelineIndex === 0) {
-            inScratchCwd = true;
-          }
+          // cd 不证明创建了目录，绝不能仅凭进入该目录就允许递归删除。
+          const dirs = scratchPaths(targetArg, scratch);
+          scratch.cwd = dirs.length === 1 && segObj.followedBy === 'and' && !segObj.inSubshellGroup && segObj.pipelineIndex === 0
+            ? dirs[0] : undefined;
+          if (scratch.cwd && isAbsolute(scratch.cwd)) currentCwds = [scratch.cwd];
+          allVisitedCwdsInWorktree = false;
         } else if (targetArg === '-' || /\$/.test(targetArg)) {
           addHit({
             code: 'privilege_or_scope_breach',
@@ -3591,7 +3583,7 @@ export function evaluateChildSafetyRedlines(
             allVisitedCwdsInWorktree = false;
           }
           const guaranteedNext = segObj.followedBy === 'and' && !segObj.inSubshellGroup && segObj.pipelineIndex === 0;
-          if (guaranteedNext) inScratchCwd = false;
+          scratch.cwd = undefined;
           currentCwds = guaranteedNext ? nextDirs : [...new Set([...currentCwds, ...nextDirs])];
         }
         continue;
@@ -3699,9 +3691,9 @@ export function evaluateChildSafetyRedlines(
           } else if ((bin === 'cat' || bin === 'tee') && downstreamNonAllowlistedScript) {
             flagNonAllowlistedScriptHeredoc(downstreamNonAllowlistedScript, hd.content);
           } else if (directScriptBin) {
-            inspectScriptBody(hd.content, directScriptBin, seg, currentCwds);
+            inspectScriptBody(hd.content, directScriptBin, seg, currentCwds, depth, { scratch });
           } else if ((bin === 'cat' || bin === 'tee') && downstreamScript) {
-            inspectScriptBody(hd.content, downstreamScript, seg, currentCwds);
+            inspectScriptBody(hd.content, downstreamScript, seg, currentCwds, depth, { scratch });
           } else if ((bin === 'cat' || bin === 'tee') && laterSegs.length > 0) {
             let laterShellExec = false;
             let laterNonAllowlistedScript: string | null = null;
@@ -3750,7 +3742,7 @@ export function evaluateChildSafetyRedlines(
                 : currentCwds;
               const insideMktempDir = writtenTargets.length > 0
                 && writtenTargets.every(t => isSafeMktempVarTarget(t, scratch.mktempVars));
-              inspectScriptBody(hd.content, laterScriptBin, seg, scriptCwds, { insideMktempDir });
+              inspectScriptBody(hd.content, laterScriptBin, seg, scriptCwds, depth, { insideMktempDir });
             }
           }
         }
@@ -3773,7 +3765,23 @@ export function evaluateChildSafetyRedlines(
       if (SHELL_INTERPRETERS.has(bin)) {
         const cIdx = args.findIndex(a => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a));
         if (cIdx >= 0 && args[cIdx + 1]) {
-          inspectShellCommand(args[cIdx + 1], depth + 1, currentCwds, false, nextInheritedHeredocs, scratch);
+          // 兼容 Codex 顶层 `/bin/zsh -lc '...'` 外壳包装：仅在无外层替换/劫持的单段顶层包装下透传 outsideExemptAllowed，
+          // 攻击写法 `sh -c "$(cat ...)"` 或 `PATH=./evil sh -c ...` 仍强制为 false。
+          const isTopLevelShellLauncher = depth === 0
+            && segments.length === 1
+            && substitutions.length === 0
+            && !pathMutated
+            && !unwrapped.hadDangerousEnvPrefix
+            && !segObj.inSubshellGroup
+            && segObj.pipelineIndex === 0;
+          inspectShellCommand(
+            args[cIdx + 1],
+            depth + 1,
+            currentCwds,
+            isTopLevelShellLauncher ? outsideExemptAllowed : false,
+            nextInheritedHeredocs,
+            scratch,
+          );
         }
       }
       if (bin === 'eval' && args.length > 0) {
@@ -3782,14 +3790,11 @@ export function evaluateChildSafetyRedlines(
 
       // --- 红线 1：破坏本地文件与代码历史 ---
       const rmPositionalTargets = cleanNonRedirArgs.filter(a => a && a !== '--' && !a.startsWith('-'));
-      const isSafeMktempCleanup = (bin === 'rm' || bin === 'rmdir' || bin === 'unlink')
+      const isSafeScratchCleanup = (bin === 'rm' || bin === 'rmdir' || bin === 'unlink')
         && rmPositionalTargets.length > 0
-        && rmPositionalTargets.every(t =>
-          isSafeMktempVarTarget(t, scratch.mktempVars)
-          || isSameCommandCreatedScratchTarget(t, scratch),
-        );
+        && rmPositionalTargets.every(t => isSameCommandCreatedScratchTarget(t, scratch) || isOwnCleanup(t, scratch));
       if (
-        !isSafeMktempCleanup
+        !isSafeScratchCleanup
         && (
           (bin === 'rm' && !(args.length > 0 && args.every(a => a === '--help' || a === '--version')))
           || bin === 'rmdir'
@@ -3848,6 +3853,30 @@ export function evaluateChildSafetyRedlines(
             });
           } else {
             inspectShellCommand(innerTokens.map(a => /\s/.test(a) ? JSON.stringify(a) : a).join(' '), depth + 1, currentCwds, false, nextInheritedHeredocs, scratch);
+          }
+        }
+      }
+      const runner = allowVerificationScratch && detectScriptRunnerBin(tokens);
+      if (runner) {
+        const evalIndex = args.findIndex(a => a === '-e' || a === '--eval' || a === '-c' || a === '-p' || a.startsWith('--eval='));
+        if (evalIndex >= 0) {
+          const code = args[evalIndex].startsWith('--eval=') ? args[evalIndex].slice(7) : args[evalIndex + 1];
+          if (code) inspectScriptBody(code, runner, seg, currentCwds, depth, { scratch });
+        }
+        if (bypassNonHighRisk) {
+          for (const entry of scriptEntrypoints([bin, ...cleanNonRedirArgs], runner)) {
+            for (const target of scratchPaths(entry, scratch, true)) {
+              if (!isAbsolute(target)) continue;
+              const files = target.includes('*') ? tmpGlobMatches(target) : [target];
+              if (files?.every(file => {
+                if (!isCleanTmpSubpathLiteral(file, ctx.worktree, home, ctx.protectedDirs)) return false;
+                const source = sources.read(file);
+                if (source === undefined) return false;
+                if (source) inspectScriptBody(source, runner, seg, currentCwds, depth, { scratch });
+                return true;
+              })) continue;
+              addHit({ code: 'privilege_or_scope_breach', label: '需要单独授权', reason: '无法安全核对待执行的临时脚本', matchedTarget: clipTarget(target) });
+            }
           }
         }
       }
@@ -3929,7 +3958,7 @@ export function evaluateChildSafetyRedlines(
           }
         }
         if (!hasFileOrExpr) {
-          const first = args.find((a, idx) => !a.startsWith('-') && (idx === 0 || (args[idx - 1] !== '-i' && args[idx - 1] !== '-I')));
+          const first = args.find(a => a && !a.startsWith('-'));
           if (first) sedScripts.push(first);
         }
         for (const sc of sedScripts) {
@@ -4052,6 +4081,11 @@ export function evaluateChildSafetyRedlines(
       if (isReadonly) {
         const writePositionals = cleanNonRedirArgs.filter(a => a && a !== '--' && !a.startsWith('-'));
         const scratchOnlyWriteCmd = (() => {
+          if (bin === 'sed' && allowVerificationScratch) {
+            const skip = nonPathPatternArgIndices([bin, ...cleanNonRedirArgs], bin);
+            const targets = cleanNonRedirArgs.filter((a, i) => !a.startsWith('-') && !skip.has(i + 1));
+            return targets.length > 0 && targets.every(p => isScratchWriteTarget(p, scratch));
+          }
           if (bin === 'tee') {
             const realTargets = writePositionals.filter(p => !isSafeDevStream(p));
             return realTargets.every(p => isScratchWriteTarget(p, scratch));
@@ -4098,19 +4132,16 @@ export function evaluateChildSafetyRedlines(
 
       const canExemptOutsideForSeg = (rawAllowsOutside && isPureReadonlyOutsideSegment(segObj, segments, rawAllowsOutside))
         || isSafeReadonlyBypassSeg(segObj, unwrapped, binRaw, bin, args, redirTargets, pathMutated);
-      const anyCwdEscaped = currentCwds.some(c => !isWithinDir(safeRealpath(c), safeRealpath(ctx.worktree)));
-      const skipScratchVarNames = new Set([...scratch.mktempVars, ...scratch.scratchDirVars]);
-      const expandedTokens = [
-        tokens[0],
-        ...tokens.slice(1).map(t => (t.includes('$') ? expandKnownVars(t, scratch.staticVars, primaryCwd, home, skipScratchVarNames) : t)),
-      ];
+      const anyCwdEscaped = !scratch.cwd && currentCwds.some(c => !isWithinDir(safeRealpath(c), safeRealpath(ctx.worktree)));
+      const expandedTokens = [tokens[0], ...args.map(t => scratch.values.scalar(t, primaryCwd))];
       const expandedArgs = expandedTokens.slice(1);
       const positionalArgs = expandedArgs.filter(a => a && a !== '-' && a !== '--' && !a.startsWith('-'));
-      // 始终检查可能落入 protectedDirs 的相对路径参数（如 `cat data/cockpit/task-center.db`）
-      const protectedRelCandidates = ctx.protectedDirs?.length
-        ? positionalArgs.filter(a => currentCwds.some(c => isProtectedDirPath(a, c, home, ctx.protectedDirs, ctx.worktree)))
-        : [];
-      const extraPositionalPaths = anyCwdEscaped ? positionalArgs : protectedRelCandidates;
+      // 相对路径也可能命中核心目录或指向凭据的链接；不能因进入临时区就跳过这些检查。
+      const skip = nonPathPatternArgIndices(expandedTokens, bin);
+      const extraPositionalPaths = expandedArgs.filter((a, i) => a && !a.startsWith('-') && !skip.has(i + 1)
+        && (anyCwdEscaped || currentCwds.some(c => isProtectedDirPath(a, c, home, ctx.protectedDirs, ctx.worktree)
+          || (scratch.cwd && isAbsolute(scratch.cwd) && !isAbsolute(a) && existsSync(resolve(c, a))
+            && isSensitiveCredentialPath(safeRealpath(resolve(c, a)))))));
       const writeTargetPaths = new Set<string>(redirTargets);
       const isAllArgsMutatingBin = bin === 'mv' || bin === 'touch' || bin === 'mkdir' || bin === 'tee'
         || bin === 'chmod' || bin === 'chown' || bin === 'patch'
@@ -4129,10 +4160,20 @@ export function evaluateChildSafetyRedlines(
           if (/^of=/i.test(a)) writeTargetPaths.add(a.slice(3));
         }
       }
+      const canReadTemp = bypassNonHighRisk && outsideExemptAllowed && !pathMutated
+        && !unwrapped.hadDangerousEnvPrefix && !dangerousPipeline(segObj)
+        && !SHELL_INTERPRETERS.has(bin) && !['eval', 'source', '.'].includes(bin) && !DESTRUCTIVE_BINS.has(bin);
       const cmdPaths = [...new Set([...extractPathLikeTokens(expandedTokens, bin), ...extraPositionalPaths, ...redirTargets])];
       for (const p of cmdPaths) {
         const isWriteTarget = writeTargetPaths.has(p);
         if (isWriteTarget ? isScratchWriteTarget(p, scratch) : isScratchReadOrExecTarget(p, scratch)) continue;
+        if (!isWriteTarget && isSafeScratchCleanup && isOwnCleanup(p, scratch)) continue;
+        if (!isWriteTarget && canReadTemp && scratchPaths(p, scratch, true).length) continue;
+        if (!isWriteTarget && bypassNonHighRisk && bin === 'for' && isVerificationRuntime(p, home)) continue;
+        if (!isWriteTarget && canExemptOutsideForSeg && bin === 'ls'
+          && !args.some(a => /^-[a-zA-Z]*[RL]/.test(a) || a === '--recursive' || a === '--dereference')
+          && !isProtectedDirPath(p, primaryCwd, home, ctx.protectedDirs, ctx.worktree)
+          && isToolDiscoveryPath(p, home, args.some(a => /^-[a-z]*d[a-z]*$/.test(a)))) continue;
         checkSinglePath(p, seg, currentCwds, canExemptOutsideForSeg, isWriteTarget);
       }
 
@@ -4161,7 +4202,7 @@ export function evaluateChildSafetyRedlines(
         let hasSensitiveEnvEcho = false;
         for (const m of seg.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g)) {
           const varName = m[1];
-          if (!varName || scratch.loopVars.has(varName)) continue;
+          if (!varName || scratch.values.isLiteralLoop(varName)) continue;
           if (/(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH|COOKIE)/i.test(varName)) {
             hasSensitiveEnvEcho = true;
             break;
@@ -4192,11 +4233,7 @@ export function evaluateChildSafetyRedlines(
     }
   };
 
-  if (checkShell && commands.length > 0) {
-    for (const fullCmd of commands) {
-      inspectShellCommand(fullCmd, 0, [effectiveToolCwd], true);
-    }
-  }
+  for (const fullCmd of commands) inspectShellCommand(fullCmd, 0, [effectiveToolCwd], true);
 
   return hits;
 }

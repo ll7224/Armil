@@ -1,8 +1,15 @@
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { confirmRoute, type CollaborationTask } from './collaboration-v3.js';
 import type { CollaborationLifecycleState } from './collaboration-v4.js';
 import type { DelegationMode, DelegationRecord, SessionCollaborationPolicy } from './delegation.js';
 import type { UnifiedCockpitPermissionMode } from './permission.js';
 import { WorkItemControlError } from './stage-control.js';
+
+/** 宿主分配的验证命名空间。首派、复检、接力和重启按同一委派 ID 取得，不从工具参数认领目录。 */
+export function delegationVerificationDir(id: string): string | undefined {
+  return /^d_[\w-]{1,80}$/.test(id) ? join(tmpdir(), 'armil-verify-' + id) : undefined;
+}
 
 export interface DelegationStart {
   mode: DelegationMode;

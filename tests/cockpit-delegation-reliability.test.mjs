@@ -29,6 +29,42 @@ function setupEnv() {
   return { dir, dbPath, db, store, parent, parentStage };
 }
 
+test('运行时以主会话实时授权为准，子任务镜像和旧式只读工作项都不能锁死或抬高档位', t => {
+  const { dir, db, store, parent, parentStage } = setupEnv();
+  let permission = 'auto';
+  let hooks;
+  const coordinator = createCockpitDelegationCoordinator({
+    store, dataDir: dir, agents: [], resolveAgentProjectIds: () => ['p1'],
+    executor: {
+      setDelegationHooks(value) { hooks = value; },
+      sessionPermissionMode(stage) {
+        assert.equal(stage.id, parentStage.id);
+        return permission;
+      },
+    },
+  });
+  t.after(() => { coordinator.stop(); db.close(); rmSync(dir, { recursive: true, force: true }); });
+  const { delegation } = store.createDelegationAtomic({
+    id: 'd_test', parentWorkItemId: parent.id, parentStageId: parentStage.id, parentAttempt: 1, parentRoundNumber: 1,
+    chainId: 'chain_test', maxLimit: 2, maxParallelReadonly: 2, targetAgentId: 'reviewer', targetEngine: 'codex',
+    effectivePermissionMode: 'auto', mode: 'readonly', title: '复核', instruction: '验证', clientRequestId: 'test',
+    actor: 'agent:claude', childGoalPrompt: '复核',
+  });
+  const legacy = store.createWorkItem({
+    projectId: 'p1', template: 'session', title: 'legacy', goal: '验证', parentWorkItemId: parent.id,
+    permissionMode: 'bypassPermissions',
+  });
+  const legacyStage = store.listStageTasks(legacy.id)[0];
+  for (permission of ['bypassPermissions', 'default', 'auto']) {
+    assert.equal(hooks.childAuthority(delegation.childStageId).permission, permission);
+    assert.equal(hooks.childAuthority(legacyStage.id).permission, permission);
+  }
+  assert.equal(store.getDelegation(delegation.id).effectivePermissionMode, 'auto', '审批查询不需要先写回 SQLite');
+  store.syncChildDelegationsPermissionMode(parent.id, 'bypassPermissions');
+  permission = undefined;
+  assert.equal(hooks.childAuthority(delegation.childStageId).permission, 'auto', '主进程无记录时回退主工作项，不信任子任务旧高档');
+});
+
 test('P1 #2: stop failure keeps write delegation lock as stop_unconfirmed and blocks new tasks, reassign, and cascade cancel until confirmed', async () => {
   const { dir, db, store, parent, parentStage } = setupEnv();
   let failStop = true;

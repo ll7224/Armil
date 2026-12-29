@@ -57,6 +57,7 @@ import {
   type ProcessPolicySettings,
 } from './local-processes.js';
 import {
+  capDelegationPermission,
   type DelegationExecution,
   type DelegationMode,
   type SessionCollaborationState,
@@ -311,6 +312,8 @@ interface LocalRecord {
   exitAt?: string;
   managedDelegation?: boolean;
   isDelegationChild?: boolean;
+  /** 同一子会话续接时保留用户显式收紧的上限；CLI 的旧档位本身不是上限。 */
+  childPermissionLimit?: UnifiedCockpitPermissionMode;
   delegationMode?: DelegationMode;
   delegationParentWorkItemId?: string;
 }
@@ -3059,8 +3062,11 @@ export class LocalStageExecutor implements StageExecutor {
           : undefined;
     // 账号准备可能异步等待；在落盘和启动前按当前尝试复核，不沿用调度时的旧权限。
     if (isDelegationChild) this.delegationHooks?.validateChild?.(stage.id, agent.id);
+    const childPermissionLimit = isDelegationChild ? previous?.childPermissionLimit : undefined;
+    const authority = isDelegationChild ? this.delegationHooks?.childAuthority?.(stage.id) : undefined;
     const rawPermissionMode = isDelegationChild
-      ? (this.delegationHooks?.childAuthority?.(stage.id)?.permission ?? workItem.permissionMode ?? settingsSource?.permissionMode ?? previous?.permissionMode ?? agent.permissionMode ?? defaultPermissionModeForEngine(agent.engine))
+      ? (authority ? capDelegationPermission(childPermissionLimit, authority.permission)
+        : workItem.permissionMode ?? settingsSource?.permissionMode ?? previous?.permissionMode ?? agent.permissionMode ?? defaultPermissionModeForEngine(agent.engine))
       : (settingsSource?.permissionMode ?? previous?.permissionMode ?? workItem.permissionMode ?? agent.permissionMode ?? defaultPermissionModeForEngine(agent.engine));
     const permissionMode = settingsSource?.permissionMode && sameEngineSettings && (!switching || retryingSwitch)
       ? coerceStoredPermissionMode(rawPermissionMode)
@@ -3131,6 +3137,7 @@ export class LocalStageExecutor implements StageExecutor {
       } : {}),
       ...(isDelegationChild ? {
         isDelegationChild: true, managedDelegation: childSharedWorkspace?.managed,
+        ...(childPermissionLimit ? { childPermissionLimit } : {}),
         ...(delegationMode ? { delegationMode } : {}),
         ...(workItem.parentWorkItemId ? { delegationParentWorkItemId: workItem.parentWorkItemId } : {}),
       } : {}),
@@ -4548,6 +4555,14 @@ export class LocalStageExecutor implements StageExecutor {
         await readOutput();
         if (!initialReplayDone) {
           initialReplayDone = true;
+          // 离线时切档：撤回与停轮已重放完毕，再追平存活子进程和下一轮启动所用的镜像。
+          if (record.isDelegationChild && !inbox.closed() && !inbox.exited()) {
+            const current = this.record(stage) ?? record;
+            const authority = this.delegationHooks?.childAuthority?.(stage.id);
+            if (authority?.active && capDelegationPermission(current.childPermissionLimit, authority.permission) !== current.permissionMode) {
+              await this.syncChildPermissionMode(stage, authority.permission, 'core');
+            }
+          }
           if (replayedMeaningfulEventAt > 0) {
             lastStreamProgressAt = replayedMeaningfulEventAt;
           }
@@ -9718,8 +9733,10 @@ export class LocalStageExecutor implements StageExecutor {
     return record && coerceStoredPermissionMode(record.permissionMode);
   }
   private approvalContext(stage: StageTask, record: LocalRecord): ApprovalContext {
-    const permission = coerceStoredPermissionMode(record.permissionMode);
     const authority = record.isDelegationChild ? this.delegationHooks?.childAuthority?.(stage.id) : undefined;
+    const permission = authority
+      ? capDelegationPermission(record.childPermissionLimit, authority.permission)
+      : coerceStoredPermissionMode(record.permissionMode);
     const collabMcpServerConflict = !record.isDelegationChild && record.engine === 'agy' && record.collaborationEnabled
       ? hasAgyCollabMcpConflict(
           record.worktree,
@@ -9748,7 +9765,7 @@ export class LocalStageExecutor implements StageExecutor {
     };
   }
   private resolvePending(stage: StageTask, record: LocalRecord, actor: string): boolean {
-    if (record.permissionMode !== 'bypassPermissions') return false;
+    if (!record.isDelegationChild && record.permissionMode !== 'bypassPermissions') return false;
     const inbox = this.inbox(stage);
     if (!resolvePendingApprovals(inbox, this.approvalContext(stage, record), actor)) return false;
     this.sessionCache.delete(stage.id);
@@ -9761,20 +9778,28 @@ export class LocalStageExecutor implements StageExecutor {
     const effective = this.effectiveAttempt(stage);
     if (!effective) throw new Error('本机会话记录不存在');
     const record = effective.record;
-    const normalized = normalizePermissionMode(record.engine, mode);
+    let normalized = normalizePermissionMode(record.engine, mode);
     const from = coerceStoredPermissionMode(record.permissionMode ?? defaultPermissionModeForEngine(record.engine));
+    let childPermissionLimit = record.childPermissionLimit;
     if (record.isDelegationChild) {
       const authority = this.delegationHooks?.childAuthority?.(stage.id);
       if (actor === 'core' && authority && authority.permission !== normalized) return { from };
+      if (actor === 'core') normalized = capDelegationPermission(childPermissionLimit, normalized);
+      if (actor !== 'core' && authority) {
+        if (capDelegationPermission(normalized, authority.permission) !== normalized) throw new Error('子会话权限不能高于主会话当前授权');
+        childPermissionLimit = normalized === authority.permission ? undefined : normalized;
+      }
     }
+    const updated = { ...record, permissionMode: normalized, childPermissionLimit };
     if (from === normalized) {
-      if (record.isDelegationChild && !interrupted && this.resolvePending(stage, record, actor)) {
+      if (childPermissionLimit !== record.childPermissionLimit) writeJson(join(effective.dir, 'local.json'), updated);
+      if (record.isDelegationChild && !interrupted && this.resolvePending(stage, updated, actor)) {
         this.notifySessionChange(stage.id, { immediate: true });
       }
       return { from };
     }
     if (interrupted) {
-      writeJson(join(effective.dir, 'local.json'), { ...record, permissionMode: normalized });
+      writeJson(join(effective.dir, 'local.json'), updated);
       this.sessionCache.delete(stage.id);
       this.notifySessionChange(stage.id, { immediate: true });
       return { from };
@@ -9803,9 +9828,9 @@ export class LocalStageExecutor implements StageExecutor {
       const claudeTargetMode = record.isDelegationChild && normalized === 'bypassPermissions' ? 'default' : normalized;
       seq = this.inbox(stage).send(nextSeq => claudeModeLine(nextSeq, claudeTargetMode), { kind: 'permission_mode', actor, text: normalized });
     }
-    writeJson(join(this.dir(stage), 'local.json'), { ...record, permissionMode: normalized });
+    writeJson(join(this.dir(stage), 'local.json'), updated);
     this.sessionCache.delete(stage.id);
-    this.resolvePending(stage, { ...record, permissionMode: normalized }, actor);
+    this.resolvePending(stage, updated, actor);
     this.notifySessionChange(stage.id, { immediate: true });
     return { from, ...(seq !== undefined ? { seq } : {}) };
   }
@@ -9816,13 +9841,14 @@ export class LocalStageExecutor implements StageExecutor {
     const effective = this.effectiveAttempt(stage);
     const record = effective?.record;
     if (!effective || !record) return;
-    const normalized = normalizePermissionMode(record.engine, mode);
+    const requested = normalizePermissionMode(record.engine, mode);
     const authority = this.delegationHooks?.childAuthority?.(stage.id);
-    if (authority && authority.permission !== normalized) return;
+    if (authority && authority.permission !== requested) return;
     if (live.available && record.sessionId) {
-      await this.setPermissionMode(stage, normalized, actor);
+      await this.setPermissionMode(stage, requested, actor);
       return;
     }
+    const normalized = capDelegationPermission(record.childPermissionLimit, requested);
     const from = coerceStoredPermissionMode(record.permissionMode ?? defaultPermissionModeForEngine(record.engine));
     if (from !== normalized) {
       writeJson(join(effective.dir, 'local.json'), { ...record, permissionMode: normalized });

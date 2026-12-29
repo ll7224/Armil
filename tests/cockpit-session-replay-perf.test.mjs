@@ -611,6 +611,64 @@ test('子会话初始化期间同步相同权限：审批实际变化才立即�
   assert.deepEqual(notifications, [[stage.id, { immediate: true }]]);
 });
 
+test('子进程切档回执滞后时，实时审批和恢复都跟主权限；手动收紧及主会话降档立即生效', async t => {
+  const { local, seed } = fixture(t);
+  const stage = makeStage({ agentId: 'claude' });
+  const { inbox, dir } = seed(stage, { engine: 'claude-code', record: {
+    isDelegationChild: true, managedDelegation: true, delegationMode: 'readonly', permissionMode: 'auto',
+  } });
+  let permission = 'bypassPermissions';
+  local.setDelegationHooks({ childAuthority: () => ({ permission, active: true, takenOver: false }),
+    onChildApprovalChanged() {} });
+  const record = () => JSON.parse(readFileSync(join(dir, 'local.json'), 'utf8'));
+  const ctx = () => local.approvalContext(stage, record());
+  const pending = () => local.resolvePending(stage, record(), 'core');
+  const add = id => inbox.recordRequest({ id, tool: 'Bash', input: { command: 'pnpm test' } });
+  add('upgrade');
+  assert.equal(ctx().permission, permission);
+  assert.equal(pending(), true);
+  await local.syncChildPermissionMode(stage, permission, 'core');
+  await local.setPermissionMode(stage, 'default', 'admin');
+  add('manual');
+  assert.equal(ctx().permission, 'default');
+  assert.equal(pending(), false);
+  await local.syncChildPermissionMode(stage, permission, 'core');
+  assert.equal(inbox.approvals().at(-1).status, 'pending', '不可把主动收紧当成滞后档位');
+  await local.setPermissionMode(stage, permission, 'admin');
+  assert.equal(inbox.approvals().at(-1).status, 'allowed');
+  permission = 'auto';
+  add('downgrade');
+  assert.equal(ctx().permission, 'auto');
+  assert.equal(pending(), false);
+  await assert.rejects(local.setPermissionMode(stage, 'bypassPermissions', 'admin'), /不能高于主会话/);
+});
+
+test('子会话恢复先追平跨块撤回与停轮，再按最新档位答复有效请求并更新进程镜像', async t => {
+  const { local, seed } = fixture(t);
+  const stage = makeStage();
+  const { dir, log, inbox } = seed(stage, { record: {
+    isDelegationChild: true, managedDelegation: true, delegationMode: 'readonly', permissionMode: 'default',
+    startedAt: new Date().toISOString(),
+  } });
+  local.setDelegationHooks({
+    childAuthority: () => ({ permission: 'bypassPermissions', active: true, takenOver: false }),
+    onChildApprovalChanged() {}, onChildRoundSettled() {},
+  });
+  const request = (id, turnId, command = 'pnpm test') => ({
+    method: 'item/commandExecution/requestApproval', id, params: { turnId, command },
+  });
+  writeFileSync(log, jsonl([
+    request(1, 'closed'), request(2, 'open'), { text: 'x'.repeat(270_000) },
+    completeTurn('closed'), { method: 'serverRequest/resolved', params: { requestId: 2 } },
+    request(3, 'open', '/bin/zsh -lc "node /tmp/check/verify.mjs"'), request(4, 'open', 'rm -rf src'),
+  ]));
+  t.mock.method(local, 'maybeParkIdle', async () => ({ result: { output: '' }, lastActivityAt: Date.now() }));
+  await local.follow({ stage, signal: new AbortController().signal });
+  assert.deepEqual(inbox.entries().filter(e => e.requestId).map(e => [e.requestId, e.allow]), [['3', true]]);
+  assert.deepEqual(inbox.approvals().map(a => [a.id, a.status]), [['4', 'pending']]);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'local.json'), 'utf8')).permissionMode, 'bypassPermissions');
+});
+
 async function* frames(response) {
   const decoder = new TextDecoder();
   const parser = new SseParser();

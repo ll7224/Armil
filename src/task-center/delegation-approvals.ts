@@ -17,6 +17,7 @@ export interface ChildAuthority {
   active: boolean;
   takenOver: boolean;
   writeFiles?: string[];
+  verificationDir?: string;
 }
 
 export interface ApprovalContext {
@@ -136,23 +137,21 @@ function decision(request: ProtocolApproval, ctx: ApprovalContext) {
   if (request.unsupported) return { action: 'reject' } as const;
   const child = ctx.child;
   const questions = questionsOf(request);
-  const full = ctx.permission === 'bypassPermissions' && (!child || child.permission === 'bypassPermissions');
+  const full = ctx.permission === 'bypassPermissions' && (!child || (child.permission === 'bypassPermissions' && !child.takenOver));
   if (request.safetyHits?.length) return { action: 'wait' } as const;
   if (questions.length || (child && request.tool === 'AskUserQuestion')) {
-    return full && child && !child.takenOver && !questions.some(q => q.isSecret)
+    return full && child && !questions.some(q => q.isSecret)
       ? { action: 'skip' } as const : { action: 'wait' } as const;
   }
   if (child) {
-    const bypassNonHighRisk = full && !child.takenOver && !child.writeFiles?.length;
     const safetyHits = evaluateChildSafetyRedlines(request, {
       engine: ctx.engine,
       mode: child.mode,
       worktree: ctx.worktree,
       cwd: ctx.cwd,
       writeFiles: child.writeFiles,
-      allowReadonlyOutsideWorktree: full && !child.takenOver,
-      allowVerificationScratch: full && !child.takenOver,
-      bypassNonHighRisk,
+      verificationDir: child.verificationDir,
+      permissionMode: full ? 'bypassPermissions' : 'default',
       protectedDirs: ctx.protectedDirs,
       allowedReadonlyDirs: ctx.allowedReadonlyDirs,
     });
@@ -198,11 +197,11 @@ export function receiveApproval(inbox: AttemptInbox, request: ProtocolApproval, 
   return false;
 }
 
-/** 老卡片可能没有 safetyHits，或是在更严格档位/旧规则下缓存的非高危 safetyHits；无方案文件白名单约束且切到全量时按最新规则重新过红线，避免历史误拦永久卡死。 */
+/** 全量下按原始参数重评历史卡。绑定具体文件的旧命中不能因方案变化而事后获批。 */
 export function resolvePendingApprovals(inbox: AttemptInbox, ctx: ApprovalContext, actor: string): boolean {
   if (ctx.permission !== 'bypassPermissions' || ctx.child?.active === false || inbox.closed() || inbox.exited()) return false;
   let changed = false;
-  const canReevaluateStaleHits = Boolean(ctx.child && !ctx.child.takenOver && !ctx.child.writeFiles?.length);
+  const canReevaluateStaleHits = ctx.child?.permission === 'bypassPermissions' && !ctx.child.takenOver && !ctx.child.writeFiles?.length;
   for (const request of inbox.approvals()) {
     if (request.status !== 'pending') continue;
     const reevaluated = canReevaluateStaleHits ? { ...request, safetyHits: undefined } : request;

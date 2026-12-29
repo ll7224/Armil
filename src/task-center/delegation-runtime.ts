@@ -4,8 +4,8 @@
  */
 import { execFileSync } from 'node:child_process';
 import type { AgentConfig } from './config.js';
-import { validWritePlan, writePlanOf } from './delegation-permissions.js';
-import { capDelegationPermission, collaborationPolicySignature, isTerminalDelegationStatus, type DelegationPendingApproval, type DelegationRecord } from './delegation.js';
+import { delegationVerificationDir, validWritePlan, writePlanOf } from './delegation-permissions.js';
+import { collaborationPolicySignature, isTerminalDelegationStatus, type DelegationPendingApproval, type DelegationRecord } from './delegation.js';
 import { buildTurnRoutingStamp } from './collab-router.js';
 import { buildParentCollaborationHint, buildTurnCollaborationDirective } from './delegation-briefing.js';
 import {
@@ -16,7 +16,7 @@ import {
 import { stageLogPath } from './stage-logs.js';
 import { buildHandoffBriefing } from './handoff-briefing.js';
 import type { LocalDelegationHooks, LocalStageExecutor } from './local-executor.js';
-import { coerceStoredPermissionMode, defaultPermissionModeForEngine } from './permission.js';
+import { coerceStoredPermissionMode, defaultPermissionModeForEngine, type UnifiedCockpitPermissionMode } from './permission.js';
 import { isSessionModelEngine } from './session-model.js';
 import { childFailure } from './delegation-outcome.js';
 import type { TaskStore, WorkItem } from './store.js';
@@ -405,11 +405,22 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
   const hooks: LocalDelegationHooks = {
     childAuthority(stageId) {
       const d = store.getDelegationByChildStage(stageId);
-      if (!d) return;
+      if (!d) {
+        // 兼容旧版直接创建的只读子工作项。v3 换线后丢失绑定的旧执行不能复活。
+        const stage = store.getStageTask(stageId);
+        const parentId = stage && store.getWorkItem(stage.workItemId)?.parentWorkItemId;
+        if (!parentId) return;
+        const item = store.getWorkItem(parentId);
+        const parent = item && store.listStageTasks(parentId)[0];
+        if (!parent || item.collaboration?.version === 3) return { permission: 'default', active: false, takenOver: false };
+        const permission = executor.sessionPermissionMode?.(parent) ?? coerceStoredPermissionMode(item.permissionMode);
+        return { permission, active: true, takenOver: false };
+      }
       const parent = store.getStageTask(d.parentStageId);
-      const current = parent && executor.sessionPermissionMode?.(parent);
       const t = d.task;
-      let permission = capDelegationPermission(d.effectivePermissionMode, current ?? d.effectivePermissionMode);
+      // 委派档位是主档位的持久化镜像，不是第二道审批开关。切档写入和子进程同步之间以主会话为准。
+      let permission: UnifiedCockpitPermissionMode = parent ? executor.sessionPermissionMode?.(parent)
+        ?? coerceStoredPermissionMode(store.getWorkItem(d.parentWorkItemId)?.permissionMode) : 'default';
       let writeFiles: string[] | undefined;
       const binding = writePlanOf(d);
       if (binding) {
@@ -419,7 +430,7 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
         else writeFiles = lifecycle?.plan?.subtasks.find(s => s.id === binding.subtaskId)?.files ?? d.focusFiles;
       }
       return {
-        permission, writeFiles, takenOver: t?.owner === 'user',
+        permission, writeFiles, verificationDir: delegationVerificationDir(d.id), takenOver: t?.owner === 'user',
         active: (d.status === 'running' || d.status === 'waiting_approval' || d.status === 'queued')
           && d.startApprovalStatus !== 'pending' && !t?.stopping && !t?.stopped && !t?.waived,
       };

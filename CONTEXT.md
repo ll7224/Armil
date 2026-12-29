@@ -56,7 +56,7 @@
 ## 驾驶舱自主协作与主从子会话（CD-01～CD-06）
 
 - **自主协作（Session Collaboration）**：本机驾驶舱主会话按需开启的能力（`work_items.collaboration_json`），允许主 Agent 通过零网络 File-Box 轻 CLI（`yanshi-collab`）在 Claude Code / Codex / `agy` 之间自主委派子任务并接收回传结果，不污染用户配置目录。
-- **协作子会话（Delegation Child Session）**：由主会话委派产生的隐藏 `template='session'` 子工作项（`parent_work_item_id` 指向主会话），共享父会话工作区，机械强制嵌套深度 = 1（不注入协作环境），权限随主会话切换，不高于主会话当前档位；默认 `readonly`（同轮最多并发 3 个），支持串行互斥 `write` 与 `--continue <delegationId>` 原生会话复检续接。
+- **协作子会话（Delegation Child Session）**：主会话委派的隐藏 `template='session'` 子工作项（`parent_work_item_id` 指向主会话）。共享工作区，不注入协作环境，嵌套深度 = 1。启动、审批和恢复时都继承主会话当前档位，用户单独收紧或接管优先。默认 `readonly`（同轮并发最多 3 个），支持串行互斥 `write` 与 `--continue <delegationId>` 复检续接。全量下，验证脚本和夹具可在本委派专用临时目录内跨轮复用、清理，不改变仓库写入范围。
 - **File-Box IPC**：建立在父会话控制目录（`collab-ipc`，权限 `0700`）内的原子文件（`.req.json` / `.res.json` + 每尝试随机 `nonce`）通信通道，穿透 Codex `workspace-write` 沙箱无网络限制并统一支持三引擎。
 - **非阻塞唤醒屏障（Wakeup Barrier）**：主会话发起委派后即结束本轮不占线程；核心等待父轮结束且本批全部活跃子任务进入终态后，在 SQLite 事务内按 `delivered_to_parent=0` 原子认领一次并自动唤醒父会话（兼容休眠与核心重启幂等恢复）。
 - **只读越权检测（Readonly Breach Detection）**：子任务执行前后分别采集工作区 Git tree 快照（`beforeTree` / `afterTree`）；若 `readonly` 子任务产生任何文件改动，记录 `readonlyBreachFiles` 并在主区、右侧分屏及父回传中标红预警。
