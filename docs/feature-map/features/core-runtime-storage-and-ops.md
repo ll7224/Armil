@@ -114,6 +114,7 @@ specs:
 
 ## 6. 活坑记录（Gotchas）
 
+- **握手和 `/health` 随项目数变慢** → `setup.view()` 会逐仓库同步调用 Git 获取远端展示名 → 运行时自省只用 `setup.isRestartRequired()` 校验配置版本；设置页才构造展示数据（`tests/sidecar-core-bootstrap.test.mjs`）。
 - **增量编译残留** → `tsc` 不会删除已移除模块的 JS。Sidecar 只打包当前 `src` 对应产物；运行 `pnpm desktop:bundle-core` 后再跑 `tests/sidecar-core-bootstrap.test.mjs`，核验清单、冷启动与真实 PTY。
 
 - **调度器未 `start()` 却自动跑完阶段，或接口新增方法击穿测试假执行器** → `controlWorkItem` 末尾无条件调用 `fill()` 且测试假执行器未同步补方法 → 立即补位只在 `start()` 后（`timer` 已设）才触发；新增执行器方法须同步补齐测试假执行器并跑完整 `tests/*.test.mjs`。

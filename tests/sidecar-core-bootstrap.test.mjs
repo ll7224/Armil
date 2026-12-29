@@ -132,6 +132,7 @@ async function runSidecarEndToEnd({ nodeBin, mainJs, tokenCliJs, envPath }) {
   const dataDir = join(root, 'data');
   const worktreeDir = join(root, 'worktrees');
   const sampleProjectDir = join(root, 'my-new-project');
+  const gitTrace = join(root, 'git.trace');
   mkdirSync(dataDir, { recursive: true });
   mkdirSync(worktreeDir, { recursive: true });
   mkdirSync(sampleProjectDir, { recursive: true });
@@ -159,6 +160,7 @@ async function runSidecarEndToEnd({ nodeBin, mainJs, tokenCliJs, envPath }) {
     env: {
       HOME: process.env.HOME ?? root,
       PATH: envPath,
+      GIT_TRACE: gitTrace,
       TASK_CENTER_CONFIG: configPath,
       ARMIL_MANAGED_BY: 'sidecar',
       ARMIL_LISTEN_PORT: String(port),
@@ -201,6 +203,7 @@ async function runSidecarEndToEnd({ nodeBin, mainJs, tokenCliJs, envPath }) {
     assert.equal(health.runtime?.managedBy, 'sidecar');
     assert.equal(health.runtime?.canSelfRestart, true);
     assert.equal(health.runtime?.pid, child.pid);
+    assert.equal(health.runtime?.configRestartRequired, false);
 
     // 2. 使用引导令牌调用 /whoami 验证管理员身份
     const whoRes = await fetch(`http://127.0.0.1:${port}/api/v1/auth/whoami`, {
@@ -230,6 +233,20 @@ async function runSidecarEndToEnd({ nodeBin, mainJs, tokenCliJs, envPath }) {
     assert.equal(cockpitRes.status, 200);
     const cockpitSnap = await cockpitRes.json();
     assert.ok(cockpitSnap.projects.some(p => p.id === addBody.results[0].project.id));
+
+    // 运行时自省只需判断配置变更，不能为每个本地项目同步探测 Git 远端。
+    const gitInit = spawnSync('git', ['init', '-q', sampleProjectDir], { env: { HOME: root, PATH: envPath } });
+    assert.equal(gitInit.status, 0);
+    writeFileSync(gitTrace, '');
+    writeFileSync(configPath, readFileSync(configPath, 'utf8') + '\n');
+    const changed = await fetch(`http://127.0.0.1:${port}/api/v1/health`);
+    assert.equal((await changed.json()).runtime.configRestartRequired, true);
+    assert.doesNotMatch(readFileSync(gitTrace, 'utf8'), /remote get-url origin/);
+    const setup = await fetch(`http://127.0.0.1:${port}/api/v1/setup`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal((await setup.json()).restartRequired, true);
+    assert.match(readFileSync(gitTrace, 'utf8'), /remote get-url origin/, '设置页仍探测仓库展示名');
 
     // 4. P1-08 回归：给 rotate --all --output-file 传无效相对路径或已存在目录时，必须失败回滚且原管理员令牌依然有效！
     for (const badOut of ['relative-bad.tmp', root]) {
@@ -876,7 +893,7 @@ test('CR-05 (P0-01 Path C): LiveBoard 断线重连守卫与 restartAndWaitForCor
   assert.deepEqual(reboundOutcome, { outcome: 'rebound', baseUrl: 'http://127.0.0.1:17420' });
 });
 
-test('CR-05 (P0-03 / P0-01 Path A / P1-02 / P1-06 / P1-07): 真实 main.ts boot() 覆盖空白冷启动、钥匙串拒绝、深链竞态、重叠启动与保存失败提示', async () => {
+test('CR-05 (P0-03 / P0-01 Path A / P1-02 / P1-06 / P1-07): 真实 main.ts boot() 覆盖空白冷启动、钥匙串拒绝、深链竞态、重叠启动与保存失败提示', async t => {
   const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { url: 'http://localhost/' });
   const prevGlobals = {
     window: globalThis.window,
@@ -918,13 +935,14 @@ test('CR-05 (P0-03 / P0-01 Path A / P1-02 / P1-06 / P1-07): 真实 main.ts boot(
       const mem = makeMemoryStorage();
       const callLog = [];
       let mountedHostContext = null;
+      let snapshotMs = 21_000;
       const registry = new HostRegistry({
         storage: mem.storage,
         loadToken: async a => { callLog.push(`reg.load:${a}`); return undefined; },
         saveToken: async a => { callLog.push(`reg.save:${a}`); },
         deleteToken: async a => { callLog.push(`reg.delete:${a}`); },
       });
-      globalThis.fetch = async url => {
+      globalThis.fetch = async (url, init) => {
         if (String(url).endsWith('/api/v1/health')) {
           return Response.json({ ok: true, hostId: 'host_fresh_sc', capabilities: { multiHost: true }, runtime: { managedBy: 'sidecar', pid: 5001, coreVersion: '1.0.0', schemaVersion: 72 } });
         }
@@ -932,6 +950,8 @@ test('CR-05 (P0-03 / P0-01 Path A / P1-02 / P1-06 / P1-07): 真实 main.ts boot(
           return Response.json({ kind: 'admin', actor: 'owner', hostId: 'host_fresh_sc', hostName: '本机 Mac', protocolVersion: 2 });
         }
         if (String(url).includes('/api/v1/cockpit')) {
+          t.mock.timers.tick(snapshotMs);
+          init.signal.throwIfAborted();
           return Response.json({ projects: [], items: [], agents: [], latestEventSeq: 0 });
         }
         throw new Error(`unexpected fetch ${url}`);
@@ -966,6 +986,8 @@ test('CR-05 (P0-03 / P0-01 Path A / P1-02 / P1-06 / P1-07): 真实 main.ts boot(
           return { start: async () => {}, stop: () => {}, focusTask: () => {}, showHostNotice: () => {} };
         },
       });
+      // 已验明身份的内置核心读取首屏不应受 5 秒回环握手计时器影响，但也不能无限等待。
+      t.mock.timers.enable({ apis: ['setTimeout'] });
       await runtime.boot();
       assert.equal(callLog.filter(c => c === 'ensure_sidecar_core').length, 1, `P0-03: fresh boot must invoke ensure_sidecar_core once, got ${callLog}`);
       assert.equal(callLog.includes('stop_sidecar_core'), false, 'P0-03: fresh boot must not stop sidecar');
@@ -976,6 +998,11 @@ test('CR-05 (P0-03 / P0-01 Path A / P1-02 / P1-06 / P1-07): 真实 main.ts boot(
       assert.equal(mountedHostContext.sidecarKeychainUnsaved, true, 'P1-07: keychainSaved=false must propagate to Cockpit UI');
       await mountedHostContext.onRetrySaveSidecarToken();
       assert.ok(callLog.includes('retry_save_sidecar_token'));
+      snapshotMs = 31_000;
+      await runtime.openSidecarCore();
+      assert.match(root.querySelector('.host-recovery-detail')?.textContent ?? '', /读取驾驶舱超时/);
+      assert.equal(callLog.filter(c => c === 'stop_sidecar_core').length, 1);
+      t.mock.timers.reset();
       runtime.stop();
     }
 

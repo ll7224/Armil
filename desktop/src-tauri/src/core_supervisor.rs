@@ -33,7 +33,8 @@ const DEFAULT_PORT: u16 = 7420;
 const FALLBACK_PORT_START: u16 = 17420;
 const FALLBACK_PORT_END: u16 = 17460;
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
-const STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+// 就绪文件与首次 /health 共用一次冷启动预算；普通状态查询和凭据验证不延长。
+const STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(40);
 const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_RAPID_CRASHES: usize = 5;
 const RAPID_CRASH_WINDOW: Duration = Duration::from_secs(60);
@@ -1145,7 +1146,7 @@ fn verify_owned_running_process(
     if assert_verified_sidecar_owner(pid, port, start).is_err() {
         return None;
     }
-    let health = probe_health(port).ok()?;
+    let health = probe_health(port, None).ok()?;
     if health.ok && health.managed_by.as_deref() == Some("sidecar") && health.pid == Some(pid) {
         Some(health)
     } else {
@@ -1608,9 +1609,12 @@ fn wait_for_verified_ready(
 ) -> Result<(ReadyHandshake, HealthSnapshot), String> {
     let expected_pid = child.id();
     let deadline = Instant::now() + STARTUP_WAIT_TIMEOUT;
+    let cancelled = || {
+        terminated.load(Ordering::SeqCst) || cancel_epoch.load(Ordering::SeqCst) != my_cancel_epoch
+    };
 
     while Instant::now() < deadline {
-        if terminated.load(Ordering::SeqCst) || cancel_epoch.load(Ordering::SeqCst) != my_cancel_epoch {
+        if cancelled() {
             return Err("SIDECAR_CANCELLED: 内置核心启动已取消".to_string());
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -1636,15 +1640,11 @@ fn wait_for_verified_ready(
                 return Err("内置核心实例归属校验失败（nonce/pid/port/dataDir 不匹配）".to_string());
             }
 
-            let health = probe_health(expected_port)?;
-            if !(health.ok
-                && health.managed_by.as_deref() == Some("sidecar")
-                && health.pid == Some(expected_pid))
-            {
-                return Err(format!(
-                    "127.0.0.1:{expected_port} 的健康探针 PID 与新启动的内置核心不匹配，已中止连接"
-                ));
-            }
+            let startup = StartupProbe {
+                deadline,
+                cancelled: &cancelled,
+            };
+            let health = startup.verify_health(expected_port, expected_pid)?;
             return Ok((handshake, health));
         }
         thread::sleep(Duration::from_millis(100));
@@ -1688,7 +1688,7 @@ fn verified_probe_whoami(port: u16, pid: u32, start_time: &str, token: &str) -> 
         return WhoAmIResult::TransientError(err);
     }
     // 2. 在已建立到 127.0.0.1:<port> 的 TCP 连接上写入 Bearer 前再次实时复核，将 TOCTOU 窗口缩到最小
-    match http_get_loopback_with_check(port, "/api/v1/auth/whoami", Some(token), || {
+    match http_get_loopback_with_check(port, "/api/v1/auth/whoami", Some(token), None, || {
         assert_verified_sidecar_owner(pid, port, start_time)
     }) {
         Ok((status, body)) => classify_whoami_response(status, &body),
@@ -1839,8 +1839,40 @@ fn delete_keychain_token(account: &str) -> Result<(), String> {
     }
 }
 
-fn probe_health(port: u16) -> Result<HealthSnapshot, String> {
-    let (status, body) = http_get_loopback(port, "/api/v1/health", None)?;
+struct StartupProbe<'a> {
+    deadline: Instant,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl StartupProbe<'_> {
+    fn verify_health(&self, port: u16, expected_pid: u32) -> Result<HealthSnapshot, String> {
+        let health = probe_health(port, Some(self))?;
+        if !health.ok
+            || health.managed_by.as_deref() != Some("sidecar")
+            || health.pid != Some(expected_pid)
+        {
+            return Err(format!(
+                "127.0.0.1:{port} 的健康探针 PID 与新启动的内置核心不匹配，已中止连接"
+            ));
+        }
+        Ok(health)
+    }
+
+    fn remaining(&self) -> Result<Duration, String> {
+        if (self.cancelled)() {
+            return Err("SIDECAR_CANCELLED: 内置核心启动已取消".to_string());
+        }
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("等待内置核心 /api/v1/health 响应超时".to_string());
+        }
+        Ok(left)
+    }
+}
+
+fn probe_health(port: u16, startup: Option<&StartupProbe<'_>>) -> Result<HealthSnapshot, String> {
+    let (status, body) =
+        http_get_loopback_with_check(port, "/api/v1/health", None, startup, || Ok(()))?;
     if status != 200 {
         return Err(format!("/api/v1/health 返回 HTTP {status}"));
     }
@@ -1912,24 +1944,26 @@ fn classify_whoami_response(status: u16, body: &str) -> WhoAmIResult {
 }
 
 /// 零第三方依赖本机回环 HTTP/1.1 GET（支持 Content-Length 与 chunked）
-fn http_get_loopback(port: u16, path: &str, bearer: Option<&str>) -> Result<(u16, String), String> {
-    http_get_loopback_with_check(port, path, bearer, || Ok(()))
-}
-
 fn http_get_loopback_with_check(
     port: u16,
     path: &str,
     bearer: Option<&str>,
+    startup: Option<&StartupProbe<'_>>,
     pre_write_check: impl FnOnce() -> Result<(), String>,
 ) -> Result<(u16, String), String> {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
+    let limit = |timeout: Duration| match startup {
+        Some(wait) => wait.remaining().map(|left| left.min(timeout)),
+        None => Ok(timeout),
+    };
+    let mut stream = TcpStream::connect_timeout(&addr, limit(Duration::from_millis(800))?)
         .map_err(|e| format!("连接 127.0.0.1:{port} 失败：{e}"))?;
     if stream.peer_addr().ok() != Some(addr) {
         return Err(format!("TCP 对端地址非预期的 127.0.0.1:{port}"));
     }
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(3000)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
+    stream
+        .set_write_timeout(Some(limit(Duration::from_secs(1))?))
+        .map_err(|e| format!("设置 HTTP 写入超时失败：{e}"))?;
 
     // 已建连且写入任何请求头/Bearer 前执行最后一次进程与 IPv4 监听归属复核（P0-02）
     pre_write_check()?;
@@ -1947,7 +1981,16 @@ fn http_get_loopback_with_check(
 
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
+    // 启动期间分段等待同一响应，保留已读字节；既不重发请求，也不阻塞切机或退出。
+    let read_slice = if startup.is_some() {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_secs(3)
+    };
     loop {
+        stream
+            .set_read_timeout(Some(limit(read_slice)?))
+            .map_err(|e| format!("设置 HTTP 读取超时失败：{e}"))?;
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -1957,10 +2000,16 @@ fn http_get_loopback_with_check(
                 raw.extend_from_slice(&buf[..n]);
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if startup.is_some() && matches!(
+                e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) => continue,
             Err(e) => return Err(format!("读取 HTTP 响应失败：{e}")),
         }
     }
 
+    if let Some(wait) = startup {
+        wait.remaining()?;
+    }
     parse_http_response(&raw)
 }
 
@@ -2584,6 +2633,73 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    fn startup_with_test_health(delay: Duration, reported_pid: u32) -> Result<HealthSnapshot, String> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let (mut socket, _) = listener.accept().unwrap();
+            drop(listener);
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut lines = BufReader::new(&socket).lines();
+            assert_eq!(lines.next().unwrap().unwrap(), "GET /api/v1/health HTTP/1.1");
+            for line in lines {
+                let header = line.unwrap();
+                if header.is_empty() {
+                    break;
+                }
+                assert!(!header.starts_with("Authorization:"));
+            }
+            let body = serde_json::json!({
+                "ok": true, "runtime": {"managedBy": "sidecar", "pid": reported_pid}
+            });
+            write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").unwrap();
+            thread::sleep(delay);
+            write!(socket, "{body}").unwrap();
+        });
+        let startup = StartupProbe {
+            deadline: Instant::now() + Duration::from_secs(8),
+            cancelled: &|| false,
+        };
+        let result = startup.verify_health(port, 42);
+        server.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn startup_waits_for_slow_health_on_the_original_connection() {
+        // 响应头与正文之间超过常规 3 秒读超时，仍在启动总预算内。
+        let health = startup_with_test_health(Duration::from_millis(3500), 42).unwrap();
+        assert_eq!(health.pid, Some(42));
+    }
+
+    #[test]
+    fn startup_rejects_wrong_health_pid_without_retry() {
+        let error = startup_with_test_health(Duration::ZERO, 43).unwrap_err();
+        assert!(error.contains("健康探针 PID"), "{error}");
+    }
+
+    #[test]
+    fn stalled_startup_health_observes_deadline_and_cancellation() {
+        // 只监听、不响应；让已建连的读取跨过至少一个等待分片。
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let deadline = Instant::now() + Duration::from_millis(400);
+        let startup = StartupProbe { deadline, cancelled: &|| false };
+        let error = probe_health(port, Some(&startup)).unwrap_err();
+        assert!(error.contains("/api/v1/health 响应超时"), "{error}");
+        assert!(Instant::now() >= deadline);
+
+        let start = Instant::now();
+        let startup = StartupProbe {
+            deadline: start + Duration::from_secs(5),
+            cancelled: &|| start.elapsed() >= Duration::from_millis(100),
+        };
+        let error = probe_health(port, Some(&startup)).unwrap_err();
+        assert!(error.contains("SIDECAR_CANCELLED"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

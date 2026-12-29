@@ -58,7 +58,7 @@ export interface DesktopRuntimeDeps {
   retrySaveSidecarToken: () => Promise<void>;
   listenTaskLinkTargets: (onTarget: (target: TaskLinkTarget) => void) => Promise<void>;
   createClient: (baseUrl: string, token: string, options?: CoreClientOptions) => CoreClient;
-  /** 切换主机首连握手超时（毫秒）；未指定时本机回环默认 5000ms、远端 HTTPS 默认 12000ms */
+  /** 覆盖首连总超时（毫秒）。默认回环握手 5 秒、远端 12 秒；已核验的内置核心另给首屏 30 秒。 */
   connectTimeoutMs?: number;
   createCockpitApp?: (
     client: CoreClient,
@@ -552,10 +552,11 @@ export function createDesktopRuntime(
       ?? (isLoopbackEndpoint(profile.baseUrl).loopback ? 5_000 : 12_000);
     const connectAbort = new AbortController();
     let connectTimedOut = false;
-    let connectTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
+    const abortConnect = () => {
       connectTimedOut = true;
       connectAbort.abort();
-    }, connectTimeoutMs);
+    };
+    let connectTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(abortConnect, connectTimeoutMs);
     const clearConnectTimer = () => {
       if (connectTimer !== undefined) {
         clearTimeout(connectTimer);
@@ -753,7 +754,6 @@ export function createDesktopRuntime(
     const notificationTracker = new CockpitNotificationTracker(client.baseUrl, undefined, profile.hostId);
     const mount = document.createElement('div');
     mount.className = 'app-mount';
-    root.replaceChildren(mount);
 
     let navigation = 0;
 
@@ -800,11 +800,20 @@ export function createDesktopRuntime(
       const nav = ++navigation;
       app?.stop();
       app = undefined;
-      mount.innerHTML = `<main class="connect-room"><p role="status">正在读取 ${esc(displayHostLabel(profile))} 的驾驶舱…</p></main>`;
+      // 多项目冷启动要读取仓库状态。仅在托管进程及管理员身份均已确认后分开计时。
+      const verifiedSidecar = isSidecarTarget && options.sidecarPid !== undefined && whoami?.kind === 'admin';
+      if (verifiedSidecar && deps.connectTimeoutMs === undefined && !connectTimedOut) {
+        clearConnectTimer();
+        connectTimer = setTimeout(abortConnect, 30_000);
+      }
+      // 首屏就绪前保留原来的切机按钮；切离时仍由 disposeActiveClient 取消请求。
+      const loadingTitle = root.querySelector<HTMLElement>('.empty-title');
+      if (loadingTitle) loadingTitle.textContent = `正在读取 ${displayHostLabel(profile)} 的驾驶舱…`;
       try {
         const data = await client.cockpit(initialSignal, { history: 'summary', limit: 10, view: 'sidebar', archivedLimit: 20 });
         clearConnectTimer();
         if (generation !== openGeneration || nav !== navigation) return;
+        root.replaceChildren(mount);
         const hostContext: CockpitHostContext = {
           profile,
           connectionGeneration: generation,
@@ -891,7 +900,9 @@ export function createDesktopRuntime(
         if (generation !== openGeneration || nav !== navigation) return;
         const err = error as Error & { status?: number; code?: string };
         if (connectTimedOut || err.name === 'AbortError') {
-          renderHostRecovery(profile, 'offline', timeoutDetail);
+          renderHostRecovery(profile, 'offline', verifiedSidecar
+            ? '内置核心已通过身份验证，但读取驾驶舱超时。请重试或切换到其他主机。'
+            : timeoutDetail);
           return;
         }
         if (err instanceof AuthError || err.status === 401) {
