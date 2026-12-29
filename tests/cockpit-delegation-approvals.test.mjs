@@ -70,10 +70,23 @@ test('Claude 子会话：AskUserQuestion 不原样批准，ExitPlanMode、越界
   receiveApproval(inbox, claude('b', 'Bash', { command: 'git status' }), ctx);
   assert.equal(wire('b').response.response.behavior, 'allow');
   assert.equal(receiveApproval(inbox, claude('c', 'ExitPlanMode'), ctx), true);
+  assert.equal(receiveApproval(inbox, claude('unknown-command', 'Bash', {}), ctx), true);
   assert.equal(receiveApproval(inbox, claude('d', 'Edit', { file_path: '../outside.ts' }), ctx), true);
   ctx.child.mode = 'readonly';
   assert.equal(receiveApproval(inbox, claude('e', 'Write', { file_path: 'index.ts' }), ctx), true);
   assert.ok(inbox.approvals().every(a => a.safetyHits?.length));
+});
+
+test('人工接管期间普通工具也等用户决定，交还后只重评仍待决的请求', t => {
+  const { ctx, inbox, wire } = fixture(t, 'claude-stream', 'claude-code');
+  ctx.child.takenOver = true;
+  assert.equal(receiveApproval(inbox, claude('test', 'Bash', { command: 'pnpm test' }), ctx), true);
+  assert.equal(receiveApproval(inbox, claude('delete', 'Bash', { command: 'rm -rf dist' }), ctx), true);
+  assert.equal(resolvePendingApprovals(inbox, ctx, 'core'), false);
+  ctx.child.takenOver = false;
+  assert.equal(resolvePendingApprovals(inbox, ctx, 'core'), true);
+  assert.equal(wire('test').response.response.behavior, 'allow');
+  assert.deepEqual(inbox.approvals().filter(a => a.status === 'pending').map(a => a.id), ['delete']);
 });
 
 test('Pi/OMP 子会话：不代填输入、不选首项、不批准无工具上下文的确认', t => {
@@ -120,19 +133,22 @@ test('全量且已批文件有限：Shell 只自动放行可核对的范围内�
     ctx.child.writeFiles = ['src/validator.ts'];
     let id = 0;
     for (const [command, cwd] of [['git diff -- src/other.ts'], ['echo ok > src/validator.ts'],
+      ["/bin/zsh -lc 'git diff -- src/other.ts | head -20 && git status --short'"],
+      ['rtk grep -n check src/validator.ts | head -10'],
       ['touch src/validator.ts'], ['printf ok>>"validator.ts"', 'src']]) {
       assert.equal(receiveApproval(inbox, request(String(++id), { command, cwd }), ctx), false, engine + ': ' + command);
     }
-    assert.deepEqual(inbox.entries().map(e => e.allow), [true, true, true, true]);
+    assert.deepEqual(inbox.entries().map(e => e.allow), Array(6).fill(true));
     for (const [command, cwd] of [['echo no > src/other.ts'], ['echo no>src/other.ts'], ['touch src/other.ts'],
       ['tee src/validator.ts src/other.ts'], ['touch validator.ts', 'other'], ['cp src/validator.ts other.ts'],
+      ["/bin/zsh -lc 'git diff | tee src/other.ts'"], ['git diff && echo bad > src/other.ts'],
       ['git diff --output=other.ts'], ['touch "src/validator.ts>src/validator.ts"'], ['echo no > "$file"'], ['node script.js'], ['cd src && touch other.ts']]) {
       assert.equal(receiveApproval(inbox, request(String(++id), { command, cwd }), ctx), true, engine + ': ' + command);
     }
     assert.ok(inbox.approvals().every(a => a.safetyHits?.some(hit => hit.label === '方案写入范围')));
     inbox.recordRequest(request(String(++id), { command: 'touch src/other.ts' }));
     assert.equal(resolvePendingApprovals(inbox, ctx, 'core'), false);
-    assert.equal(inbox.entries().length, 4);
+    assert.equal(inbox.entries().length, 6);
   }
 });
 
@@ -331,6 +347,11 @@ test('全量放开下只读子会话执行 mktemp/heredoc 及 /tmp 验证命令�
   const engines = [
     ['claude-stream', 'claude-code', (id, command) => claude(String(id), 'Bash', { command })],
     ['codex-rpc', 'codex', (id, command) => codex(id, `/bin/zsh -lc ${shellSingleQuote(command)}`)],
+    ['pi-rpc', 'pi', (id, command) => pi(String(id), 'confirm', { name: 'bash', input: { command } })],
+    ['acp', 'gemini-cli', (id, command) => agyPermissionRequest(JSON.stringify({
+      method: 'session/request_permission', id, params: { toolCall: { title: 'Shell', kind: 'execute', rawInput: { command } },
+        options: [{ kind: 'allow_always', optionId: 'always' }, { kind: 'allow_once', optionId: 'once' }] },
+    }))],
     ['acp', 'agy', (id, command) => agyPermissionRequest(JSON.stringify({
       method: 'session/request_permission', id: String(id),
       params: { toolCall: { title: 'run_command', kind: 'execute', rawInput: { CommandLine: command } }, options: [{ kind: 'allow_once', optionId: 'once' }] },
@@ -343,11 +364,18 @@ test('全量放开下只读子会话执行 mktemp/heredoc 及 /tmp 验证命令�
     assert.equal(receiveApproval(inbox, makeReq(2, tmpLogCmd), ctx), false, `${engine}: /tmp 验证日志应自动放行`);
     assert.equal(receiveApproval(inbox, makeReq(5, tsxFixtureCmd), ctx), false, `${engine}: 含夹具与子进程的 tsx 验证脚本应自动放行`);
     assert.equal(receiveApproval(inbox, makeReq(8, perlAlarmPyCmd), ctx), false, `${engine}: macOS perl alarm 超时包装 python heredoc 应自动放行`);
-    assert.equal(inbox.entries().length, 4);
+    const crossTurnTmpCmd = 'export TMPDIR=/tmp/st04rt/tmp GIT_CEILING_DIRECTORIES=/tmp && for s in intent e2e; do echo "##### $s"; node --import tsx /tmp/st04rt/$s.mjs 2>&1 | rtk grep -v Experimental; done; node --import tsx /tmp/st04rt/retry.mjs "$PWD" 2>&1';
+    assert.equal(receiveApproval(inbox, makeReq(9, crossTurnTmpCmd), ctx), false, `${engine}: 跨轮 /tmp 临时验证脚本 + for 循环变量应自动放行`);
+    const generated = 'for f in src/index.ts tests/a.ts; do mkdir -p /tmp/verify/$(dirname "$f"); git show HEAD:$f > /tmp/verify/$f; done';
+    const comparison = 'diff <(node /tmp/verify/first.mjs | sort) <(node /tmp/verify/retry.mjs | sort)';
+    assert.equal(receiveApproval(inbox, makeReq(10, generated), ctx), false, engine);
+    assert.equal(receiveApproval(inbox, makeReq(11, comparison), ctx), false, engine);
+    assert.equal(inbox.entries().length, 7);
     assert.ok(inbox.entries().every(e => e.allow === true));
-    // 真实只读改仓、读凭据、破坏性 git 与读未创建 /tmp 文件仍必拦截
+    // 真实只读改仓、读凭据、破坏性 git 与执行未创建 /tmp shell 脚本仍必拦截
     assert.equal(receiveApproval(inbox, makeReq(3, 'echo hack > index.ts'), ctx), true, `${engine}: 只读改仓应拦截`);
-    assert.equal(receiveApproval(inbox, makeReq(4, 'cat /tmp/other-secret.txt'), ctx), true, `${engine}: 读外部 /tmp 应拦截`);
+    assert.equal(receiveApproval(inbox, makeReq(4, 'sh /tmp/unknown.sh'), ctx), true, `${engine}: 跨轮执行未知 /tmp shell 脚本应拦截`);
+    assert.equal(receiveApproval(inbox, makeReq(12, 'cat /tmp/other-secret.txt'), ctx), true, `${engine}: 读外部临时区凭据应拦截`);
     assert.equal(receiveApproval(inbox, makeReq(6, 'cat .env'), ctx), true, `${engine}: 直接读 .env 应拦截`);
     assert.equal(receiveApproval(inbox, makeReq(7, 'git reset --hard'), ctx), true, `${engine}: 破坏性 git 应拦截`);
     assert.ok(inbox.approvals().every(a => a.safetyHits?.length));

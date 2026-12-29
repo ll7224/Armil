@@ -562,6 +562,22 @@ test('切档落库后进程退出：重启只补启动普通写入，不能覆�
   }
 });
 
+test('切档写入主进程后核心退出：重启用主档位修正活跃委派，普通写仅启动一次', async t => {
+  const h = fixture(t);
+  const d = await h.start({ mode: 'write' });
+  assert.equal(d.startApprovalStatus, 'pending');
+  h.permission = 'bypassPermissions';
+  await h.restart();
+  assert.equal(h.get(d).effectivePermissionMode, h.permission);
+  assert.equal(h.store.getWorkItem(d.childWorkItemId).permissionMode, h.permission);
+  assert.equal(h.started.length, 1);
+  h.permission = 'default';
+  await h.restart();
+  assert.equal(h.get(d).effectivePermissionMode, 'default');
+  assert.equal(h.store.getWorkItem(d.childWorkItemId).permissionMode, 'default');
+  assert.equal(h.started.length, 1);
+});
+
 for (const scope of ['单项', '级联']) {
   for (const timing of ['延迟', '立即成功', '立即失败']) {
     test(`复检同步期间${scope}取消，停机回执${timing}也不能启动复检`, async t => {

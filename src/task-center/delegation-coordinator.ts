@@ -3189,8 +3189,22 @@ export class DelegationCoordinator {
   async reconcileOnStartup(): Promise<void> {
     const parentsToCheck = new Set<string>();
     const seenIds = new Set<string>();
+    // 主进程可能在切档成功、子任务镜像尚未更新之间退出。先按父会话对齐数据库，
+    // 工具请求仍由执行器追平撤回/停轮日志后重评，不能在这里抢答。
+    const active = this.store.listActiveDelegations();
+    const modes = new Map<string, UnifiedCockpitPermissionMode | undefined>();
+    const updated = new Map<string, DelegationRecord>();
+    for (const d of active) {
+      const parentId = d.parentWorkItemId;
+      if (updated.has(d.id)) continue;
+      if (!modes.has(parentId)) modes.set(parentId, this.runtime.getParentContext(parentId)?.parentPermissionMode);
+      const mode = modes.get(parentId);
+      if (mode && d.effectivePermissionMode !== mode) {
+        for (const child of this.store.syncChildDelegationsPermissionMode(parentId, mode)) updated.set(child.id, child);
+      }
+    }
     const candidates = [
-      ...this.store.listActiveDelegations(),
+      ...active.map(d => updated.get(d.id) ?? d),
       ...this.store.listUndeliveredDelegations(),
     ].filter(d => {
       if (seenIds.has(d.id)) return false;

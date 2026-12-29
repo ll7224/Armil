@@ -7,12 +7,18 @@
  * - 子 → 父汇总本批所有已终态子任务结论（上限 8,000 字/条，超长截断并附完整日志路径指针）、write 改动 stat 与 readonly 越权告警。
  */
 import type { BriefingFile } from './handoff-briefing.js';
+import { delegationVerificationDir } from './delegation-permissions.js';
 import { buildFullCycleParentHint } from './collaboration-v4.js';
 import type { DelegationMode, DelegationRecord, SessionCollaborationPolicy } from './delegation.js';
 
 export const DELEGATION_CALLBACK_CONCLUSION_MAX_CHARS = 8_000;
 const CHANGE_FILES_PREVIEW_LIMIT = 40;
 const childDecisions = '主会话全量放开时，授权范围内的执行细节请自行决定，不向用户询问方向。提问被跳过不代表获批，不要重复提问；确实受阻时说明证据、建议和缺少的决定，以「状态：等你回答」交回主会话。';
+
+function verificationHint(id: string): string[] {
+  const dir = delegationVerificationDir(id);
+  return dir ? [`- 主会话全量放开时，验证脚本和夹具请放在本任务专用目录 \`${dir}\` 的子目录（如 \`check/\`），按需创建、跨轮复用。只清理自己创建的子目录和文件，保留专用目录本身，不要清空公共临时目录。`] : [];
+}
 
 function formatFilesList(files: readonly BriefingFile[] | undefined): string {
   if (!files || files.length === 0) return '（当前工作区相对起点无文件改动）';
@@ -60,7 +66,8 @@ export function buildChildDelegationPrompt(input: ChildDelegationPromptInput): s
     input.mode === 'readonly'
       ? '- **只读硬约束**：严禁修改、新建、删除或格式化任何仓库文件，严禁执行 git commit/checkout/reset 等写操作；仅进行代码审查、问题定位、只读命令检查（如 diff、单测校验、类型检查），输出清晰可执行的问题清单与修复建议。'
       : '- **可写模式**：允许直接在当前工作区修改文件，请保持改动收敛并说明修改了哪些文件与验证结果。',
-    '- **绝对安全红线（未经用户明确批准严禁触发）**：① 严禁删除文件/目录或执行 `git reset --hard` / `git clean` / `git checkout --` 等破坏性历史操作；② 严禁修改当前工作区之外的路径、提权命令（`sudo`）或访问 `~/.ssh`、`~/.claude`、`~/.codex`、`~/.gemini`、`~/Library`、`/etc`、核心数据目录及工作区外隐藏目录（全量放开下仅允许对 `$HOME` 内非敏感、非隐藏路径做纯只读探查）；③ 严禁读取、打印或外传 `.env` / `*.env`、私钥（`id_rsa`/`*.pem`/`*.key`/`*.p8`）、凭据文件或敏感环境变量。',
+    ...verificationHint(input.delegationId),
+    '- **绝对安全红线（未经用户明确批准严禁触发）**：禁止执行 `git reset --hard`、`git clean`、`git checkout --` 等破坏性操作。除自建临时验证产物外，禁止删除文件或修改工作区外的路径。禁止提权、访问宿主核心数据和敏感配置、读取或外传 `.env`、私钥、凭据及敏感环境变量。全量放开时可只读查看用户目录下其他项目的非隐藏、非敏感文件。',
     `- ${childDecisions}`,
     '- 本子会话不允许再委派其他 Agent；完成任务后直接给出完整结论即可，底座会自动把结论回传给主会话。',
   ];
@@ -101,6 +108,7 @@ export function buildChildContinuePrompt(input: ChildContinuePromptInput): strin
     '',
     '## 本轮复检要求',
     input.instruction,
+    ...verificationHint(input.delegationId),
     childDecisions,
   ];
   if (input.mode === 'readonly') {

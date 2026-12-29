@@ -530,15 +530,13 @@ const PERMISSION_RANK: Record<UnifiedCockpitPermissionMode, number> = {
   bypassPermissions: 2,
 };
 
-/**
- * Q12 权限封顶：子会话权限取目标默认权限，但绝不高于父会话当前权限。
- */
+/** 子会话默认继承当前主档位。只有显式收紧的上限参与求交，不能把引擎默认值或旧镜像当成上限。 */
 export function capDelegationPermission(
-  targetDefault: UnifiedCockpitPermissionMode,
+  requestedLimit: UnifiedCockpitPermissionMode | undefined,
   parentCurrent: UnifiedCockpitPermissionMode,
 ): UnifiedCockpitPermissionMode {
-  return PERMISSION_RANK[targetDefault] <= PERMISSION_RANK[parentCurrent]
-    ? targetDefault
+  return requestedLimit && PERMISSION_RANK[requestedLimit] <= PERMISSION_RANK[parentCurrent]
+    ? requestedLimit
     : parentCurrent;
 }
 

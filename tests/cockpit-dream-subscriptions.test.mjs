@@ -18,7 +18,7 @@ import { CollabBrainStore } from '../src/task-center/collab-brain-store.ts';
 import { CollabDreamRunner } from '../src/task-center/collab-dream-runner.ts';
 import { DreamSubscriptions } from '../src/task-center/collab-dream-subscriptions.ts';
 
-function setup(t, engine = 'codex', getIdleStatus = () => ({ idle: true, idleMs: 3600_000 })) {
+function setup(t, engine = 'codex', getIdleStatus = () => ({ idle: true, idleMs: 3600_000 }), now = Date.now) {
   const dataDir = mkdtempSync(join(tmpdir(), 'armil-subscription-'));
   const home = join(dataDir, 'home');
   mkdirSync(home);
@@ -52,7 +52,7 @@ else emit({type:'result',result:reply,is_error:false,usage:{...usage,cache_read_
   const quotas = new Map();
   const pool = new AccountPoolSelector({registry, getQuota: (_,id) => quotas.get(id)});
   const subscriptions = new DreamSubscriptions({registry, pool, dataDir, hostEnv});
-  const store = new TaskStore(db), brain = new CollabBrainStore(db);
+  const store = new TaskStore(db), brain = new CollabBrainStore(db, now);
   const agents = [{id:'worker', role:'测试', engine, model:'mini', models:['mini','max'], capabilities:['develop']}];
   const executor = new LocalStageExecutor({dataDir,worktreeDir:dataDir,engineAccounts:registry,accountPool:pool,env:hostEnv});
   const runner = new CollabDreamRunner({brainStore:brain, subscriptions,
@@ -166,7 +166,8 @@ test('真实 HTTP → 项目授权路由 → 指定订阅 CLI → 运行账本�
 });
 
 test('按项目选可用订阅，自动跳过冷却、额度用尽和不允许轮换的账号；关闭或锁定丢失时不调用', async t => {
-  const {brain,runner,registry,account,quotas,episode,calls} = setup(t);
+  let now = Date.now();
+  const {brain,runner,registry,account,quotas,episode,calls} = setup(t, 'codex', undefined, () => now);
   const a = account('A'), b = account('B');
   const quota = usedPercent => ({windows:[{label:'5h',usedPercent}]});
   quotas.set(a.id,quota(74)); quotas.set(b.id,quota(5));
@@ -191,7 +192,10 @@ test('按项目选可用订阅，自动跳过冷却、额度用尽和不允许�
   await runner.runDreamNow({projectId:'p1'});
   assert.equal(calls().length,0);
   brain.updateSettings({reflectorRouteMode:'auto_cheapest',dailyMaxRuns:8});
-  episode('p2'); episode('p3');
+  // 自动复盘按 created_at 取最早项目；同毫秒写入时 SQLite 不保证按插入顺序返回。
+  episode('p2');
+  now++;
+  episode('p3');
   const run = await runner.maybeRunAutomaticDream();
   assert.equal(run.accountId,b.id);
   assert.equal(run.episodesAnalyzed,1);
