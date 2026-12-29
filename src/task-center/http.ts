@@ -193,6 +193,7 @@ export interface TaskCenterApiDeps {
     worktreeDefaults?: Partial<WorktreePolicySettings>;
     delegationCoordinator?: DelegationCoordinator;
     dreamReflector?: import('./collab-dream-runner.js').ReflectorModelInvoker;
+    dreamSubscriptions?: import('./collab-dream-subscriptions.js').DreamSubscriptions;
     registrySync?: AcpRegistrySyncService;
     cliInstaller?: CliInstallManager;
     cliUpdater?: CliUpdateManager;
@@ -986,8 +987,10 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
   let lastCockpitActiveMs = Date.now();
   const collabDreamRunner = new CollabDreamRunner({
     brainStore: collabBrainStore,
-    listAvailableRoutes: () => {
+    subscriptions: deps.cockpit?.dreamSubscriptions,
+    listAvailableRoutes: projectId => {
       if (!delegationCoordinator) return [];
+      if (projectId) return getCockpitProjectSet().has(projectId) ? delegationCoordinator.routesForProject(projectId) : [];
       const seen = new Map<string, import('./collaboration-v3.js').Route>();
       for (const pid of getCockpitProjectIds()) {
         for (const r of delegationCoordinator.routesForProject(pid)) {
@@ -1005,7 +1008,9 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         const st = store.listStageTasks(w.id)[0];
         if (!st || st.status !== 'claimed') return false;
         try {
-          return deps.cockpit?.executor.session(st).state === 'running';
+          const session = deps.cockpit?.executor.session(st);
+          if (session?.lastActivityAt) lastCockpitActiveMs = Math.max(lastCockpitActiveMs, Date.parse(session.lastActivityAt) || 0);
+          return session?.state === 'running';
         } catch { return false; }
       });
       if (running) {

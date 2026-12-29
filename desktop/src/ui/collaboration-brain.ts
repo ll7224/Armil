@@ -12,7 +12,7 @@ import type { CollabBrainRule, CollabRouteStat } from '../../../src/task-center/
 import type { CoreClient } from '../api.js';
 import { engineLabel } from '../cockpit.js';
 import { clock, esc, tokenCount } from './dom.js';
-import { agentEngineClass, agentEngineIcon } from './icons.js';
+import { agentEngineClass, agentEngineIcon, OPEN_ICONS } from './icons.js';
 
 export type CollabTimelineView = 'timeline' | 'brain';
 export interface BrainStatus { tone: 'ok' | 'error'; text: string }
@@ -129,7 +129,7 @@ function effortsOf(routes: readonly Route[], agentId: string, model: string): st
   return [...new Set(efforts)].sort((a, b) => routeEffortRank(a) - routeEffortRank(b));
 }
 
-/** 指定反思模型：核心只按 Agent + 模型 + 强度匹配，账号不同的组合合并为一项 */
+/** 旧版反思器没有账号维度，保留原有模型选择协议。 */
 function reflectorPickerHtml(brain: CollabBrainOverview, loaded: readonly Route[] | undefined, off: string): string {
   const routes = loaded ?? [];
   const { reflectorAgentId: agentId = '', reflectorModel: model = 'default', reflectorEffort: effort } = brain.settings;
@@ -151,6 +151,42 @@ function reflectorPickerHtml(brain: CollabBrainOverview, loaded: readonly Route[
     ${efforts.length > 1 ? `<label class="wb-brain-row"><span>推理强度</span><select ${act('effort')}${off}>${effort ? '' : '<option value="" selected disabled>未指定</option>'}${efforts.map(e => `<option value="${esc(e)}"${e === effort ? ' selected' : ''}>${esc(e)}</option>`).join('')}</select></label>` : ''}`;
 }
 
+function subscriptionPickerHtml(brain: CollabBrainOverview, off: string): string {
+  const { settings, subscriptionRoutes: routes = [], selectedReflectorRouteId } = brain;
+  const selected = routes.find(r => r.id === selectedReflectorRouteId);
+  const mode = settings.dreamUseSubscriptions ? settings.reflectorRouteMode : 'local';
+  const button = (key: string, name: string) =>
+    `<button type="button" class="seg-item" ${act('mode', key, 'subscription')} aria-pressed="${mode === key}"${off}>${name}</button>`;
+  const modes = `<div class="wb-brain-row"><span>反思方式</span><div class="seg wb-brain-seg" role="group" aria-label="反思方式">${button('local', '仅本地')}${button('auto_cheapest', '自动选订阅')}${button('pinned', '手动指定')}</div></div>`;
+  const note = (text: string) => `<p class="wb-brain-note" data-brain-source>${esc(text)}</p>`;
+  if (mode === 'local') return modes + note('仅在本机整理，不消耗订阅额度。');
+  if (!brain.modelReflectorAvailable) {
+    return modes + `<p class="wb-brain-note" data-brain-local-only>当前项目暂无可用订阅，仅在本机整理。 <button type="button" class="wb-brain-btn is-accent" data-open-engines-view="all"${off}>Agent 接入中心</button></p>`;
+  }
+  const accountName = (r: Route) => `${r.name} · ${r.accountLabel}`;
+  const usage = '反思时会将脱敏的协作记录发送给模型，消耗订阅额度。';
+  if (mode === 'auto_cheapest') {
+    if (!selected) return modes + note('暂无可自动使用的订阅，可手动指定账号或仅在本机整理。');
+    return modes + note(`${settings.dreamEnabled ? '当前首选' : '开启后首选'}：${accountName(selected)} · ${modelText(selected.model)}`) + note(usage);
+  }
+
+  const { reflectorAccountId, reflectorAgentId, reflectorModel, reflectorEffort } = settings;
+  const active = routes.filter(r => r.agentId === reflectorAgentId && r.accountId === reflectorAccountId);
+  const row = (label: string, action: string, choices: Map<string, string>, value?: string, missing = '请选择') =>
+    `<label class="wb-brain-row wb-brain-picker"><span>${label}</span><select ${act(action)}${off}>${value && choices.has(value) ? '' : `<option value="" disabled selected>${esc(missing)}</option>`}${[...choices].map(([key, text]) =>
+      `<option value="${esc(key)}"${key === value ? ' selected' : ''}>${esc(text)}</option>`).join('')}</select><span class="wb-brain-caret">${OPEN_ICONS.down}</span></label>`;
+  const accountKey = (r: Route) => JSON.stringify([r.agentId, r.accountId]);
+  const accounts = new Map(routes.filter(r => !r.unavailable).map(r => [accountKey(r), accountName(r)]));
+  const ready = active.filter(r => !r.unavailable);
+  const models = new Map(ready.map(r => [JSON.stringify([r.agentId, r.model, r.accountId]), modelText(r.model)]));
+  const efforts = effortsOf(ready, reflectorAgentId ?? '', reflectorModel ?? '');
+  return modes
+    + row('订阅账号', 'account', accounts, ready.length ? accountKey(ready[0]) : undefined, reflectorAccountId ? '原账号不可用' : '请选择')
+    + (ready.length ? row('反思模型', 'route', models, JSON.stringify([reflectorAgentId, reflectorModel, ready[0].accountId])) : '')
+    + (efforts.length ? row('推理强度', 'effort', new Map(efforts.map(e => [e, e])), reflectorEffort ?? selected?.effort) : '')
+    + note(selected ? usage : reflectorAccountId ? '未匹配到指定订阅，当前仅在本机整理。' : '选定订阅账号前，仅在本机整理。');
+}
+
 function dreamSectionHtml(brain: CollabBrainOverview, opts: CollabBrainWorkbenchOptions, off: string): string {
   const { settings, todayUsage: today } = brain;
   const toggle = (key: 'adaptiveRoutingEnabled' | 'fastLoopEnabled' | 'dreamEnabled', label: string) =>
@@ -167,9 +203,12 @@ function dreamSectionHtml(brain: CollabBrainOverview, opts: CollabBrainWorkbench
       ${toggle('adaptiveRoutingEnabled', '自适应分档路由（L0～L3）')}
       ${toggle('fastLoopEnabled', '快循环统计')}
       ${toggle('dreamEnabled', '后台反思 Dream Mode')}
+      ${opts.readOnly && settings.dreamUseSubscriptions !== undefined
+        ? `<div class="wb-brain-row"><span>反思方式</span><span>${!settings.dreamUseSubscriptions || !hasModel ? '仅本地' : settings.reflectorRouteMode === 'pinned' ? '手动指定' : '自动选订阅'}</span></div>`
+        : brain.subscriptionRoutes ? subscriptionPickerHtml(brain, off) : `
       ${hasModel ? '' : '<p class="wb-brain-note" data-brain-local-only>当前核心未接入外部反思模型，整理仅运行本地 0-Token 规则蒸馏。</p>'}
       <div class="wb-brain-row"><span>反思模型</span><div class="seg wb-brain-seg" role="group" aria-label="反思模型">${mode('auto_cheapest', '自动选最省')}${mode('pinned', '手动指定')}</div></div>
-      ${hasModel && settings.reflectorRouteMode === 'pinned' ? reflectorPickerHtml(brain, opts.routes, modelOff) : ''}
+      ${hasModel && settings.reflectorRouteMode === 'pinned' ? reflectorPickerHtml(brain, opts.routes, modelOff) : ''}`}
       ${settings.dreamEnabled ? `${number('dailyMaxRuns', '每日次数上限', 1, 20)}${number('dailyTokenBudget', '每日 Token 预算', 5_000, 1_000_000)}${number('idleMinutes', '空闲触发（分钟）', 1, 240)}` : ''}
     </div>
     <div class="wb-brain-foot">
@@ -262,9 +301,10 @@ function mutationHtml(m: CollabPolicyMutationRecord, opts: CollabBrainWorkbenchO
   </li>`;
 }
 
-function runHtml(run: CollabDreamRunRecord): string {
+function runHtml(run: CollabDreamRunRecord, routes?: readonly Route[]): string {
   const reported = run.inputTokens !== undefined || run.outputTokens !== undefined;
-  const picked = run.engine ? [engineLabel(run.engine), run.model && modelText(run.model), run.effort].filter(Boolean).join(' · ') : '';
+  const account = run.accountId && routes?.find(r => r.accountId === run.accountId)?.accountLabel;
+  const picked = run.engine ? [engineLabel(run.engine), account, run.model && modelText(run.model), run.effort].filter(Boolean).join(' · ') : '';
   const tokenText = reported
     ? `${tokenCount((run.inputTokens ?? 0) + (run.outputTokens ?? 0))} Token`
     : picked ? 'Token 未上报' : '本地蒸馏 · 0 Token';
@@ -284,7 +324,7 @@ function evolutionSectionHtml(brain: CollabBrainOverview, opts: CollabBrainWorkb
   const runs = brain.dreamRuns.slice(0, RECENT_RUNS);
   return `<section class="wb-brain-sec" data-brain-sec="evolution"><h3>进化记录</h3>
     <h4>策略版本</h4>${brain.mutations.length ? `<ul class="wb-brain-list">${brain.mutations.map(m => mutationHtml(m, opts, off)).join('')}</ul>` : '<p class="wb-brain-empty">暂无策略版本</p>'}
-    <h4>最近运行</h4>${runs.length ? `<ul class="wb-brain-list">${runs.map(runHtml).join('')}</ul>` : '<p class="wb-brain-empty">暂无运行记录</p>'}</section>`;
+    <h4>最近运行</h4>${runs.length ? `<ul class="wb-brain-list">${runs.map(run => runHtml(run, brain.subscriptionRoutes)).join('')}</ul>` : '<p class="wb-brain-empty">暂无运行记录</p>'}</section>`;
 }
 
 function maintainSectionHtml(opts: CollabBrainWorkbenchOptions, off: string): string {
@@ -335,21 +375,28 @@ const done = (text: string): BrainResult => ({ status: { tone: 'ok', text } });
 export function brainRequest(
   client: BrainClient,
   cmd: BrainCommand,
-  ctx: { projectId: string; routes: readonly Route[] },
+  ctx: { projectId: string; routes: readonly Route[]; subscriptionRoutes?: readonly Route[] },
 ): Promise<BrainResult> | undefined {
   const patch = (body: Parameters<BrainClient['patchCollaborationBrainSettings']>[0]) => client.patchCollaborationBrainSettings(body).then(() => ({}));
   switch (cmd.act) {
     case 'toggle': return patch({ [cmd.id]: cmd.value === 'true' });
     case 'number': return patch({ [cmd.id]: Number(cmd.value) });
-    case 'mode': return patch({ reflectorRouteMode: cmd.id === 'pinned' ? 'pinned' : 'auto_cheapest' });
+    case 'mode': return patch(cmd.id === 'local' ? { dreamUseSubscriptions: false } : {
+      ...(cmd.value === 'subscription' ? { dreamUseSubscriptions: true } : {}),
+      reflectorRouteMode: cmd.id === 'pinned' ? 'pinned' : 'auto_cheapest',
+    });
     case 'effort': return patch({ reflectorEffort: cmd.value });
+    case 'account':
     case 'route': {
-      const [agentId, model] = JSON.parse(cmd.value) as [string, string];
-      // 旧强度在新模型上可能不存在，核心匹配不到会退回该 Agent 的任意模型：换模型时一并改为最低强度
-      return patch({ reflectorRouteMode: 'pinned', reflectorAgentId: agentId, reflectorModel: model, reflectorEffort: effortsOf(ctx.routes, agentId, model)[0] ?? null });
+      const [agentId, value, account] = JSON.parse(cmd.value) as [string, string, string?];
+      const accountId = cmd.act === 'account' ? value : account;
+      const routes = accountId ? ctx.subscriptionRoutes?.filter(r => !r.unavailable && r.accountId === accountId && r.agentId === agentId) ?? [] : ctx.routes;
+      const model = cmd.act === 'account' ? routes[0]?.model : value;
+      if (!model || (accountId && !routes.some(r => r.model === model))) return undefined;
+      return patch({ reflectorRouteMode: 'pinned', reflectorAgentId: agentId, reflectorModel: model,
+        ...(accountId ? { reflectorAccountId: accountId } : {}), reflectorEffort: effortsOf(routes, agentId, model)[0] ?? null });
     }
-    // 与自动触发一致，整理全部待处理轨迹，和界面上的「待整理」条数对得上
-    case 'dream': return client.triggerCollaborationBrainDream().then(({ run }) => run.status === 'failed'
+    case 'dream': return client.triggerCollaborationBrainDream(ctx.subscriptionRoutes ? ctx.projectId : undefined).then(({ run }) => run.status === 'failed'
       ? { status: { tone: 'error', text: run.error || '整理失败' } }
       : done(run.summary || '整理完成'));
     case 'rule': return client.setCollaborationBrainRuleStatus(cmd.id, cmd.value as CollabBrainRule['status']).then(() => cmd.value === 'deleted' ? done('已删除规则') : {});

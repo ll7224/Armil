@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { openDatabase, LATEST_SCHEMA_VERSION } from '../src/task-center/db.ts';
+import { openDatabase, LATEST_SCHEMA_VERSION, MIGRATIONS } from '../src/task-center/db.ts';
 import { AdminTokenStore, DEVICE_TOKEN_PREFIX, isOwnerActor } from '../src/task-center/auth.ts';
 import { HostIdentityService, HostIdentityError } from '../src/task-center/host-identity.ts';
 import { HostKeepAwakeService } from '../src/task-center/host-keep-awake.ts';
@@ -63,33 +63,9 @@ test('MH-CORE-01: migration v72 preserves legacy devices, enforces joint (scope,
 
   // Simulate upgrading a real v71 database with existing active + revoked devices & pairing challenge
   const upgradeDbPath = join(dir, 'upgrade-v71.db');
-  const seed = openDatabase(upgradeDbPath).db;
-  // Downgrade tables to v71 shape and set user_version = 71 to prove real v71 -> v72 migration path
-  seed.exec('PRAGMA foreign_keys = OFF');
+  const seed = new DatabaseSync(upgradeDbPath);
+  for (const migration of MIGRATIONS.filter(m => m.version <= 71)) seed.exec(migration.sql);
   seed.exec(`
-    DROP INDEX IF EXISTS idx_device_tokens_active;
-    DROP TABLE device_tokens;
-    DROP TABLE pairing_challenges;
-    CREATE TABLE device_tokens (
-      id TEXT PRIMARY KEY,
-      device_name TEXT NOT NULL,
-      platform TEXT NOT NULL CHECK (platform IN ('ios', 'android', 'other')),
-      app_version TEXT NOT NULL DEFAULT '',
-      token_hash TEXT NOT NULL UNIQUE,
-      created_at TEXT NOT NULL,
-      last_seen_at TEXT,
-      revoked_at TEXT
-    );
-    CREATE INDEX idx_device_tokens_active ON device_tokens(revoked_at, created_at);
-    CREATE TABLE pairing_challenges (
-      id TEXT PRIMARY KEY,
-      code_hash TEXT NOT NULL UNIQUE,
-      endpoint_hint TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL,
-      expires_at TEXT NOT NULL,
-      consumed_at TEXT,
-      consumed_device_id TEXT REFERENCES device_tokens(id)
-    );
     INSERT INTO device_tokens (id, device_name, platform, app_version, token_hash, created_at, last_seen_at, revoked_at)
     VALUES
       ('dev_active_v71', 'iPhone 16', 'ios', '1.0.0', 'hash_active_1', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', NULL),

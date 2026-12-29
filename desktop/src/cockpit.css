@@ -8410,6 +8410,9 @@ button.session-user-fault-dot:disabled { opacity: 0.45; cursor: default; }
 .wb-brain-row > span { flex: 0 1 auto; min-width: 0; }
 .wb-brain-row select, .wb-brain-row input { min-width: 0; min-height: 36px; padding: 4px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--canvas); color: var(--text-primary); font: inherit; }
 .wb-brain-row select { flex: 0 1 320px; text-overflow: ellipsis; }
+.wb-brain-picker { position: relative; }
+.wb-brain-picker select { appearance: none; -webkit-appearance: none; padding-right: 40px; cursor: pointer; }
+.wb-brain-picker .wb-brain-caret { position: absolute; right: 8px; bottom: 10px; display: grid; place-items: center; width: 24px; height: 24px; color: var(--text-secondary); pointer-events: none; }
 .wb-brain-row input { flex: none; width: 120px; text-align: right; font-variant-numeric: tabular-nums; }
 .wb-brain-row :is(select, input):disabled { opacity: 0.48; }
 .wb-brain-switch { flex: none; width: 40px; height: 24px; padding: 4px; border: 0; border-radius: var(--radius-md); background: var(--done); }
@@ -8454,6 +8457,7 @@ button.session-user-fault-dot:disabled { opacity: 0.45; cursor: default; }
   .wb-brain-item { position: relative; flex-direction: column; gap: 8px; }
   .wb-brain-row:has(select, .wb-brain-seg) { flex-wrap: wrap; gap: 4px 16px; padding-block: 8px; }
   .wb-brain-row select { flex-basis: 100%; }
+  .wb-brain-picker .wb-brain-caret { bottom: 14px; }
   .wb-brain-table :is(th, td) { padding-left: 8px; }
 }
 /* 窄栏里未显现的操作不占行，显现时浮在该条右下角 */

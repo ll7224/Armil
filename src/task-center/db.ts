@@ -2284,6 +2284,17 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
         ON session_collaboration_decisions(chain_id, seq ASC);
     `,
   },
+  {
+    // v78：Dream 复用 Agent 接入中心的订阅账号，保留原有仅本地设置。
+    version: 78,
+    sql: `
+      ALTER TABLE collab_brain_settings ADD COLUMN dream_use_subscriptions INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE collab_brain_settings ADD COLUMN reflector_account_id TEXT;
+      ALTER TABLE collab_dream_runs ADD COLUMN account_id TEXT;
+      -- 旧核心开启 Dream 时承诺仅在本地整理，升级不能视为同意消耗订阅。
+      UPDATE collab_brain_settings SET dream_use_subscriptions = 0 WHERE dream_enabled = 1;
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */
