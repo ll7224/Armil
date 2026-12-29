@@ -197,6 +197,11 @@ export class SetupService {
     return { base, overlay, config, revision: setupRevision(this.configPath, overlay) };
   }
 
+  /** 握手和健康探针只校验配置，不构建设置页或逐个仓库调用 Git。 */
+  isRestartRequired(): boolean {
+    return this.current().revision !== this.initialRevision;
+  }
+
   view() {
     const { config, overlay, revision } = this.current();
     const configProjectIds = new Set(config.projects.map(project => project.id));

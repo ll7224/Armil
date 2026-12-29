@@ -486,7 +486,7 @@ const stopIntakeStoreSub = store.onEvents(() => {
 });
 
 const coreRuntime = createCoreRuntimeInspector({
-  isConfigRestartRequired: () => setup.view().restartRequired,
+  isConfigRestartRequired: () => setup.isRestartRequired(),
 });
 const engineCoordinator = nativeLocal && engineAccounts && cliScanner && cliUpdater && executor instanceof LocalStageExecutor
   ? new EngineLifecycleCoordinator({

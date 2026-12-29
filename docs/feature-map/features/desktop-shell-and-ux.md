@@ -111,6 +111,7 @@ specs:
 
 ## 6. 活坑记录
 
+- **切回本机报 os error 35 或首屏超时** → 慢响应被误判 → 握手与首探共用 40 秒，可取消；核验 PID 与管理员后首屏另限 30 秒（`sidecar-core-bootstrap`）。
 - **中宽窗打开工作台后空白** → 导航与分隔条隐藏后内容落入零宽列 → 折叠态只留一个内容格，WKWebView 以 1024px 宽复验。
 - **长会话跳动或被拉回底部** → WKWebView 不补偿占位变化，按离底距离回写 `scrollTop` 也会抢位置 → 由 `SessionLogScroll` 按滚轮/按键意图脱底并保持视口顶边锚点；离屏 `document.hidden` 不出帧，须用可见窗口实测（`tests/desktop-session-log-scroll.test.mjs`）。
 - **自签名证书重新构建仍每次弹钥匙串授权** → 无 Apple Team ID 时钥匙串按构建 `cdhash` 登记 `partition_id` → 用免费 Apple ID 在 Xcode 生成带 Team ID 的 `Apple Development` 证书签名，可用 `security dump-keychain -a` 核对 `partition_id`。
