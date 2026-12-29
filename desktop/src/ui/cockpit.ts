@@ -1290,12 +1290,6 @@ function roundAnswerHtml(round: SessionRound, showSpeaker: boolean, roundSpeaker
     : '';
 }
 
-function toolFailureSummary(round: SessionRound): string {
-  const failure = round.steps.find(step => step.status === 'failed' && step.kind !== 'reasoning' && step.kind !== 'text');
-  if (!failure) return '';
-  return compactLine([failure.name, failure.output?.trim()].filter(Boolean).join(' · '), 120);
-}
-
 function roundProcessHtml(
   round: SessionRound,
   processOpen: boolean,
@@ -1343,7 +1337,7 @@ function roundProcessHtml(
   const runningElapsedMs = Number.isFinite(effectiveStartMs) ? Math.max(0, Date.now() - effectiveStartMs) : 0;
   const showProcess = running || blocks.length > 0 || round.durationMs !== undefined || Boolean(speed);
   return showProcess
-    ? `<details class="session-process" data-turn="${round.number}"${processOpen ? ' open data-rendered-open="true"' : ''}><summary class="${running ? 'is-running' : ''}">${running ? `<span>正在运行</span> <span class="n" data-running-clock>${sessionDuration(runningElapsedMs)}</span>${speedHtml}<span class="session-idle-cue" data-running-idle hidden></span>` : round.durationMs !== undefined ? `<span>用时</span> <span class="n">${sessionDuration(round.durationMs)}</span>${speedHtml}` : speed ? speedHtml : '<span>执行过程</span>'}<span class="session-tool-failure">${esc(toolFailureSummary(round))}</span>${FLOW_ICONS.chevRight}</summary><div class="session-process-body">${blocksHtml}${thinkingHtml}${emptyRunningHtml || (!blocks.length && !thinkingLabel ? '<p class="setup-note" data-block-key="__no-tools__">这一轮没有工具调用记录。</p>' : '')}</div></details>`
+    ? `<details class="session-process" data-turn="${round.number}"${processOpen ? ' open data-rendered-open="true"' : ''}><summary class="${running ? 'is-running' : ''}">${running ? `<span>正在运行</span> <span class="n" data-running-clock>${sessionDuration(runningElapsedMs)}</span>${speedHtml}<span class="session-idle-cue" data-running-idle hidden></span>` : round.durationMs !== undefined ? `<span>用时</span> <span class="n">${sessionDuration(round.durationMs)}</span>${speedHtml}` : speed ? speedHtml : '<span>执行过程</span>'}${FLOW_ICONS.chevRight}</summary><div class="session-process-body">${blocksHtml}${thinkingHtml}${emptyRunningHtml || (!blocks.length && !thinkingLabel ? '<p class="setup-note" data-block-key="__no-tools__">这一轮没有工具调用记录。</p>' : '')}</div></details>`
     : '';
 }
 
@@ -9448,9 +9442,6 @@ export class CockpitApp {
       desiredChildren.push(created);
       mutated = true;
     } else {
-      const failure = existingProcess.querySelector<HTMLElement>(':scope > summary .session-tool-failure');
-      const reason = toolFailureSummary(round);
-      if (failure && failure.textContent !== reason) { failure.textContent = reason; mutated = true; }
       if (existingProcess.open !== opts.processOpen) {
         existingProcess.dataset.renderedOpen = opts.processOpen ? 'true' : 'false';
         existingProcess.open = opts.processOpen;
