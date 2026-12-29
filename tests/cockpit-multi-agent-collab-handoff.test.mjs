@@ -139,7 +139,7 @@ test('MA-03: stdio MCP collab server speaks MCP JSON-RPC over File-Box IPC and b
   assert.equal(okRes.get(1).result.serverInfo.name, 'armil-collab');
   const lifecycleTools = ['collab_plan', 'collab_plan_step', 'collab_deliver'];
   assert.deepEqual(okRes.get(2).result.tools.map(t => t.name), [
-    'collab_agents', 'collab_delegate', 'collab_continue', 'collab_status', 'collab_receipt', ...lifecycleTools,
+    'collab_agents', 'collab_delegate', 'collab_continue', 'collab_status', 'collab_decide', 'collab_receipt', ...lifecycleTools,
   ]);
   assert.equal(JSON.parse(okRes.get(3).result.content[0].text).data.agents[0].id, 'local-omp');
   assert.equal(JSON.parse(okRes.get(4).result.content[0].text).data.delegationId, 'del-99');

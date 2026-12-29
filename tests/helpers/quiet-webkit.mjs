@@ -100,7 +100,7 @@ async function run() {
     const box = el => el.getBoundingClientRect();
     const editor = find('#session-input-editor');
     const stop = find('[data-session-primary]');
-    const slot = find('[data-cv-open="review"]');
+    const slot = find('.session-switch-action');
     const stable = [box(stop).x, box(stop).top, box(log).bottom];
     log.focus({ preventScroll: true });
     await settle();
@@ -109,10 +109,10 @@ async function run() {
     const form = editor.closest('form');
     if (result.mouse && !form.matches(':hover') && !form.querySelector('[aria-expanded="true"]')) check(result.idle === '0', 'idle controls not quiet');
     editor.focus();
-    check(getComputedStyle(slot).opacity === '1' && getComputedStyle(find('.session-switch-action')).opacity === '1', 'controls missing on focus: ' + [document.hasFocus(), document.activeElement.id, editor.contentEditable, editor.matches(':focus-within'), getComputedStyle(slot).opacity, getComputedStyle(find('.session-switch-action')).opacity]);
+    check(getComputedStyle(slot).opacity === '1' && getComputedStyle(find('[data-cv-open="root"]')).opacity === '1', 'controls missing on focus: ' + [document.hasFocus(), document.activeElement.id, editor.contentEditable, editor.matches(':focus-within'), getComputedStyle(slot).opacity, getComputedStyle(find('[data-cv-open="root"]')).opacity]);
     check(stable.every((v, i) => v === [box(stop).x, box(stop).top, box(log).bottom][i]), 'controls shifted on focus');
     result.stable = stable;
-    for (const [selector, panel] of [['[data-cv-open="review"]', '[data-collab-popover="session"]'],
+    for (const [selector, panel] of [['[data-cv-open="root"]', '[data-collab-popover="session"]'],
       ['[data-permission-toggle="session"]','[data-permission-popover="session"]'], ['[data-session-switch-toggle]','[data-handoff-palette]']]) {
       const trigger = () => find(selector);
       trigger().focus(); trigger().click(); await settle();

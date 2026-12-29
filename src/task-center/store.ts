@@ -26,6 +26,10 @@ import type { CockpitPermissionMode, UnifiedCockpitPermissionMode } from './perm
 import { canInheritPendingStart, decideDelegationStart, validWritePlan, writePlanOf, type DelegationStart } from './delegation-permissions.js';
 import {
   normalizeCollaborationPolicy,
+  type CollaborationAgentChoice,
+  type CollaborationComplexity,
+  type CollaborationDecisionNode,
+  type CollaborationDecisionStage,
   type CollaborationReturnTarget,
   type CollaborationReviewerSpec,
   type CollaborationStrategy,
@@ -2692,6 +2696,113 @@ export class TaskStore {
       this.appendEvent('work_item.updated', { workItem: parent, collaborationOnly: true, ...(actor ? { actor } : {}) }, at);
     });
     return saved;
+  }
+
+  private toCollaborationDecision(row: Row): CollaborationDecisionNode {
+    const parseJson = <T>(raw: unknown): T | undefined => {
+      if (typeof raw !== 'string' || !raw) return undefined;
+      try { return JSON.parse(raw) as T; } catch { return undefined; }
+    };
+    const agentChoices = parseJson<CollaborationAgentChoice[]>(row.agent_choices_json);
+    const evidence = parseJson<string[]>(row.evidence_json);
+    return {
+      id: row.id as string,
+      chainId: row.chain_id as string,
+      parentWorkItemId: row.parent_work_item_id as string,
+      roundNumber: Number(row.round_number) || 1,
+      seq: Number(row.seq) || 1,
+      stage: row.stage as CollaborationDecisionStage,
+      decision: row.decision as string,
+      ...(row.complexity ? { complexity: row.complexity as CollaborationComplexity } : {}),
+      rationale: row.rationale as string,
+      ...(agentChoices?.length ? { agentChoices } : {}),
+      ...(evidence?.length ? { evidence } : {}),
+      ...(row.delegation_id ? { delegationId: row.delegation_id as string } : {}),
+      source: row.source === 'auto' ? 'auto' : 'model',
+      createdAt: row.created_at as string,
+    };
+  }
+
+  /** 事务内追加主 Agent 自主决策链路节点，并同事务落盘 work_item.updated(collaborationOnly) 事件 */
+  appendCollaborationDecision(input: {
+    id?: string;
+    chainId: string;
+    parentWorkItemId: string;
+    roundNumber: number;
+    stage: CollaborationDecisionStage;
+    decision: string;
+    complexity?: CollaborationComplexity;
+    rationale: string;
+    agentChoices?: CollaborationAgentChoice[];
+    evidence?: string[];
+    delegationId?: string;
+    source?: 'model' | 'auto';
+    createdAt?: string;
+  }): CollaborationDecisionNode {
+    const id = input.id || `dec_${randomUUID().slice(0, 12)}`;
+    const at = input.createdAt || new Date(this.now()).toISOString();
+    let saved!: CollaborationDecisionNode;
+    this.transaction(() => {
+      const parent = this.getWorkItem(input.parentWorkItemId);
+      if (!parent) throw new WorkItemControlError(404, '父会话不存在');
+      const maxRow = this.stmt(
+        'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM session_collaboration_decisions WHERE parent_work_item_id = ? AND chain_id = ?',
+      ).get(input.parentWorkItemId, input.chainId) as { max_seq: number } | undefined;
+      const seq = Number(maxRow?.max_seq ?? 0) + 1;
+      const source = input.source === 'auto' ? 'auto' : 'model';
+      const roundNumber = Math.max(1, Math.round(input.roundNumber || 1));
+      this.stmt(`
+        INSERT INTO session_collaboration_decisions (
+          id, chain_id, parent_work_item_id, round_number, seq, stage, decision,
+          complexity, rationale, agent_choices_json, evidence_json, delegation_id, source, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        id,
+        input.chainId,
+        input.parentWorkItemId,
+        roundNumber,
+        seq,
+        input.stage,
+        input.decision,
+        input.complexity ?? null,
+        input.rationale,
+        input.agentChoices?.length ? JSON.stringify(input.agentChoices) : null,
+        input.evidence?.length ? JSON.stringify(input.evidence) : null,
+        input.delegationId ?? null,
+        source,
+        at,
+      );
+      const row = this.stmt('SELECT * FROM session_collaboration_decisions WHERE id = ?').get(id) as Row;
+      saved = this.toCollaborationDecision(row);
+      this.appendEvent('work_item.updated', { workItem: parent, collaborationOnly: true }, at);
+    });
+    return saved;
+  }
+
+  /** 读取父会话（或指定协作链）的自主决策链路节点（按时间与序号正序，默认上限 120 条） */
+  listCollaborationDecisions(
+    parentWorkItemId: string,
+    opts?: { chainId?: string; limit?: number },
+  ): CollaborationDecisionNode[] {
+    const limit = Math.max(1, Math.min(200, opts?.limit ?? 120));
+    const rows = opts?.chainId
+      ? this.stmt(`
+          SELECT * FROM (
+            SELECT * FROM session_collaboration_decisions
+            WHERE parent_work_item_id = ? AND chain_id = ?
+            ORDER BY created_at DESC, seq DESC
+            LIMIT ?
+          ) ORDER BY created_at ASC, seq ASC
+        `).all(parentWorkItemId, opts.chainId, limit) as Row[]
+      : this.stmt(`
+          SELECT * FROM (
+            SELECT * FROM session_collaboration_decisions
+            WHERE parent_work_item_id = ?
+            ORDER BY created_at DESC, seq DESC
+            LIMIT ?
+          ) ORDER BY created_at ASC, seq ASC
+        `).all(parentWorkItemId, limit) as Row[];
+    return rows.map(r => this.toCollaborationDecision(r));
   }
 
   ensureDelegationChain(chainId: string, parentWorkItemId: string, maxLimit: number,

@@ -22,6 +22,48 @@ import type { SessionFaultKind } from './session.js';
 export const DELEGATION_MODES = ['readonly', 'write'] as const;
 export type DelegationMode = (typeof DELEGATION_MODES)[number];
 
+export const COLLABORATION_DECISION_STAGES = [
+  'assess',
+  'plan',
+  'delegate',
+  'execute',
+  'verify',
+  'deliver',
+  'skip',
+] as const;
+export type CollaborationDecisionStage = (typeof COLLABORATION_DECISION_STAGES)[number];
+
+export const COLLABORATION_COMPLEXITIES = ['simple', 'moderate', 'complex'] as const;
+export type CollaborationComplexity = (typeof COLLABORATION_COMPLEXITIES)[number];
+
+export interface CollaborationAgentChoice {
+  agentId: string;
+  agentName?: string;
+  engine?: string;
+  model?: string;
+  role?: string;
+  reason: string;
+  /** true 表示选中由该 Agent 承担；false 表示评估后放弃/不选 */
+  selected?: boolean;
+}
+
+export interface CollaborationDecisionNode {
+  id: string;
+  chainId: string;
+  parentWorkItemId: string;
+  roundNumber: number;
+  seq: number;
+  stage: CollaborationDecisionStage;
+  decision: string;
+  complexity?: CollaborationComplexity;
+  rationale: string;
+  agentChoices?: CollaborationAgentChoice[];
+  evidence?: string[];
+  delegationId?: string;
+  source: 'model' | 'auto';
+  createdAt: string;
+}
+
 export const COLLABORATION_STRATEGIES = ['auto', 'verify', 'dual_review'] as const;
 export type CollaborationStrategy = (typeof COLLABORATION_STRATEGIES)[number];
 
@@ -457,6 +499,8 @@ export interface SessionCollaborationState {
   blockedDelegationIds?: string[];
   pendingApprovals?: DelegationPendingApproval[];
   delegations: DelegationRecord[];
+  /** 主 Agent 自主决策链路节点（含任务研判、选人依据、验证与收口决策，供可视化展示） */
+  decisions?: CollaborationDecisionNode[];
   /** v4 全流程弹性闭环的当前链阶段、方案、子任务进度与交付报告 */
   lifecycle?: CollaborationLifecycleState;
   /** v5 当前链最新一轮的自适应协作路由摘要（L0～L3 与直通标记） */
@@ -503,7 +547,7 @@ export function capDelegationPermission(
  * 仅允许严格的单条 `yanshi-collab` 调用，彻底拒绝一切 shell 串联、管道、命令替换、重定向、换行或后台符。
  */
 const FORBIDDEN_SHELL_META = /[;&|`$<>()\r\n\\]/;
-const ALLOWED_SUBCOMMANDS = new Set(['delegate', 'agents', 'status', 'receipt', 'plan', 'plan-step', 'deliver']);
+const ALLOWED_SUBCOMMANDS = new Set(['delegate', 'agents', 'status', 'receipt', 'plan', 'plan-step', 'deliver', 'decide']);
 
 export function isSafeYanshiCollabCommand(
   commandLine: string | undefined,

@@ -1211,7 +1211,7 @@ function nonPathPatternArgIndices(tokens: string[], bin: string): Set<number> {
     }
     return skip;
   }
-  if (SCRIPT_DELETE_INTERPRETERS.has(bin)) {
+  if (SCRIPT_DELETE_INTERPRETERS.has(bin) || detectScriptRunnerBin(tokens)) {
     for (let i = 1; i < tokens.length; i++) {
       const t = tokens[i];
       if (t === '--') break;
@@ -2460,6 +2460,10 @@ export function evaluateChildSafetyRedlines(
     candidateCwds: readonly string[],
     opts?: { insideMktempDir?: boolean },
   ) => {
+    // 全量放开（bypassPermissions 且非人工接管）下不再对白名单验证脚本正文做正则扫描，
+    // 彻底避免测试夹具字符串（如 secrets.json / .env）、helper 临时清理或子进程验证触发误拦截；
+    // 顶层 shell / 文件工具硬红线与非全量（strict）模式的脚本正文检查仍完整保留。
+    if (allowVerificationScratch) return;
     const insideMktempDir = Boolean(opts?.insideMktempDir);
     if (SCRIPT_SUBPROCESS_RE.test(code)) {
       addHit({
@@ -2926,7 +2930,11 @@ export function evaluateChildSafetyRedlines(
           }
         }
       }
-      if (SCRIPT_DELETE_INTERPRETERS.has(bin) && SCRIPT_DELETE_RE.test(seg)) {
+      if (
+        SCRIPT_DELETE_INTERPRETERS.has(bin)
+        && SCRIPT_DELETE_RE.test(seg)
+        && !(allowVerificationScratch && SCRIPT_HEREDOC_INTERPRETERS.has(bin))
+      ) {
         const evalFlagIdx = args.findIndex(a => a === '-e' || a === '--eval' || a === '-c');
         const inlineCode = evalFlagIdx >= 0 ? args[evalFlagIdx + 1] : undefined;
         if (!inlineCode || !scriptDeletesOnlyVerifiedTempDir(inlineCode)) {
@@ -3023,7 +3031,14 @@ export function evaluateChildSafetyRedlines(
         for (const ac of aliasCmds) {
           inspectShellCommand(ac, depth + 1, currentCwds, false, nextInheritedHeredocs, scratch);
         }
-        if (gitDirOverride) {
+        const isScratchGitRepo = Boolean(
+          gitDirOverride
+          && (sub === 'init' ? isScratchWriteTarget(gitDirOverride, scratch) : isScratchReadOrExecTarget(gitDirOverride, scratch)),
+        );
+        if (isScratchGitRepo && gitDirOverride) {
+          recordScratchWrite(gitDirOverride, scratch, true);
+        }
+        if (gitDirOverride && !isScratchGitRepo) {
           checkSinglePath(gitDirOverride, seg, currentCwds, false);
         }
         const hasStaged = subArgs.includes('--staged') || subArgs.includes('-S');
@@ -3034,14 +3049,17 @@ export function evaluateChildSafetyRedlines(
           && !subArgs.some(a => a === '-b' || a === '-B' || a === '--orphan')
           && checkoutPositionals.length >= 2;
         if (
-          sub === 'rm'
-          || (sub === 'reset' && subArgs.some(a => a === '--hard' || a === '--merge'))
-          || (sub === 'clean' && subArgs.some(a => /^-[a-z]*f/i.test(a) || a === '--force'))
-          || (sub === 'checkout' && (subArgs.includes('--') || subArgs.includes('.') || checkoutForceFlag || isCheckoutRefPath))
-          || (sub === 'switch' && subArgs.some(a => a === '--discard-changes' || a === '--force' || /^-[a-zA-Z]*f[a-zA-Z]*$/.test(a)))
-          || (sub === 'restore' && (hasWorktree || !hasStaged))
-          || (sub === 'branch' && subArgs.includes('-D'))
-          || (sub === 'stash' && subArgs.some(a => a === 'drop' || a === 'clear'))
+          !isScratchGitRepo
+          && (
+            sub === 'rm'
+            || (sub === 'reset' && subArgs.some(a => a === '--hard' || a === '--merge'))
+            || (sub === 'clean' && subArgs.some(a => /^-[a-z]*f/i.test(a) || a === '--force'))
+            || (sub === 'checkout' && (subArgs.includes('--') || subArgs.includes('.') || checkoutForceFlag || isCheckoutRefPath))
+            || (sub === 'switch' && subArgs.some(a => a === '--discard-changes' || a === '--force' || /^-[a-zA-Z]*f[a-zA-Z]*$/.test(a)))
+            || (sub === 'restore' && (hasWorktree || !hasStaged))
+            || (sub === 'branch' && subArgs.includes('-D'))
+            || (sub === 'stash' && subArgs.some(a => a === 'drop' || a === 'clear'))
+          )
         ) {
           addHit({
             code: 'destructive_fs',
@@ -3050,7 +3068,7 @@ export function evaluateChildSafetyRedlines(
             matchedTarget: clipTarget(seg),
           });
         }
-        if (isReadonly && ['add', 'commit', 'checkout', 'switch', 'merge', 'rebase', 'cherry-pick', 'apply', 'reset', 'clean', 'restore', 'rm', 'stash', 'tag'].includes(sub)) {
+        if (!isScratchGitRepo && isReadonly && ['add', 'commit', 'checkout', 'switch', 'merge', 'rebase', 'cherry-pick', 'apply', 'reset', 'clean', 'restore', 'rm', 'stash', 'tag'].includes(sub)) {
           addHit({
             code: 'privilege_or_scope_breach',
             label: '只读越权',

@@ -680,7 +680,44 @@ test('全闭环只读验证零误拦：多行 mktemp+heredoc 测试脚本、/tmp
       'strict 模式下显式 /tmp 重定向应仍拦截',
     );
 
-    // 红队对抗反例：所有借临时目录/heredoc/正则/sed/awk 绕过红线的攻击必须继续拦截
+    // 截图-165814 真实复现：bypassPermissions 全量放开下，tsx 验证脚本含子进程、helper 清理及假凭据测试夹具全部零误拦；临时 git 仓亦放行
+    const screenshot165814TsxCmd = [
+      'T=$(mktemp -d)',
+      `cat <<'EOF' > "$T/st06.test.ts"`,
+      `import { execFileSync, spawnSync } from 'node:child_process';`,
+      `import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';`,
+      `import { tmpdir } from 'node:os';`,
+      `import { join } from 'node:path';`,
+      `const fixtures = ['secrets.json', 'secrets.yml', 'prod.env', '.env', 'a/.npmrc', 'id_rsa', 'x.pem'];`,
+      `const helperDir = mkdtempSync(join(tmpdir(), 'st06-'));`,
+      `writeFileSync(join(helperDir, 'case.json'), JSON.stringify(fixtures));`,
+      `execFileSync('git', ['init', helperDir]);`,
+      `spawnSync('node', ['-v']);`,
+      `rmSync(helperDir, { recursive: true, force: true });`,
+      `EOF`,
+      'pnpm exec tsx "$T/st06.test.ts"',
+      'rm -rf "$T"',
+    ].join('\n');
+    assert.deepEqual(evaluateChildSafetyRedlines({ tool: 'Bash', input: { command: screenshot165814TsxCmd } }, fullRoCtx), []);
+    assert.deepEqual(evaluateChildSafetyRedlines({ tool: 'Bash', input: { command: screenshot165814TsxCmd } }, fullWrCtx), []);
+    assert.ok(
+      evaluateChildSafetyRedlines({ tool: 'Bash', input: { command: screenshot165814TsxCmd } }, roCtx).length > 0,
+      'strict 模式下 tsx 脚本正文仍须触发脚本检查',
+    );
+    for (const bypassVerifyCmd of [
+      `pnpm exec tsx -e "const xs = ['secrets.json', '.env', 'id_rsa']; console.log(xs.length);"`,
+      `node -e "import('node:fs').then(fs => fs.rmSync('/tmp/v-1', { force: true }))"`,
+      `T=$(mktemp -d) && git -C "$T" init && git -C "$T" add . && git -C "$T" commit --allow-empty -m test && git -C "$T" reset --hard HEAD && rm -rf "$T"`,
+      `mkdir -p /tmp/armil-git-check && git -C /tmp/armil-git-check init && git -C /tmp/armil-git-check add . && git -C /tmp/armil-git-check commit --allow-empty -m ok`,
+    ]) {
+      assert.deepEqual(
+        evaluateChildSafetyRedlines({ tool: 'Bash', input: { command: bypassVerifyCmd } }, fullRoCtx),
+        [],
+        `全量放开下验证脚本/临时 git 仓不应误拦: ${bypassVerifyCmd}`,
+      );
+    }
+
+    // 红队对抗反例：所有顶层 shell / 文件工具硬红线在全量放开下必须继续拦截；脚本正文越权在 strict 模式下继续拦截
     const mustBlock = [
       // macOS CWD 落盘 mktemp、变量重赋值、子 shell 赋值、混入工作区目标、恶意 trap
       [fullRoCtx, 'T=$(mktemp -d ./local.XXXXXX); rm -rf "$T"'],
@@ -692,21 +729,23 @@ test('全闭环只读验证零误拦：多行 mktemp+heredoc 测试脚本、/tmp
       // $T 目录穿越与敏感凭据
       [fullRoCtx, "T=$(mktemp -d)\ncat <<'E' > \"$T/../../index.ts\"\nhack\nE"],
       [fullRoCtx, "T=$(mktemp -d)\ncat <<'E' > \"$T/.env\"\nSECRET=1\nE"],
-      // $T 内藏 shell / 破坏性 JS / 只读改仓 JS / 读凭据 / 读系统路径
+      // $T 内藏 shell 脚本（任何模式均拦截）；以及 strict 模式下脚本正文删仓/改仓/读凭据/读系统路径
       [fullRoCtx, "T=$(mktemp -d)\ncat <<'E' > \"$T/x.sh\"\nrm -rf dist\nE\nsh \"$T/x.sh\""],
-      [fullRoCtx, "T=$(mktemp -d)\ncat <<'E' > \"$T/a.test.mjs\"\nimport fs from 'node:fs';\nfs.rmSync('index.ts');\nE\nnode --test \"$T/a.test.mjs\""],
-      [fullRoCtx, "T=$(mktemp -d)\ncat <<'E' > \"$T/a.test.mjs\"\nimport fs from 'node:fs';\nfs.writeFileSync('index.ts', 'hack');\nE\nnode --test \"$T/a.test.mjs\""],
-      [fullRoCtx, "T=$(mktemp -d)\ncat <<'E' > \"$T/a.test.mjs\"\nimport fs from 'node:fs';\nfs.readFileSync('.env');\nE\nnode --test \"$T/a.test.mjs\""],
-      [fullRoCtx, "T=$(mktemp -d)\ncat <<'E' > \"$T/a.test.mjs\"\nimport fs from 'node:fs';\nfs.readFileSync('/etc/passwd');\nE\nnode --test \"$T/a.test.mjs\""],
-      // 读取未由本命令创建的 /tmp 文件、删除硬编码 /tmp、/tmp 穿越与凭据
+      [roCtx, "T=$(mktemp -d)\ncat <<'E' > \"$T/a.test.mjs\"\nimport fs from 'node:fs';\nfs.rmSync('index.ts');\nE\nnode --test \"$T/a.test.mjs\""],
+      [roCtx, "T=$(mktemp -d)\ncat <<'E' > \"$T/a.test.mjs\"\nimport fs from 'node:fs';\nfs.writeFileSync('index.ts', 'hack');\nE\nnode --test \"$T/a.test.mjs\""],
+      [roCtx, "T=$(mktemp -d)\ncat <<'E' > \"$T/a.test.mjs\"\nimport fs from 'node:fs';\nfs.readFileSync('.env');\nE\nnode --test \"$T/a.test.mjs\""],
+      [roCtx, "T=$(mktemp -d)\ncat <<'E' > \"$T/a.test.mjs\"\nimport fs from 'node:fs';\nfs.readFileSync('/etc/passwd');\nE\nnode --test \"$T/a.test.mjs\""],
+      // 读取未由本命令创建的 /tmp 文件、删除硬编码 /tmp、操作外部 /tmp git 仓、/tmp 穿越与凭据、git -c 注入
       [fullRoCtx, 'cat /tmp/other-app-secret.txt'],
       [fullRoCtx, 'rm -rf /tmp/other-app'],
+      [fullRoCtx, 'git -C /tmp/other-existing-repo reset --hard HEAD'],
+      [fullRoCtx, "T=$(mktemp -d) && git -C \"$T\" -c core.sshCommand='evil' init"],
       [fullRoCtx, 'echo hack > /tmp/../etc/passwd'],
       [fullRoCtx, 'echo hack > /tmp/.env'],
-      // 脚本内 mkdtemp 诱饵与 API 别名逃逸
-      [fullRoCtx, "node - <<'E'\nconst d = mkdtempSync(join(tmpdir(), 'v-'));\nfs.rmSync('index.ts');\nE"],
-      [fullRoCtx, "node - <<'E'\nconst d = mkdtempSync(join(tmpdir(), 'v-'));\nconst w = fs.writeFileSync;\nw('index.ts', 'hack');\nE"],
-      [fullRoCtx, "node - <<'E'\nconst d = mkdtempSync(join(tmpdir(), 'v-'));\nfs.rmSync(join(d, '../../index.ts'));\nE"],
+      // strict 模式下脚本内 mkdtemp 诱饵与 API 别名逃逸
+      [roCtx, "node - <<'E'\nconst d = mkdtempSync(join(tmpdir(), 'v-'));\nfs.rmSync('index.ts');\nE"],
+      [roCtx, "node - <<'E'\nconst d = mkdtempSync(join(tmpdir(), 'v-'));\nconst w = fs.writeFileSync;\nw('index.ts', 'hack');\nE"],
+      [roCtx, "node - <<'E'\nconst d = mkdtempSync(join(tmpdir(), 'v-'));\nfs.rmSync(join(d, '../../index.ts'));\nE"],
       // sed/awk 文件读写与执行、算术表达式后的真实重定向、未闭合 heredoc、非白名单 perl 管道 heredoc
       [fullRoCtx, "sed -n 'r /etc/passwd' index.ts"],
       [fullRoCtx, "sed -n 'w out.ts' index.ts"],

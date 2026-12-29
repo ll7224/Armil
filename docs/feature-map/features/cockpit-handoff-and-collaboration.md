@@ -64,6 +64,7 @@ touches:
       - collaboration_presets
       - collaboration_defaults
       - session_collaboration_lifecycles
+      - session_collaboration_decisions
   - file: desktop/src/ui/cockpit.ts
     anchors:
       - data-collab-control
@@ -109,10 +110,9 @@ specs:
 ## 1. 功能边界
 
 - **当前提供**：
-  - **跨会话转交**：封私有快照在新 worktree 开工（含 Local → Worktree），连未送达轮与附件。
-  - **本会话交接**：同 worktree 换 Agent，优先原生续接，降级 16K `handoff-briefing`，先经 `handoff-preflight`。
-  - **自主协作（v1～v3）**：File-Box CLI（`yanshi-collab.cjs`）与 stdio MCP（`yanshi-collab-mcp.cjs`）派发子会话（只读并发 3 / 可写互斥 / `--continue` / 非阻塞唤醒）；过程与交付正交，三层记账。
-  - **全流程（v4）**：默认 `standard`，`full_cycle` 支持单轮或持续；质疑+门控 → 串行 `plan-step` → 验收 `deliver`，共用 `plan-decision` 与 Push Relay。
+  - **跨会话转交**：私有快照新 worktree 开工（含 Local → Worktree），连未送达轮与附件。
+  - **本会话交接**：同 worktree 换 Agent，优先原生续接，降级 16K `handoff-briefing`，先过 `handoff-preflight`。
+  - **自主协作（v1～v4）**：File-Box CLI（`yanshi-collab.cjs`）与 stdio MCP（`yanshi-collab-mcp.cjs`）主模型自主研判、选人与委派（`decide` 决策链路、只读并发 3 / 可写互斥 / `--continue` / 非阻塞唤醒），兼容 `full_cycle` 方案门控与交付报告。
 - **明确不管**：不做固定岗位、递归委派、群聊投票或第 4 栏；v5 见 [cockpit-collaboration-brain.md](./cockpit-collaboration-brain.md)，工作台归 [cockpit-workbench-and-inputs.md](./cockpit-workbench-and-inputs.md)，引擎归 [cockpit-engines-and-accounts.md](./cockpit-engines-and-accounts.md)。
 
 ## 2. 架构不变量与防漂移红线
@@ -131,12 +131,12 @@ specs:
 - **桌面**：`session-switch.ts`、`ui/{delegation-ui,collaboration-*}.ts` → `cockpit.ts` 的 `data-collab-control`、`openDelegationTab`、`openCollabTimelineTab`；样式 `.wb-dlg`。
 - **API 路由**：`http.ts`（`handoffPreflightMatch`、`stageCollabMatch` 含 `plan-decision`、`stageDelegationsMatch`、`delegationMatch`、`/collaboration/{routes,defaults}`）与 `cockpit-engines-routes.ts`（`/cockpit/collaboration-presets`）。
 - **编排**：`handoff-*.ts`、`delegation-*.ts`、`collaboration-*.ts`、`collab-mcp-server.ts`、`native-subagents.ts`、`yanshi-collab*.cjs`。
-- **权限**：`delegation-permissions.ts` 管启动与复用；`delegation-approvals.ts` 管即时、切档与重放（含 `agy` `armil-collab` MCP 冲突校验与 `allow_once` 强检）；`delegation-safety.ts` 守四大红线（多行 Heredoc、同命令 `mktemp`/全量 `/tmp` 验证区、shell/`rtk`/`git` 解包，全量放行 `$HOME` 非隐藏纯只读）。全量方向题跳过，方案限文件时 Shell 写目标不明须确认。
-- **持久化**：SQLite `work_items`、`session_delegations`、`session_collaboration_chains`、`session_collaboration_lifecycles`（v73）、`collaboration_presets`、`collaboration_defaults`。
+- **权限**：`delegation-permissions.ts` 管启动与复用；`delegation-approvals.ts` 管即时、切档与重放（含 `agy` MCP 冲突校验与 `allow_once` 强检）；`delegation-safety.ts` 守四大红线（多行 Heredoc、同命令 `mktemp`/全量 `/tmp` 验证区及临时 `git` 仓，全量放开免扫白名单验证脚本正文但严守顶层 shell/文件红线）。全量方向题跳过，方案限文件时 Shell 写目标不明须确认。
+- **持久化**：SQLite `work_items`、`session_delegations`、`session_collaboration_chains`、`session_collaboration_lifecycles`（v73）、`session_collaboration_decisions`（v77 自主决策链路）、`collaboration_presets`、`collaboration_defaults`。
 
 ## 4. 运行时如何到达
 
-- **入口**：输入框左侧 `(头像) <Agent> │ ⇄ 交接`；点 `⇄ 协作` 弹 `data-collab-control` 配自主协作、全流程闭环与复核；高风险方案在主区审批并同步「等我」/ Push Relay；工作台看链路与进度。
+- **入口**：输入框左侧 `(头像) <Agent> │ ⇄ 交接` 与统一单按钮 `⇄ 自主协作`（内嵌复核偏好、故障接力、确认与上限）；右侧工作台可视化展示自主决策链路与子会话透视。
 
 ## 5. 如何驱动与验证
 

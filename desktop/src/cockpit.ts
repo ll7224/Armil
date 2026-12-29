@@ -1108,6 +1108,44 @@ export interface DelegationPendingApproval {
   createdAt: string;
 }
 
+export type CollaborationDecisionStage =
+  | 'assess'
+  | 'plan'
+  | 'delegate'
+  | 'execute'
+  | 'verify'
+  | 'deliver'
+  | 'skip';
+
+export type CollaborationComplexity = 'simple' | 'moderate' | 'complex';
+
+export interface CollaborationAgentChoice {
+  agentId: string;
+  agentName?: string;
+  engine?: string;
+  model?: string;
+  role?: string;
+  reason: string;
+  selected?: boolean;
+}
+
+export interface CollaborationDecisionNode {
+  id: string;
+  chainId: string;
+  parentWorkItemId: string;
+  roundNumber: number;
+  seq: number;
+  stage: CollaborationDecisionStage;
+  decision: string;
+  complexity?: CollaborationComplexity;
+  rationale: string;
+  agentChoices?: CollaborationAgentChoice[];
+  evidence?: string[];
+  delegationId?: string;
+  source: 'model' | 'auto';
+  createdAt: string;
+}
+
 export interface SessionCollaborationState {
   deliveryGap?: string;
   /** 缺口来自未处理完的发现时，核心点名的协作任务 ID（旧核心不返回） */
@@ -1124,6 +1162,7 @@ export interface SessionCollaborationState {
   blockedDelegationIds?: string[];
   pendingApprovals?: DelegationPendingApproval[];
   delegations: DelegationRecord[];
+  decisions?: CollaborationDecisionNode[];
   lifecycle?: CollaborationLifecycleState;
   envReady?: boolean;
   pendingRestartNotice?: string;

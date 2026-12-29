@@ -122,6 +122,7 @@ async function main() {
       usage: [
         'yanshi-collab agents',
         'yanshi-collab status [--id <delegationId>]',
+        'yanshi-collab decide (--json <JSON> | --stage <assess|plan|delegate|execute|verify|deliver|skip> --decision <结论> --rationale <依据> [--complexity <simple|moderate|complex>] [--choices <JSON数组>] [--evidence <逗号分隔或JSON数组>] [--delegation <delegationId>])',
         'yanshi-collab receipt --id <任务> --revision <版本> --run <工作轮> --attempt <尝试> --decision <adopted|rejected|pending> --evidence <证据位置；改写已有条目须与原记录逐字相同> --reason <决定依据> [--verification <验证结果>]',
         'yanshi-collab plan (--json <JSON> | --plan-file <路径> | --goal <目标> --subtasks <JSON数组> --risk <low|medium|high> [...])',
         'yanshi-collab plan-step --subtask <id> --status <pending|in_progress|done|blocked> [--verification <验证说明>] [--delegation <delegationId>] [--note <备注>]',
@@ -153,6 +154,70 @@ async function main() {
   if (sub === 'status') {
     const delegationId = typeof flags.id === 'string' ? flags.id.trim() : undefined;
     const res = await sendIpc(collabDir, nonce, stageId, 'status', delegationId ? { delegationId } : undefined, timeoutMs);
+    printJson(res, res.ok ? 0 : 1);
+  }
+
+  if (sub === 'decide') {
+    let payload;
+    if (typeof flags.json === 'string') {
+      try {
+        payload = JSON.parse(flags.json);
+      } catch (err) {
+        printJson({ ok: false, code: 'INVALID_JSON', error: `--json 不是合法 JSON：${err.message}` }, 1);
+      }
+    } else {
+      const stdinText = !flags.stage && !flags.decision ? readStdinIfPiped().trim() : '';
+      if (stdinText) {
+        try {
+          payload = JSON.parse(stdinText);
+        } catch (err) {
+          printJson({ ok: false, code: 'INVALID_JSON', error: `stdin 不是合法 JSON：${err.message}` }, 1);
+        }
+      } else {
+        let agentChoices;
+        if (typeof flags.choices === 'string') {
+          try {
+            agentChoices = JSON.parse(flags.choices);
+          } catch (err) {
+            printJson({ ok: false, code: 'INVALID_JSON', error: `--choices 不是合法 JSON：${err.message}` }, 1);
+          }
+        } else if (typeof flags.choose === 'string' && flags.choose.trim()) {
+          const colonIdx = flags.choose.indexOf(':');
+          if (colonIdx > 0) {
+            agentChoices = [{
+              agentId: flags.choose.slice(0, colonIdx).trim(),
+              reason: flags.choose.slice(colonIdx + 1).trim(),
+              selected: true,
+            }];
+          }
+        }
+        let evidence;
+        if (typeof flags.evidence === 'string' && flags.evidence.trim()) {
+          const rawEv = flags.evidence.trim();
+          if (rawEv.startsWith('[')) {
+            try {
+              evidence = JSON.parse(rawEv);
+            } catch (err) {
+              printJson({ ok: false, code: 'INVALID_JSON', error: `--evidence 不是合法 JSON：${err.message}` }, 1);
+            }
+          } else {
+            evidence = rawEv.split(',').map(s => s.trim()).filter(Boolean);
+          }
+        }
+        payload = {
+          stage: typeof flags.stage === 'string' ? flags.stage.trim() : 'assess',
+          decision: typeof flags.decision === 'string' ? flags.decision.trim() : '',
+          rationale: typeof flags.rationale === 'string'
+            ? flags.rationale.trim()
+            : (typeof flags.reason === 'string' ? flags.reason.trim() : ''),
+          ...(typeof flags.complexity === 'string' && flags.complexity.trim() ? { complexity: flags.complexity.trim() } : {}),
+          ...(Array.isArray(agentChoices) && agentChoices.length ? { agentChoices } : {}),
+          ...(Array.isArray(evidence) && evidence.length ? { evidence } : {}),
+          ...(typeof flags.delegation === 'string' && flags.delegation.trim() ? { delegationId: flags.delegation.trim() } : {}),
+        };
+      }
+    }
+    const res = await sendIpc(collabDir, nonce, stageId, 'decide', payload, timeoutMs);
     printJson(res, res.ok ? 0 : 1);
   }
 
@@ -328,7 +393,7 @@ async function main() {
     printJson(res, res.ok ? 0 : 1);
   }
 
-  printJson({ ok: false, code: 'UNKNOWN_SUBCOMMAND', error: `未知子命令：${sub}（支持 delegate | agents | status | receipt | plan | plan-step | deliver）` }, 1);
+  printJson({ ok: false, code: 'UNKNOWN_SUBCOMMAND', error: `未知子命令：${sub}（支持 delegate | decide | agents | status | receipt | plan | plan-step | deliver）` }, 1);
 }
 
 main().catch(err => {
