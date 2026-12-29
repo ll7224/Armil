@@ -1370,9 +1370,6 @@
 .session-flow-chevron { flex: none; opacity: 0.78; transition: transform 140ms var(--ease); }
 .session-process-body { margin-top: 12px; display: flex; flex-direction: column; gap: 16px; }
 .session-process > summary { max-width: 100%; flex-wrap: wrap; }
-.session-tool-failure:empty { display: none; }
-.session-tool-failure { overflow-wrap: anywhere; color: var(--stop); }
-.session-tool-failure:not(:empty)::before { content: '执行失败 · '; font-weight: 600; }
 .session-flow-row { min-height: 24px; }
 .session-process .session-flow-row .session-flow-icon.is-spin svg { animation: none; will-change: auto; }
 .session-process-text { color: var(--ink); }

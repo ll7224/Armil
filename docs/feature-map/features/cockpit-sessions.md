@@ -86,7 +86,7 @@ specs:
   - 增量回放与激活会话 SSE 流（`session.patch`/`session.snapshot`/`session.closed` + `asOf` 门控），首屏 10 轮 + 游标向前翻页。
   - 三档权限（`default`/`auto`/`bypassPermissions`）、会话级模型/强度/档位切换、缓存统计与 `/fork-summary`。
   - 终端交出（`elsewhere`）与终端轮次补读接回（含外部占用互斥）。
-- **明确不管**：引擎/账号池归 [cockpit-engines-and-accounts.md](./cockpit-engines-and-accounts.md)；项目/Worktree 归 [cockpit-projects-and-worktrees.md](./cockpit-projects-and-worktrees.md)；交接协作归 [cockpit-handoff-and-collaboration.md](./cockpit-handoff-and-collaboration.md)；目标模式归 [cockpit-goal-mode.md](./cockpit-goal-mode.md)。
+- **另见**：[引擎/账号池](./cockpit-engines-and-accounts.md)、[项目/Worktree](./cockpit-projects-and-worktrees.md)、[交接协作](./cockpit-handoff-and-collaboration.md)、[目标模式](./cockpit-goal-mode.md)。
 
 ## 2. 架构不变量与防漂移红线
 
@@ -119,8 +119,8 @@ specs:
 
 ## 6. 活坑记录
 
+- **误报整轮失败** → 工具错误仅在步骤内展示，轮次故障看 `round.error`（`desktop-quiet-rendering.test.mjs`）。
 - **父子流错序** → 关透视保留草稿和提交态；子流撤回后拦截父流旧卡，按请求时间区分同号新卡（`journey-ahead`）。
-
 - **运行中追加消息** → POST 在途保留乐观气泡，收到排队确认或 SSE 同一 `clientMessageId` 后移交引导条；斜杠菜单打开时 ⌥↩ 只换行。
 - **续租驱逐缓存、大输出阻塞与旧 GET 覆写新流** → `stage.updatedAt`/`project*` 不进回放键；输出写入即 Buffer 拷贝裁剪（运行中 128 KiB / 完成头 96 KiB 尾 32 KiB，豁免 agy 子代理回执）并剔除 `imageGeneration` 重复结果；前端同 `asOf.epoch` 按 `seq` 门控、流首帧后独占激活会话，加载/错误态入 `logKey`（`tests/cockpit-session-replay-perf.test.mjs`、`tests/desktop-cockpit-session-sync-dom.test.mjs`）。
 - **Claude `AskUserQuestion` 误渲染成 Codex 表单** → `questionsOf` 只认 `method === 'item/tool/requestUserInput'`（`tests/codex-cockpit.test.mjs`）。

@@ -477,6 +477,31 @@ test('write-start confirmation is visible, versioned and cannot reuse an older d
   assert.deepEqual(sent, [['d1', 2], ['d1', 3]]);
 });
 
+test('a failed read followed by a successful read stays in the tool details, not the running or settled summary', async t => {
+  const { app, root, feed, frame } = await fixture(t, 1);
+  const name = 'File desktop/src/ui/delegation-ui.ts';
+  const output = 'invalid line range: StartLine 1700 is greater than EndLine 350';
+  const round = { ...app.current.session.rounds[0], steps: [
+    { id: 'bad-range', kind: 'read', name, status: 'failed', output },
+    { id: 'valid-range', kind: 'read', name, status: 'ok', input: { StartLine: 780, EndLine: 960 } },
+    { id: 'progress', kind: 'text', name: 'text', text: '已读取文件。' },
+  ] };
+  const summary = () => root.querySelector('[data-session-log] .session-process > summary').textContent;
+  feed('', 'main', { round }); frame();
+  assert.match(summary(), /正在运行/);
+  assert.doesNotMatch(summary(), /失败|delegation-ui\.ts|invalid line range/);
+
+  feed('', 'main', { state: 'review', round: { ...round, state: 'review', durationMs: 192000, conclusion: '检查完成。' } });
+  frame();
+  assert.match(summary(), /用时/);
+  assert.doesNotMatch(summary(), /失败|delegation-ui\.ts|invalid line range/);
+  const step = root.querySelector('[data-step="bad-range"]');
+  assert.match(step.querySelector('summary').textContent, /失败/);
+  step.open = true;
+  step.dispatchEvent(new window.Event('toggle'));
+  assert.equal(step.querySelector('[data-session-output]').textContent, output);
+});
+
 test('quiet preview updates in place but an exception remains directly visible', async t => {
   const { root, app, delegation, feed, frame, counters } = await fixture(t);
   const summary = () => root.querySelector('[data-dlg-activity] > summary');
