@@ -297,3 +297,36 @@ test('Step 3 A2：agy 主会话自动放行 armil-collab MCP 与加固版 CLI（
   writeFileSync(join(repoPluginDir, 'mcp_config.json'), '{not json');
   assert.equal(hasAgyCollabMcpConflict(worktree, [fakeHome]), true);
 });
+
+test('全量放开下只读子会话执行 mktemp/heredoc 及 /tmp 验证命令自动放行不打断闭环，同时真实越权仍拦截', t => {
+  const mktempVerifyCmd = [
+    'T=$(mktemp -d)',
+    `cat <<'EOF' > "$T/a.test.mjs"`,
+    `const run = async (f, m) => f.post('/steward/mandates/'+m.id+'/verify', { ok: true });`,
+    `EOF`,
+    'node --test "$T/a.test.mjs"',
+    'rm -rf "$T"',
+  ].join('\n');
+  const tmpLogCmd = 'pnpm test > /tmp/armil-full-cycle-verify.log 2>&1 && tail -40 /tmp/armil-full-cycle-verify.log';
+  const shellSingleQuote = s => `'${s.replaceAll("'", "'\\''")}'`;
+  const engines = [
+    ['claude-stream', 'claude-code', (id, command) => claude(String(id), 'Bash', { command })],
+    ['codex-rpc', 'codex', (id, command) => codex(id, `/bin/zsh -lc ${shellSingleQuote(command)}`)],
+    ['acp', 'agy', (id, command) => agyPermissionRequest(JSON.stringify({
+      method: 'session/request_permission', id: String(id),
+      params: { toolCall: { title: 'run_command', kind: 'execute', rawInput: { CommandLine: command } }, options: [{ kind: 'allow_once', optionId: 'once' }] },
+    }))],
+  ];
+  for (const [protocol, engine, makeReq] of engines) {
+    const { ctx, inbox } = fixture(t, protocol, engine);
+    ctx.child.mode = 'readonly';
+    assert.equal(receiveApproval(inbox, makeReq(1, mktempVerifyCmd), ctx), false, `${engine}: mktemp+heredoc 验证应自动放行`);
+    assert.equal(receiveApproval(inbox, makeReq(2, tmpLogCmd), ctx), false, `${engine}: /tmp 验证日志应自动放行`);
+    assert.equal(inbox.entries().length, 2);
+    assert.ok(inbox.entries().every(e => e.allow === true));
+    // 真实只读改仓与读未创建 /tmp 文件仍必拦截
+    assert.equal(receiveApproval(inbox, makeReq(3, 'echo hack > index.ts'), ctx), true, `${engine}: 只读改仓应拦截`);
+    assert.equal(receiveApproval(inbox, makeReq(4, 'cat /tmp/other-secret.txt'), ctx), true, `${engine}: 读外部 /tmp 应拦截`);
+    assert.ok(inbox.approvals().every(a => a.safetyHits?.length));
+  }
+});
