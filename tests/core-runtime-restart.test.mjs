@@ -147,6 +147,44 @@ test('CR-01: createCoreRuntimeInspector detects disk git/version updates with TT
   const fp = readDiskCodeFingerprint(wtDir);
   assert.equal(fp.version, '1.2.3');
   assert.equal(fp.commit, 'abcdef9');
+
+  // Bundled app core (no .git): reads buildCommit + builtAt from manifest.json and detects bundle updates
+  const bundleDir = makeTmpDir(t, 'core-bundle-');
+  writeFileSync(join(bundleDir, 'package.json'), JSON.stringify({ name: 'armil-core', version: '1.3.8' }));
+  writeFileSync(join(bundleDir, 'manifest.json'), JSON.stringify({
+    version: '1.3.8',
+    buildCommit: 'ea2a79e',
+    builtAt: '2026-12-30T14:31:20.000Z',
+  }));
+  const bundleInspector = createCoreRuntimeInspector({
+    repoRoot: bundleDir,
+    env: { ARMIL_MANAGED_BY: 'launchd' },
+    pid: 5151,
+    ttlMs: 5_000,
+    now: () => fakeNow,
+  });
+  const bundleInitial = bundleInspector.inspect();
+  assert.equal(bundleInitial.coreVersion, '1.3.8');
+  assert.equal(bundleInitial.buildCommit, 'ea2a79e');
+  assert.equal(bundleInitial.codeUpdatePending, false);
+
+  // Same version & commit rebuild with newer builtAt still triggers codeUpdatePending
+  writeFileSync(join(bundleDir, 'manifest.json'), JSON.stringify({
+    version: '1.3.8',
+    buildCommit: 'ea2a79e',
+    builtAt: '2026-12-30T15:00:00.000Z',
+  }));
+  assert.equal(bundleInspector.inspect(true).codeUpdatePending, true);
+
+  // New commit triggers codeUpdatePending and exposes diskCommit
+  writeFileSync(join(bundleDir, 'manifest.json'), JSON.stringify({
+    version: '1.3.8',
+    buildCommit: '998877a',
+    builtAt: '2026-12-30T15:05:00.000Z',
+  }));
+  const bundleUpdated = bundleInspector.inspect(true);
+  assert.equal(bundleUpdated.codeUpdatePending, true);
+  assert.equal(bundleUpdated.diskCommit, '998877a');
 });
 
 test('CR-01: /api/v1/health exposes runtime meta and POST /api/v1/core/restart enforces auth, managedBy, running guard, and idempotency', async t => {
