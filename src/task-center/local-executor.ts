@@ -9,7 +9,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
-import { listDescendantPids, processAlive, processStartedAt, type ProcessDescendant } from './process-identity.js';
+import { listDescendantPids, processAlive, processStartedAt, processStartTimes, type ProcessDescendant } from './process-identity.js';
 import { stageLogPath } from './stage-logs.js';
 import { isShutdown, stagePrompt, type InterruptedAttempt, type SessionSwitch, type StageExecution, type StageExecutor, type StageResult } from './executor.js';
 import { approvalDetail, AttemptInbox, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, CLAUDE_SERVICE_TIER_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeFastModeStatus, claudeInitializeCommands, claudeInitializeModels, claudeInitModel, claudeInitSkillsAndCommands, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeServiceTierLine, claudeServiceTierResponse, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, checkAnswers, questionsOf, type ApprovalAnswers, type ApprovalView, type InboxEntry } from './live-input.js';
@@ -11596,12 +11596,22 @@ export class LocalStageExecutor implements StageExecutor {
     const active = new Set(claimedStages.map(stage => `${stage.id}-a${stage.attempts}`));
     const survivingStages = new Set<string>();
     let cleaned = 0;
-    const entries = readdirSync(root);
-    for (const name of entries) {
-      if (!/-a\d+$/.test(name) || active.has(name)) continue;
+    // 重启电脑后旧 pid 大多已被别的进程复用。先读完全部记录再取一次进程表，据此排除，不必为每条历史启动 ps
+    const attempts = readdirSync(root).filter(name => /-a\d+$/.test(name) && !active.has(name)).map(name => {
       const dir = join(root, name);
       const record = readJson<LocalRecord>(join(dir, 'local.json'));
-      if (!record) {
+      const receipt = record ? readJson<{ pid?: number; pidIdentity?: string }>(join(dir, 'receipts', 'state.json')) : undefined;
+      return { name, dir, record, cliPid: record?.cliPid ?? receipt?.pid, cliIdentity: record?.cliIdentity ?? receipt?.pidIdentity };
+    });
+    const startTimes = processStartTimes();
+    const gone = (pid: number | undefined, identity: string | undefined): boolean => {
+      if (!pid) return false;
+      if (!processAlive(pid)) return true;
+      const started = startTimes?.get(pid);
+      return Boolean(identity && started && started !== identity);
+    };
+    for (const { name, dir, record, cliPid, cliIdentity } of attempts) {
+      if (!record || (gone(record.relayPid, record.relayIdentity) && gone(cliPid, cliIdentity))) {
         this.cleanupLegacyAttemptAgyHome(dir);
         continue;
       }
