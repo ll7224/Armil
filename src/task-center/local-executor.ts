@@ -80,7 +80,7 @@ import {
 } from './session-replay-cache.js';
 import { AgyNativeSubagentTracker, ClaudeNativeSubagentTracker, extractAgyNativeSubagents, extractCodexNativeSubagents, type AgyNativeSubagentsResult } from './native-subagents.js';
 import { withSystemProxyEnv } from './system-proxy.js';
-import { buildRoundError, buildSessionSystemEventsState, classifyProviderFault, classifySessionFault, claudeResultText, cloneSessionGoalState, CODEX_THREAD_STATUS_PROMPT, createClaudeReplayParser, isClaudeGoalBoundary, goalCapabilitiesForEngine, inputActor, inputAttachments, inputClientId, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, publicSessionError, redactSessionSecrets, rpcErrorText, roundHasSideEffects, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type NativeSubagentRecord, type SessionContextUsage, type SessionFault, type SessionGoalState, type SessionInput, type SessionQueuedInput, type SessionQueuePausedReason, type SessionRound, type SessionRoundError, type SessionRoundHandoff, type SessionRoundRetrySource, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
+import { buildRoundError, buildSessionSystemEventsState, classifyProviderFault, classifySessionFault, claudeResultText, cloneSessionGoalState, CODEX_THREAD_STATUS_PROMPT, createClaudeReplayParser, isClaudeGoalBoundary, goalCapabilitiesForEngine, inputActor, inputAttachments, inputClientId, inputSkills, isSessionIdle, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, publicSessionError, redactSessionSecrets, rpcErrorText, roundHasSideEffects, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type NativeSubagentRecord, type SessionContextUsage, type SessionFault, type SessionGoalState, type SessionInput, type SessionQueuedInput, type SessionQueuePausedReason, type SessionRound, type SessionRoundError, type SessionRoundHandoff, type SessionRoundRetrySource, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode, type UnifiedCockpitPermissionMode } from './permission.js';
 import { adaptEffortForModel, adaptServiceTierForModel, classifyRuntimeAlert, codexConfigFingerprint, codexConfigWatchFiles, isSessionModelEngine, normalizeEffortLevels, normalizeRequestedEffort, normalizeRequestedModel, normalizeRequestedServiceTier, readCodexConfiguredDefault, readCodexConfiguredEffort, validateSessionEffort, validateSessionModel, validateSessionServiceTier, type LocalModelCatalog, type SessionModelEngine, type SessionModelOption, type SessionServiceTierOption } from './session-model.js';
 import type { EngineAccountRegistry, LocalAccountRecord, LocalEngineRecord, ProjectAccountPolicy } from './engine-account-registry.js';
@@ -3791,6 +3791,20 @@ export class LocalStageExecutor implements StageExecutor {
     let lastLongRunCheckedAt = 0;
     let lastSubagentCheckAt = 0;
     let lastSubagentSig = '';
+    // 空闲会话不占调度名额。只在已有事件和断流检查处顺带重判，不为此新增轮询
+    let reportedIdle = false;
+    const reportIdle = (view: LocalCockpitSession) => {
+      if (!execution.onIdleChange) return;
+      let idle = isSessionIdle(view);
+      if (idle && this.followUpHooks) {
+        // 排队消息马上会开新一轮；队列已暂停时才真的在等人
+        const queue = this.followUpHooks.snapshot(stage.id);
+        idle = !queue.queuedInputs.length || Boolean(queue.queuePausedReason);
+      }
+      if (idle === reportedIdle) return;
+      reportedIdle = idle;
+      execution.onIdleChange(idle);
+    };
     // relay 确认实际交付后，主卡才从「拟用」变为「请求」。每次输入仅发布一次。
     let publishedInputSeq = 0;
     const publishChildRequest = (acked: number) => {
@@ -4509,6 +4523,10 @@ export class LocalStageExecutor implements StageExecutor {
         lastStreamProgressAt = Date.now();
       }
       this.notifySessionChange(stage.id, turnSettledInBatch || boundaryChangedInBatch ? { immediate: true } : undefined);
+      // 首次回放由下方 initView 统一上报，避免历史轮次的落定造成误报
+      if (initialReplayDone && (turnSettledInBatch || (reportedIdle && meaningfulProgressInBatch))) {
+        reportIdle(this.sessionSnapshotForRuntime(stage));
+      }
       if (turnSettledInBatch) {
         void this.enforceHotProcessLru().catch(() => {});
         notifyDelegationTurnSettled();
@@ -4575,6 +4593,7 @@ export class LocalStageExecutor implements StageExecutor {
           const initView = this.sessionSnapshotForRuntime(stage);
           prevHasPendingApproval = initView.approvals.some(a => a.status === 'pending');
           prevSessionState = initView.state;
+          reportIdle(initView);
         } else {
           const nowMs = Date.now();
           const curInboxDirSig = inbox.inboxDirSig();
@@ -4607,7 +4626,11 @@ export class LocalStageExecutor implements StageExecutor {
             }
           }
           if (fallbackDue) lastInboxFallbackAt = nowMs;
-          if (inboxChanged) this.notifySessionChange(stage.id);
+          if (inboxChanged) {
+            this.notifySessionChange(stage.id);
+            // 新输入让空闲会话立刻计回名额；忙碌时的输入不会让它变空闲，不必重算快照
+            if (reportedIdle) reportIdle(this.sessionSnapshotForRuntime(stage));
+          }
         }
         // 上游响应流静默/断连看门狗：运行中且无本机工具在跑、无待审批时，超时自动断开僵死连接并触发重连/重试
         const stallTimeoutMs = resolveStreamStallTimeoutMs(this.options.streamStallTimeoutMs);
@@ -4622,6 +4645,7 @@ export class LocalStageExecutor implements StageExecutor {
           }
           prevHasPendingApproval = hasPendingApproval;
           prevSessionState = curView.state;
+          reportIdle(curView);
           const stall = evaluateStreamStall({
             state: curView.state,
             lastRound: curView.rounds.at(-1),

@@ -32,6 +32,11 @@ export interface StageExecution {
   briefing?: string[];
   /** 每当执行有任何输出时调用；调度器据此续租并判断静默超时 */
   onActivity?: () => void;
+  /**
+   * 执行仍被认领、但已停下来等人（或重新开始干活）时调用。
+   * 空闲期间调度器不把它计入并发名额；从不调用的执行器全程占用名额。
+   */
+  onIdleChange?: (idle: boolean) => void;
 }
 
 /** 确认旧执行退出的用途 */

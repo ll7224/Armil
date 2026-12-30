@@ -33,7 +33,7 @@ async function until(check, timeout = 15_000) {
  * 隔离的核心 + HTTP：Claude 用 cockpit-cli 假 CLI，Codex 用 codex-app-server 假 app-server，空闲时限压到几百毫秒。
  * @param engine 'claude-code' | 'codex'
  */
-async function harness(t, engine, { idleTimeoutMs = 400, executor = {}, accounts = false, writes = false } = {}) {
+async function harness(t, engine, { idleTimeoutMs = 400, executor = {}, accounts = false, writes = false, goal = '完成第一轮' } = {}) {
   const root = mkdtempSync(join(tmpdir(), `cockpit-idle-${engine}-`));
   const source = join(root, 'source'); mkdirSync(source);
   git(source, 'init'); git(source, 'config', 'user.email', 'probe@example.invalid'); git(source, 'config', 'user.name', 'Idle probe');
@@ -62,7 +62,7 @@ async function harness(t, engine, { idleTimeoutMs = 400, executor = {}, accounts
     ...executor,
   });
   const scheduler = new TaskScheduler(store, local, config.projects, { owner: 'idle-core', agents: new AgentRegistry(config.agents, config.projects, [], {}, true), leaseMs: 30_000, pollIntervalMs: 20, globalConcurrency: 1 });
-  const item = store.createWorkItem({ projectId: 'p', template: 'session', title: '空闲休眠', goal: writes ? '写操作后遇到限额' : '完成第一轮', requestedAgents: { develop: 'agent' } });
+  const item = store.createWorkItem({ projectId: 'p', template: 'session', title: '空闲休眠', goal: writes ? '写操作后遇到限额' : goal, requestedAgents: { develop: 'agent' } });
   const stageId = store.listStageTasks(item.id)[0].id;
   const token = new AdminTokenStore(db).issue();
   const server = createTaskCenterServer({ store, tokens: new AdminTokenStore(db), projects: config.projects, controls: scheduler,
@@ -70,8 +70,9 @@ async function harness(t, engine, { idleTimeoutMs = 400, executor = {}, accounts
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
     await scheduler.stop();
-    const stage = store.getStageTask(stageId);
-    if (stage) await local.ensureStopped(stage).catch(() => {});
+    for (const workItem of store.listWorkItems({ includeChildren: true })) {
+      for (const stage of store.listStageTasks(workItem.id)) await local.ensureStopped(stage).catch(() => {});
+    }
     server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
     db.close(); rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   });
@@ -84,6 +85,40 @@ async function harness(t, engine, { idleTimeoutMs = 400, executor = {}, accounts
   const receipt = attempt => JSON.parse(readFileSync(join(config.dataDir, 'control', `${stageId}-a${attempt}`, 'receipts', 'state.json'), 'utf8'));
   const inboxMethods = attempt => { const dir = join(config.dataDir, 'control', `${stageId}-a${attempt}`, 'inbox'); return readdirSync(dir).filter(name => /^\d+\.json$/.test(name)).map(name => JSON.parse(readFileSync(join(dir, name), 'utf8'))); };
   return { engineAccounts, store, local, scheduler, stageId, item, inboxMethods, codexHome, stage, session: () => local.session(stage()), api, receipt, parked: () => stage().status === 'needs_attention' && local.isParked(stage()) };
+}
+
+// 项目、Agent 与全局上限都是 1；idleTimeoutMs: 0 关掉定时休眠，会话只能靠「空闲不占名额」让位
+for (const [engine, goal] of [['claude-code', '后台 跑起来'], ['codex', '完成第一轮'], ['agy', '完成第一轮']]) {
+  test(`${engine} session waiting for review stays alive without blocking a new session`, async t => {
+    const h = await harness(t, engine, { idleTimeoutMs: 0, goal });
+    h.local.options.env.CODEX_FIXTURE_UNIQUE_THREAD = '1';
+    const add = title => {
+      const item = h.store.createWorkItem({ projectId: 'p', template: 'session', title, goal: '完成第一轮', requestedAgents: { develop: 'agent' } });
+      return () => h.store.listStageTasks(item.id)[0];
+    };
+    h.scheduler.start();
+    await until(() => h.session().state === 'review');
+    const pid = h.receipt(1).pid;
+
+    const second = add('第二个会话');
+    await until(() => second().status === 'claimed' && h.local.session(second()).state === 'review');
+    assert.equal(h.stage().status, 'claimed', '空闲会话仍由核心持有');
+    assert.equal(processAlive(pid), true, '没有靠休眠腾名额');
+    await until(() => h.scheduler.activeRuns.length === 0);
+
+    // 空闲会话收到消息后重新占名额，新会话等它这一轮结束
+    const sent = await h.api(`/stages/${h.stageId}/input?attempt=1`, { body: '慢任务' });
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    await until(() => h.scheduler.activeRuns.length === 1);
+    const third = add('第三个会话');
+    let overlapped = false;
+    await until(() => {
+      if (third().status === 'claimed' && h.session().state === 'running') overlapped = true;
+      return third().status === 'claimed';
+    });
+    assert.equal(overlapped, false, '重新开始干活的会话计入名额');
+    assert.equal(h.session().rounds.length, 2);
+  });
 }
 
 for (const engine of ['claude-code', 'codex']) {
