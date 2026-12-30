@@ -16,6 +16,7 @@ import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import type { ProjectConfig, TaskCenterConfig } from './config.js';
 import type { LocalStageExecutor } from './local-executor.js';
+import type { InteractiveIndex } from './interactive-index.js';
 import { resolveWorktreeSettings, type WorktreePolicySettings } from './local-worktrees.js';
 import type { CleanupTask, TaskStore } from './store.js';
 
@@ -30,6 +31,7 @@ export interface RetentionOptions {
   projects: ProjectConfig[] | (() => readonly ProjectConfig[]);
   retention: TaskCenterConfig['retention'];
   dataDir: string;
+  interactiveIndex?: InteractiveIndex;
   /** 本机驾驶舱托管 Worktree 的 LRU 上限淘汰与 refs/agent-os/* 分级清理（WT-04） */
   cockpitWorktrees?: {
     executor: LocalStageExecutor;
@@ -135,6 +137,7 @@ export class RetentionService {
         if (firstError !== undefined) throw firstError;
         return report;
       } finally {
+        this.options.interactiveIndex?.flush();
         this.sweeping = false;
         this.sweepPromise = undefined;
       }
@@ -182,14 +185,20 @@ export class RetentionService {
   private async pruneCockpitGitRefs(report: SweepReport): Promise<void> {
     const cockpit = this.options.cockpitWorktrees;
     if (!cockpit) return;
-    const pruned = cockpit.executor.pruneSessionGitRefs({
-      store: this.options.store,
-      projects: this.currentProjects(),
-      nowMs: this.now(),
-      logDays: this.options.retention.logDays,
-    });
-    report.prunedSnapshotRefs += pruned.snapshotRefsRemoved;
-    report.prunedHandoffRefs += pruned.handoffRefsRemoved;
+    const seen = new Set<string>();
+    for (const project of this.currentProjects()) {
+      // 串行异步枚举，每次仅一个仓库。扫描结果只是候选；提交前同步重读 SQLite 生命周期。
+      const scan = await cockpit.executor.worktrees.scanGitRefs(project.workspaceDir).catch(() => undefined);
+      if (!scan || seen.has(scan.root)) continue;
+      seen.add(scan.root);
+      if (!this.currentProjects().some(p => p.id === project.id && p.workspaceDir === project.workspaceDir)) continue;
+      const pruned = cockpit.executor.pruneSessionGitRefs({
+        store: this.options.store, projects: [project], scan,
+        nowMs: this.now(), logDays: this.options.retention.logDays,
+      });
+      report.prunedSnapshotRefs += pruned.snapshotRefsRemoved;
+      report.prunedHandoffRefs += pruned.handoffRefsRemoved;
+    }
   }
 
   /** 为已结束的工作项登记本地临时目录清理（重复登记由业务键去重） */
@@ -281,13 +290,25 @@ export class RetentionService {
             await rename(tmpPath, gzPath);
             await rm(path);
             report.compressedLogs++;
+            const attempt = /^attempt-(\d+)\.log$/.exec(name);
+            if (stage && attempt && this.options.interactiveIndex && now - info.mtimeMs <= retention.logDays * DAY_MS) {
+              const archived = await stat(gzPath).catch(error => {
+                if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+              });
+              if (archived) this.options.interactiveIndex.consider(stage, Number(attempt[1]), archived.mtimeMs);
+            }
           } catch (error) {
             await rm(tmpPath, { force: true }).catch(() => undefined);
             throw error;
           }
         } else if (name.endsWith('.log.gz') && now - info.mtimeMs > retention.logDays * DAY_MS) {
           await rm(path);
+          const attempt = /^attempt-(\d+)\.log\.gz$/.exec(name);
+          if (attempt) this.options.cockpitWorktrees?.executor.replayRetention?.remove(stageId, Number(attempt[1]));
           report.deletedLogs++;
+        } else if (stage && this.options.interactiveIndex) {
+          const attempt = /^attempt-(\d+)\.log\.gz$/.exec(name);
+          if (attempt) this.options.interactiveIndex.consider(stage, Number(attempt[1]), info.mtimeMs);
         }
       }
       try {

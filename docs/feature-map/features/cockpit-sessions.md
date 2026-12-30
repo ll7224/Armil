@@ -74,6 +74,7 @@ probes:
   - scripts/probes/cockpit/agy-acp-controls.mjs
   - scripts/probes/cockpit/session-models.mjs
 specs:
+  - docs/diagnostics/2026-12-30-installed-performance/README.md
   - docs/superpowers/specs/2026-12-27-armil-quiet-rendering-design.md
   - docs/superpowers/specs/2026-11-20-cockpit-design.md
   - docs/superpowers/specs/2026-11-20-cockpit-verification.md
@@ -110,9 +111,9 @@ specs:
 
 ## 4. 运行时如何到达
 
-- **前置**：`pnpm start:center` + `pnpm desktop:dev` 或已安装桌面 App。
-- **入口**：桌面默认即驾驶舱；左栏按项目分组，点 `+` 或 `⌘N` 新建；`.cockpit-composer` 发送/切模/权限，顶栏验收/归档/交出终端。
-- **观察点**：`GET /api/v1/cockpit` 含 `sessionStream: true` 与 `asOf`；激活会话保持 `text/event-stream` 推 `session.snapshot`/`session.patch`。
+- 启动：`pnpm start:center` + `pnpm desktop:dev` 或安装版。
+- 左栏按项目分组，`+` / `⌘N` 新建；`.cockpit-composer` 发送/切模/权限，顶栏验收/归档/交出终端。
+- `GET /api/v1/cockpit` 看 `sessionStream`、`asOf`；SSE 推 `session.snapshot`/`session.patch`。[静默流恢复](./interactive-performance.md)
 
 ## 5. 如何驱动与验证
 
@@ -125,7 +126,7 @@ specs:
 - **误报整轮失败** → 工具错误仅在步骤内展示，轮次故障看 `round.error`（`desktop-quiet-rendering.test.mjs`）。
 - **父子流错序** → 关透视保留草稿与提交态；子流撤回拦截父流旧卡，按请求时间区分同号新卡（`journey-ahead`）。
 - **运行中追加消息** → POST 在途保留乐观气泡，收到排队或同 `clientMessageId` 后移交引导条；斜杠菜单开时 ⌥↩ 换行。
-- **续租驱逐缓存、大输出阻塞与旧 GET 覆写新流** → `stage.updatedAt`/`project*` 不进回放键；输出写入即裁剪（运行 128 KiB / 完成头 96 尾 32 KiB，豁免 agy 子回执）并剔除 `imageGeneration` 重复；前端按 `asOf.epoch`+`seq` 门控、首帧后流独占（`cockpit-session-replay-perf.test.mjs`、`desktop-cockpit-session-sync-dom.test.mjs`）。
+- **续租驱逐缓存、大输出阻塞与旧 GET 覆写新流** → `stage.updatedAt`/`project*` 不进回放键；输出写入即裁剪（运行 128 KiB / 完成头 96 尾 32 KiB，豁免 agy 子回执）并剔除 `imageGeneration` 重复；前端按 `asOf.epoch`+`seq` 门控、首帧后流独占正文，接管须重建基线（`cockpit-session-replay-perf.test.mjs`、`desktop-cockpit-session-sync-dom.test.mjs`）。
 - **Claude `AskUserQuestion` 误渲染成 Codex 表单** → `questionsOf` 只认 `method === 'item/tool/requestUserInput'`（`codex-cockpit.test.mjs`）。
 - **SSE 流异常拖垮核心 / 长输出卡顿** → 流回调走 `guard`、`codexRolloutPath` stat 不抛；rollout 未落定不封存 `finalReconciled`、缓存有界复用（`cockpit-session-stream.test.mjs`）。
 - **Claude `/compact` 误报快照失效** → CLI 输出 `<synthetic>` 不发 `UserPromptSubmit` → 仅非 `<synthetic>` assistant 缺 hook 报错，本地命令不占轮（`claude-local-commands.mjs`）。

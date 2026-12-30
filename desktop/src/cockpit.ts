@@ -971,6 +971,8 @@ export interface CockpitProject {
   activeLocalCount?: number;
   worktreeCount?: number;
   legacyCleanupCount?: number;
+  projectInfoAsOf?: string;
+  projectInfoPending?: boolean;
   accountPolicies?: Partial<Record<CockpitEngineId, CockpitProjectAccountPolicy>>;
 }
 /** `POST /api/v1/cockpit/projects` 的逐项结果 */
@@ -1311,6 +1313,7 @@ export interface Session {
   nativeSubagents?: NativeSubagentRecord[];
 }
 export interface SessionAsOf { epoch: string; seq: number }
+export interface SessionProgress { stageId: string; attempt: number; status: string; frameAsOf?: SessionAsOf; unseenRevision?: number }
 export interface CockpitItem { workItem: WorkItem; stage: StageTask; session: Session; actorLabels?: Record<string, string>; asOf?: SessionAsOf }
 export interface SessionArchiveResult {
   workItem: WorkItem;
@@ -1446,6 +1449,7 @@ export interface CockpitSnapshot {
   available: boolean; reason?: string;
   /** 核心是否支持激活会话 SSE 增量流（/api/v1/cockpit/sessions/:stageId/stream）；旧核心不返回 */
   sessionStream?: boolean;
+  sessionProgress?: boolean;
   /** 默认项目（旧核心只给这一个） */
   project?: CockpitProject;
   defaultProjectId?: string;
@@ -2697,6 +2701,8 @@ export function reorderProjectIds(ids: readonly string[], fromId: string, toId: 
 /** 项目行的悬停提示：完整路径 + Git 分支 / 脱敏 remote（或「非 Git 目录」）；目录不在时写明 */
 export function projectRowTooltip(project: CockpitProject, label = project.name): string {
   const lines = [label];
+  if (project.projectInfoAsOf) lines.push('正在更新项目信息 · 上次检查 ' + new Date(project.projectInfoAsOf).toLocaleTimeString());
+  if (project.projectInfoPending) lines.push('正在检查 Git 仓库和待清理项');
   if (project.workspaceDir) lines.push(project.workspaceDir);
   if (project.pathExists === false) {
     lines.push('目录不存在：可能已被移动或删除');
@@ -3236,12 +3242,13 @@ export interface PartitionedSystemEvents {
 /**
  * 将归一化后的系统事件按当前可见轮次窗口分区：
  * - 更早折叠轮次（afterRound === 0 或 afterRound < firstVisible 且 hasOlder=true）随旧轮次折叠，不泄漏到最底部；
- * - 落在可见区间空洞里的事件归附到其前最近可见轮次，保持时间线单调。
+ * - 明确未加载的整页随其轮次折叠；其他空洞里的事件仍归附到其前最近可见轮次。
  */
 export function partitionSystemEvents(
   events: readonly DisplaySystemEvent[],
   visibleRounds: readonly Pick<SessionRound, 'number'>[],
   hasOlder: boolean,
+  folded?: { first: number; last: number },
 ): PartitionedSystemEvents {
   const byAfterRound = new Map<number, DisplaySystemEvent[]>();
   const trailing: DisplaySystemEvent[] = [];
@@ -3254,6 +3261,10 @@ export function partitionSystemEvents(
   const lastVisible = sortedVisibleNums.at(-1) ?? 0;
 
   for (const ev of events) {
+    if (folded && ev.afterRound >= folded.first && ev.afterRound <= folded.last) {
+      foldedOlderCount++;
+      continue;
+    }
     if (ev.afterRound === 0) {
       if (hasOlder) {
         foldedOlderCount += 1;
@@ -3387,6 +3398,7 @@ export function partitionSessionDelegations(
   delegations: readonly DelegationRecord[],
   visibleRounds: readonly Pick<SessionRound, 'number'>[],
   hasOlder: boolean,
+  folded?: { first: number; last: number },
 ): PartitionedSessionDelegations {
   const byRound = new Map<number, DelegationRecord[]>();
   const leading: DelegationRecord[] = [];
@@ -3416,11 +3428,12 @@ export function partitionSessionDelegations(
       continue;
     }
 
-    if (d.parentRoundNumber < firstVisible) {
+    const inFold = folded && d.parentRoundNumber >= folded.first && d.parentRoundNumber <= folded.last;
+    if (inFold || d.parentRoundNumber < firstVisible) {
       if (isActiveDelegationStatus(d.status)) {
         // 运行中 / 待审批子任务始终保持可见，不因历史折叠而隐藏
         trailing.push(d);
-      } else if (hasOlder) {
+      } else if (inFold || hasOlder) {
         foldedOlderCount += 1;
       } else {
         leading.push(d);

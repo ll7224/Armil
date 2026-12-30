@@ -10,6 +10,7 @@ import {
 } from '../desktop/src/session-sync.ts';
 import { CoreClient } from '../desktop/src/api.ts';
 import { CockpitApp } from '../desktop/src/ui/cockpit.ts';
+import { offlineFetch } from './helpers/quiet-session.mjs';
 
 const AT = '2026-12-24T00:04:26.000Z';
 const enc = new TextEncoder();
@@ -384,6 +385,61 @@ test('3-state loading/error/empty transitions, bounded retries, manual retry but
   // Full snapshot arrived with opt-1 still unmatched >30s -> marked unconfirmed instead of silently deleted!
   const remainingOpt = app['optimisticInputs'].get('w2')?.[0];
   assert.ok(remainingOpt?.failedError?.includes('送达状态未确认'));
+});
+
+test('完整对账接管慢详情后，迟到的 401 和 503 不得登出或污染正文；当前请求仍须鉴权', async t => {
+  const dom = setupDom(t);
+  const root = dom.window.document.getElementById('app');
+  const signedOut = [];
+  const summary = id => makeSummary(id, 's-' + id, id, { stageStatus: 'completed' });
+  const snapshot = (selected, seq) => makeSnapshot(['one', 'two', 'three'].map(id => selected === id
+    ? makeFull(id, 's-' + id, id, [makeRound(seq)], { stageStatus: 'completed' })
+    : summary(id)), { sessionStream: false, asOf: { epoch: 'e1', seq } });
+  const initial = snapshot(undefined, 1);
+  const fallback = offlineFetch(initial);
+  const pending = new Map();
+  let next = initial;
+  globalThis.fetch = async (url, options = {}) => {
+    const { pathname } = new URL(url);
+    if (pathname === '/api/v1/cockpit') return Response.json(next);
+    if (pathname.startsWith('/api/v1/cockpit/sessions/s-')) {
+      // 模拟传输层取消过迟，仍能解析到响应。
+      return new Promise(resolve => pending.set(pathname.split('s-').at(-1), {
+        signal: options.signal,
+        rejectWith: status => resolve(Response.json({ error: 'detail-' + status }, { status })),
+      }));
+    }
+    return fallback(url);
+  };
+  const app = new CockpitApp(new CoreClient('http://sync-ui.invalid', 'tok'), root,
+    reason => signedOut.push(reason), undefined, initial, undefined, undefined,
+    { pollIntervalMs: 60000, detailRetryDelaysMs: [] });
+  t.after(() => app.stop());
+  await app.start();
+  for (const [id, status, seq] of [['one', 401, 2], ['two', 503, 3]]) {
+    app.focusTask(id);
+    await until(() => pending.has(id));
+    const detail = pending.get(id);
+    await app.refresh();
+    assert.ok(!detail.signal.aborted, '只收到摘要应继续等待');
+    next = snapshot(id, seq);
+    await app.refresh();
+    assert.ok(root.textContent.includes('第' + seq + '轮内容'));
+    // SessionReads 在最后一个读者的 finally 才取消共享传输。
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const cancelled = detail.signal.aborted;
+    detail.rejectWith(status);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.deepEqual(signedOut, []);
+    assert.equal(app.sessionSync.detailErrorOf(id), undefined);
+    assert.ok(cancelled, '采信完整对账后应立即取消在途详情');
+    assert.equal(app.current.session.rounds.at(-1).number, seq);
+  }
+  app.focusTask('three');
+  await until(() => pending.has('three'));
+  pending.get('three').rejectWith(401);
+  await until(() => signedOut.length);
+  assert.deepEqual(signedOut, ['detail-401']);
 });
 
 test('Wakeup cross-attempt transition borrows rounds without polluting LRU, and server-truncated step output renders honest label', async t => {

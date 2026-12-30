@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { openDatabase, LATEST_SCHEMA_VERSION } from '../src/task-center/db.ts';
@@ -18,6 +18,7 @@ import { createTaskCenterServer } from '../src/task-center/http.ts';
 import { buildOpenApiDocument, CockpitSchema, WorkItemSchema } from '../src/task-center/api-contract.ts';
 import { AttachmentStore } from '../src/task-center/attachments.ts';
 import { SetupService } from '../src/task-center/setup.ts';
+import snapshots from '../scripts/cockpit/local-snapshots.cjs';
 
 function git(cwd, ...args) {
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -996,6 +997,162 @@ test('WT-04: config defaults, prefs persistence, cross-project LRU eviction, and
   assert.equal(existsSync(idleExtra.worktree), false);
   assert.ok(report.evictedWorktrees.includes(idleExtra.workItem.id));
   dummyExt.kill('SIGKILL');
+});
+
+test('协作预览后重采：同长覆盖、强制暂存的忽略文件、增删和新 HEAD 与独立快照逐次相同，不改变真实暂存区', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'armil-index-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo $ with space');
+  const scratch = join(root, 'scratch with space');
+  mkdirSync(scratch);
+  initRepo(repo);
+  git(repo, 'config', 'core.autocrlf', 'false');
+  for (let i = 0; i < 255; i++) writeFileSync(join(repo, i + '.dat'), 'a\r\nb\r\n');
+  writeFileSync(join(repo, '.gitignore'), 'special*\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'ignore');
+  const file = join(repo, 'README.md');
+  const forced = join(repo, 'special\n[x].txt');
+  if (process.platform !== 'win32') {
+    const preview = await snapshots.previewTree(repo, scratch);
+    const trace = join(root, 'test-git.trace');
+    const saved = process.env.GIT_TRACE;
+    const initialIndex = readFileSync(join(repo, '.git', 'index'));
+    try {
+      process.env.GIT_TRACE = trace;
+      const clean = snapshots.captureTree(repo, scratch, undefined, true, preview.hints);
+      assert.equal(clean.tree, preview.tree);
+      assert.match(readFileSync(trace, 'utf8'), /git status /);
+      assert.doesNotMatch(readFileSync(trace, 'utf8'), /git add /);
+      assert.deepEqual(readFileSync(join(repo, '.git', 'index')), initialIndex);
+    } finally {
+      if (saved === undefined) delete process.env.GIT_TRACE;
+      else process.env.GIT_TRACE = saved;
+    }
+  }
+  const same = async change => {
+    const before = await snapshots.previewTree(repo, scratch);
+    if (!existsSync(forced) && process.platform !== 'win32') assert.ok(before.hints);
+    change();
+    const index = readFileSync(join(repo, '.git', 'index'));
+    const after = snapshots.captureTree(repo, scratch, undefined, true, before.hints);
+    assert.notEqual(before.tree, after.tree);
+    assert.equal(after.tree, snapshots.captureTree(repo, scratch).tree);
+    assert.deepEqual(readFileSync(join(repo, '.git', 'index')), index);
+    assert.deepEqual(readdirSync(scratch), []);
+  };
+  await same(() => writeFileSync(file, 'main Content\n'));
+  await same(() => {
+    writeFileSync(forced, 'staged');
+    git(repo, 'add', '-f', '--', 'special\n[x].txt');
+    writeFileSync(forced, 'working');
+  });
+  await same(() => { rmSync(file); writeFileSync(join(repo, 'new.txt'), 'new'); });
+  await same(() => {
+    git(repo, 'add', '-A'); git(repo, 'commit', '-qm', 'advance');
+    writeFileSync(forced, 'new value');
+  });
+  rmSync(forced);
+  git(repo, 'add', '-u'); git(repo, 'commit', '-qm', 'remove forced file');
+  await same(() => {
+    git(repo, 'config', 'core.autocrlf', 'input');
+    writeFileSync(join(repo, 'untracked.dat'), 'crlf\r\n');
+  });
+  assert.equal((await snapshots.previewTree(repo, scratch)).hints, undefined);
+  git(repo, 'config', 'core.autocrlf', 'false');
+  await same(() => writeFileSync(join(repo, '.gitattributes'), '*.dat text eol=lf\n'));
+  assert.equal((await snapshots.previewTree(repo, scratch)).hints, undefined);
+});
+
+test('侧栏批量 Git 与完整检查一致，保留子目录、脱敏远端、遗留徽标、失效和在途合并', async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'armil-sidebar-')));
+  const repo = join(root, 'repo');
+  const project = { id: 'p', workspaceDir: join(repo, 'src') };
+  const projects = [project, { id: 'missing', workspaceDir: join(root, 'absent') }];
+  const dataDir = join(root, 'core');
+  const worktreeDir = join(root, 'wt');
+  initRepo(repo);
+  mkdirSync(project.workspaceDir);
+  git(repo, 'branch', 'feature');
+  git(repo, 'remote', 'add', 'origin', 'https://example.invalid/team/app.git');
+  git(repo, 'branch', 'agent-os/11111111-1111-1111-1111-111111111111');
+  git(repo, 'branch', 'agent-os/owned');
+  const db = openDatabase(join(dataDir, 'core.db')).db;
+  const store = new TaskStore(db);
+  const executor = new LocalStageExecutor({ dataDir, worktreeDir });
+  t.after(() => { executor.dispose(); db.close(); rmSync(root, { recursive: true, force: true }); });
+  mkdirSync(join(worktreeDir, 'p', 'orphan'), { recursive: true });
+  const read = () => executor.sidebarProjectViews(store, projects, projects);
+  const [a, b] = await Promise.all([read(), read()]);
+  assert.strictEqual(a.get('p'), b.get('p'));
+  const fresh = a.get('p');
+  assert.deepEqual(fresh.git, executor.inspectProjectGit(project.workspaceDir));
+  assert.equal(fresh.git.relativeSubdir, 'src');
+  assert.equal(fresh.legacyCleanupCount, 2);
+  assert.equal(fresh.legacyCleanupCount, executor.cachedProjectLegacyCleanupCount(store, projects, 'p'));
+  assert.equal(a.get('missing').git.pathExists, false);
+  fresh.inspectedAt -= 16_000;
+  assert.equal((await read()).get('p').refreshing, true);
+  await Promise.all(executor.sidebarProjects.pending.values());
+  assert.ok(!(await read()).get('p').refreshing);
+  git(repo, 'checkout', 'feature');
+  assert.equal((await read()).get('p').git.currentBranch, 'feature');
+  git(repo, 'checkout', '--detach');
+  assert.deepEqual((await read()).get('p').git, executor.inspectProjectGit(project.workspaceDir));
+  executor.invalidateProjectGitCache();
+  const beforeMove = read();
+  executor.invalidateProjectGitCache();
+  assert.equal((await beforeMove).size, 0);
+});
+
+test('侧栏：Git 探测异常不能伪装成普通目录，配置修复后可重新盘点', async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'armil-unknown-git-')));
+  const repo = join(root, 'repo');
+  const plain = join(root, 'plain');
+  mkdirSync(plain);
+  initRepo(repo);
+  const projects = [{ id: 'p', workspaceDir: repo }, { id: 'q', workspaceDir: plain }];
+  const dataDir = join(root, 'core');
+  const db = openDatabase(join(dataDir, 'core.db')).db;
+  const store = new TaskStore(db);
+  const executor = new LocalStageExecutor({ dataDir, worktreeDir: join(root, 'wt') });
+  t.after(() => { executor.dispose(); db.close(); rmSync(root, { recursive: true, force: true }); });
+  const config = join(repo, '.git', 'config');
+  const original = readFileSync(config);
+  writeFileSync(config, '[incomplete');
+  const first = await executor.sidebarProjectViews(store, projects, projects);
+  assert.equal(first.get('q')?.git.isGitRepo, false);
+  assert.equal(first.has('p'), false);
+  writeFileSync(config, original);
+  const recovered = await executor.sidebarProjectViews(store, projects, projects);
+  assert.equal(recovered.get('p')?.git.isGitRepo, true);
+});
+
+test('引用维护扫描后：同名新目标、符号引用、活跃尝试和 archived 不可误删，其他旧引用仍可回收', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'armil-ref-race-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo');
+  const head = initRepo(repo);
+  const tree = git(repo, 'rev-parse', 'HEAD^{tree}');
+  const manager = new LocalWorktreeManager(join(root, 'wt'));
+  const snapshot = s => 'refs/agent-os/snapshots/' + s + '-a1/round-1';
+  const archived = 'refs/agent-os/archived/keep';
+  for (const ref of [snapshot('changed'), snapshot('delete'), snapshot('active'), archived]) git(repo, 'update-ref', ref, tree);
+  git(repo, 'symbolic-ref', snapshot('link'), archived);
+  const scan = await manager.scanGitRefs(repo);
+  assert.ok(scan && !scan.objects.has(snapshot('link')));
+  git(repo, 'update-ref', snapshot('changed'), head);
+  const r = manager.pruneGitRefs({
+    projectWorkspaceDir: repo, scan, nowMs: Date.now(), logDays: 1,
+    resolveStage: id => ({ exists: true, activeStage: id === 'active', closed: true, closedAtMs: 0 }),
+    resolveHandoff: () => ({ downstreams: [] }),
+  });
+  assert.equal(r.snapshotRefsRemoved, 1);
+  assert.equal(git(repo, 'rev-parse', snapshot('changed')), head);
+  assert.equal(git(repo, 'symbolic-ref', snapshot('link')), archived);
+  assert.equal(git(repo, 'rev-parse', archived), tree);
+  assert.equal(git(repo, 'rev-parse', snapshot('active')), tree);
+  assert.throws(() => git(repo, 'show-ref', '--verify', snapshot('delete')));
 });
 
 test('WT-04: RetentionService tiered refs/agent-os/* GC preserves unmerged archived refs forever', async t => {

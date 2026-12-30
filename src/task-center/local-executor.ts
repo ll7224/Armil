@@ -11,9 +11,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
 import { listDescendantPids, processAlive, processStartedAt, processStartTimes, type ProcessDescendant } from './process-identity.js';
 import { stageLogPath } from './stage-logs.js';
+import { AcpPreloads, replayInputs } from './acp-preload.js';
+import { packSegment, ReplaySegments, segmentKey, type ReplaySegment, type SegmentKey } from './session-segments.js';
 import { isShutdown, stagePrompt, type InterruptedAttempt, type SessionSwitch, type StageExecution, type StageExecutor, type StageResult } from './executor.js';
 import { approvalDetail, AttemptInbox, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, CLAUDE_SERVICE_TIER_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeFastModeStatus, claudeInitializeCommands, claudeInitializeModels, claudeInitModel, claudeInitSkillsAndCommands, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeServiceTierLine, claudeServiceTierResponse, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, checkAnswers, questionsOf, type ApprovalAnswers, type ApprovalView, type InboxEntry } from './live-input.js';
-import { acpSetModelLine, acpStateFileForEngine, agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, AGY_GOAL_CANCEL_PROMPT, agyTranscriptLastStep, agyTranscriptPath, createAcpReplayParser, createAgyReplayParser, createAgyGoalBoundaryDetector, parseAgyGoalPrompt, parseAgyTranscriptContextUsage, parseAgyTranscriptRounds, parseAgyTranscriptTurnMetrics, readAcpState, settleAgyIdleWakeupRound, UniversalAcpDriver, type AcpState, type AgyTranscriptTurnMetrics } from './agy-live.js';
+import { acpSetModelLine, acpStateFileForEngine, agyAcpModeForPermission, agyApprovalLine, agyCancelLine, agyConfigOptionLine, AgyDriver, agyModeLine, agyPermissionRequest, agyPromptLine, AGY_GOAL_CANCEL_PROMPT, agyTranscriptLastStep, agyTranscriptPath, createAcpReplayParser, createAgyReplayParser, createAgyGoalBoundaryDetector, parseAgyGoalPrompt, parseAgyTranscriptContextUsage, parseAgyTranscriptRounds, parseAgyTranscriptTurnMetrics, readAcpState, replayAcpBytes, settleAgyIdleWakeupRound, UniversalAcpDriver, type AcpState, type AgyTranscriptTurnMetrics } from './agy-live.js';
 import {
   DEFAULT_AGENT_CATALOG,
   PI_RPC_STATE_FILE,
@@ -100,6 +102,9 @@ import type { LocalSkillCatalog, RuntimeCommandInfo, SkillRef, SkillScope } from
 import type { AgentConfig, AgentEngine, ProjectConfig } from './config.js';
 import type { SessionHandoffSource, StageTask, TakeoverSnapshot, TaskStore, WorkItem } from './store.js';
 import { briefingWithSummarizer, buildHandoffBriefing, handoffStateLabel, type BriefingInput, type HandoffSummarizer } from './handoff-briefing.js';
+import { SidebarProjects } from './sidebar-projects.js';
+import type { RoutingPreview, RoutingSeed } from './delegation-coordinator.js';
+import { performanceEnabled } from './interactive-performance.js';
 import { AttachmentStore, inlineImages, publicAttachment, withAttachmentNote, type AttachmentMeta, type DeliveredAttachment } from './attachments.js';
 import { readGitTreeFile, readGitTreeImage, readGitTreeRecursive, readWorktreeFile, readWorktreeImage, readWorktreeTree, WorktreeFileError, writeWorktreeFile, type ReadWorktreeTreeOptions, type WorktreeFile, type WorktreeFileReadOnlyReason, type WorktreeTreeResponse, type WriteWorktreeFileInput, type WriteWorktreeFileResult } from './session-files.js';
 import {
@@ -111,6 +116,7 @@ import {
   type LocalWorkspaceRecord,
   type ProjectGitInfo,
   type RefGcReport,
+  type RefGcScan,
   type RefGcTargetInfo,
   type RehydrateWorktreeResult,
   type SessionWorkspaceMode,
@@ -363,10 +369,10 @@ export interface LocalDelegationHooks {
     policySignature?: string;
   };
   detachParentSession?(parentStageId: string, attempt?: number): void;
-  onParentPromptQueued?(parentWorkItemId: string, text: string, attempt: number, roundNumber: number, initial: boolean): void;
+  onParentPromptQueued?(parentWorkItemId: string, text: string, attempt: number, roundNumber: number, initial: boolean, seed?: RoutingSeed): void;
   prepareTurnCollaborationDirective?(
     parentWorkItemId: string,
-    ctx: { attempt: number; roundNumber: number; lastSignature?: string; alreadyInjectedHint?: boolean; promptText?: string },
+    ctx: { attempt: number; roundNumber: number; lastSignature?: string; alreadyInjectedHint?: boolean; promptText?: string; preview?: RoutingPreview },
   ): {
     policySignature: string;
     enabled: boolean;
@@ -443,6 +449,8 @@ export interface LocalExecutorOptions {
       isRestartWakeup: boolean;
     }): string;
   };
+  /** 只有核心显式配置时才落盘派生段。只读巡检、诊断和未启用的调用方不写缓存。 */
+  replayCacheDir?: string;
   /** 探针/测试可以替换为假 CLI 的环境；正式入口沿用用户环境。 */
   env?: NodeJS.ProcessEnv;
 }
@@ -494,7 +502,8 @@ function unfinishedGitOperation(worktree: string): { name: string; how: string }
 }
 function fileVersion(path: string): string | undefined {
   try {
-    const stat = statSync(path, { bigint: true });
+    const stat = statSync(path, { bigint: true, throwIfNoEntry: false });
+    if (!stat) return;
     return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
@@ -504,11 +513,26 @@ function fileVersion(path: string): string | undefined {
 }
 
 /** Retention removes the plain log only after writing its gzip archive. */
-function readAttemptLog(path: string): string {
-  try { return readFileSync(path, 'utf8'); }
+function readAttemptBytes(path: string, background = false): Buffer {
+  try { return readFileSync(path); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-  try { return gunzipSync(readFileSync(`${path}.gz`)).toString('utf8'); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; return ''; }
+  try {
+    const bytes = readFileSync(`${path}.gz`);
+    // 只用 gzip 尾部的 ISIZE 建议一次输出块，避免解压后再拼整份大日志。
+    // 多成员或长度回绕仍由 zlib 完整解码、校验；不依赖提示决定何时结束。
+    const hint = bytes.length >= 18 ? bytes.readUInt32LE(bytes.length - 4) : 0;
+    const chunkSize = hint >= 256 * 1024 && hint <= Math.min(64 * 1024 * 1024, bytes.length * 1024)
+      ? hint + 1 : bytes.length >= 16 * 1024 ? 256 * 1024 : undefined;
+    return gunzipSync(bytes, {
+      ...(background ? { maxOutputLength: 96 * 1024 * 1024 } : {}),
+      ...(chunkSize && performanceEnabled('replay') ? { chunkSize } : {}),
+    });
+  }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; return Buffer.alloc(0); }
+}
+
+function readAttemptLog(path: string, background = false): string {
+  return readAttemptBytes(path, background).toString('utf8');
 }
 
 const MAX_DIFF_CHARS = 2_000_000;
@@ -601,6 +625,8 @@ interface AttemptReplayCache {
   stageId: string;
   engine: AgentEngine;
   archiveVersion?: string;
+  segmentVersion?: string;
+  hasOpenWakeup?: boolean;
   inode: string;
   size: number;
   mtimeMs?: number;
@@ -618,6 +644,8 @@ interface AttemptReplayCache {
   boundarySample: string;
   parser?: IncrementalReplayParser;
   codexParser?: CodexReplayParser;
+  /** 从派生段恢复、没有解析器时，沿用段内记录的本次轮次 ID */
+  codexTurnIds?: string[];
   claudeSubagents?: ClaudeNativeSubagentTracker;
   seenEntries?: InboxEntry[];
 }
@@ -817,6 +845,8 @@ export interface LocalRoundDiffSummary { attempt: number; round: number; base: s
 export interface LocalRoundDiff extends LocalRoundDiffSummary { scope: 'total' | 'round'; stat: string; patch: string; truncated?: boolean; selectedFile?: string; fromArchive?: boolean }
 const snapshots = createRequire(import.meta.url)('../../scripts/cockpit/local-snapshots.cjs') as {
   captureTree(worktree: string, dir: string, ref?: string): { tree: string; head: string };
+  captureTree(worktree: string, dir: string, ref: undefined, onlyTree: boolean, hints?: RoutingSeed['hints']): { tree: string };
+  previewTree(worktree: string, dir: string): Promise<Pick<RoutingPreview, 'tree' | 'hints'>>;
   diffFiles(worktree: string, base: string, tree: string): LocalDiffFile[];
   refreshLastRound(dir: string, worktree: string, offset: number): boolean;
 };
@@ -825,12 +855,11 @@ const AGY_TRANSCRIPT_TAIL_INITIAL_BYTES = 512 * 1024;
 const AGY_TRANSCRIPT_TAIL_MAX_BYTES = 2 * 1024 * 1024;
 
 /** 从 agy transcript_full.jsonl 尾部按有界窗口读取最新一轮文本，避免多十 MB 长会话阻塞事件循环 */
-function readBoundedTranscriptTailSync(filePath: string): { version: string; text: string } | undefined {
+function readBoundedTranscriptTailSync(filePath: string): { text: string } | undefined {
   let stat;
   try { stat = statSync(filePath); } catch { return undefined; }
-  const version = `${stat.size}:${Math.trunc(stat.mtimeMs)}`;
   if (stat.size <= AGY_TRANSCRIPT_TAIL_INITIAL_BYTES) {
-    try { return { version, text: readFileSync(filePath, 'utf8') }; } catch { return undefined; }
+    try { return { text: readFileSync(filePath, 'utf8') }; } catch { return undefined; }
   }
   const fd = openSync(filePath, 'r');
   try {
@@ -846,7 +875,7 @@ function readBoundedTranscriptTailSync(filePath: string): { version: string; tex
         text = firstNewline >= 0 ? text.slice(firstNewline + 1) : '';
       }
       if (startOffset === 0 || text.includes('"USER_INPUT"') || windowBytes >= AGY_TRANSCRIPT_TAIL_MAX_BYTES) {
-        return { version, text };
+        return { text };
       }
       windowBytes = Math.min(AGY_TRANSCRIPT_TAIL_MAX_BYTES, windowBytes * 2);
     }
@@ -925,6 +954,10 @@ export class LocalStageExecutor implements StageExecutor {
   }>();
   /** Parsed prefix plus the currently open round for append-only relay logs (entry + byte bounded LRU). */
   private readonly attemptReplayCache = new Map<string, AttemptReplayCache>();
+  private readonly acpPreloads = new AcpPreloads(fileVersion);
+  readonly replaySegments?: ReplaySegments;
+  /** 关闭回放加速也要随源记录清理此前生成的缓存。 */
+  readonly replayRetention?: ReplaySegments;
   private attemptReplayCacheBytes = 0;
   /** Bounded tail cache for large agy transcript_full.jsonl files keyed by file path + version. */
   private readonly agyTranscriptTailCache = new Map<string, {
@@ -959,6 +992,7 @@ export class LocalStageExecutor implements StageExecutor {
   /** Lightweight TTL cache for per-project legacy worktree/branch cleanup count shown on the Project `…` badge. */
   private readonly legacyCountCache = new Map<string, { count: number; checkedAt: number }>();
   /** Lightweight version+TTL cache for inspectProjectGit so 1.5s cockpit polls avoid spawning git repeatedly. */
+  private readonly sidebarProjects = new SidebarProjects();
   private readonly projectGitCache = new Map<string, { key: string; value: ProjectGitInfo; checkedAt: number }>();
 
   /** 会话附件：开会话与发消息时复制进工作项的附件目录，再按引擎交给 CLI */
@@ -1168,7 +1202,7 @@ export class LocalStageExecutor implements StageExecutor {
   }
 
   /** 采集指定工作区当前的版本快照：Git 目录使用 Git tree OID，纯非 Git 目录使用内容摘要 `fs:<sha256>`（受损 Git 或超限时失败关闭返回 undefined） */
-  captureWorktreeTree(worktree: string): string | undefined {
+  captureWorktreeTree(worktree: string, routingOnly = false, hints?: RoutingSeed['hints']): string | undefined {
     try {
       if (!existsSync(worktree)) return undefined;
       const inGit = hasGitAncestor(worktree) || (() => {
@@ -1177,12 +1211,31 @@ export class LocalStageExecutor implements StageExecutor {
       if (inGit) {
         const scratch = join(this.options.dataDir, 'local-control', '_collab-snap');
         mkdirSync(scratch, { recursive: true, mode: 0o700 });
-        return snapshots.captureTree(worktree, scratch).tree;
+        if (routingOnly && hints) {
+          try { return snapshots.captureTree(worktree, scratch, undefined, true, hints).tree; }
+          catch { /* 工作树变动或旧 Git 不支持单树恢复时重建临时索引 */ }
+        }
+        return snapshots.captureTree(worktree, scratch, undefined, routingOnly).tree;
       }
       return captureFsSnapshot(worktree, this.fsSnapshotStoreDir());
     } catch {
       return undefined;
     }
+  }
+
+  /** 在投递锁内、交付附件前预览。版本漂移则放弃；绝不把结果作为入箱后的基线或授权依据。 */
+  async previewRoutingTree(stage: StageTask, policy: string): Promise<RoutingPreview | undefined> {
+    const record = this.record(stage);
+    if (!record?.collaborationEnabled || !record.collabHintInjected || record.isDelegationChild || !record.isGitRepo) return;
+    const file = join(this.dir(stage), 'local.json');
+    const version = fileVersion(file);
+    const worktree = record.worktree;
+    const scratch = join(this.options.dataDir, 'local-control', '_collab-snap');
+    try {
+      mkdirSync(scratch, { recursive: true, mode: 0o700 });
+      const sampled = await snapshots.previewTree(worktree, scratch);
+      if (version && fileVersion(file) === version) return { ...sampled, worktree, stageId: stage.id, attempt: stage.attempts, policy };
+    } catch { /* 预览失败回到同步采集，与非 Git 路径一致 */ }
   }
 
   /** 计算指定工作区两棵 tree 之间的文件改动摘要（失败返回空数组，供展示降级） */
@@ -1372,6 +1425,10 @@ export class LocalStageExecutor implements StageExecutor {
   get worktreeDir(): string { return this.options.worktreeDir; }
 
   constructor(private readonly options: LocalExecutorOptions) {
+    if (options.replayCacheDir) {
+      this.replayRetention = new ReplaySegments(options.replayCacheDir);
+      if (performanceEnabled('replay')) this.replaySegments = this.replayRetention;
+    }
     this.attachments = new AttachmentStore(options.dataDir);
     this.worktrees = new LocalWorktreeManager(options.worktreeDir, {
       ...(options.worktreeSetupTimeoutMs !== undefined ? { setupHookTimeoutMs: options.worktreeSetupTimeoutMs } : {}),
@@ -1380,14 +1437,27 @@ export class LocalStageExecutor implements StageExecutor {
     this.agyAuth = options.agyAuth ?? createDefaultAgyAuthAdapter();
   }
 
+  private projectGitVersion(workspaceDir: string): string {
+    let dir: string;
+    try { dir = realpathSync(workspaceDir); } catch { return 'missing'; }
+    // 项目允许指向仓库的子目录；切换分支不一定改变该子目录自身的 mtime。
+    while (!existsSync(join(dir, '.git')) && dir !== dirname(dir)) dir = dirname(dir);
+    const meta = this.resolveGitMetaDir(dir);
+    return meta
+      ? `${dir}|${this.gitHeadVersion(meta)}|${fileVersion(join(meta.commonDir, 'refs', 'heads')) ?? '-'}|${fileVersion(join(meta.commonDir, 'config')) ?? '-'}`
+      : `non-git:${fileVersion(workspaceDir) ?? '-'}`;
+  }
+
+  sidebarProjectViews(store: TaskStore, projects: readonly ProjectConfig[], visible: readonly ProjectConfig[]) {
+    return this.sidebarProjects.read(store, projects, visible, this.options.worktreeDir,
+      this.worktrees, dir => this.projectGitVersion(dir), stage => this.record(stage));
+  }
+
   inspectProjectGit(workspaceDir: string): ProjectGitInfo {
     if (!workspaceDir || !existsSync(workspaceDir)) {
       return { pathExists: false, isGitRepo: false, branches: [] };
     }
-    const meta = this.resolveGitMetaDir(workspaceDir);
-    const key = meta
-      ? `${this.gitHeadVersion(meta)}|${fileVersion(join(meta.commonDir, 'refs', 'heads')) ?? '-'}|${fileVersion(join(meta.commonDir, 'config')) ?? '-'}`
-      : `non-git:${fileVersion(workspaceDir) ?? '-'}`;
+    const key = this.projectGitVersion(workspaceDir);
     const now = Date.now();
     const cached = this.projectGitCache.get(workspaceDir);
     if (cached && cached.key === key && now - cached.checkedAt < 30_000) {
@@ -1404,6 +1474,7 @@ export class LocalStageExecutor implements StageExecutor {
 
   /** 清除项目 Git 概要缓存（重定位/热增删项目时立刻生效） */
   invalidateProjectGitCache(workspaceDir?: string): void {
+    this.sidebarProjects.invalidate();
     if (workspaceDir) this.projectGitCache.delete(workspaceDir);
     else this.projectGitCache.clear();
   }
@@ -1504,6 +1575,9 @@ export class LocalStageExecutor implements StageExecutor {
 
   /** 释放后台进程治理定时器（核心关闭或测试结束时调用） */
   dispose(): void {
+    this.acpPreloads.clear();
+    this.replaySegments?.cancelPreloads();
+    this.sidebarProjects.invalidate();
     if (this.processGovernanceTimer) {
       clearInterval(this.processGovernanceTimer);
       this.processGovernanceTimer = undefined;
@@ -2382,14 +2456,69 @@ export class LocalStageExecutor implements StageExecutor {
     return { ...snap, ...(preview.goalCleared ? { goalCleared: true } : {}) };
   }
 
+  /** 首次交互读取独立分片；增量、已缓存、开发者覆盖的读取实现仍用原逻辑。 */
+  preloadSession(stage: StageTask, interested: () => boolean): Promise<void> | undefined {
+    if (stage.attempts < 1 || this.readLogRange !== LocalStageExecutor.prototype.readLogRange || !performanceEnabled('replay')) return;
+    const segments = this.replaySegments;
+    const finished = ['completed', 'failed', 'needs_attention'].includes(stage.status);
+    if (segments && (stage.attempts > 1 || finished) && !this.sessionCache.peek(stage)) {
+      const missing = this.sessionChain(stage).filter(({ attempt, dir, record }) =>
+        (attempt < stage.attempts || finished) && (record.engine === 'agy' || record.engine === 'codex')
+        && !this.attemptReplayCache.has(dir) && segments.missing(stage.id + '-a' + attempt + '.replay.gz')
+        && existsSync(stageLogPath(this.options.dataDir, stage.id, attempt) + '.gz'));
+      const opening = segments.preload(stage.id, interested, missing, async (item, live) => {
+        const { dir, record } = item;
+        const path = stageLogPath(this.options.dataDir, stage.id, item.attempt);
+        const eligible = () => live() && !this.attemptReplayCache.has(dir) && !this.isControlDirActive(dir)
+          && this.readLocalRecordCached(join(dir, 'local.json')) === record && !existsSync(path) && existsSync(path + '.gz');
+        if (!eligible()) return;
+        if (record.engine === 'agy' && this.protocolFor(record.engine, record.protocol) === 'acp') {
+          await this.acpPreloads.prepare(path + '.gz', record.engine, dir, live);
+          if (!eligible()) return;
+        }
+        const { entries, acked } = replayInputs(dir);
+        const rollout = record.engine === 'codex' ? this.codexRolloutPath(record) : undefined;
+        this.replayAttempt(item, stage, entries, acked, rollout, true);
+      });
+      if (opening) return opening.then(valid => valid && interested() ? this.preloadActive(stage, interested) : undefined);
+    }
+    return this.preloadActive(stage, interested);
+  }
+
+  private preloadActive(stage: StageTask, interested: () => boolean): Promise<void> | undefined {
+    const dir = this.dir(stage);
+    if (this.attemptReplayCache.has(dir)) return;
+    const record = this.record(stage);
+    if (!record || record.engine === 'codex' || this.protocolFor(record.engine, record.protocol) !== 'acp') return;
+    return this.acpPreloads.prepare(stageLogPath(this.options.dataDir, stage.id, stage.attempts), record.engine, dir,
+      () => interested() && !this.attemptReplayCache.has(dir));
+  }
+
+  /** 后台只读入口。只读取已压缩的历史，不启动引擎，不创建控制目录，不触发全会话投影。 */
+  prepareSealedReplay(stage: Pick<StageTask, 'id' | 'attempts' | 'status'>, attempt: number): Uint8Array | undefined {
+    if (!/^[a-zA-Z0-9_-]+$/.test(stage.id) || !Number.isSafeInteger(attempt) || attempt < 1 || attempt > stage.attempts) return;
+    const dir = join(this.options.dataDir, 'control', stage.id + '-a' + attempt);
+    const record = this.readLocalRecordCached(join(dir, 'local.json'));
+    if (!record || (record.engine !== 'agy' && record.engine !== 'codex') || record.controlDir !== dir) return;
+    const { entries, acked } = replayInputs(dir);
+    let packed: Uint8Array | undefined;
+    const rollout = record.engine === 'codex' ? this.codexRolloutPath(record) : undefined;
+    try {
+      this.replayAttempt({ attempt, dir, record }, stage, entries, acked, rollout, true,
+        (key, value) => { packed = packSegment(key, value); });
+      return packed;
+    } finally { this.deleteAttemptReplayCacheKey(dir); }
+  }
+
   private replayAttempt(
     item: { attempt: number; dir: string; record: LocalRecord },
-    stage: StageTask,
+    stage: Pick<StageTask, 'id' | 'attempts' | 'status'>,
     entries: InboxEntry[],
     acked: number,
     codexRolloutPath?: string,
     /** 这次尝试的进程已退出（见 maybeReconcileCodexRollout） */
     ended = false,
+    prepare?: (key: SegmentKey, value: ReplaySegment) => void,
   ): { rounds: SessionRound[]; snapshotKeys?: Array<string | undefined>; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage; goal?: SessionGoalState; goalCleared?: boolean; hasOpenWakeup?: boolean; claudeSubagents?: ClaudeNativeSubagentTracker; codexTurnIds?: ReadonlySet<string> } {
     const engine = item.record.engine;
     const path = stageLogPath(this.options.dataDir, stage.id, item.attempt);
@@ -2447,9 +2576,24 @@ export class LocalStageExecutor implements StageExecutor {
     } else {
       samples = stat ? this.logSamples(path, size) : { head: '', boundary: '' };
     }
-    const sameArchive = archiveVersion !== undefined && cache?.archiveVersion === archiveVersion && cache.engine === engine;
+    // 仅已压缩封存、已结束的历史。即使出现 .gz，活跃/待唤醒的本轮也必须保留协议解析器与进程跟踪。
+    const sealed = item.attempt < stage.attempts || ['completed', 'failed', 'needs_attention'].includes(stage.status);
+    const source = archiveVersion && ended && sealed && (this.replaySegments || prepare) && !this.isControlDirActive(item.dir)
+      ? { stageId: stage.id, attempt: item.attempt, engine, protocol: this.protocolFor(engine, item.record.protocol),
+        dir: item.dir, log: path, entries, acked, rollout: codexRolloutPath }
+      : undefined;
+    const segment = source && segmentKey(source, fileVersion);
+    if (prepare && !segment) return { rounds: [], pendingInputs: [] };
+    const sameArchive = archiveVersion !== undefined && cache?.archiveVersion === archiveVersion && cache.engine === engine
+      && cache.segmentVersion === segment?.version && cache.seenEntries?.length === entries.length
+      && this.entriesAreAppendOnly(cache.seenEntries, entries);
     const buildFull = (): AttemptReplayCache => {
-      const fullLog = stat ? this.readLogRange(path, 0) : readAttemptLog(path);
+      const proto = this.protocolFor(engine, item.record.protocol);
+      const decoded = engine !== 'codex' && proto === 'acp' && (archiveVersion || size >= 1024 * 1024)
+        && this.readLogRange === LocalStageExecutor.prototype.readLogRange && performanceEnabled('replay')
+        ? this.acpPreloads.take(archiveVersion ? path + '.gz' : path, engine, entries, acked)
+          ?? replayAcpBytes(engine, readAttemptBytes(path, Boolean(prepare)), !stat, entries, acked) : undefined;
+      const fullLog = decoded ? '' : stat ? this.readLogRange(path, 0) : readAttemptLog(path, Boolean(prepare));
       if (engine === 'codex') {
         const codexParser = createCodexReplayParser();
         let parsedOffset = 0;
@@ -2479,16 +2623,18 @@ export class LocalStageExecutor implements StageExecutor {
           codexParser, seenEntries: entries.map(entry => ({ ...entry })),
         };
       }
-      const proto = this.protocolFor(engine, item.record.protocol);
-      const parser = proto === 'acp'
+      const parser: IncrementalReplayParser = decoded?.parser ?? (proto === 'acp'
         ? (engine === 'agy' ? createAgyReplayParser() : createAcpReplayParser(engine))
         : proto === 'pi-rpc'
           ? createPiRpcReplayParser()
-          : createClaudeReplayParser();
+          : createClaudeReplayParser());
       const claudeSubagents = proto === 'claude-stream' ? new ClaudeNativeSubagentTracker() : undefined;
       let parsedOffset = 0;
       let trailing = '';
-      if (stat) {
+      if (decoded) {
+        parsedOffset = decoded.parsedOffset;
+        trailing = decoded.trailing;
+      } else if (stat) {
         const split = this.splitCommittedLines(fullLog);
         if (split.committedLines.length) {
           parser.feedLines(split.committedLines, entries, acked);
@@ -2524,7 +2670,25 @@ export class LocalStageExecutor implements StageExecutor {
     };
 
     if (!cache || (!appendOnly && !sameArchive)) {
-      cache = buildFull();
+      const stored = segment && this.replaySegments?.read(segment);
+      if (stored) {
+        cache = { ...stored, stageId: stage.id, engine, archiveVersion, segmentVersion: segment!.version,
+          inode: '-', size: 0, estimatedBytes: 0, tailOffset: 0, parsedOffset: 0, headSample: '', boundarySample: '',
+          seenEntries: entries.map(entry => ({ ...entry })) };
+      } else {
+        cache = buildFull();
+        cache.segmentVersion = segment?.version;
+        if (segment && source && !cache.claudeSubagents && !cache.codexParser?.openProcessIds().length
+          && (!source.rollout || !cache.codexParser || cache.codexParser.finalReconciled)
+          && segmentKey(source, fileVersion)?.version === segment.version) {
+          const { stableRounds, tailRounds, snapshotKeys, pendingInputs, contextUsage, goal, goalCleared } = cache;
+          const value = { stableRounds, tailRounds, snapshotKeys, pendingInputs,
+            contextUsage, goal, goalCleared, hasOpenWakeup: cache.parser?.hasOpenWakeup,
+            ...(cache.codexParser ? { codexTurnIds: [...cache.codexParser.knownTurnIds()] } : {}) };
+          if (prepare) prepare(segment, value);
+          else this.replaySegments?.save(segment, value);
+        }
+      }
     } else if (appendOnly && engine === 'codex' && cache.codexParser) {
       let trailing = '';
       if (size > cache.size || cache.parsedOffset < size) {
@@ -2610,7 +2774,8 @@ export class LocalStageExecutor implements StageExecutor {
       : this.inputEntries(entries).filter(entry => !used.has(entry.seq)).map(entry => ({
           seq: entry.seq, text: entry.text ?? '', at: entry.at, delivered: (entry as InboxEntry & { delivered?: boolean }).delivered ?? entry.seq <= acked, ...inputAttachments(entry), ...inputSkills(entry), ...inputActor(entry), ...inputClientId(entry),
         }));
-    const hasOpenWakeup = Boolean(cache.parser?.hasOpenWakeup);
+    const hasOpenWakeup = Boolean(cache.parser?.hasOpenWakeup ?? cache.hasOpenWakeup);
+    const codexTurnIds = cache.codexParser?.knownTurnIds() ?? (cache.codexTurnIds && new Set(cache.codexTurnIds));
     return {
       rounds,
       ...(cache.snapshotKeys ? { snapshotKeys: cache.snapshotKeys } : {}),
@@ -2620,7 +2785,7 @@ export class LocalStageExecutor implements StageExecutor {
       ...(cache.goalCleared ? { goalCleared: true } : {}),
       ...(hasOpenWakeup ? { hasOpenWakeup: true } : {}),
       ...(cache.claudeSubagents ? { claudeSubagents: cache.claudeSubagents } : {}),
-      ...(cache.codexParser ? { codexTurnIds: cache.codexParser.knownTurnIds() } : {}),
+      ...(codexTurnIds ? { codexTurnIds } : {}),
     };
   }
 
@@ -2930,7 +3095,7 @@ export class LocalStageExecutor implements StageExecutor {
     const projectWorkspaceDir = existsSync(project.workspaceDir) ? realpathSync(project.workspaceDir) : project.workspaceDir;
     let hookError: string | undefined = previous?.hookError;
     if (workspaceMode === 'worktree' && (preparedWorkspace.created || preparedWorkspace.rehydrated)) {
-      this.legacyCountCache.clear();
+      this.invalidateLegacyCounts();
       const setupHook = await this.worktrees.runLifecycleHook({
         kind: 'setup',
         command: project.worktree?.setupCommand,
@@ -5619,9 +5784,10 @@ export class LocalStageExecutor implements StageExecutor {
     const loaded = readBoundedTranscriptTailSync(filePath);
     if (!loaded) return undefined;
     const entry: { version: string; text: string; turnMetrics?: AgyTranscriptTurnMetrics[]; contextUsage?: SessionContextUsage | null } = {
-      version: loaded.version,
+      version,
       text: loaded.text,
     };
+    if (fileVersion(filePath) !== version) return entry; // 读取时文件变化，下次必须重取
     this.agyTranscriptTailCache.delete(filePath);
     this.agyTranscriptTailCache.set(filePath, entry);
     if (this.agyTranscriptTailCache.size > 40) {
@@ -6140,13 +6306,7 @@ export class LocalStageExecutor implements StageExecutor {
         if (item.record.goalCleared) goalState = undefined;
         else if (item.record.goal) goalState = cloneSessionGoalState(item.record.goal);
       }
-      const attemptInbox = new AttemptInbox(item.dir, { readOnly: true });
-      const { seq: attemptAcked, offsets: attemptOffsets } = attemptInbox.ackInfo();
-      const attemptEntries = attemptInbox.entries().map(entry => ({
-        ...entry,
-        delivered: entry.seq <= attemptAcked,
-        ...(attemptOffsets[entry.seq] !== undefined ? { logOffset: attemptOffsets[entry.seq] } : {}),
-      }));
+      const { entries: attemptEntries, acked: attemptAcked } = replayInputs(item.dir);
       if (item === latestChainItem) latestAttemptEntries = attemptEntries;
       const path = stageLogPath(this.options.dataDir, stage.id, item.attempt);
       const rolloutPath = item.record.engine === 'codex' ? this.codexRolloutPath(item.record) : undefined;
@@ -7547,6 +7707,16 @@ export class LocalStageExecutor implements StageExecutor {
     return this.options.env?.HOME ?? process.env.HOME ?? homedir();
   }
 
+  /** 只核对当前尝试，不读正文、不构建整条链。采集失败时交给详情读取处理。 */
+  sessionProgressVersion(stageId: string, attempt: number): string | undefined {
+    if (attempt < 1) return;
+    const dir = join(this.options.dataDir, 'control', stageId + '-a' + attempt);
+    try {
+      return [stageLogPath(this.options.dataDir, stageId, attempt), join(dir, 'receipts', 'ack.json'),
+        join(dir, 'inbox'), join(dir, 'approvals'), join(dir, 'receipts', 'state.json')].map(fileVersion).join('|');
+    } catch { return; }
+  }
+
   private sessionBaseSignature(
     stage: StageTask,
     chain: Array<{ attempt: number; dir: string; record: LocalRecord }>,
@@ -7564,6 +7734,7 @@ export class LocalStageExecutor implements StageExecutor {
         join(dir, 'approvals'),
         join(dir, 'handoff-request.json'),
         join(dir, 'pending-wakeup.json'),
+        join(dir, 'failed-wakeups.json'),
         join(dir, 'pending-goal-action.json'),
         join(dir, 'retire-request.json'),
         join(dir, 'switch-request.json'),
@@ -9746,7 +9917,12 @@ export class LocalStageExecutor implements StageExecutor {
     goalAction?: CodexWakeupGoalAction,
     deliveryKey?: string,
     replay = false,
-    steerOptions?: { midTurnSteer?: boolean; injectionKind?: 'native-steer' | 'interrupt-redirect'; assertBeforeWrite?: () => void },
+    steerOptions?: {
+      midTurnSteer?: boolean;
+      injectionKind?: 'native-steer' | 'interrupt-redirect';
+      assertBeforeWrite?: () => void;
+      preview?: RoutingPreview;
+    },
   ): Promise<number> {
     if (deliveryKey) {
       const existing = this.inbox(stage).findByDeliveryKey(deliveryKey);
@@ -9782,6 +9958,7 @@ export class LocalStageExecutor implements StageExecutor {
           lastSignature: record.collabPolicySignature,
           alreadyInjectedHint: Boolean(record.collabHintInjected),
           promptText: text,
+          preview: steerOptions?.preview,
         });
         if (turnInfo.enabled) queuedCollabRound = nextRoundNumber;
         if (turnInfo.directive) {
@@ -9898,7 +10075,11 @@ export class LocalStageExecutor implements StageExecutor {
       seq = this.inbox(stage).send(claudeUserLine(body, inlineImages(delivered)), { text, actor, ...shown });
     }
     if (queuedCollabRound !== undefined) {
-      this.delegationHooks?.onParentPromptQueued?.(stage.workItemId, text, stage.attempts, queuedCollabRound, false);
+      // 此处不可 await：IPC 已可见入箱输入，必须同步绑定新链；只交给 Git 路径 stat 提示，不传入箱前的树。
+      const preview = steerOptions?.preview;
+      this.delegationHooks?.onParentPromptQueued?.(stage.workItemId, text, stage.attempts, queuedCollabRound, false,
+        preview?.hints ? { stageId: preview.stageId, attempt: preview.attempt, worktree: preview.worktree,
+          policy: preview.policy, hints: preview.hints } : undefined);
     }
     if (record && hasGoalSet && goalAction) {
       const nowIso = new Date().toISOString();
@@ -11090,7 +11271,7 @@ export class LocalStageExecutor implements StageExecutor {
       this.sessionCache.delete(stage.id);
       this.resumeViewCache.delete(stage.id);
       this.changeStatusCache.delete(stage.id);
-      this.legacyCountCache.clear();
+      this.invalidateLegacyCounts();
       return { ...result, nextRecord, ...(cleanupHookError ? { hookError: cleanupHookError } : {}) };
     }
     return result;
@@ -11137,7 +11318,7 @@ export class LocalStageExecutor implements StageExecutor {
     this.sessionCache.delete(stage.id);
     this.resumeViewCache.delete(stage.id);
     this.changeStatusCache.delete(stage.id);
-    this.legacyCountCache.clear();
+    this.invalidateLegacyCounts();
     return { ...result, nextRecord, ...(setupHookError ? { hookError: setupHookError } : {}) };
   }
 
@@ -11189,7 +11370,7 @@ export class LocalStageExecutor implements StageExecutor {
     this.sessionCache.delete(stage.id);
     this.resumeViewCache.delete(stage.id);
     this.changeStatusCache.delete(stage.id);
-    this.legacyCountCache.clear();
+    this.invalidateLegacyCounts();
     return result;
   }
 
@@ -11304,6 +11485,11 @@ export class LocalStageExecutor implements StageExecutor {
   ): Promise<WorktreeInventoryItem[]> {
     const sessions = this.collectInventorySessionHints(store);
     return this.worktrees.inventoryWorktrees({ projects, sessions, ...(projectId ? { projectId } : {}), includeSizes: true });
+  }
+
+  private invalidateLegacyCounts(): void {
+    this.legacyCountCache.clear();
+    this.sidebarProjects.invalidate();
   }
 
   /** 轻量估算某项目存在的可安全清理遗留 Worktree / 孤儿 / 历史分支数量（15s TTL 缓存，供 Project 行 `…` 徽标使用，不计算磁盘体积） */
@@ -11448,7 +11634,7 @@ export class LocalStageExecutor implements StageExecutor {
         this.changeStatusCache.delete(stage.id);
       },
     });
-    this.legacyCountCache.clear();
+    this.invalidateLegacyCounts();
     return result;
   }
 
@@ -11543,7 +11729,7 @@ export class LocalStageExecutor implements StageExecutor {
       }
     }
 
-    if (evicted.length) this.legacyCountCache.clear();
+    if (evicted.length) this.invalidateLegacyCounts();
     return { mountedCount: remaining, evicted, skippedExempt };
   }
 
@@ -11553,6 +11739,7 @@ export class LocalStageExecutor implements StageExecutor {
    */
   pruneSessionGitRefs(params: {
     store: TaskStore;
+    scan?: RefGcScan;
     projects: readonly ProjectConfig[];
     nowMs: number;
     logDays: number;
@@ -11599,13 +11786,14 @@ export class LocalStageExecutor implements StageExecutor {
     for (const project of projects) {
       if (!project.workspaceDir || !existsSync(project.workspaceDir)) continue;
       try {
-        if (!this.worktrees.isGitRepository(project.workspaceDir)) continue;
+        if (!params.scan && !this.worktrees.isGitRepository(project.workspaceDir)) continue;
         const repoRoot = realpathSync(project.workspaceDir);
         if (seenRepos.has(repoRoot)) continue;
         seenRepos.add(repoRoot);
 
         const report = this.worktrees.pruneGitRefs({
           projectWorkspaceDir: repoRoot,
+          scan: params.scan,
           nowMs,
           logDays,
           resolveStage: stageId => {
@@ -11840,12 +12028,13 @@ export class LocalStageExecutor implements StageExecutor {
       this.cleanupStageAgyHome(stage.id);
     }
     rmSync(join(this.options.dataDir, 'logs', stage.id), { recursive: true, force: true });
+    this.replayRetention?.remove(stage.id);
     rmSync(this.attachments.workItemDir(workItem.id), { recursive: true, force: true });
     this.delegationHooks?.detachParentSession?.(stage.id);
     this.sessionCache.delete(stage.id);
     this.resumeViewCache.delete(stage.id);
     this.changeStatusCache.delete(stage.id);
-    this.legacyCountCache.clear();
+    this.invalidateLegacyCounts();
     this.evictAttemptReplayCacheForStage(stage.id);
     return { worktreeRemoved, branchRemoved };
   }

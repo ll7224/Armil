@@ -11,6 +11,8 @@ import { join } from 'node:path';
 import { AgentRegistry } from './agents.js';
 import { AdminTokenStore } from './auth.js';
 import { LocalStageExecutor } from './local-executor.js';
+import { InteractiveIndex } from './interactive-index.js';
+import { performanceEnabled } from './interactive-performance.js';
 import { StageChangeCoalescer } from './session-replay-cache.js';
 import { LocalModelCatalog, isSessionModelEngine } from './session-model.js';
 import { HostKeepAwakeService } from './host-keep-awake.js';
@@ -184,6 +186,7 @@ const mcpCatalog = nativeLocal ? new LocalMcpCatalog() : undefined;
 const executor = nativeLocal
   ? new LocalStageExecutor({
     dataDir: config.dataDir,
+    replayCacheDir: join(config.dataDir, 'session-replay'),
     worktreeDir: config.local.worktreeDir,
     command: config.local.claudeCommand,
     agyCommand: config.local.agyCommand,
@@ -239,9 +242,15 @@ const scheduler = new TaskScheduler(store, executor, () => projectRegistry.allPr
   onError: error => console.error('[task-center] 调度失败', error),
 });
 
+// tsx 开发态没有编译后的 worker 入口，保留原本同步读取契约。
+const interactiveIndex = executor instanceof LocalStageExecutor && import.meta.url.endsWith('.js')
+  && (performanceEnabled('sidebar') || executor.replaySegments)
+  ? new InteractiveIndex(config.dataDir, executor.replaySegments) : undefined;
+
 /** 清理与保留：压缩日志、每日数据库快照、驾驶舱进程治理、Worktree LRU 与 Ref 分级回收 */
 const retention = new RetentionService({
   store,
+  interactiveIndex,
   projects: () => projectRegistry.allProjectsIncludingHidden(),
   retention: config.retention,
   dataDir: config.dataDir,
@@ -536,6 +545,7 @@ const server = createTaskCenterServer({
   ...(executor instanceof LocalStageExecutor ? { liveInput: executor, attachments: new AttachmentStore(config.dataDir) } : {}),
   ...(executor instanceof LocalStageExecutor && nativeLocal ? { cockpit: {
     executor,
+    interactiveIndex,
     projectId: projectRegistry.defaultCockpitProjectId(),
     get agents() { return engineAccounts ? engineAccounts.cockpitAgents() : []; },
     resolveAgentProjectIds: resolveCockpitAgentProjectIds,
@@ -698,6 +708,7 @@ async function shutdown(signal: string): Promise<void> {
   modelCatalog?.stop();
   skillCatalog?.stop();
   await retention.stop();
+  await interactiveIndex?.stop();
   stopPushSubscription?.();
   coalescer.dispose();
   stopIntakeStoreSub();

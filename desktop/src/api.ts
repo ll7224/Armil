@@ -810,6 +810,9 @@ export class CoreClient {
     if (options.offset !== undefined) query.set('offset', String(options.offset));
     return this.request(`/api/v1/cockpit/archived${query.size ? `?${query}` : ''}`, { signal });
   }
+  cockpitSessionProgress(stageId: string, signal: AbortSignal): Promise<import('./cockpit.js').SessionProgress> {
+    return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(stageId)}?view=progress`, { signal });
+  }
   cockpitSession(stageId: string, signal?: AbortSignal, options: { history?: 'summary'; limit?: number } = {}): Promise<import('./cockpit.js').CockpitItem> {
     const query = new URLSearchParams(); if (options.history) query.set('history', options.history); if (options.limit) query.set('limit', String(options.limit));
     return this.request(`/api/v1/cockpit/sessions/${encodeURIComponent(stageId)}${query.size ? `?${query}` : ''}`, { signal });
@@ -1060,9 +1063,9 @@ export class CoreClient {
     if (params.projectId && !params.stageId) query.set('projectId', params.projectId);
     return this.request(`/api/v1/cockpit/slash-catalog?${query}`);
   }
-  sessionHistory(stageId: string, attempt: number, beforeRound: number, limit = 10): Promise<import('./cockpit.js').SessionHistoryPage> {
+  sessionHistory(stageId: string, attempt: number, beforeRound: number, limit = 10, signal?: AbortSignal): Promise<import('./cockpit.js').SessionHistoryPage> {
     const query = new URLSearchParams({ attempt: String(attempt), beforeRound: String(beforeRound), limit: String(limit) });
-    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/session-history?${query}`);
+    return this.request(`/api/v1/stages/${encodeURIComponent(stageId)}/session-history?${query}`, { signal });
   }
   /** 介入复盘：缺省统计全部驾驶舱项目，projectId 只看一个 */
   cockpitInterventions(from?: string, to?: string, projectId?: string): Promise<import('./cockpit.js').InterventionSummary> {

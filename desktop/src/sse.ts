@@ -19,29 +19,46 @@ export interface SseFrame {
  * 注释行（以冒号开头，例如心跳 `: ping`）与 retry 行被忽略。
  */
 export class SseParser {
-  private buffer = '';
+  private parts: string[] = [];
+  private afterCR = false;
+  private frame: Partial<SseFrame> = {};
+  private data: string[] = [];
 
   push(chunk: string): SseFrame[] {
-    this.buffer += chunk.replace(/\r\n/g, '\n');
     const frames: SseFrame[] = [];
-    let index: number;
-    while ((index = this.buffer.indexOf('\n\n')) >= 0) {
-      const raw = this.buffer.slice(0, index);
-      this.buffer = this.buffer.slice(index + 2);
-      const frame: Partial<SseFrame> = {};
-      const data: string[] = [];
-      for (const line of raw.split('\n')) {
-        if (!line || line.startsWith(':')) continue;
-        const colon = line.indexOf(':');
-        const field = colon < 0 ? line : line.slice(0, colon);
-        const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '');
-        if (field === 'data') data.push(value);
-        else if (field === 'id') frame.id = value;
-        else if (field === 'event') frame.event = value;
-      }
-      if (data.length > 0) frames.push({ ...frame, data: data.join('\n') });
+    if (!chunk) return frames;
+    // 只扫新块。一行可能是数 MiB 的快照；遇到行尾才合并，避免每个 TCP 分片重扫整个前缀。
+    const ends = /\r\n|[\r\n]/g;
+    let start = this.afterCR && chunk.startsWith('\n') ? 1 : 0;
+    ends.lastIndex = start;
+    this.afterCR = chunk.endsWith('\r');
+    for (let match; (match = ends.exec(chunk)); ) {
+      const tail = chunk.slice(start, match.index);
+      start = ends.lastIndex;
+      if (this.parts.length) {
+        this.parts.push(tail);
+        this.line(this.parts.join(''), frames);
+        this.parts = [];
+      } else this.line(tail, frames);
     }
+    if (start < chunk.length) this.parts.push(chunk.slice(start));
     return frames;
+  }
+
+  private line(line: string, frames: SseFrame[]): void {
+    if (!line) {
+      if (this.data.length) frames.push({ ...this.frame, data: this.data.join('\n') });
+      this.frame = {};
+      this.data = [];
+      return;
+    }
+    if (line.startsWith(':')) return;
+    const colon = line.indexOf(':');
+    const field = colon < 0 ? line : line.slice(0, colon);
+    const value = colon < 0 ? '' : line.slice(colon + (line[colon + 1] === ' ' ? 2 : 1));
+    if (field === 'data') this.data.push(value);
+    else if (field === 'id') this.frame.id = value;
+    else if (field === 'event') this.frame.event = value;
   }
 }
 

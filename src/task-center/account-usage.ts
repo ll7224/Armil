@@ -12,7 +12,7 @@
  * - 仅有上下文窗口占用（如 agy `usage_update.used`）而缺少请求明细时不造假 Token，记为 `unmeterableCalls`；
  * - 明确记录了 `accountId` 或 `authAccountKey` 的会话只归属对应账号，账号删除后绝不转记到本机默认账号。
  */
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { gunzipSync } from 'node:zlib';
@@ -92,6 +92,8 @@ interface PersistedAttemptUsage {
   transcriptPath?: string;
   transcriptInode?: string;
   transcriptOffset?: number;
+  /** 扫描游标与计价来源独立：尚无有效样本时仍保留 ACP 兜底及其独立字节偏移。 */
+  transcriptScan?: { sig: string; size: number; scope: string; empty: boolean };
   committedTotal: RawWindowAccum;
   recentSamples: UsageSample[];
   claudeState?: ClaudeIncrementalState;
@@ -108,6 +110,7 @@ interface PersistedUsageLedger {
 interface LoadedLedgerCache {
   fileSig: string;
   ledger: PersistedUsageLedger;
+  memoryOnly?: boolean;
 }
 
 interface LocalMetaCacheEntry {
@@ -753,8 +756,12 @@ function serializePricingSig(pricing?: readonly ModelPrice[]): string {
     .join('|');
 }
 
-function fileStatInfo(path: string): { size: number; inode: string; sig: string } | undefined {
+function fileStatInfo(path: string, precise = false): { size: number; inode: string; sig: string } | undefined {
   try {
+    if (precise) {
+      const st = statSync(path, { bigint: true });
+      return { size: Number(st.size), inode: String(st.ino), sig: `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}` };
+    }
     const st = statSync(path);
     return { size: st.size, inode: String(st.ino), sig: `${st.size}:${Math.trunc(st.mtimeMs)}:${st.ino}` };
   } catch {
@@ -856,18 +863,24 @@ function loadUsageLedger(dataDir: string, pricingSig: string): PersistedUsageLed
   return ledger;
 }
 
+let publication = 0;
+
 function saveUsageLedger(dataDir: string, ledger: PersistedUsageLedger): void {
+  publication++;
   const filePath = join(dataDir, USAGE_LEDGER_FILENAME);
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  let created = false;
   try {
     mkdirSync(dirname(filePath), { recursive: true });
-    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-    writeFileSync(tmpPath, JSON.stringify(ledger), { mode: 0o600 });
+    writeFileSync(tmpPath, JSON.stringify(ledger), { mode: 0o600, flag: 'wx' });
+    created = true;
     renameSync(tmpPath, filePath);
     const st = fileStatInfo(filePath);
     ledgerCache.set(dataDir, { fileSig: st?.sig ?? '-', ledger });
   } catch {
+    if (created) try { rmSync(tmpPath, { force: true }); } catch { /* 只读盘 */ }
     // 只读或临时目录不可写时保留内存账本，不影响本次汇总返回
-    ledgerCache.set(dataDir, { fileSig: fileStatInfo(filePath)?.sig ?? '-', ledger });
+    ledgerCache.set(dataDir, { fileSig: fileStatInfo(filePath)?.sig ?? '-', ledger, memoryOnly: true });
   }
 }
 
@@ -1298,13 +1311,45 @@ function readAttemptExitedFlag(statePath: string): boolean {
   }
 }
 
-export function collectAccountUsageSummaries(params: {
+export interface UsageQuery {
   dataDir: string;
-  accounts: readonly LocalAccountRecord[];
+  accounts: readonly Pick<LocalAccountRecord, 'id' | 'kind' | 'engine' | 'accountKey'>[];
   activeSessionsByAccount?: ReadonlyMap<string, number>;
   pricing?: readonly ModelPrice[];
   nowMs?: number;
-}): Map<string, CockpitAccountUsageSummary> {
+}
+
+/** 同步详情/计价读取仍是写者。异步结果不能覆盖扫描期间已发布的账本（含只读盘的内存态）。 */
+export function usagePublication(dataDir: string): string {
+  return publication + ':' + (fileStatInfo(join(dataDir, USAGE_LEDGER_FILENAME), true)?.sig ?? '-');
+}
+
+/** 上次写入失败时只有主线程持有最新累计值，不能让只读线程从旧磁盘账本起算。 */
+export function hasMemoryOnlyUsage(dataDir: string): boolean {
+  return ledgerCache.get(dataDir)?.memoryOnly === true;
+}
+
+export function publishUsage(dataDir: string, expected: string, next?: string): boolean {
+  if (usagePublication(dataDir) !== expected || hasMemoryOnlyUsage(dataDir)) return false;
+  if (next) saveUsageLedger(dataDir, JSON.parse(next) as PersistedUsageLedger);
+  return true;
+}
+
+/** 仅用于后台线程。扫描只读，原子写入由主线程核验代次后完成。 */
+export function scanUsage(params: UsageQuery) {
+  let next: string | undefined;
+  try {
+    const summaries = collectAccountUsageSummaries(params, (_, ledger) => { next = JSON.stringify(ledger); });
+    return { summaries, next };
+  } finally {
+    // 延迟发布或被丢弃的那一代不能成为后续扫描的起点。
+    ledgerCache.delete(params.dataDir);
+  }
+}
+
+export function collectAccountUsageSummaries(params: UsageQuery,
+  persist: typeof saveUsageLedger = saveUsageLedger,
+): Map<string, CockpitAccountUsageSummary> {
   lastCollectLogBytesRead = 0;
   const nowMs = params.nowMs ?? Date.now();
   const cutoff5h = nowMs - FIVE_HOURS_MS;
@@ -1371,7 +1416,7 @@ export function collectAccountUsageSummaries(params: {
         const baseLogPath = join(params.dataDir, 'logs', meta.stageId, `attempt-${meta.attempt}.log`);
         // 已彻底退出的历史 attempt 极速跳过：仅核对 plain log + controlDir 目录元数据（2 次 stat 代替 15+ 次）
         const existingEntry = ledger.attempts[attemptKey];
-        if (existingEntry && existingEntry.sourceKind === 'plain' && !pricingChanged) {
+        if (existingEntry && existingEntry.sourceKind === 'plain' && !pricingChanged && !(meta.engine === 'agy' && meta.sessionId)) {
           const settledHit = settledAttemptCache.get(meta.controlDir);
           const localMetaSig = localMetaCache.get(meta.controlDir)?.sig ?? '-';
           if (settledHit && settledHit.exited && settledHit.pricingSig === pricingSig && settledHit.localSig === localMetaSig && existingEntry.offset === settledHit.offset) {
@@ -1398,7 +1443,7 @@ export function collectAccountUsageSummaries(params: {
             agyTranscriptPath(homedir(), meta.sessionId),
           ];
           for (const cand of candidates) {
-            const st = fileStatInfo(cand);
+            const st = fileStatInfo(cand, true);
             if (st) {
               transcriptPath = cand;
               transcriptStat = st;
@@ -1449,35 +1494,39 @@ export function collectAccountUsageSummaries(params: {
         const defaultAtMs = meta.lastTurnEndedAtMs ?? meta.startedAtMs;
 
         if (meta.engine === 'agy' && transcriptPath && transcriptStat) {
-          const endedBeforeChanged = Number.isFinite(endedBeforeMs) && entry.endedBeforeMs !== endedBeforeMs;
-          const resetTranscript = entry.sourceKind !== 'transcript'
-            || entry.transcriptPath !== transcriptPath
-            || entry.transcriptInode !== transcriptStat.inode
-            || (entry.transcriptOffset ?? 0) > transcriptStat.size
-            || endedBeforeChanged;
-          if (resetTranscript) {
-            const chunk = readLogChunkFromOffset(transcriptPath, 0, transcriptStat.size);
-            const samples = feedAgyTranscriptLines(chunk.lines, meta.startedAtMs, endedBeforeMs, meta.model, params.pricing);
-            if (samples.length > 0) {
-              entry.sourceKind = 'transcript';
+          const scope = JSON.stringify([meta.startedAtMs, endedBeforeMs, meta.model, meta.accountId, meta.authAccountKey]);
+          const previous = entry.transcriptScan;
+          const sameWindow = previous?.scope === scope && entry.transcriptPath === transcriptPath
+            && entry.transcriptInode === transcriptStat.inode;
+          if (!sameWindow || previous.sig !== transcriptStat.sig) {
+            const append = sameWindow && transcriptStat.size > previous.size && (entry.transcriptOffset ?? 0) <= previous.size;
+            const start = append ? entry.transcriptOffset ?? 0 : 0;
+            const chunk = readLogChunkFromOffset(transcriptPath, start, transcriptStat.size);
+            // 半行留在已提交偏移之后；短读、并发替换或权限错误不得留下假的“检查完成”记录。
+            if (chunk.bytesRead === transcriptStat.size - start && fileStatInfo(transcriptPath, true)?.sig === transcriptStat.sig) {
+              const samples = feedAgyTranscriptLines(chunk.lines, meta.startedAtMs, endedBeforeMs, meta.model, params.pricing);
+              const continuing = append && !previous.empty && entry.sourceKind === 'transcript';
               entry.transcriptPath = transcriptPath;
               entry.transcriptInode = transcriptStat.inode;
               entry.transcriptOffset = chunk.nextOffset;
+              entry.transcriptScan = { sig: transcriptStat.sig, size: transcriptStat.size, scope, empty: !continuing && !samples.length };
+              if (samples.length && !continuing) {
+                entry.sourceKind = 'transcript';
+                entry.committedTotal = emptyAccum();
+                entry.recentSamples = [];
+                entry.agyAcpState = undefined;
+              } else if (!continuing && !samples.length && entry.sourceKind === 'transcript') {
+                // 确认重读到的新版本为空（替换、截断或窗口改变），回退 ACP；源文件过期消失时仍保留历史累计。
+                entry.sourceKind = undefined;
+                entry.committedTotal = emptyAccum();
+                entry.recentSamples = [];
+              }
+              entry.startedAtMs = meta.startedAtMs;
               entry.endedBeforeMs = Number.isFinite(endedBeforeMs) ? endedBeforeMs : undefined;
-              entry.committedTotal = emptyAccum();
-              entry.recentSamples = [];
-              entry.agyAcpState = undefined;
+              entry.model = meta.model;
               commitSamples(samples);
               ledgerDirty = true;
             }
-          } else if (transcriptStat.size > (entry.transcriptOffset ?? 0)) {
-            const chunk = readLogChunkFromOffset(transcriptPath, entry.transcriptOffset ?? 0, transcriptStat.size);
-            entry.transcriptOffset = chunk.nextOffset;
-            if (chunk.lines.length) {
-              const samples = feedAgyTranscriptLines(chunk.lines, meta.startedAtMs, endedBeforeMs, meta.model, params.pricing);
-              commitSamples(samples);
-            }
-            ledgerDirty = true;
           }
         }
 
@@ -1642,7 +1691,7 @@ export function collectAccountUsageSummaries(params: {
   }
 
   if (ledgerDirty) {
-    saveUsageLedger(params.dataDir, ledger);
+    persist(params.dataDir, ledger);
   }
 
   const result = new Map<string, CockpitAccountUsageSummary>();

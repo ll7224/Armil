@@ -22,12 +22,13 @@
 
 ---
 
-## 2. Active 核心功能路由表（14 篇，按需只读 1～2 篇）
+## 2. Active 核心功能路由表（15 篇，按需只读 1～2 篇）
 
 ### A. 驾驶舱主线（Cockpit）
 
 | 功能切片 | 一句话职责 | 遇到这些需求 / 症状时读它 |
 |---|---|---|
+| [interactive-performance](./features/interactive-performance.md) | 安装版交互性能 | 核心首屏慢、发送后不更新、历史分段缓存与回退 |
 | [cockpit-sessions](./features/cockpit-sessions.md) | 会话生命周期、增量 SSE、权限/模型/本地命令与终端交出接回 | 新建/追加/打断/验收/归档、SSE 卡顿断流、审批或提问卡片、`/compact` 本地命令、终端交出接回、日志回放恢复 |
 | [cockpit-steward](./features/cockpit-steward.md) | 管家：跨项目概览、直派、托管与验收依据 | 授权、待决定与待核验、意图草稿、跟踪收回、受信检查与验收依据 |
 | [cockpit-engines-and-accounts](./features/cockpit-engines-and-accounts.md) | 开放 4 协议多引擎、CLI 扫描安装、多账号池与进程治理 | 接入新 CLI/Preset/自定义 ACP/Pi-RPC、账号切换/5H7D 额度/429 轮换、Magpie 配置变更、空闲休眠与残留进程 |

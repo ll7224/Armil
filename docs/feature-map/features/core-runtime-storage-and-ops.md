@@ -56,7 +56,13 @@ tests:
   - tests/sidecar-core-bootstrap.test.mjs
   - tests/system-proxy.test.mjs
   - tests/feature-map.test.mjs
+probes:
+  - docs/diagnostics/2026-12-30-installed-performance/boot.mjs
+  - docs/diagnostics/2026-12-30-installed-performance/core.mjs
+  - docs/diagnostics/2026-12-30-installed-performance/routing.mjs
+  - docs/diagnostics/2026-12-30-installed-performance/run-browser.sh
 specs:
+  - docs/diagnostics/2026-12-30-installed-performance/README.md
   - docs/superpowers/specs/2026-12-09-core-version-sync-and-restart-design.md
   - docs/superpowers/specs/2026-12-15-feature-map-and-anti-drift-design.md
 ---
@@ -101,6 +107,7 @@ specs:
 
 ## 5. 如何驱动与验证（How to Drive & Verify）
 
+- **性能**：[隔离复现](../../diagnostics/2026-12-30-installed-performance/RESULTS.md#复现) 覆盖启动、长会话、发送与静默流。
 - **核心底座与重启单测**：
   ```bash
   npx tsx --test tests/task-center.test.mjs tests/core-runtime-restart.test.mjs tests/desktop-core-sync-and-restart.test.mjs tests/setup.test.mjs tests/retention.test.mjs tests/ops-backup.test.mjs tests/system-proxy.test.mjs
@@ -115,11 +122,12 @@ specs:
 
 ## 6. 活坑记录（Gotchas）
 
-- **握手和 `/health` 随项目数变慢** → `setup.view()` 会逐仓库同步调用 Git 获取远端展示名 → 运行时自省只用 `setup.isRestartRequired()` 校验配置版本；设置页才构造展示数据（`tests/sidecar-core-bootstrap.test.mjs`）。
-- **内置核心「就绪超时」且每次启动重演** → 清理旧会话、接回和 Git 引用回收曾排在就绪握手前，耗时随历史增长，满 40 秒即被宿主杀掉 → 一律放进 `main.ts` 的 `startBackgroundWork`（whoami 返回 200 后再等 0.5 秒开始，首轮巡检另延 30 秒），就绪前不加随历史增长的工作（`tests/core-startup-readiness.test.mjs`）。
-- **增量编译残留** → `tsc` 不会删除已移除模块的 JS。Sidecar 只打包当前 `src` 对应产物；运行 `pnpm desktop:bundle-core` 后再跑 `tests/sidecar-core-bootstrap.test.mjs`，核验清单、冷启动与真实 PTY。
+- **核心在线仍加载慢** → 分测 ready、身份核验、侧栏与正文，用 `core.mjs --overlap` 查阻塞；见[交互性能](./interactive-performance.md)。
+- **握手和 `/health` 随项目数变慢** → `setup.view()` 逐仓库同步调用 Git → 运行时自省只用 `setup.isRestartRequired()` 校验配置版本；设置页才构造展示数据（`tests/sidecar-core-bootstrap.test.mjs`）。
+- **内置核心「就绪超时」且每次启动重演** → 就绪握手前做了随历史增长的工作，满 40 秒被宿主杀掉 → 一律放进 `startBackgroundWork`（whoami 200 后 0.5 秒开始，首轮巡检另延 30 秒）（`tests/core-startup-readiness.test.mjs`）。
+- **增量编译残留** → `tsc` 不会删除已移除模块的 JS。Sidecar 只打包当前 `src` 产物；`pnpm desktop:bundle-core` 后跑 `tests/sidecar-core-bootstrap.test.mjs`。
 
-- **调度器未 `start()` 却自动跑完阶段，或接口新增方法击穿测试假执行器** → `controlWorkItem` 末尾无条件调用 `fill()` 且测试假执行器未同步补方法 → 立即补位只在 `start()` 后（`timer` 已设）才触发；新增执行器方法须同步补齐测试假执行器并跑完整 `tests/*.test.mjs`。
-- **几个待验收会话就挡住新会话（一直「等待核心准备会话」）** → 空闲会话曾占并发名额 → 执行器经 `onIdleChange` 上报空闲，调度器 `activeRuns` 不计入；来消息立即计回、不排队，可短暂超限。空闲判定看 `isSessionIdle`，与能否休眠无关（`tests/cockpit-idle-park.test.mjs`）。
-- **Node 测试运行器偶发整个文件卡死不输出** → 多个 `t.after` 按注册顺序执行，删临时目录若跑在停进程/关服务前会报 `ENOTEMPTY` 导致后续收尾跳过、留活定时器/子进程 → 测试收尾集中在一个 `t.after` 内**倒序**清理（先停进程、再关服务、最后带重试删目录），单项失败继续执行；排查卡死用 `process.getActiveResourcesInfo()` 并校验无残留 `relay`/CLI PID。
-- **测试里 `listWorkItems` 同一毫秒创建的记录顺序抖动** → SQLite 毫秒级时间戳相同时按随机 UUID 排序 → 测试按标题或 id 取对象，列表业务需稳定插入序时按 `rowid` 排序。
+- **调度器未 `start()` 却自动跑完阶段，或接口新增方法击穿测试假执行器** → 立即补位只在 `start()` 后（`timer` 已设）触发；新增执行器方法须同步补齐测试假执行器并跑完整 `tests/*.test.mjs`。
+- **几个待验收会话就挡住新会话（一直「等待核心准备会话」）** → 执行器经 `onIdleChange` 上报空闲，调度器 `activeRuns` 不计入；来消息立即计回、可短暂超限。判定看 `isSessionIdle`，与能否休眠无关（`tests/cockpit-idle-park.test.mjs`）。
+- **Node 测试运行器偶发整个文件卡死不输出** → 删临时目录跑在停进程/关服务前会报 `ENOTEMPTY`，跳过后续收尾 → 收尾集中在一个 `t.after` 内：先停进程、再关服务、最后带重试删目录，单项失败继续（查 `process.getActiveResourcesInfo()`）。
+- **测试里 `listWorkItems` 同一毫秒创建的记录顺序抖动** → 时间戳相同时按随机 UUID 排序 → 测试按标题或 id 取对象，需稳定插入序时按 `rowid` 排序。

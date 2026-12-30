@@ -153,7 +153,7 @@ export interface DirectiveTargetDeliverer {
     mandateEpoch: number;
     clientMessageId: string;
     text: string;
-  }): Promise<{ ok: true; detail?: string } | { ok: false; needsHuman?: boolean; reason: string }>;
+  }, assertBeforeWrite: () => void): Promise<{ ok: true; detail?: string } | { ok: false; needsHuman?: boolean; reason: string }>;
 }
 
 export interface StewardDirectiveDeps {
@@ -523,9 +523,11 @@ export class StewardDirectiveService {
       }
 
       // targetKind === 'mandate'：投递前再次核查用户是否已亲自接手或收回（人工优先）
-      const mandateRow = this.db.prepare('SELECT state, epoch, work_item_id, stage_id FROM steward_mandates WHERE id = ?').get(targetId) as
-        { state: string; epoch: number; work_item_id: string; stage_id: string } | undefined;
-      if (!mandateRow || mandateRow.state !== 'tracking' || mandateRow.epoch !== Number(t.mandate_epoch) || this.deps.userBusy?.(mandateRow.work_item_id)) {
+      const workItemId = String(t.work_item_id), stageId = String(t.stage_id), mandateEpoch = Number(t.mandate_epoch);
+      const tracked = this.db.prepare(`SELECT 1 FROM steward_mandates WHERE id=? AND work_item_id=? AND stage_id=?
+        AND state='tracking' AND epoch=?`);
+      const stillManaged = () => !this.deps.userBusy?.(workItemId) && !!tracked.get(targetId, workItemId, stageId, mandateEpoch);
+      if (!stillManaged()) {
         this.deps.store.runInTransaction(() => {
           this.db.prepare(`
             UPDATE steward_directive_targets SET delivery_status = 'skipped_human_owned', detail = '用户已接手或控制代次变更，不再发送自动指令', updated_at = ?
@@ -537,6 +539,13 @@ export class StewardDirectiveService {
       }
 
       const noticeText = `【项目级纠偏 v${currentVersion}】${rawText}\n（本条仅作用于已获托管授权的当前工作；如当前工作属于受限范围，请暂停扩展并等待人工决定。）`;
+      // 入队时人工输入可能仍在预览路由；取锁和 liveState 返回后都不能沿用入队时的授权。
+      const assertBeforeWrite = () => {
+        this.deps.preferences.reconcile();
+        if (!stillManaged()) throw new StewardError(409, '用户已接手或控制代次变更，不再发送自动指令');
+        if (!this.db.prepare("SELECT 1 FROM steward_directives WHERE id=? AND version=? AND status='active'").get(directiveId, currentVersion))
+          throw new StewardError(409, '纠偏已变更或停用，不再发送旧版本');
+      };
       try {
         const res = this.deps.deliverToMandate
           ? await this.deps.deliverToMandate({
@@ -544,21 +553,19 @@ export class StewardDirectiveService {
             directiveVersion: currentVersion,
             projectId: String(t.project_id),
             mandateId: targetId,
-            workItemId: mandateRow.work_item_id,
-            stageId: mandateRow.stage_id,
-            mandateEpoch: mandateRow.epoch,
+            workItemId, stageId, mandateEpoch,
             clientMessageId: String(t.client_message_id),
             text: noticeText,
-          })
+          }, assertBeforeWrite)
           : { ok: true as const, detail: '已登记纠偏并生效' };
 
         // 投递返回后再次核对指令版本与托管代次，防慢请求迟到
         const postDir = this.db.prepare('SELECT version, status FROM steward_directives WHERE id = ?').get(directiveId) as { version: number; status: string } | undefined;
-        const nextStatus: StewardDirectiveDeliveryStatus = !postDir || postDir.version !== currentVersion
+        const nextStatus: StewardDirectiveDeliveryStatus = !postDir || postDir.version !== currentVersion || postDir.status !== 'active'
           ? 'superseded'
           : res.ok
             ? 'applied'
-            : res.needsHuman ? 'needs_human' : 'failed';
+            : !stillManaged() ? 'skipped_human_owned' : res.needsHuman ? 'needs_human' : 'failed';
         const detail = nextStatus === 'superseded'
           ? '投递返回时纠偏已升版'
           : res.ok ? (res.detail ?? '已送达并生效') : res.reason;

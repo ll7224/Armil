@@ -113,6 +113,17 @@ export function detectSlashTrigger(text: string, cursor: number): SlashTriggerMa
 
 export const SKILL_TOKEN_BOUNDARY_RE = /(^|\s)(\/([A-Za-z0-9_.:-]+))(?=\s|$|[，。！？、,;；:：)])/g;
 
+const SKILL_CANDIDATE = new RegExp(SKILL_TOKEN_BOUNDARY_RE.source);
+const LEADING_NATIVE_COMMAND = /^\/([A-Za-z0-9_.:-]+)(?:\s+([\s\S]*))?$/;
+
+export function hasSkillCandidate(text: string): boolean {
+  return text.includes('/') && SKILL_CANDIDATE.test(text) && !parseLeadingGoalCommand(text);
+}
+
+export function hasNativeCommandCandidate(text: string): boolean {
+  return LEADING_NATIVE_COMMAND.test(text.trim()) && !parseLeadingGoalCommand(text);
+}
+
 export type ComposerSegment =
   | { kind: 'text'; text: string; start: number; end: number }
   | { kind: 'skill'; text: string; skill: SlashSkillItem; start: number; end: number };
@@ -230,7 +241,7 @@ export function parseLeadingNativeCommand(
   commands: readonly SlashCommandDescriptor[],
 ): { command: SlashCommandDescriptor; args?: string } | undefined {
   const trimmed = text.trim();
-  const match = /^\/([A-Za-z0-9_.:-]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
+  const match = LEADING_NATIVE_COMMAND.exec(trimmed);
   if (!match) return undefined;
   const name = match[1].toLowerCase();
   // `/goal` 由专门的 parseLeadingGoalCommand + 目标模式 API 承接，绝不误入通用原生命令通道

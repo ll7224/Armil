@@ -7,7 +7,7 @@
   "scripts": {
     "start:center": "tsx src/task-center/main.ts",
     "center:token": "tsx src/task-center/token-cli.ts",
-    "build": "tsc",
+    "build": "tsc && node scripts/ops/build-openapi.mjs",
     "test": "tsx --test tests/*.test.mjs",
     "center:backup": "tsx scripts/ops/backup.ts",
     "center:health": "tsx scripts/ops/health.ts",

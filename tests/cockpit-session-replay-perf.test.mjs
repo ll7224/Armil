@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { gzipSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabase } from '../src/task-center/db.ts';
@@ -83,8 +84,135 @@ function fixture(t) {
     writeFileSync(log, jsonl(rows));
     return { dir, inbox, log };
   }
-  return { local, seed, database, cleanup, codexHome, workspaceDir };
+  return { local, seed, database, cleanup, codexHome, workspaceDir, root, dataDir };
 }
+
+test('已封存回放：跨进程复用与原始字节等价，活动尾部、迟到回执、改写、损坏、清除分别走正确分支', async t => {
+  const { local, seed, root, dataDir, cleanup } = fixture(t);
+  const stage = makeStage({ attempts: 2, status: 'completed' });
+  const first = seed(stage, { attempt: 1, turnId: 't1', settled: true });
+  const last = seed(stage, { turnId: 't2', settled: true, record: { resumedFrom: 1 } });
+  const dir = join(root, 'derived');
+  const make = () => {
+    const ex = new LocalStageExecutor({ ...local.options, replayCacheDir: dir });
+    cleanup.push(async () => { await ex.replaySegments.drain(); ex.dispose(); });
+    return ex;
+  };
+  const raw = readFileSync(first.log, 'utf8');
+  writeFileSync(first.log + '.gz', gzipSync(raw));
+  rmSync(first.log);
+  const expected = JSON.stringify(local.session(stage));
+  const initial = make();
+  assert.equal(JSON.stringify(initial.session(stage)), expected);
+  await initial.replaySegments.drain();
+  assert.equal(statSync(dir).mode & 0o777, 0o700);
+  const name = stage.id + '-a1.replay.gz';
+  assert.deepEqual(readdirSync(dir), [name]);
+  assert.equal(statSync(join(dir, name)).mode & 0o777, 0o600);
+  const cold = make();
+  const read = t.mock.method(cold.replaySegments, 'read');
+  assert.equal(JSON.stringify(cold.session(stage)), expected);
+  assert.equal(read.mock.callCount(), 1);
+  assert.ok(read.mock.calls[0].result);
+  assert.ok(cold.attemptReplayCache.get(last.dir).codexParser);
+  assert.ok(!cold.attemptReplayCache.get(first.dir).codexParser);
+  writeJson(join(first.dir, 'receipts', 'ack.json'), { seq: 0 });
+  assert.equal(JSON.stringify(cold.session(stage)), JSON.stringify(local.session(stage)));
+  assert.equal(read.mock.calls.at(-1).result, undefined);
+  await cold.replaySegments.drain();
+  writeFileSync(first.log + '.gz', gzipSync(raw.replace('第一段', '已更正')));
+  const corrected = make();
+  const updated = JSON.stringify(corrected.session(stage));
+  assert.match(updated, /已更正/);
+  assert.equal(updated, JSON.stringify(local.session(stage)));
+  await corrected.replaySegments.drain();
+  writeFileSync(join(dir, name), 'corrupt');
+  const repaired = make();
+  assert.equal(JSON.stringify(repaired.session(stage)), updated);
+  await repaired.replaySegments.drain();
+  writeFileSync(last.log + '.gz', gzipSync(readFileSync(last.log)));
+  rmSync(last.log);
+  const sealed = make();
+  assert.equal(JSON.stringify(sealed.session(stage)), updated);
+  await sealed.replaySegments.drain();
+  assert.equal(readdirSync(dir).length, 2);
+  const live = make();
+  live.session({ ...stage, status: 'claimed' });
+  assert.ok(live.attemptReplayCache.get(last.dir).codexParser);
+  live.replaySegments.remove(stage.id, 1);
+  assert.deepEqual(readdirSync(dir), [stage.id + '-a2.replay.gz']);
+  live.replaySegments.remove(stage.id);
+  assert.deepEqual(readdirSync(dir), []);
+  assert.ok(statSync(join(dataDir, 'logs', stage.id)).isDirectory());
+});
+
+test('封存链前台共读：丢弃已删除或已离开的请求，按最新日志重验，只预读缺段且不触碰活动尾部', async t => {
+  const { local, seed, root, cleanup } = fixture(t);
+  const stage = makeStage({ attempts: 3 });
+  const first = seed(stage, { attempt: 1, turnId: 't1', settled: true });
+  const middle = seed(stage, { attempt: 2, turnId: 't2', settled: true, record: { resumedFrom: 1 } });
+  const last = seed(stage, { turnId: 't3', record: { resumedFrom: 2 } });
+  const raw = readFileSync(first.log, 'utf8');
+  for (const { log } of [first, middle]) {
+    writeFileSync(log + '.gz', gzipSync(readFileSync(log)));
+    rmSync(log);
+  }
+  const replayCacheDir = join(root, 'derived');
+  const make = () => {
+    const ex = new LocalStageExecutor({ ...local.options, replayCacheDir });
+    cleanup.push(async () => { ex.dispose(); await ex.replaySegments.drain(); });
+    return ex;
+  };
+  const cold = make();
+  const replay = t.mock.method(cold, 'replayAttempt');
+  const cancelled = cold.preloadSession(stage, () => true);
+  assert.ok(cancelled);
+  cold.replayRetention.remove(stage.id, 1);
+  await cancelled;
+  await cold.preloadSession(stage, () => false);
+  assert.equal(replay.mock.callCount(), 0);
+  let firstReader = true;
+  const a = cold.preloadSession(stage, () => firstReader);
+  const b = cold.preloadSession(stage, () => true);
+  firstReader = false;
+  await Promise.all([a, b]);
+  assert.deepEqual(replay.mock.calls.map(c => c.arguments[0].attempt), [1, 2]);
+  assert.equal(cold.attemptReplayCache.has(last.dir), false);
+  writeFileSync(first.log + '.gz', gzipSync(raw.replace('第一段', '新日志')));
+  assert.equal(JSON.stringify(cold.session(stage)), JSON.stringify(local.session(stage)));
+  assert.match(JSON.stringify(cold.session(stage)), /新日志/);
+  await cold.replaySegments.drain();
+  const indexed = make();
+  indexed.replaySegments.remove(stage.id, 1);
+  const check = t.mock.method(indexed, 'replayAttempt');
+  await indexed.preloadSession(stage, () => true);
+  assert.deepEqual(check.mock.calls.map(c => c.arguments[0].attempt), [1]);
+  const closing = make();
+  const late = t.mock.method(closing, 'replayAttempt');
+  closing.replaySegments.remove(stage.id);
+  const pending = closing.preloadSession(stage, () => true);
+  closing.dispose();
+  await pending;
+  assert.equal(late.mock.callCount(), 0);
+});
+
+test('gzip 输出块提示不是读取边界：多成员、跨成员中文与损坏的尾部都由解压器处理', t => {
+  const { local, seed } = fixture(t);
+  const stage = makeStage({ status: 'completed' });
+  const { log } = seed(stage, { turnId: 't1', settled: true });
+  const raw = Buffer.concat([readFileSync(log),
+    Buffer.from(jsonl([{ method: 'ignored', params: { data: 'x'.repeat(300000) } }]))]);
+  writeFileSync(log, raw);
+  const expected = local.session(stage).rounds;
+  const split = raw.indexOf('第一段') + 1;
+  assert.ok(split > 1);
+  const parts = Buffer.concat([gzipSync(raw.subarray(0, split)), gzipSync(raw.subarray(split))]);
+  writeFileSync(log + '.gz', parts);
+  rmSync(log);
+  assert.deepEqual(local.session(stage).rounds, expected);
+  writeFileSync(log + '.gz', parts.subarray(0, -2));
+  assert.throws(() => local.session(stage), { code: 'Z_BUF_ERROR' });
+});
 
 test('续租与 HTTP / follow / 运行时 / 侧栏交替 20 次：热底座零重放，投影互不串值', t => {
   const { local, seed, workspaceDir } = fixture(t);
