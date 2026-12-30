@@ -2137,7 +2137,8 @@ export class LocalWorktreeManager {
     const valid = refs.filter(ref => ref.startsWith('refs/agent-os/'));
     if (!valid.length) return 0;
     try {
-      const input = valid.map(ref => `delete ${ref}\0`).join('');
+      // -z 格式里旧对象 ID 留空也要占一个 NUL，少写会让整批失败、退回逐条删除
+      const input = valid.map(ref => `delete ${ref}\0\0`).join('');
       execFileSync('git', ['-C', repoDir, 'update-ref', '--stdin', '-z'], {
         input,
         env: cleanGitEnv(),
@@ -2211,18 +2212,20 @@ export class LocalWorktreeManager {
     }
 
     const handoffsToDelete: string[] = [];
-    const rawHandoffs = tryGit(source, 'for-each-ref', '--format=%(refname)', 'refs/agent-os/handoffs') ?? '';
-    for (const line of rawHandoffs.split('\n')) {
-      const ref = line.trim();
+    // 一次取回全部引用的提交时间与说明；逐条 git show 会随历史线性阻塞核心
+    const rawHandoffs = tryGit(source, 'for-each-ref', '--format=%(refname)%00%(committerdate:unix)%0a%(contents)%00', 'refs/agent-os/handoffs') ?? '';
+    const handoffFields = rawHandoffs.split('\0');
+    for (let index = 0; index + 1 < handoffFields.length; index += 2) {
+      const ref = handoffFields[index].trim();
+      const meta = handoffFields[index + 1];
       if (!ref) continue;
       const match = /^refs\/agent-os\/handoffs\/([^/]+)$/.exec(ref);
       if (!match) continue;
       const requestId = match[1];
       try {
-        const meta = tryGit(source, 'show', '-s', '--format=%ct%n%B', ref);
-        if (!meta) continue;
         const firstNl = meta.indexOf('\n');
-        const commitSec = Number(firstNl >= 0 ? meta.slice(0, firstNl).trim() : meta.trim());
+        // 引用不指向提交时没有提交时间，按「时间未知」处理，不能当成 1970 年的旧引用删掉
+        const commitSec = Number((firstNl >= 0 ? meta.slice(0, firstNl) : meta).trim() || NaN);
         const body = firstNl >= 0 ? meta.slice(firstNl + 1) : '';
         if (!body.trim()) continue;
         const srcMatch = /^Source:\s+(\S+)\s+attempt\s+\d+/m.exec(body);

@@ -40,6 +40,27 @@ export function processStartedAt(pid: number, timezone?: 'UTC'): string | undefi
   }
 }
 
+/**
+ * 一次读出全部进程的启动标识，格式与 processStartedAt 相同；批量核对历史记录时用，避免逐个 pid 启动 ps。
+ * 只能用来确认「pid 已被别的进程复用」，且记录必须在调用之前读出；Linux 或读取失败时返回 undefined，由调用方逐个核对。
+ */
+export function processStartTimes(): Map<number, string> | undefined {
+  if (process.platform === 'linux' || process.platform === 'win32') return undefined;
+  try {
+    const out = execFileSync('ps', ['-axo', 'pid=,lstart='], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' },
+    });
+    const started = new Map<number, string>();
+    for (const line of out.split('\n')) {
+      const match = /^\s*(\d+)\s+(\S.*?)\s*$/.exec(line);
+      if (match) started.set(Number(match[1]), match[2]);
+    }
+    return started;
+  } catch {
+    return undefined;
+  }
+}
+
 export interface ProcessDescendant {
   pid: number;
   ppid: number;
