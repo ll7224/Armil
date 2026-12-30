@@ -158,8 +158,8 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
         ...(pendingRestartNotice ? { pendingRestartNotice } : {}),
       };
     },
-    captureWorktreeTree(worktree: string) {
-      return executor.captureWorktreeTree(worktree);
+    captureWorktreeTree(worktree, routingOnly, hints) {
+      return executor.captureWorktreeTree(worktree, routingOnly, hints);
     },
     diffWorktreeFiles(worktree: string, fromRef: string, toTree: string) {
       return executor.diffWorktreeTrees(worktree, fromRef, toTree);
@@ -478,7 +478,7 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
     detachParentSession(parentStageId: string, attempt?: number) {
       coordinator.detachParentSession(parentStageId, attempt);
     },
-    onParentPromptQueued(parentWorkItemId, text, attempt, roundNumber, initial) {
+    onParentPromptQueued(parentWorkItemId, text, attempt, roundNumber, initial, seed) {
       const policy = coordinator.effectivePolicy(parentWorkItemId);
       if (!policy.enabled) return;
       if (policy.version !== 3) {
@@ -486,7 +486,7 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
         return;
       }
       if (initial && store.getLatestDelegationChain(parentWorkItemId)) return;
-      coordinator.beginUserChain(parentWorkItemId, text, { attempt, roundNumber });
+      coordinator.beginUserChain(parentWorkItemId, text, { attempt, roundNumber }, seed);
     },
     prepareTurnCollaborationDirective(parentWorkItemId: string, ctx) {
       coordinator.maybeRevertTurnScopedStrategy(parentWorkItemId, {
@@ -502,7 +502,7 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
       }
       const allowed = coordinator.resolveAllowedAgents(parentWorkItemId);
       const routingDecision = ctx.promptText !== undefined
-        ? coordinator.previewTurnRouting(parentWorkItemId, ctx.promptText)
+        ? coordinator.previewTurnRouting(parentWorkItemId, ctx.promptText, ctx.preview)
         : coordinator.getLatestTurnRouting(parentWorkItemId);
       const routingStamp = routingDecision ? buildTurnRoutingStamp(routingDecision) : undefined;
       // v5 L0 直通豁免：确定性运维/纯问答直接注入 L0 边界章，覆盖历史 full_cycle / 复核惯性

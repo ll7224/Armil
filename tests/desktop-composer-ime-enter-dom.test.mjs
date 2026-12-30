@@ -224,6 +224,7 @@ test('CockpitApp DOM: Enter/Shift+Enter/Option+Enter, IME guards, paste/attachme
     ],
   });
 
+  let finishCommand;
   globalThis.fetch = async (url, options = {}) => {
     const u = new URL(String(url));
     const path = u.pathname;
@@ -263,6 +264,7 @@ test('CockpitApp DOM: Enter/Shift+Enter/Option+Enter, IME guards, paste/attachme
     if (path === '/api/v1/stages/st-ime-1/command' && options.method === 'POST') {
       const body = JSON.parse(options.body);
       commands.push(body);
+      await new Promise(resolve => { finishCommand = resolve; });
       return Response.json({ ok: true });
     }
     if (path === '/api/v1/cockpit/sessions/st-ime-1') return Response.json(sessionItem);
@@ -528,4 +530,19 @@ test('CockpitApp DOM: Enter/Shift+Enter/Option+Enter, IME guards, paste/attachme
   replyEditor.dispatchEvent(keyEvent(dom.window, 'Enter', { metaKey: true, keyCode: 13 }));
   await until(() => sentInputs.length === 4);
   assert.equal(sentInputs[3].body, '兼容快捷键');
+
+  const submitCommand = () => {
+    const form = root.querySelector('[data-session-compose]');
+    form.querySelector('textarea[name="input"]').value = '/compact';
+    form.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+  };
+  submitCommand();
+  assert.equal(app.busy, true, '目录未确认时也要保护无幂等键的维护命令');
+  await until(() => commands.length === 1);
+  submitCommand();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(commands.length, 1);
+  assert.equal(sentInputs.length, 4);
+  finishCommand();
+  await until(() => !app.busy);
 });

@@ -57,6 +57,8 @@ if [ "${ARMIL_SKIP_SIDECAR_CORE:-0}" != "1" ]; then
     "$CORE_RES/package.json" \
     "$CORE_RES/manifest.json" \
     "$CORE_RES/dist/task-center/main.js" \
+    "$CORE_RES/dist/task-center/interactive-index-worker.js" \
+    "$CORE_RES/dist/task-center/openapi.json.gz" \
     "$CORE_RES/dist/task-center/token-cli.js" \
     "$CORE_RES/scripts/cockpit/agent-os-relay" \
     "$CORE_RES/scripts/cockpit/local-snapshots.cjs" \

@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { openDatabase } from '../src/task-center/db.ts';
 import { TaskStore } from '../src/task-center/store.ts';
 import { AdminTokenStore } from '../src/task-center/auth.ts';
@@ -337,6 +338,37 @@ test('parked Codex session detects external writer lock (non-resume argv), syncs
   assert.equal(afterRelease.handoff, undefined);
   assert.equal(afterRelease.resume?.available, true);
   assert.equal(afterRelease.rounds.length, 2, 'external rollout turn stays visible after external writer exits');
+
+  // 5b. The log is compressed by retention and later cores read the attempt from the replay segment cache.
+  // The cached segment must still know which turns are Armil's own, or they show up again as external ones.
+  const log = stageLogPath(config.dataDir, stageId, 1);
+  const rawLog = readFileSync(log);
+  writeFileSync(`${log}.gz`, gzipSync(rawLog));
+  rmSync(log);
+  const replayCacheDir = join(root, 'segments');
+  const archivedCore = () => new LocalStageExecutor({
+    dataDir: config.dataDir, replayCacheDir, worktreeDir: join(root, 'worktrees'), env: { HOME: home, CODEX_HOME: codexHome },
+  });
+  // Without lastTurnEndedAt the window opens at an earlier boundary and covers Armil's own turn, so only turn ids tell them apart.
+  const recordPath = join(config.dataDir, 'control', `${stageId}-a1`, 'local.json');
+  const savedRecord = readFileSync(recordPath, 'utf8');
+  const { lastTurnEndedAt: _ended, ...interrupted } = JSON.parse(savedRecord);
+  writeFileSync(recordPath, JSON.stringify(interrupted));
+  const receiptPath = join(config.dataDir, 'control', `${stageId}-a1`, 'receipts', 'state.json');
+  const savedReceipt = readFileSync(receiptPath, 'utf8');
+  const { exitedAt: _exited, ...receipt } = JSON.parse(savedReceipt);
+  writeFileSync(receiptPath, JSON.stringify({ ...receipt, exitedAt: interrupted.startedAt }));
+  const texts = view => view.rounds.map(r => r.inputs[0]?.text);
+  const parsed = archivedCore();
+  assert.deepEqual(texts(parsed.session(stage())), ['第一轮由驾驶舱发起', '在本地 Codex 里追加的问题']);
+  await parsed.replaySegments.drain();
+  assert.equal(readdirSync(replayCacheDir).length, 1, 'the archived attempt is stored as a segment');
+  assert.deepEqual(texts(archivedCore().session(stage())), ['第一轮由驾驶舱发起', '在本地 Codex 里追加的问题'],
+    'a core reading the segment must not repeat its own turn as an external one');
+  writeFileSync(recordPath, savedRecord);
+  writeFileSync(receiptPath, savedReceipt);
+  writeFileSync(log, rawLog);
+  rmSync(`${log}.gz`);
 
   // 6. Armil resumes the thread and completes Turn 3 -> [Armil 1, External 2, Armil 3] with zero duplicates
   await scheduler.controlWorkItem(item.id, 'resume', { stageId, attempt: 1 }, 'admin');

@@ -8,7 +8,7 @@
  * - 支持 Worktree 快照冻结卸载（`refs/agent-os/archived/<workItemId>`）、原路径无损复水与会话内部 refs 清理；
  * - 硬隔离 Local 模式：绝不对 `project.workspaceDir` 执行 worktree 删除或分支清理。
  */
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync, type Dirent } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
@@ -63,6 +63,13 @@ export interface RefGcTargetInfo {
 export interface RefGcReport {
   snapshotRefsRemoved: number;
   handoffRefsRemoved: number;
+}
+
+export interface RefGcScan {
+  root: string;
+  snapshots: string[];
+  handoffs: Map<string, string>;
+  objects: Map<string, string>;
 }
 
 export type WorktreeInventoryKind = 'active' | 'legacy_flat' | 'orphan' | 'legacy_branch';
@@ -629,6 +636,32 @@ function tryGit(cwd: string, ...args: string[]): string | undefined {
   }
 }
 
+/** 一次取回全部交接引用的对象、提交时间与说明；逐条 git show 的耗时随历史线性增长。 */
+const HANDOFF_REF_FORMAT = '--format=%(refname)%00%(objectname)%00%(symref)%00%(committerdate:unix)%0a%(contents)%00';
+
+function parseHandoffRefs(raw: string): Array<{ ref: string; oid: string; symref: string; meta: string }> {
+  const fields = raw.split('\0');
+  const refs = [];
+  // 每条固定 4 段；for-each-ref 在记录之间另加换行，由 trim 去掉
+  for (let i = 0; i + 3 < fields.length; i += 4) refs.push({ ref: fields[i].trim(), oid: fields[i + 1], symref: fields[i + 2], meta: fields[i + 3] });
+  return refs;
+}
+
+/** 展示和巡检用的只读命令，沿用工作树环境隔离。失败不能作为允许删除的证据。 */
+export function readGit(cwd: string, ...args: string[]): Promise<string | undefined> {
+  const checkingRoot = args[0] === 'rev-parse' && args[1] === '--is-inside-work-tree';
+  return new Promise(resolve => {
+    execFile('git', ['-C', cwd, ...args], {
+      encoding: 'utf8', env: cleanGitEnv(checkingRoot ? { LC_ALL: 'C' } : undefined), timeout: 5000, maxBuffer: MAX_GIT_BUFFER,
+    }, (error, stdout, stderr) => {
+      // 非仓库是确定的结果；命令超时、目录权限、配置损坏等无法用于判断工作区类型。
+      if (checkingRoot && error?.code === 128 && (stderr.startsWith('fatal: not a git repository')
+        || stdout.trim() === 'false')) return resolve('false');
+      resolve(error ? undefined : stdout.trim());
+    });
+  });
+}
+
 const MAX_HOOK_CAPTURE_BYTES = 8 * 1024;
 const MAX_HOOK_ERROR_EXCERPT = 400;
 
@@ -916,12 +949,23 @@ export class LocalWorktreeManager {
     }
     const realDir = realpathSync(workspaceDir);
     const rawTop = tryGit(realDir, 'rev-parse', '--show-toplevel');
-    const gitRoot = rawTop ? (existsSync(rawTop) ? realpathSync(rawTop) : resolve(rawTop)) : realDir;
-    const rawRel = relative(gitRoot, realDir).split('\\').join('/');
-    const relativeSubdir = rawRel && rawRel !== '.' && !rawRel.startsWith('..') && !isAbsolute(rawRel) ? rawRel : undefined;
     const currentBranch = tryGit(realDir, 'branch', '--show-current') || undefined;
     const headSha = tryGit(realDir, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}') || undefined;
     const rawBranches = tryGit(realDir, 'for-each-ref', '--sort=-committerdate', '--format=%(refname:short)', 'refs/heads') ?? '';
+    const rawRemoteUrl = tryGit(realDir, 'remote', 'get-url', 'origin')
+      ?? (() => {
+        const first = (tryGit(realDir, 'remote') ?? '').split('\n').map(s => s.trim()).find(Boolean);
+        return first ? tryGit(realDir, 'remote', 'get-url', first) : undefined;
+      })();
+    return this.projectGitInfo(realDir, rawTop, currentBranch, headSha, rawBranches, rawRemoteUrl);
+  }
+
+  /** 同步操作与异步侧栏共用分支筛选、子目录映射及远端脱敏规则。 */
+  projectGitInfo(realDir: string, rawTop: string | undefined, currentBranch: string | undefined,
+    headSha: string | undefined, rawBranches: string, rawRemoteUrl: string | undefined): ProjectGitInfo {
+    const gitRoot = rawTop ? (existsSync(rawTop) ? realpathSync(rawTop) : resolve(rawTop)) : realDir;
+    const rawRel = relative(gitRoot, realDir).split('\\').join('/');
+    const relativeSubdir = rawRel && rawRel !== '.' && !rawRel.startsWith('..') && !isAbsolute(rawRel) ? rawRel : undefined;
     const seen = new Set<string>();
     const branches: string[] = [];
     const pushBranch = (name: string | undefined) => {
@@ -937,11 +981,6 @@ export class LocalWorktreeManager {
       pushBranch(name);
       if (branches.length >= 100) break;
     }
-    const rawRemoteUrl = tryGit(realDir, 'remote', 'get-url', 'origin')
-      ?? (() => {
-        const first = (tryGit(realDir, 'remote') ?? '').split('\n').map(s => s.trim()).find(Boolean);
-        return first ? tryGit(realDir, 'remote', 'get-url', first) : undefined;
-      })();
     const remoteLabel = rawRemoteUrl ? parseScrubbedRemoteLabel(rawRemoteUrl) : undefined;
     return {
       pathExists: true,
@@ -1108,9 +1147,11 @@ export class LocalWorktreeManager {
     if (baseSha && headSha === baseSha) return 0;
     const baseShas: string[] = [];
     const seen = new Set<string>();
-    for (const candidate of ['HEAD', projectBaseRef]) {
+    for (const candidate of new Set(['HEAD', projectBaseRef])) {
       if (!candidate) continue;
       const resolved = tryGit(sourceDir, 'rev-parse', '--verify', '--quiet', `${candidate}^{commit}`);
+      // 已经是主仓库可达的提交，不需要再启动 rev-list 对同一对象做差集。
+      if (resolved === headSha) return 0;
       if (resolved && !seen.has(resolved)) {
         seen.add(resolved);
         baseShas.push(resolved);
@@ -2133,13 +2174,36 @@ export class LocalWorktreeManager {
     return { archiveRefRemoved, snapshotRefsRemoved };
   }
 
-  private deleteGitRefsBatch(repoDir: string, refs: readonly string[]): number {
-    const valid = refs.filter(ref => ref.startsWith('refs/agent-os/'));
+  async scanGitRefs(dir: string): Promise<RefGcScan | undefined> {
+    if (!dir || !existsSync(dir)) return;
+    const root = realpathSync(dir);
+    const list = await readGit(root, 'for-each-ref', '--format=%(refname)%09%(objectname)%09%(symref)', 'refs/agent-os/snapshots');
+    const handoffs = await readGit(root, 'for-each-ref', HANDOFF_REF_FORMAT, 'refs/agent-os/handoffs');
+    // 大部分仓库没有候选；只有非空的列表才需要额外确认工作区资格。
+    if ((!list && !handoffs) || await readGit(root, 'rev-parse', '--is-inside-work-tree') !== 'true') return;
+    const scan: RefGcScan = { root, snapshots: [], handoffs: new Map(), objects: new Map() };
+    for (const line of (list ?? '').split('\n')) {
+      const [ref, oid, symref] = line.split('\t');
+      if (!ref || symref || !GIT_OBJECT_ID_PATTERN.test(oid)) continue;
+      scan.snapshots.push(ref);
+      scan.objects.set(ref, oid);
+    }
+    for (const { ref, oid, symref, meta } of parseHandoffRefs(handoffs ?? '')) {
+      if (symref || !GIT_OBJECT_ID_PATTERN.test(oid)) continue;
+      scan.handoffs.set(ref, meta);
+      scan.objects.set(ref, oid);
+    }
+    return scan;
+  }
+
+  private deleteGitRefsBatch(repoDir: string, refs: readonly string[], scanned?: Map<string, string>): number {
+    const valid = refs.filter(ref => ref.startsWith('refs/agent-os/') && (!scanned || scanned.has(ref)));
     if (!valid.length) return 0;
     try {
-      // -z 格式里旧对象 ID 留空也要占一个 NUL，少写会让整批失败、退回逐条删除
-      const input = valid.map(ref => `delete ${ref}\0\0`).join('');
-      execFileSync('git', ['-C', repoDir, 'update-ref', '--stdin', '-z'], {
+      // -z 格式里旧对象 ID 留空也要占一个 NUL，少写会让整批失败。
+      // 异步扫描期间可能已生成同名新引用。删除必须比较旧对象，批量失败回退也不能无条件删除。
+      const input = valid.map(ref => `delete ${ref}\0${scanned?.get(ref) ?? ''}\0`).join('');
+      execFileSync('git', ['-C', repoDir, 'update-ref', '--no-deref', '--stdin', '-z'], {
         input,
         env: cleanGitEnv(),
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -2150,7 +2214,10 @@ export class LocalWorktreeManager {
       let removed = 0;
       for (const ref of valid) {
         try {
-          if (this.deleteGitRef(repoDir, ref)) removed++;
+          if (scanned) {
+            git(repoDir, 'update-ref', '--no-deref', '-d', ref, scanned.get(ref)!);
+            removed++;
+          } else if (this.deleteGitRef(repoDir, ref)) removed++;
         } catch { /* isolate per-ref failure */ }
       }
       return removed;
@@ -2166,6 +2233,7 @@ export class LocalWorktreeManager {
    */
   pruneGitRefs(params: {
     projectWorkspaceDir: string;
+    scan?: RefGcScan;
     nowMs: number;
     logDays: number;
     resolveStage: (stageId: string) => RefGcTargetInfo;
@@ -2175,7 +2243,8 @@ export class LocalWorktreeManager {
     };
   }): RefGcReport {
     const { projectWorkspaceDir, nowMs, logDays, resolveStage, resolveHandoff } = params;
-    if (!this.isGitRepository(projectWorkspaceDir)) {
+    const scan = params.scan;
+    if (scan ? realpathSync(projectWorkspaceDir) !== scan.root : !this.isGitRepository(projectWorkspaceDir)) {
       return { snapshotRefsRemoved: 0, handoffRefsRemoved: 0 };
     }
     const source = realpathSync(projectWorkspaceDir);
@@ -2190,8 +2259,8 @@ export class LocalWorktreeManager {
 
     const snapshotsToDelete: string[] = [];
     const stageCache = new Map<string, RefGcTargetInfo>();
-    const rawSnapshots = tryGit(source, 'for-each-ref', '--format=%(refname)', 'refs/agent-os/snapshots') ?? '';
-    for (const line of rawSnapshots.split('\n')) {
+    const snapshots = scan?.snapshots ?? (tryGit(source, 'for-each-ref', '--format=%(refname)', 'refs/agent-os/snapshots') ?? '').split('\n');
+    for (const line of snapshots) {
       const ref = line.trim();
       if (!ref) continue;
       const match = /^refs\/agent-os\/snapshots\/(.+)-a(\d+)\/[^/]+$/.exec(ref);
@@ -2212,13 +2281,9 @@ export class LocalWorktreeManager {
     }
 
     const handoffsToDelete: string[] = [];
-    // 一次取回全部引用的提交时间与说明；逐条 git show 会随历史线性阻塞核心
-    const rawHandoffs = tryGit(source, 'for-each-ref', '--format=%(refname)%00%(committerdate:unix)%0a%(contents)%00', 'refs/agent-os/handoffs') ?? '';
-    const handoffFields = rawHandoffs.split('\0');
-    for (let index = 0; index + 1 < handoffFields.length; index += 2) {
-      const ref = handoffFields[index].trim();
-      const meta = handoffFields[index + 1];
-      if (!ref) continue;
+    const handoffs = scan?.handoffs ?? new Map(parseHandoffRefs(
+      tryGit(source, 'for-each-ref', HANDOFF_REF_FORMAT, 'refs/agent-os/handoffs') ?? '').map(({ ref, meta }) => [ref, meta]));
+    for (const [ref, meta] of handoffs) {
       const match = /^refs\/agent-os\/handoffs\/([^/]+)$/.exec(ref);
       if (!match) continue;
       const requestId = match[1];
@@ -2242,8 +2307,8 @@ export class LocalWorktreeManager {
       }
     }
 
-    const snapshotRefsRemoved = this.deleteGitRefsBatch(source, snapshotsToDelete);
-    const handoffRefsRemoved = this.deleteGitRefsBatch(source, handoffsToDelete);
+    const snapshotRefsRemoved = this.deleteGitRefsBatch(source, snapshotsToDelete, scan?.objects);
+    const handoffRefsRemoved = this.deleteGitRefsBatch(source, handoffsToDelete, scan?.objects);
     return { snapshotRefsRemoved, handoffRefsRemoved };
   }
 

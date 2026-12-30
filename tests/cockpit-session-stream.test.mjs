@@ -104,6 +104,7 @@ test('cockpit single-session endpoint and SSE session stream emit initial snapsh
   assert.equal(cockpitRes.status, 200);
   const cockpitJson = CockpitSchema.parse(await cockpitRes.json());
   assert.equal(cockpitJson.sessionStream, true);
+  assert.equal(cockpitJson.sessionProgress, true);
 
   // 2. GET /api/v1/cockpit/sessions/:stageId returns single session item
   const singleRes = await fetch(`${baseUrl}/api/v1/cockpit/sessions/${claimed.id}?history=summary&limit=5`, {
@@ -144,6 +145,10 @@ test('cockpit single-session endpoint and SSE session stream emit initial snapsh
   assert.ok(patchFrame, `expected incremental session.patch event, got: ${JSON.stringify(nextFrames)}`);
   assert.ok(Date.now() - beforePatch < 1000, 'session.patch must arrive promptly via executor notification');
   assert.equal(patchFrame.json.attempt, claimed.attempts);
+  const progressUrl = `${baseUrl}/api/v1/cockpit/sessions/${claimed.id}?view=progress`;
+  assert.equal((await fetch(progressUrl)).status, 401);
+  const marker = await (await fetch(progressUrl, { headers: { authorization: `Bearer ${token}` } })).json();
+  assert.deepEqual(marker, { stageId: claimed.id, attempt: claimed.attempts, status: claimed.status, frameAsOf: patchFrame.json.asOf });
   // 轮内只带相对上一帧追加的部分，桌面端在快照的那一轮上接上
   assert.deepEqual(patchFrame.json.round.steps.find(s => s.id === 'msg-1').textAppend, { at: '第一段'.length, value: '，第二段' });
   const rebuilt = mergeStreamRound(initialFrames[0].json.item.session.rounds.at(-1), patchFrame.json.round);
@@ -181,6 +186,96 @@ test('cockpit single-session endpoint and SSE session stream emit initial snapsh
   ]);
   assert.equal(eof.done, true, 'rotating admin tokens must terminate open session SSE stream');
   abort.abort();
+});
+
+test('会话预读：先订阅再发最新首帧；扫描期间轮换令牌，旧请求拿不到侧栏、详情或流正文', { timeout: 10000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'cockpit-open-'));
+  const { db } = openDatabase(join(root, 'core.db'));
+  const store = new TaskStore(db);
+  const tokens = new AdminTokenStore(db);
+  const token = tokens.issue();
+  const project = { id: 'p', name: 'Demo', workspaceDir: root, maxConcurrency: 1 };
+  const local = new LocalStageExecutor({ dataDir: root, worktreeDir: join(root, 'wt') });
+  const agent = { id: 'agy', role: 'Test', capabilities: ['develop'], engine: 'agy', model: 'default', projects: ['p'] };
+  const item = store.createWorkItem({ projectId: 'p', template: 'session', title: '预读', goal: '验证' });
+  const stage = store.claimStage(store.listStageTasks(item.id)[0].id, 'probe', 60000, 'agy');
+  const dir = join(root, 'control', stage.id + '-a1');
+  const inbox = new AttemptInbox(dir);
+  mkdirSync(join(root, 'logs', stage.id), { recursive: true });
+  writeFileSync(join(dir, 'local.json'), JSON.stringify({ engine: 'agy', controlDir: dir, sessionId: 'test',
+    worktree: root, isGitRepo: false, workspaceMode: 'local', permissionMode: 'default', startedAt: stage.updatedAt, agentId: 'agy' }));
+  writeFileSync(join(dir, 'agy.json'), JSON.stringify({ ready: true, sessionId: 'test' }));
+  inbox.send(id => JSON.stringify({ id, method: 'session/prompt', params: {
+    sessionId: 'test', prompt: [{ type: 'text', text: '验证' }] } }), { kind: 'prompt', method: 'session/prompt', text: '验证' });
+  writeFileSync(join(dir, 'receipts', 'ack.json'), JSON.stringify({ seq: 1, offsets: { 1: 0 } }));
+  const log = stageLogPath(root, stage.id, 1);
+  const write = text => appendFileSync(log, jsonl([{ method: 'session/update', params: {
+    update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } }]));
+  write('一');
+  const server = createTaskCenterServer({ store, tokens, projects: [project], sessionStreamThrottleMs: 10,
+    cockpit: { executor: local, projectId: 'p', agents: [agent] } });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = 'http://127.0.0.1:' + server.address().port + '/api/v1/cockpit/sessions/' + stage.id;
+  const read = (suffix = '') => fetch(url + suffix, { headers: { authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(5000) });
+  let release, opening;
+  const gate = count => {
+    const barrier = new Promise(resolve => { release = resolve; });
+    opening = new Promise(resolve => {
+      local.preloadSession = () => { if (--count === 0) resolve(); return barrier; };
+    });
+  };
+  t.after(async () => {
+    release();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    local.dispose();
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  gate(1);
+  const response = await read('/stream');
+  await opening;
+  const reader = response.body.getReader();
+  write('二');
+  local.notifySessionChange(stage.id);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  write('三');
+  release();
+  const frames = await readUntil(reader, new SseParser(), new TextDecoder(), f => f.length);
+  assert.equal(frames[0].event, 'session.snapshot');
+  assert.equal(frames[0].json.revision, 1);
+  assert.equal(frames[0].json.item.session.rounds[0].steps[0].text, '一二三');
+  await reader.cancel();
+
+  const getSidebar = (selected = '') => fetch(new URL('/api/v1/cockpit?view=sidebar' + selected, url), {
+    headers: { authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(5000),
+  });
+  gate(1);
+  const selected = getSidebar('&history=summary&selectedWorkItemId=' + item.id);
+  assert.ok(await Promise.race([opening.then(() => true), selected.then(() => false)]), '选中项对账绕过了预读');
+  write('四');
+  release();
+  assert.equal((await (await selected).json()).items[0].session.rounds[0].steps[0].text, '一二三四');
+
+  gate(4);
+  let scanning;
+  const firstScan = new Promise(resolve => { scanning = resolve; });
+  local.sidebarProjectViews = async () => {
+    if (scanning) { scanning(); scanning = undefined; await local.preloadSession(); }
+    return new Map();
+  };
+  const sidebar = getSidebar();
+  await firstScan;
+  const activeSidebar = getSidebar('&selectedWorkItemId=' + item.id);
+  const detail = read('?history=summary');
+  const stream = await read('/stream');
+  await opening;
+  tokens.issue();
+  release();
+  assert.equal((await sidebar).status, 401);
+  assert.equal((await activeSidebar).status, 401);
+  assert.equal((await detail).status, 401);
+  assert.doesNotMatch(await stream.text(), /session\.snapshot|session\.patch|一二三/);
 });
 
 test('a failure while pushing a stream frame closes only that stream instead of crashing the core', async t => {

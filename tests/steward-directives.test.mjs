@@ -8,6 +8,75 @@ import { StewardDirectiveService, checkActiveDirectiveBlock } from '../src/task-
 import { StewardDispatchService } from '../src/task-center/steward/dispatch.ts';
 import { StewardPreferences } from '../src/task-center/steward/settings.ts';
 import { stewardFixture } from './helpers/steward.mjs';
+import { AttemptInbox } from '../src/task-center/live-input.ts';
+
+async function managedSession(t) {
+  const f = stewardFixture(t);
+  await f.listen();
+  const settings = await f.request('/steward/settings', {
+    version: 1, enabled: true, projectIds: f.ids, manageProjectIds: ['armil'],
+  });
+  assert.equal(settings.status, 200);
+  const { stage, item, dir } = f.seed('armil', '新增导出功能');
+  f.store.updateWorkItemCollaboration(item.id, { version: 3, enabled: true, processEnabled: true });
+  const bound = await f.post('/steward/mandates', {
+    requestId: randomUUID(), version: 2, workItemId: item.id, stageId: stage.id,
+    attempt: stage.attempts, original: '新增导出功能',
+  });
+  assert.equal(bound.status, 200);
+  const correct = () => f.post('/steward/directives', {
+    requestId: randomUUID(), projectId: 'armil', rawText: '本周只修稳定性',
+  });
+  return { f, stage, mandate: bound.body, correct, inbox: new AttemptInbox(dir) };
+}
+
+test('人工发送等待协作预览时，排在同一输入锁后的纠偏不能越过人工接手', { timeout: 10000 }, async t => {
+  const { f, stage, mandate, correct, inbox } = await managedSession(t);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  f.local.previewRoutingTree = async () => { entered.resolve(); await release.promise; };
+  const human = f.post('/stages/' + stage.id + '/input', { body: '我先处理' });
+  await Promise.race([entered.promise, human.then(() => assert.fail('应先进入路由预览'))]);
+  // 登记事务结束、投递排到输入锁后才放行路由预览，不依赖定时器。
+  const planned = Promise.withResolvers();
+  const record = f.store.recordStewardChanged.bind(f.store);
+  t.mock.method(f.store, 'recordStewardChanged', area => {
+    record(area);
+    if (area === 'directives') planned.resolve();
+  });
+  const pending = correct();
+  try {
+    await Promise.race([planned.promise, pending.then(() => assert.fail('应先登记纠偏目标'))]);
+    assert.ok(f.db.prepare('SELECT 1 FROM steward_directive_targets WHERE target_id=?').get(mandate.id));
+  } finally { release.resolve(); }
+  assert.equal((await human).status, 202);
+  const result = await pending;
+  assert.equal(result.status, 201);
+  assert.deepEqual(inbox.inputs().map(x => x.text), ['我先处理']);
+  assert.equal(result.body.directive.targets[0].deliveryStatus, 'skipped_human_owned');
+  assert.equal((await f.request('/steward/mandates/' + mandate.id)).body.state, 'paused');
+});
+
+test('已取得锁的纠偏在输入箱写入前仍须尊重收回；未撤权时正常送达', { timeout: 10000 }, async t => {
+  const { f, mandate, correct, inbox } = await managedSession(t);
+  const first = await correct();
+  assert.equal(first.body.directive.targets[0].deliveryStatus, 'applied');
+  const before = inbox.entries();
+  assert.equal(before.at(-1).actor, 'steward');
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const live = f.local.liveState.bind(f.local);
+  f.local.liveState = async stage => { entered.resolve(); await release.promise; return live(stage); };
+  const pending = correct();
+  await Promise.race([entered.promise, pending.then(() => assert.fail('应先进入输入检查'))]);
+  try {
+    const revoked = await f.post('/steward/mandates/' + mandate.id + '/control', {
+      requestId: randomUUID(), action: 'release', epoch: mandate.epoch, revision: mandate.revision,
+    });
+    assert.equal(revoked.status, 200);
+  } finally { release.resolve(); }
+  const result = await pending;
+  assert.deepEqual(inbox.entries(), before);
+  assert.equal(result.body.directive.targets[0].deliveryStatus, 'skipped_human_owned');
+});
 
 test('ST-14 一次纠偏多项工作各自落地：阻止新功能派发与验收、稳定性照常、甲普通会话与丙样例零干扰、人工优先与旧版防倒退', async t => {
   const f = stewardFixture(t);

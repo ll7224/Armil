@@ -11,6 +11,35 @@
  */
 import type { SessionRound, SessionStep } from './session.js';
 
+/** 最近发出的正文帧，不含内容。心跳和详情 GET 都不能推进这个水位。 */
+export class SessionFrameIndex {
+  private readonly last = new Map<string, {
+    attempt: number; asOf: { epoch: string; seq: number }; source?: string; seen?: string; revision?: number;
+  }>();
+  private revision = 0;
+  constructor(private readonly source?: (stageId: string, attempt: number) => string | undefined) {}
+
+  record(stageId: string, attempt: number, asOf: { epoch: string; seq: number }, source?: string) {
+    this.last.delete(stageId);
+    this.last.set(stageId, { attempt, asOf, source });
+    if (this.last.size > 256) this.last.delete(this.last.keys().next().value!);
+    return asOf;
+  }
+
+  progress(stageId: string, attempt: number, status: string) {
+    const frame = this.last.get(stageId);
+    if (frame?.attempt !== attempt) return { stageId, attempt, status };
+    // 流写背压或监听事件丢失时，日志/回执可能比最后一帧更新。只发本实例不透明序号。
+    const source = this.source?.(stageId, attempt);
+    if (source !== frame.source && (frame.seen !== source || !frame.revision)) {
+      frame.seen = source;
+      frame.revision = ++this.revision;
+    }
+    return { stageId, attempt, status, frameAsOf: frame.asOf,
+      ...(source !== frame.source ? { unseenRevision: frame.revision } : {}) };
+  }
+}
+
 /** 追加的一段：从 at（上一帧已有的长度）起接上 value */
 export interface StreamAppend { at: number; value: string }
 

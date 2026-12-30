@@ -2078,6 +2078,7 @@ test('CockpitApp DOM regression: paginated session hides older completed delegat
     if (parsed.pathname === '/api/v1/cockpit/slash-catalog') return json({ engine: 'agy', skills: [], commands: [], catalogVersion: 'v1' });
     if (parsed.pathname === '/api/v1/stages/st-p1/session-history') {
       return json({
+        stageId: 'st-p1',
         attempt: 1,
         totalRounds: 20,
         rounds: all20Rounds.slice(0, 10), // rounds 1..10

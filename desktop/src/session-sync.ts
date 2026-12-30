@@ -243,8 +243,51 @@ interface SessionVersionSlot {
   observedAsOf?: SessionAsOf;
   /** 本地已接纳更新的严格递增代次（所有成功完整更新与本地变更均推进，供旧核心防倒灌） */
   gen: number;
+  /** 无版本历史页的保护水位：末轮文本增量不改变历史。 */
+  historyGen?: number;
   transitional: boolean;
   detailError?: string;
+}
+
+/** GET 的序号、工作区和用量变化都不是正文进度。 */
+function hasProgress(current: CockpitItem, incoming: CockpitItem, expectedIds: readonly string[]): boolean {
+  const before = current.session;
+  const after = incoming.session;
+  const a = before.rounds.at(-1);
+  const b = after.rounds.at(-1);
+  if (a && (!b || b.number < a.number)) return false;
+  if (a && b && b.number === a.number && b.state === 'running') {
+    if (a.state !== 'running' && before.state !== 'running' && !expectedIds.length) return false;
+    if (a.steps.length > b.steps.length || a.steps.some((step, i) => {
+      const next = b.steps[i];
+      return next?.id === step.id && ((next.text?.length ?? 0) < (step.text?.length ?? 0)
+        || (next.output?.length ?? 0) < (step.output?.length ?? 0) && !next.outputTruncated);
+    })) return false;
+  }
+  if (expectedIds.length) {
+    const expected = new Set(expectedIds);
+    const matched = (entry: { clientMessageId?: string }) => !!entry.clientMessageId && expected.has(entry.clientMessageId);
+    if (after.pendingInputs.some(matched) || after.queuedInputs?.some(matched)
+      || after.rounds.some(round => round.inputs.some(matched))) return true;
+  }
+  if (b && (!a || b.number > a.number)) return true;
+  if (before.state === 'running' && after.state !== 'running') return true;
+  if (after.approvals?.some(req => req.status === 'pending'
+    && !before.approvals?.some(old => old.id === req.id && old.status === 'pending'))) return true;
+  if (after.pendingInputs.some(input => input.delivered && before.pendingInputs.some(old =>
+    !old.delivered && input.seq === old.seq && input.clientMessageId === old.clientMessageId))) return true;
+  if (!a || !b) return false;
+  if (a.state === 'running' && b.state !== 'running') return true;
+  if (b.inputs.some(input => input.delivered && !a.inputs.some(old =>
+    old.delivered && input.seq === old.seq && input.clientMessageId === old.clientMessageId))) return true;
+  if (b.steps.length > a.steps.length) return true;
+  return b.steps.some((step, i) => {
+    const prev = a.steps[i];
+    if (!prev || prev.id !== step.id) return false;
+    return (prev.status === 'running' && (step.status === 'ok' || step.status === 'failed'))
+      || (step.text?.length ?? 0) > (prev.text?.length ?? 0)
+      || (step.output?.length ?? 0) > (prev.output?.length ?? 0);
+  });
 }
 
 export interface ReconcileRefreshInput {
@@ -264,6 +307,8 @@ export interface ReconcileRefreshOutput {
   transitional: boolean;
   /** true 表示选中会话目前仍缺完整正文，refresh 后应确保详情/流兜底加载已启动 */
   needsDetailFallback: boolean;
+  /** 仅采信选中会话的完整正文时终止并行详情请求。摘要水合和流覆盖层都不算。 */
+  replacedSelectedDetail?: boolean;
   /** true 表示 incoming 已被裁定为陈旧响应（已保留本地更新态，绝不可写入 LRU） */
   stale: boolean;
 }
@@ -432,6 +477,10 @@ export class SessionSyncTracker {
     return this.slots.get(workItemId)?.gen ?? 0;
   }
 
+  historyGenerationOf(workItemId: string): number {
+    return this.slots.get(workItemId)?.historyGen ?? 0;
+  }
+
   isTransitional(workItemId: string): boolean {
     return this.slots.get(workItemId)?.transitional ?? false;
   }
@@ -506,6 +555,7 @@ export class SessionSyncTracker {
     slot.attempt = attempt;
     slot.observedAttempt = isDifferentObsEpoch ? attempt : Math.max(slot.observedAttempt, attempt);
     slot.gen += 1;
+    if (source !== 'stream_patch') slot.historyGen = slot.gen;
     if (asOf) {
       this.observeAcceptedEpoch(asOf);
       slot.asOf = asOf;
@@ -525,6 +575,7 @@ export class SessionSyncTracker {
     slot.attempt = attempt;
     slot.observedAttempt = Math.max(slot.observedAttempt, attempt);
     slot.gen += 1;
+    slot.historyGen = slot.gen;
   }
 
   /** 统一守卫所有 `sessionLru.set()` 入口：绝不允许 summaryOnly、过渡态或旧版本覆盖更新的缓存 */
@@ -576,6 +627,21 @@ export class SessionSyncTracker {
     if (slot.observedAttempt > 0 && incomingAttempt < slot.observedAttempt && !diffObsEpoch) return true;
     if (cmpFull === 'unknown' && slot.gen > genAtStart && incomingAttempt <= slot.attempt) return true;
     return false;
+  }
+
+  /** 调用者还需检查主机、选中项与流对象未换代；通过后先断开旧流，再走正常完整快照门控。 */
+  canAdoptProgress(
+    current: CockpitItem, incoming: CockpitItem, genAtStart: number, epochGenAtStart: number,
+    expectedIds: readonly string[],
+  ): boolean {
+    const id = current.workItem.id;
+    if (incoming.workItem.id !== id || current.stage.id !== incoming.stage.id || incoming.session.summaryOnly
+      || current.stage.attempts !== incoming.stage.attempts || this.isTransitional(id)
+      || this.generationOf(id) !== genAtStart || this.epochGen !== epochGenAtStart) return false;
+    if (this.isRefreshIncomingStale(id, incoming.stage.attempts, incoming.asOf, genAtStart, epochGenAtStart)) return false;
+    if (current.asOf && (!incoming.asOf || current.asOf.epoch !== incoming.asOf.epoch
+      || incoming.asOf.seq <= current.asOf.seq)) return false;
+    return hasProgress(current, incoming, expectedIds);
   }
 
   /** 协调一次 `GET /api/v1/cockpit`（`refresh()` / `focusTask()` / `openTerminal()`）返回的单个会话项 */
@@ -695,7 +761,7 @@ export class SessionSyncTracker {
       };
     }
     const normalized = incomingAsOf && !incoming.asOf ? { ...incoming, asOf: incomingAsOf } : incoming;
-    return { item: normalized, transitional: false, needsDetailFallback: false, stale: !accepted };
+    return { item: normalized, transitional: false, needsDetailFallback: false, replacedSelectedDetail: accepted, stale: !accepted };
   }
 
   prune(validWorkItemIds: ReadonlySet<string>): void {

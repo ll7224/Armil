@@ -82,7 +82,7 @@ interface ActiveSlashPopover {
 
 export class SlashController {
   private readonly catalogs = new Map<string, CockpitSlashCatalog>();
-  private readonly loading = new Set<string>();
+  private readonly loading = new Map<string, Promise<CockpitSlashCatalog | undefined>>();
   /** 技能目录版本变化后标记为过期的目录：仍给输入框和浮层使用，下次预取时在后台换成新目录 */
   private readonly stale = new Set<string>();
   /** 清空或标记过期时递增；在途请求返回时代际对不上就丢弃，避免旧目录写回 */
@@ -133,18 +133,25 @@ export class SlashController {
     const cached = this.catalogs.get(key);
     if (cached && !this.stale.has(key)) return cached;
     if (!this.host.isOnline() || !agentId || typeof this.host.client.cockpitSlashCatalog !== 'function') return cached;
+    const active = this.loading.get(key);
+    if (active) return active;
     const generation = this.generation;
-    try {
-      const catalog = await this.host.client.cockpitSlashCatalog({ agentId, scope, ...(stageId ? { stageId } : {}), ...(projectId ? { projectId } : {}) });
-      if (!this.host.signal.aborted && generation === this.generation) {
+    const request = (async () => {
+      try {
+        const catalog = await this.host.client.cockpitSlashCatalog({ agentId, scope, ...(stageId ? { stageId } : {}), ...(projectId ? { projectId } : {}) });
+        if (this.host.signal.aborted) return undefined;
+        if (generation !== this.generation) return this.catalogs.get(key);
         this.catalogs.set(key, catalog);
         this.stale.delete(key);
+        return catalog;
+      } catch {
+        // 重拉失败时仍由核心发送时按最新目录校验所选技能。
+        return this.catalogs.get(key);
       }
-      return catalog;
-    } catch {
-      // 重拉失败时退回过期目录（核心发送时仍按最新目录校验所选技能）
-      return cached;
-    }
+    })();
+    this.loading.set(key, request);
+    try { return await request; }
+    finally { if (this.loading.get(key) === request) this.loading.delete(key); }
   }
 
   prefetch(scope: 'new' | 'session'): void {
@@ -153,18 +160,13 @@ export class SlashController {
     if (!caps.agentId) return;
     const key = this.catalogKey(scope, caps.agentId, caps.projectId, caps.stageId, caps.attempt);
     if ((this.catalogs.has(key) && !this.stale.has(key)) || this.loading.has(key)) return;
-    this.loading.add(key);
     const generation = this.generation;
-    void this.host.client.cockpitSlashCatalog({ agentId: caps.agentId, scope, ...(caps.stageId ? { stageId: caps.stageId } : {}), ...(caps.projectId ? { projectId: caps.projectId } : {}) }).then(catalog => {
-      if (this.host.signal.aborted || generation !== this.generation) return;
-      this.catalogs.set(key, catalog);
-      this.stale.delete(key);
+    void this.resolveCatalog(scope, caps.agentId, caps.projectId, caps.stageId, caps.attempt).then(catalog => {
+      if (!catalog || this.host.signal.aborted || generation !== this.generation) return;
+      const now = this.host.capabilities(scope);
+      if (this.catalogKey(scope, now.agentId, now.projectId, now.stageId, now.attempt) !== key) return;
       this.syncComposerTokens(scope, { forceAll: !this.isOpen });
-      if (this.popover && this.popover.scope === scope && this.popover.agentId === caps.agentId) {
-        this.renderPopover();
-      }
-    }).catch(() => undefined).finally(() => {
-      if (generation === this.generation) this.loading.delete(key);
+      if (this.popover?.scope === scope && this.popover.agentId === caps.agentId) this.renderPopover();
     });
   }
 

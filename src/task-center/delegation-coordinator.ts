@@ -34,9 +34,11 @@ import {
   type PlanDecisionInput,
 } from './collaboration-v4.js';
 import { randomBytes } from 'node:crypto';
+import { performanceEnabled } from './interactive-performance.js';
 import { join } from 'node:path';
 import {
   DEFAULT_CONSECUTIVE_FAILURE_LIMIT,
+  collaborationPolicySignature,
   isActiveDelegationStatus,
   isTerminalDelegationStatus,
   normalizeCollaborationPolicy,
@@ -94,6 +96,18 @@ interface ChildApprovalReadOptions {
 /**
  * 编排器与执行底座（LocalStageExecutor / Scheduler）的解耦边界，便于单测注入 mock。
  */
+export interface RoutingSeed {
+  stageId: string;
+  attempt: number;
+  worktree: string;
+  policy: string;
+  hints?: { index: Buffer; mtimeMs: number; paths: string; expected: string };
+}
+
+export interface RoutingPreview extends RoutingSeed {
+  tree: string;
+}
+
 export interface DelegationRuntimeAdapter {
   listRoutes?(projectId: string): Route[];
   /** 枚举当前驾驶舱已接入的本地 Agent */
@@ -118,7 +132,7 @@ export interface DelegationRuntimeAdapter {
     pendingRestartNotice?: string;
   } | undefined;
   /** 采集当前工作区快照 tree（非 Git 目录返回 undefined） */
-  captureWorktreeTree(worktree: string): string | undefined;
+  captureWorktreeTree(worktree: string, routingOnly?: boolean, hints?: RoutingSeed['hints']): string | undefined;
   /** 计算两棵 tree（或 base..tree）之间的改动文件清单 */
   diffWorktreeFiles(worktree: string, fromRef: string, toTree: string): BriefingFile[];
   /** 可选严格版：git diff 失败时返回 undefined，供只读核验区分“零改动”与“无法核验” */
@@ -379,16 +393,25 @@ export class DelegationCoordinator {
   }
 
   /** 无副作用预览本轮协作路由档位（供发送前构造本轮边界章，绝不提前落库） */
-  previewTurnRouting(parentWorkItemId: string, text?: string): TurnRoutingDecision | undefined {
+  previewTurnRouting(parentWorkItemId: string, text?: string, preview?: RoutingPreview): TurnRoutingDecision | undefined {
     const parent = this.store.getWorkItem(parentWorkItemId);
     if (!parent || parent.parentWorkItemId) return undefined;
-    const policy = this.effectivePolicy(parentWorkItemId);
+    return this.prepareRouting(parent, text ?? parent.goal, this.effectivePolicy(parentWorkItemId), preview).decision;
+  }
+
+  /** 只在一次同步决策中共享上下文；入箱后的建链必须重新采集，不能复用预览。 */
+  private prepareRouting(parent: WorkItem, promptText: string, policy: SessionCollaborationPolicy, preview?: RoutingPreview, seed?: RoutingSeed) {
+    const parentWorkItemId = parent.id;
     const ctx = this.runtime.getParentContext(parentWorkItemId);
-    const promptText = text ?? parent.goal;
-    const directive = this.directive(parent, promptText);
+    const enabled = performanceEnabled('collaboration');
+    const valid = (e: RoutingSeed) => enabled && ctx && e.attempt === ctx.parentAttempt
+      && e.stageId === ctx.parentStageId && e.worktree === ctx.worktree && e.policy === collaborationPolicySignature(policy);
+    const hints = seed && valid(seed) ? seed.hints : undefined;
+    const tree = preview && valid(preview) ? preview.tree : ctx ? this.runtime.captureWorktreeTree(ctx.worktree, enabled, hints) : undefined;
+    const directive = this.directive(parent, promptText, tree);
+    if (parent.parentWorkItemId) return { ctx, tree, directive, decision: undefined };
     const prevChain = this.store.getLatestDelegationChain(parentWorkItemId);
     const prevLifecycle = prevChain ? this.store.getCollaborationLifecycle(prevChain.chainId) : undefined;
-    const tree = ctx ? this.runtime.captureWorktreeTree(ctx.worktree) : undefined;
     // 优先使用上一轮结束以来增量 diff，避免长会话累计几十个文件导致微调/简单指令被动升档
     const diffFrom = this.lastSeenTreeByParent.get(parentWorkItemId) ?? ctx?.baseRef;
     const changedFiles = ctx && diffFrom && tree && diffFrom !== tree
@@ -401,7 +424,7 @@ export class DelegationCoordinator {
       ? this.brainStore.listRouteStats(parent.projectId)
       : [];
     const weights = this.brainStore?.getActiveRouterWeights(parent.projectId);
-    return routeCollaborationTurn({
+    const decision = routeCollaborationTurn({
       text: promptText,
       policy,
       projectId: parent.projectId,
@@ -414,6 +437,7 @@ export class DelegationCoordinator {
       weights,
       nowMs: this.now(),
     });
+    return { ctx, tree, directive, decision };
   }
 
   private syncTurnPolicyFile(parentWorkItemId: string, decision?: TurnRoutingDecision): void {
@@ -707,8 +731,7 @@ export class DelegationCoordinator {
     return agents.find(a => a.engine.toLowerCase() === engineAlias || a.name.toLowerCase() === key);
   }
 
-  private directive(parent: WorkItem, text: string): DelegationChainState['directive'] {
-    const ctx = this.runtime.getParentContext(parent.id);
+  private directive(parent: WorkItem, text: string, initialTree?: string): DelegationChainState['directive'] {
     const first = text.trim().split('\n')[0].slice(0, 240);
     const command = first.match(/(?:^|[，,。；;]\s*)(?:(?:然后|再|并|顺便)\s*)?(?:请你?|麻烦你?)?\s*(让|找|交给|委派给?|叫|用|派|调用)\s*([^，。；：,：]{1,100}?)(?:来|帮我|做|进行|负责)?\s*(复核|校验|检查|审查|验证|协作|实现|修复|排查|帮忙)/i);
     const negated = command ? /(?:不要|别|勿|无需|不用|禁止|并非|不是)\s*$/.test(first.slice(0, command.index ?? 0)) : false;
@@ -746,7 +769,7 @@ export class DelegationCoordinator {
     }
     return { requested, locks, ambiguous,
       substantive: !/^(?:请问|现在)?\s*(进度|状态|还要多久|做完了吗|解释|介绍|什么是|为什么|怎么用|有没有|继续说|谢谢|好的|status\b)/i.test(first),
-      initialTree: ctx && this.runtime.captureWorktreeTree(ctx.worktree) };
+      initialTree };
   }
 
   private planTask(parent: WorkItem, p: SessionCollaborationPolicy, chainId: string, target: DelegationTargetAgent,
@@ -1062,7 +1085,7 @@ export class DelegationCoordinator {
   }
 
   /** 新工作指令建链。未兑现的点名、在途的单轮复核不会被普通追问冲掉；v5 确定性 L0 指令走直通快车道。 */
-  beginUserChain(parentWorkItemId: string, text?: string, binding?: { attempt: number; roundNumber: number }): string {
+  beginUserChain(parentWorkItemId: string, text?: string, binding?: { attempt: number; roundNumber: number }, seed?: RoutingSeed): string {
     const policy = this.effectivePolicy(parentWorkItemId);
     const item = this.store.getWorkItem(parentWorkItemId);
     const promptText = text ?? item?.goal ?? '';
@@ -1093,11 +1116,12 @@ export class DelegationCoordinator {
         }
       } catch { /* best-effort */ }
     }
-    const routingDecision = this.previewTurnRouting(parentWorkItemId, promptText);
+    const prepared = item && this.prepareRouting(item, promptText, policy, undefined, seed);
+    const routingDecision = prepared?.decision;
     const isL0FastPath = Boolean(routingDecision?.fastPathExempt);
     let directive: DelegationChainState['directive'];
     if (policy.version === 3 && item) {
-      directive = this.directive(item, promptText);
+      directive = prepared?.directive;
       if (routingDecision && directive) {
         directive.routing = {
           tier: routingDecision.tier,
@@ -1134,8 +1158,8 @@ export class DelegationCoordinator {
         updatedAt: new Date(this.now()).toISOString(),
       }, 'core');
     }
-    const ctxForTree = this.runtime.getParentContext(parentWorkItemId);
-    const curTree = ctxForTree ? this.runtime.captureWorktreeTree(ctxForTree.worktree) : undefined;
+    const ctxForTree = prepared?.ctx;
+    const curTree = prepared?.tree;
     if (curTree) this.lastSeenTreeByParent.set(parentWorkItemId, curTree);
     if (this.brainStore && item && routingDecision) {
       try {

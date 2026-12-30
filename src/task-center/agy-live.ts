@@ -1,6 +1,7 @@
 /** agy ACP 的 JSON-RPC 控制与驾驶舱轮次归一化。 */
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { ApprovalRequest, AttemptInbox, InboxEntry, InlineImage, TurnSignal } from './live-input.js';
 import { inlineImages, publicAttachment, type DeliveredAttachment } from './attachments.js';
 import { buildRoundError, classifySessionFault, cloneSessionGoalState, cloneSessionRound, entryDelivered, goalCapabilitiesForEngine, inputActor, inputAttachments, inputClientId, inputSkills, mergeSessionContextUsage, nonNegativeInt, positiveInt, promptCacheFields, publicSessionError, recordModelReport, redactSessionSecrets, rpcErrorText, selectSingleRequestMetric, sessionConclusion, syncRoundInputDelivery, type IncrementalReplayParser, type SessionContextUsage, type SessionGoalState, type SessionRound, type SessionState, type SessionStep, type SessionStepKind, type SingleRequestMetric } from './session.js';
@@ -1226,7 +1227,8 @@ class AgyReplayParser implements IncrementalReplayParser {
   /** 已按日志位置处理过的 session/cancel（inbox 序号） */
   private appliedCancels = new Set<number>();
   private retryOnlyReopened = new Map<number, { state: SessionState; conclusion?: string }>();
-  private hadUnmatchedUpdate = false;
+  // 只对可能改变归属的新证据重放。首轮投递前的欢迎信息不应让每次追问重读整份日志。
+  private unmatched?: { through: number; known: ReadonlySet<number> };
   private ignoredResponseIds = new Set<number>();
   private forceReparse = false;
 
@@ -1317,8 +1319,14 @@ class AgyReplayParser implements IncrementalReplayParser {
     if (this.forceReparse) return true;
     if (!newEntries) return false;
     const prompts = promptEntries(newEntries);
-    if (this.hadUnmatchedUpdate && prompts.length > 0) return true;
-    return prompts.some(prompt => this.ignoredResponseIds.has(prompt.entry.seq));
+    let lowerBound = 0;
+    for (const { entry } of prompts) {
+      if (this.ignoredResponseIds.has(entry.seq)) return true;
+      // relay 按 seq 写入；未填偏移的下一条不可能早于已知的前一条。
+      lowerBound = entry.logOffset ?? lowerBound;
+      if (this.unmatched && lowerBound <= this.unmatched.through && !this.unmatched.known.has(entry.seq)) return true;
+    }
+    return false;
   }
 
   clone(): IncrementalReplayParser {
@@ -1339,7 +1347,7 @@ class AgyReplayParser implements IncrementalReplayParser {
     copy.wakeupStarts = new Map(this.wakeupStarts);
     copy.appliedCancels = new Set(this.appliedCancels);
     copy.retryOnlyReopened = new Map([...this.retryOnlyReopened.entries()].map(([seq, meta]) => [seq, { ...meta }]));
-    copy.hadUnmatchedUpdate = this.hadUnmatchedUpdate;
+    copy.unmatched = this.unmatched;
     copy.ignoredResponseIds = new Set(this.ignoredResponseIds);
     copy.forceReparse = this.forceReparse;
     const stepMap = new Map<SessionStep, SessionStep>();
@@ -1486,7 +1494,13 @@ class AgyReplayParser implements IncrementalReplayParser {
     }
   }
 
-  feedLines(lines: string[], entries: InboxEntry[], acked: number): void {
+  feedLines(lines: Iterable<string>, entries: InboxEntry[], acked: number): void {
+    // 同步入口没有让出点。分片入口复用同一轮游标，不能把每个块尾部当作本轮结束。
+    this.feedSlices(lines, entries, acked).next();
+  }
+
+  *feedSlices(lines: Iterable<string>, entries: InboxEntry[], acked: number, streaming = false):
+    Generator<void, void, Iterable<string> | undefined> {
     const prompts = promptEntries(entries);
     const cancels = deliveredCancels(entries, acked);
     /** 正在处理的这一行在日志里的起始字节 */
@@ -1495,16 +1509,19 @@ class AgyReplayParser implements IncrementalReplayParser {
     const commandBySeq = new Map(commandPrompts.map(entry => [entry.seq, entry]));
     const commandSeqs = new Set(commandPrompts.map(entry => entry.seq));
     const promptBySeq = new Map(prompts.map(prompt => [prompt.entry.seq, prompt]));
+    let unmatchedPrompts: ReadonlySet<number> | undefined;
     let promptCursor = 0;
     let commandCursor = 0;
     const nextUnstartedSeq = (offset: number) => {
       while (promptCursor < prompts.length && this.completed.has(prompts[promptCursor].entry.seq)) {
         promptCursor++;
       }
+      let lowerBound = 0;
       for (let i = promptCursor; i < prompts.length; i++) {
         const entry = prompts[i].entry;
+        lowerBound = entry.logOffset ?? lowerBound;
         if (this.completed.has(entry.seq)) continue;
-        if (entry.logOffset === undefined || offset >= entry.logOffset) return entry.seq;
+        if (offset >= lowerBound) return entry.seq;
       }
       return undefined;
     };
@@ -1637,7 +1654,17 @@ class AgyReplayParser implements IncrementalReplayParser {
       }
     };
 
-    for (const line of lines) {
+    let cursor = lines[Symbol.iterator]();
+    for (;;) {
+      const next = cursor.next();
+      if (next.done) {
+        if (!streaming) break;
+        const batch = yield;
+        if (!batch) break;
+        cursor = batch[Symbol.iterator]();
+        continue;
+      }
+      const line = next.value;
       lineStartOffset = this._consumedBytes;
       this.applyCancels(cancels, lineStartOffset);
       this._consumedBytes += Buffer.byteLength(line) + 1;
@@ -1713,7 +1740,11 @@ class AgyReplayParser implements IncrementalReplayParser {
             if (reopened) { activeSeq = reopened.seq; round = reopened.round; }
           }
         }
-        if (!round) { this.hadUnmatchedUpdate = true; continue; }
+        if (!round) {
+          unmatchedPrompts ??= new Set(promptBySeq.keys());
+          this.unmatched = { through: lineStartOffset, known: unmatchedPrompts };
+          continue;
+        }
         if (kind === 'agent_message_chunk') {
           const content = update.content as Record<string, unknown> | undefined;
           if (content?.type === 'text' && typeof content.text === 'string') {
@@ -1894,6 +1925,71 @@ export function createAgyReplayParser(options?: { engine?: string }): Incrementa
 
 export function createAcpReplayParser(engine?: string): IncrementalReplayParser {
   return new AgyReplayParser({ engine });
+}
+
+/** 一次 feed 保持命令与投递的边界；仅逐行解码，避免一处中文让整个大日志成为双字节字符串。 */
+function acpByteLines(bytes: Buffer, archived: boolean) {
+  const committed = archived ? bytes.length : bytes.lastIndexOf(10) + 1;
+  function* lines() {
+    let start = 0;
+    while (start < committed) {
+      const next = bytes.indexOf(10, start);
+      const end = next < 0 ? committed : next;
+      yield bytes.toString('utf8', start, end);
+      start = end + 1;
+    }
+    if (archived && bytes[bytes.length - 1] === 10) yield '';
+  }
+  return { lines: committed ? lines() : undefined, parsedOffset: archived ? 0 : committed, trailing: bytes.toString('utf8', committed) };
+}
+
+export function replayAcpBytes(engine: string, bytes: Buffer, archived: boolean, entries: InboxEntry[], acked: number) {
+  const parser = new AgyReplayParser({ engine });
+  const { lines, ...tail } = acpByteLines(bytes, archived);
+  if (lines) parser.feedLines(lines, entries, acked);
+  return { parser, ...tail };
+}
+
+/** 在任意两条完整协议行间可暂停；尾行、取消偏移、正在执行的工具及其截断输出仍属于同一个解析器。 */
+export async function preloadAcpBytes(engine: string, source: AsyncIterable<Buffer>, entries: InboxEntry[], acked: number, archived = false) {
+  const parser = new AgyReplayParser({ engine });
+  const carry: Buffer[] = [];
+  let offset = 0, parsedOffset = 0, resumeAt = 0;
+  function* lines(chunk: Buffer) {
+    let start = resumeAt, count = 0;
+    resumeAt = 0;
+    for (let end; (end = chunk.indexOf(10, start)) !== -1;) {
+      if (carry.length) {
+        carry.push(chunk.subarray(start, end));
+        yield Buffer.concat(carry).toString('utf8');
+        carry.length = 0;
+      } else yield chunk.toString('utf8', start, end);
+      start = end + 1;
+      parsedOffset = offset + start;
+      // 单个读取块可能含数十万条短行。只在完整行后暂停，不能重置投递/取消游标。
+      if (++count === 16_384 && start < chunk.length) { resumeAt = start; return; }
+    }
+    // 下一次 read 会复用 chunk，半个 UTF-8 字符也必须逐字节保留到行结束。
+    if (start < chunk.length) carry.push(Buffer.from(chunk.subarray(start)));
+    offset += chunk.length;
+  }
+  const reader = parser.feedSlices([], entries, acked, true);
+  reader.next();
+  for await (const bytes of source) {
+    do {
+      reader.next(lines(bytes));
+      if (resumeAt) await nextTurn();
+    } while (resumeAt);
+  }
+  if (archived && offset) {
+    // 封存没有下一批增量；末尾即使没有换行也要提交，有换行则和 split('\n') 一样保留空行。
+    reader.next([Buffer.concat(carry).toString('utf8')]);
+    reader.next();
+    return { parser, parsedOffset: 0, trailing: '' };
+  }
+  if (parsedOffset) reader.next();
+  else reader.return();
+  return { parser, parsedOffset, trailing: Buffer.concat(carry).toString('utf8') };
 }
 
 /** Replay ACP updates and prompt responses into the common cockpit round shape. */

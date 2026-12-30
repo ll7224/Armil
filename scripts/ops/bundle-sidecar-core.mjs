@@ -273,6 +273,9 @@ function main() {
     mkdirSync(dirname(dst), { recursive: true });
     copyFileSync(join(repoRoot, 'dist', name), dst);
   }
+  if (skipTsc) execFileSync(process.execPath, ['scripts/ops/build-openapi.mjs'], { cwd: repoRoot });
+  const asset = 'dist/task-center/openapi.json.gz';
+  copyFileSync(join(repoRoot, asset), join(outRoot, asset));
 
   // 4. 运行时伴生脚本与内置协作技能（保持 ../../ 相对路径一致）
   const cockpitScriptsDst = join(outRoot, 'scripts', 'cockpit');

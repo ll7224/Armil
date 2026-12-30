@@ -93,6 +93,25 @@ function fixture(t, policy = {}, routes = [relay, sibling, official, second], go
   return h;
 }
 
+test('route preview and chain creation each sample once, and never share across delivery', t => {
+  const h = fixture(t);
+  const samples = [];
+  h.c.runtime.captureWorktreeTree = () => { samples.push(h.tree); return h.tree; };
+  const text = '让 Codex 检查这次工作区变更';
+  h.tree = 'before';
+  const decision = h.c.previewTurnRouting(h.parent.id, text);
+  assert.equal(decision.features.explicitNamedAgent, true);
+  h.tree = 'after';
+  const chain = h.c.beginUserChain(h.parent.id, text, { attempt: 1, roundNumber: 2 });
+  assert.equal(h.store.getDelegationChain(chain).directive.initialTree, 'after');
+  assert.deepEqual(samples, ['before', 'after']);
+  const diffs = [];
+  h.c.runtime.diffWorktreeFiles = (_dir, from, to) => { diffs.push([from, to]); return []; };
+  h.tree = 'next';
+  h.c.previewTurnRouting(h.parent.id, '继续');
+  assert.deepEqual(diffs, [['after', 'next']]);
+});
+
 test('AC-04: same-channel accounts are skipped for this chain; an old success cannot settle the replacement', async t => {
   const h = fixture(t, {}, [relay, sibling, { ...official, effort: 'high' }, second]);
   const d = await h.start();

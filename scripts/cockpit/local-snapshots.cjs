@@ -1,5 +1,5 @@
 // Standalone local relay support. Also read by the core; no model or CLI dependency.
-const { execFileSync } = require('node:child_process');
+const { execFile, execFileSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -31,24 +31,127 @@ function saveLedger(dir, ledger) {
   const file = fileAt(dir); const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(ledger), { mode: 0o600 }); fs.renameSync(tmp, file);
 }
-function captureTree(worktree, dir, ref) {
+// 只在入箱前的预览允许异步等待，实际落链与交付核查保持同步。
+const routingConfig = ['-c', 'core.ignoreStat=false', '-c', 'core.trustctime=true',
+  '-c', 'core.checkStat=default', '-c', 'core.fsmonitor=false', '-c', 'core.splitIndex=false'];
+function* snapshotCommands(worktree, env, ref, onlyTree, inspectIndex) {
+  // HEAD, rather than the task base, keeps newly committed ignored files tracked.
+  // Do not inherit assume-unchanged or a filesystem monitor in a temporary routing index.
+  const config = onlyTree ? routingConfig : [];
+  yield [[...config, 'read-tree', 'HEAD'], env];
+  yield [[...config, 'add', '-A', '--', '.'], env];
+  inspectIndex?.();
+  // Include force-staged ignored files by working contents without touching the real index.
+  const raw = yield [['ls-files', '--cached', '--ignored', '--exclude-standard', '-z']];
+  const ignoredTracked = raw.split('\0').filter(name => {
+    if (!name) return false;
+    try { fs.lstatSync(path.join(worktree, name)); return true; }
+    catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return false; throw error; }
+  });
+  if (ignoredTracked.length) yield [['add', '-f', '--pathspec-from-file=-', '--pathspec-file-nul'], env, ignoredTracked.join('\0') + '\0'];
+  const tree = (yield [['write-tree'], env]).trim();
+  if (ref) yield [['update-ref', ref, tree]];
+  return onlyTree ? { tree } : { tree, head: (yield [['rev-parse', 'HEAD']]).trim() };
+}
+// An unchanged stat says nothing about newly applicable clean filters, encoding or CRLF rules.
+// Ask Git on both sides of delivery. Use a fresh index if any conversion could be involved.
+const crlf = ['config', '--default', 'false', '--get', 'core.autocrlf'];
+const attributes = ['check-attr', '-a', '-z', '--stdin'];
+// Only skip restaging when Git verifies that the private index AND the working
+// directory are clean against the current HEAD. Compute the tree from HEAD again.
+// Changed paths, untracked files, force-staged ignored files and attributes all
+// produce NUL-delimited output, which cannot be mistaken for two clean lines.
+const checkIndex = `
+  failed=0; index=$1; repo=$2; shift 2
+  GIT_INDEX_FILE="$index" git -C "$repo" --literal-pathspecs "$@" status -z --porcelain=v1 --untracked-files=all --ignore-submodules=none & state=$!
+  git -C "$repo" rev-parse --verify 'HEAD^{tree}' & tree=$!
+  git -C "$repo" --literal-pathspecs ls-files --cached --ignored --exclude-standard -z & ignored=$!
+  git -C "$repo" --literal-pathspecs config --default false --get core.autocrlf & config=$!
+  git -C "$repo" --literal-pathspecs check-attr -a -z --stdin || failed=1
+  wait "$state" || failed=1
+  wait "$tree" || failed=1
+  wait "$ignored" || failed=1
+  wait "$config" || failed=1
+  exit "$failed"`;
+
+function checkedIndex(worktree, index, hints) {
+  if (!hints || process.platform === 'win32') return false;
+  fs.writeFileSync(index, hints.index, { flag: 'wx', mode: 0o600 });
+  // Round down, never up: a same-tick edit must still trigger Git's racy-file checks.
+  const mtime = Math.floor(hints.mtimeMs / 1000);
+  fs.utimesSync(index, mtime, mtime);
+  try {
+    const result = execFileSync('/bin/sh', ['-c', checkIndex, 'snapshot', index, worktree, ...routingConfig], {
+      input: hints.paths, maxBuffer: 32 * 1024 * 1024, stdio: 'pipe',
+      env: cleanEnv({ ENV: '', BASH_ENV: '' }),
+    });
+    const lines = result.toString().split('\n');
+    if (lines.length === 3 && !lines[2] && lines.includes('false')) {
+      const head = lines.find(row => /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(row));
+      if (head && head === hints.expected) return head;
+    }
+  } catch { /* old Git: start over without hints */ }
+  fs.rmSync(index, { force: true });
+  return false;
+}
+
+function captureTree(worktree, dir, ref, onlyTree = false, hints) {
   const index = path.join(dir, `snapshot-index-${randomUUID()}`);
   const env = { GIT_INDEX_FILE: index, GIT_OPTIONAL_LOCKS: '0' };
   try {
-    // HEAD, rather than the task base, keeps newly committed ignored files tracked.
-    run(worktree, ['read-tree', 'HEAD'], env);
-    run(worktree, ['add', '-A', '--', '.'], env);
-    // A force-staged ignored file is tracked by the real index even before its
-    // first commit. Include its working contents without touching that index.
-    const ignoredTracked = run(worktree, ['ls-files', '--cached', '--ignored', '--exclude-standard', '-z']).split('\0').filter(name => {
-      if (!name) return false;
-      try { fs.lstatSync(path.join(worktree, name)); return true; } catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return false; throw error; }
-    });
-    if (ignoredTracked.length) run(worktree, ['add', '-f', '--pathspec-from-file=-', '--pathspec-file-nul'], env, `${ignoredTracked.join('\0')}\0`);
-    const tree = run(worktree, ['write-tree'], env).trim();
-    if (ref) run(worktree, ['update-ref', ref, tree]);
-    return { tree, head: run(worktree, ['rev-parse', 'HEAD']).trim() };
+    const clean = onlyTree && !ref && checkedIndex(worktree, index, hints);
+    if (clean) return { tree: clean };
+    const commands = snapshotCommands(worktree, env, ref, onlyTree);
+    let step = commands.next();
+    while (!step.done) step = commands.next(run(worktree, ...step.value));
+    return step.value;
   } finally { fs.rmSync(index, { force: true }); fs.rmSync(`${index}.lock`, { force: true }); }
+}
+async function previewTree(worktree, dir) {
+  const index = path.join(dir, 'snapshot-index-' + randomUUID());
+  const env = { GIT_INDEX_FILE: index };
+  const read = (args, extra, input) => new Promise((resolve, reject) => {
+    const child = execFile('git', ['-C', worktree, '--literal-pathspecs', ...args], {
+      encoding: 'utf8', env: cleanEnv(extra), maxBuffer: 32 * 1024 * 1024,
+    }, (error, output) => error ? reject(error) : resolve(output));
+    child.stdin.on('error', () => { /* the process completion reports any failure */ });
+    // check-attr 可以先启动等待 ls-files；失败时关闭 stdin，不留悬挂的 Git 进程。
+    if (input instanceof Promise) input.then(paths => child.stdin.end(paths), () => child.stdin.end());
+    else child.stdin.end(input);
+  });
+  // Only inspect the immutable file list. write-tree may refresh Git's cache-tree
+  // extension. Read the actual index bytes after it exits, never while holding its lock.
+  const eligiblePaths = async () => {
+    const size = fs.statSync(index).size;
+    if (process.platform === 'win32' || size <= 16384 || size > 4 * 1024 * 1024) return;
+    const listing = read(['ls-files', '--cached', '-z'], env);
+    const [paths, conversion, attrs] = await Promise.all([listing, read(crlf), read(attributes, env, listing)]);
+    if (paths && !paths.includes('\uFFFD') && Buffer.byteLength(paths) + size <= 4 * 1024 * 1024
+      && conversion.trim() === 'false' && !attrs) return paths;
+  };
+  let proof;
+  try {
+    const commands = snapshotCommands(worktree, env, undefined, true, () => {
+      proof = eligiblePaths().catch(() => undefined);
+    });
+    let step = commands.next(), forced = false;
+    while (!step.done) {
+      if (step.value[2] !== undefined) forced = true; // force-staged files change the list
+      step = commands.next(await read(...step.value));
+    }
+    const paths = await proof;
+    if (paths && !forced) {
+      const stat = fs.statSync(index);
+      if (Buffer.byteLength(paths) + stat.size <= 4 * 1024 * 1024) {
+        return { ...step.value, hints: { index: fs.readFileSync(index), mtimeMs: stat.mtimeMs, paths, expected: step.value.tree } };
+      }
+    }
+    return step.value;
+  } finally {
+    await proof;
+    fs.rmSync(index, { force: true });
+    fs.rmSync(index + '.lock', { force: true });
+  }
 }
 function diffFiles(worktree, base, tree) {
   const status = run(worktree, ['diff', '--name-status', '-z', '--no-renames', base, tree, '--']).split('\0');
@@ -144,4 +247,4 @@ function refreshLastRound(dir, worktree, offset, nextKey) {
   saveLedger(dir, ledger);
   return true;
 }
-module.exports = { captureTree, diffFiles, readLedger, initialize, recordRound, refreshLastRound };
+module.exports = { captureTree, previewTree, diffFiles, readLedger, initialize, recordRound, refreshLastRound };

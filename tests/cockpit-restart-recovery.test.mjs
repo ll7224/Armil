@@ -590,10 +590,18 @@ test('failed in-place switch before target sessionId exposes restart kind=switch
 
   // Switch in-place to agy -> Attempt 2 fails authenticate before session/new
   assert.equal((await req(`/stages/${stageId}/switch?attempt=1`, 'POST', { requestId: randomUUID(), agentId: 'agy', note: '请接手继续写' })).status, 202);
-  const a2Failed = await until(async () => {
-    const it = (await req('/cockpit')).body.items.find(x => x.stage.id === stageId);
-    return it?.stage.attempts === 2 && it.stage.status === 'needs_attention' ? it : null;
-  }, 'attempt 2 switch failed');
+  // 最终回执可能早于 relay 退出。先独立核对两个进程已结束，再断言用户能安全重启，不能等待断言本身变绿。
+  await until(() => {
+    const stage = store.getStageTask(stageId);
+    if (stage?.attempts !== 2 || stage.status !== 'needs_attention') return false;
+    const record = executor.record(stage);
+    assert.ok(record);
+    const { relay, cli } = executor.processStates(record, record.controlDir);
+    return relay === 'dead' && cli === 'dead';
+  }, 'attempt 2 switch failed and old processes exited');
+  const a2Failed = (await req('/cockpit')).body.items.find(x => x.stage.id === stageId);
+  assert.equal(a2Failed.stage.attempts, 2);
+  assert.equal(a2Failed.stage.status, 'needs_attention');
 
   assert.equal(a2Failed.stage.agentId, 'agy');
   assert.equal(a2Failed.session.resume.available, false);
