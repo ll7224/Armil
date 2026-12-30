@@ -1290,7 +1290,7 @@ export interface Session {
   contextUsage?: SessionContextUsage;
   goal?: SessionGoalState;
   collaboration?: SessionCollaborationState;
-  handoff?: { at: string; mode: 'now' | 'wait' | 'interrupt'; command: string };
+  handoff?: { at: string; mode: 'now' | 'wait' | 'interrupt'; command: string; source?: 'escape' | 'external' };
   history?: SessionHistoryMeta;
   handoffReady?: { available: boolean; round?: number; reason?: string };
   changes?: { files: number; additions: number; deletions: number };

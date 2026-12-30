@@ -396,6 +396,8 @@ export interface CodexReplayParser extends IncrementalReplayParser {
   /** 本次尝试已退出且全部落定轮次均已对账，后续尝试写入同一线程时不再重读。 */
   readonly finalReconciled: boolean;
   markFinalReconciled(): void;
+  /** 本次尝试在 app-server 日志中已知的全部 turnId（含目标续跑子轮），供外部 rollout 补读去重。 */
+  knownTurnIds(): ReadonlySet<string>;
   /**
    * 开始了、还没收到 item/completed 的命令进程（Codex 报告的 processId）。命令跑得比让出时间长时，Codex 把它留在后台、
    * 这一轮照常结束；app-server 退出后进程仍在，但新的会话拿不回它的句柄（探针 scripts/probes/cockpit/codex-background.mjs，0.172.0）。
@@ -560,6 +562,7 @@ class CodexAppServerReplayParser implements CodexReplayParser {
   get allSettledMatched(): boolean { return this._allSettledMatched; }
   get finalReconciled(): boolean { return this._finalReconciled; }
   markFinalReconciled(): void { this._finalReconciled = true; }
+  knownTurnIds(): ReadonlySet<string> { return new Set(this.rounds.keys()); }
   openProcessIds(): number[] { return [...this.openProcesses.values()]; }
 
   usedKeys(): ReadonlySet<string> {
@@ -1490,6 +1493,7 @@ function parseRollout(rows: Value[], after?: string, before?: string, settledTur
           current = {
             codexTurnId: activeTurn,
             settled: false,
+            ...(at ? { startedAt: at } : {}),
             number: rounds.length + 1,
             inputs: [],
             steps: [],
@@ -1505,7 +1509,16 @@ function parseRollout(rows: Value[], after?: string, before?: string, settledTur
         continue;
       }
       if (!current) {
-        current = { codexTurnId: activeTurn, settled: false, number: rounds.length + 1, inputs: [], steps: [], state: 'running', source: 'terminal' };
+        current = {
+          codexTurnId: activeTurn,
+          settled: false,
+          ...(at ? { startedAt: at } : {}),
+          number: rounds.length + 1,
+          inputs: [],
+          steps: [],
+          state: 'running',
+          source: 'terminal',
+        };
         if (activeTurnStartMs === undefined && Number.isFinite(time)) activeTurnStartMs = time;
         if (activeReqStartMs === undefined && Number.isFinite(time)) activeReqStartMs = time;
         rounds.push(current);
@@ -1579,6 +1592,60 @@ export function parseCodexRollout(log: string): ParsedCodexRollout {
   return { rounds: parseRollout(rows, undefined, undefined, settledTurnIds), settledTurnIds, contextUsage: rolloutContextUsage(rows) };
 }
 
+function stripRolloutRoundMeta(raw: RolloutRound): SessionRound {
+  const { codexTurnId: _id, settled: _settled, startedAt: _startedAt, ...round } = raw;
+  return cloneSessionRound(round);
+}
+
+/** 从已解析的 `ParsedCodexRollout` 中按时间窗与 `excludeTurnIds` 筛选外部轮次（复用 rollout 缓存，零重复解码）。 */
+export function selectCodexRolloutRounds(
+  parsed: ParsedCodexRollout,
+  options?: { after?: string; before?: string; excludeTurnIds?: ReadonlySet<string>; activeExternalWriter?: boolean },
+): SessionRound[] {
+  const afterMs = options?.after ? Date.parse(options.after) : Number.NEGATIVE_INFINITY;
+  const beforeMs = options?.before ? Date.parse(options.before) : Number.POSITIVE_INFINITY;
+  const hasWindow = options?.after !== undefined || options?.before !== undefined;
+  const exclude = options?.excludeTurnIds;
+  const filtered: RolloutRound[] = [];
+  for (const round of parsed.rounds) {
+    if (exclude?.size && round.codexTurnId && exclude.has(round.codexTurnId)) continue;
+    if (hasWindow) {
+      const ts = round.inputs[0]?.at ?? round.startedAt;
+      const time = ts ? Date.parse(ts) : NaN;
+      if (!Number.isFinite(time) || time < afterMs || time >= beforeMs) continue;
+    }
+    filtered.push(round);
+  }
+  const merged: Array<{ round: SessionRound; settled: boolean }> = [];
+  let i = 0;
+  while (i < filtered.length) {
+    const start = filtered[i];
+    const group: Array<{ turnId: string; round: SessionRound }> = [{
+      turnId: start.codexTurnId || `rollout-${i}`,
+      round: stripRolloutRoundMeta(start),
+    }];
+    let lastSettled = start.settled;
+    let j = i + 1;
+    while (j < filtered.length && filtered[j].goalContinuation) {
+      group.push({
+        turnId: filtered[j].codexTurnId || `rollout-${j}`,
+        round: stripRolloutRoundMeta(filtered[j]),
+      });
+      lastSettled = filtered[j].settled;
+      j++;
+    }
+    merged.push({ round: mergeGoalRounds(group).round, settled: lastSettled });
+    i = j;
+  }
+  return merged.map((entry, idx) => {
+    const round: SessionRound = { ...entry.round, number: idx + 1 };
+    if (options?.activeExternalWriter && idx === merged.length - 1 && !entry.settled) {
+      round.state = 'running';
+    }
+    return round;
+  });
+}
+
 export function parseCodexRolloutRounds(log: string, after?: string, before?: string): SessionRound[] {
   const raw = parseRollout(records(log), after, before);
   const merged: SessionRound[] = [];
@@ -1587,13 +1654,13 @@ export function parseCodexRolloutRounds(log: string, after?: string, before?: st
     const start = raw[i];
     const group: Array<{ turnId: string; round: SessionRound }> = [{
       turnId: start.codexTurnId || `rollout-${i}`,
-      round: (({ codexTurnId: _id, settled: _settled, ...r }) => r)(start),
+      round: stripRolloutRoundMeta(start),
     }];
     let j = i + 1;
     while (j < raw.length && raw[j].goalContinuation) {
       group.push({
         turnId: raw[j].codexTurnId || `rollout-${j}`,
-        round: (({ codexTurnId: _id, settled: _settled, ...r }) => r)(raw[j]),
+        round: stripRolloutRoundMeta(raw[j]),
       });
       j++;
     }

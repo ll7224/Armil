@@ -1465,7 +1465,12 @@ export const SessionSchema = z.object({
   contextUsage: SessionContextUsageSchema.optional(),
   goal: SessionGoalStateSchema.optional().describe('本机驾驶舱会话当前的原生目标模式状态'),
   collaboration: SessionCollaborationStateSchema.optional().describe('本机驾驶舱会话的自主协作策略、活跃委派与子任务状态'),
-  handoff: z.object({ at: z.string(), mode: z.enum(['now', 'wait', 'interrupt']), command: z.string() }).optional(),
+  handoff: z.object({
+    at: z.string(),
+    mode: z.enum(['now', 'wait', 'interrupt']),
+    command: z.string(),
+    source: z.enum(['escape', 'external']).optional(),
+  }).optional(),
   history: SessionHistoryMetaSchema.optional().describe('历史轮次摘要；summary 驾驶舱响应只返回最近一页，旧轮次由 session-history 取回'),
   handoffReady: z.object({ available: z.boolean(), round: z.number().int().optional(), reason: z.string().optional() }).optional(),
   changes: z.object({ files: z.number().int(), additions: z.number().int(), deletions: z.number().int() }).optional(),

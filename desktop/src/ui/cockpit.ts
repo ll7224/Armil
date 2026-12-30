@@ -6415,7 +6415,11 @@ export class CockpitApp {
     const restartActionLabel = session.restart?.kind === 'switch' ? '重试交接' : '重新开始';
     return session.state === 'accepted'
       ? '这个会话已经验收'
-      : item.workItem.archivedAt
+      : session.state === 'elsewhere'
+        ? (session.handoff?.source === 'external'
+          ? '会话正在外部 Codex 中打开，新对话会自动同步到这里；关闭外部后即可继续'
+          : '会话已交出到终端，退出终端后可点上方「接回来」继续')
+        : item.workItem.archivedAt
         ? (session.resume?.available
           ? '会话已归档，可取消归档或点上方「接着这次会话」继续'
           : session.restart?.available
@@ -9755,6 +9759,16 @@ export class CockpitApp {
       return `<div class="session-recovery" role="status"><strong>这次会话已中断</strong><span>${esc(session.restart?.reason ?? session.resume?.reason ?? item.stage.attentionReason ?? item.stage.error ?? '原 worktree 与会话记录已保留')}</span></div>`;
     }
     if (session.state !== 'elsewhere') return '';
+    if (session.handoff?.source === 'external') {
+      const externalActions = [
+        item.workItem.archivedAt ? `<button class="btn-line" type="button" data-session-unarchive${enabled ? '' : ' disabled'}>取消归档</button>` : '',
+        session.resume?.available ? `<button class="btn-ink" data-session-resume${enabled ? '' : ' disabled'}>接回来</button>` : '',
+      ].filter(Boolean).join('');
+      return `<div class="session-recovery" role="status" data-elsewhere-source="external">
+      <strong>${item.workItem.archivedAt ? '已归档 · 已在外部 Codex 接管' : '已在外部 Codex 接管'}</strong>
+      <span>检测到外部 Codex 正在打开这条会话；外部新增对话会自动同步到这里，暂不可在驾驶舱直接发消息或改文件。</span>
+      ${externalActions ? `<div class="session-actions">${externalActions}</div>` : ''}${!session.resume?.available && session.resume?.reason ? `<span>${esc(session.resume.reason)}</span>` : ''}</div>`;
+    }
     const key = this.terminalKey(item);
     const opened = this.openedTerminals.has(key);
     const copy = this.terminalCopies.get(key);
