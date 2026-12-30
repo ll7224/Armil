@@ -40,9 +40,12 @@ function open(id, params, resume) {
   fs.mkdirSync(path.join(home, 'thread-writer-locks'), { recursive: true });
   lock = path.join(home, 'thread-writer-locks', `${threadId}.lock`);
   if (fs.existsSync(lock)) {
-    const pid = Number(fs.readFileSync(lock, 'utf8'));
-    try { process.kill(pid, 0); return rpcError(id, `thread ${threadId} already has an active writer`); }
-    catch { fs.unlinkSync(lock); }
+    const pid = Number(fs.readFileSync(lock, 'utf8').trim());
+    if (Number.isInteger(pid) && pid > 0) {
+      try { process.kill(pid, 0); return rpcError(id, `thread ${threadId} already has an active writer`); }
+      catch {}
+    }
+    fs.unlinkSync(lock);
   }
   fs.writeFileSync(lock, String(process.pid), { flag: 'wx' });
   const directory = path.join(home, 'sessions', '2026', '11', '21');
