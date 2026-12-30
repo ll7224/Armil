@@ -7,7 +7,8 @@
  *   2. `--permission-mode auto`（含 `--allowedTools "Bash(yanshi-collab-probe*)"` 对比）下调用轻 CLI 是否免额外审批；
  *   3. 子会话 `--disallowedTools Edit,Write,NotebookEdit` 是否真正从模型 `tools` schema 移除写文件工具，同时保留 `Bash`；
  *   4. 非阻塞派发后父会话停机休眠再 `--resume <sessionId>` 唤醒接收 `[协作回传]` 与 `local-snapshots.cjs` 兼容；
- *   5. 子会话停机后 `--resume <childSessionId>` 续接复检是否保留首轮校验上下文。
+ *   5. 子会话停机后 `--resume <childSessionId>` 续接复检是否保留首轮校验上下文；
+ *   6. 子会话以 default + stdio 经过真实宿主审批逻辑，跨轮生成、运行临时脚本不需要人工点击。
  */
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
@@ -18,6 +19,10 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { tsImport } from 'tsx/esm/api';
+
+const { receiveApproval } = await tsImport('../../../src/task-center/delegation-approvals.ts', import.meta.url);
+const { AttemptInbox, claudeApprovalRequest } = await tsImport('../../../src/task-center/live-input.ts', import.meta.url);
 
 const claudeBin = process.env.CLAUDE_BIN || execFileSync('which', ['claude'], { encoding: 'utf8' }).trim();
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'cockpit-claude-delegation-')));
@@ -25,6 +30,14 @@ const home = join(root, 'home');
 const worktree = join(root, 'worktree');
 const binDir = join(root, 'bin');
 const collabDir = join(root, 'collab-ipc');
+const verificationDir = join(root, 'verification');
+const verificationCommands = new Map([
+  ['child-readonly', `mkdir -p "${verificationDir}" && cd "${verificationDir}" && cat > probe.mjs <<'CODE'
+const check = () => 'ARMIL_VERIFICATION_OK';
+console.log(check());
+CODE`],
+  ['child-resume-recheck', `for s in probe; do node "${verificationDir}/$s.mjs"; done`],
+]);
 const udsPath = join(root, 'collab.sock');
 mkdirSync(home, { recursive: true });
 mkdirSync(worktree, { recursive: true });
@@ -229,9 +242,11 @@ const fakeServer = createHttpServer((req, res) => {
     const sse = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
     sse('message_start', { message: { id: `msg_${id}`, type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, usage: { input_tokens: 20, output_tokens: 1 } } });
 
-    if (!toolResult && scenario === 'parent-delegate' && toolNames.includes('Bash')) {
+    const command = scenario === 'parent-delegate' && !toolResult ? 'yanshi-collab-probe' : verificationCommands.get(scenario);
+    if (command && toolNames.includes('Bash')) {
+      verificationCommands.delete(scenario);
       sse('content_block_start', { index: 0, content_block: { type: 'tool_use', id: `toolu_${id}`, name: 'Bash', input: {} } });
-      sse('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ command: 'yanshi-collab-probe', description: 'delegate probe' }) } });
+      sse('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ command, description: 'delegate probe' }) } });
       sse('content_block_stop', { index: 0 });
       sse('message_delta', { delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 15 } });
     } else {
@@ -294,10 +309,10 @@ async function until(fn, desc, timeoutMs = 30_000) {
   throw new Error(`timeout waiting for ${msg}`);
 }
 
-function launchRelaySession(name, { sessionId, resume, extraArgs = [] }) {
+function launchRelaySession(name, { sessionId, resume, readonly = false, extraArgs = [] }) {
   const ctrl = join(root, `ctrl-${name}`);
-  mkdirSync(join(ctrl, 'inbox'), { recursive: true });
-  mkdirSync(join(ctrl, 'receipts'), { recursive: true });
+  const inbox = new AttemptInbox(ctrl);
+  const env = readonly ? Object.fromEntries(Object.entries(fakeEnv).filter(([key]) => !key.startsWith('YANSHI_COLLAB_'))) : fakeEnv;
   copyFileSync(resolve('scripts/cockpit/agent-os-relay'), join(ctrl, 'relay.cjs'));
   copyFileSync(resolve('scripts/cockpit/local-snapshots.cjs'), join(ctrl, 'local-snapshots.cjs'));
   writeFileSync(join(ctrl, 'local.json'), JSON.stringify({
@@ -311,9 +326,9 @@ function launchRelaySession(name, { sessionId, resume, extraArgs = [] }) {
   const cmd = [
     claudeBin, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
     '--verbose', '--replay-user-messages', '--allow-dangerously-skip-permissions',
-    '--permission-mode', 'auto', '--permission-prompt-tool', 'stdio',
+    '--permission-mode', readonly ? 'default' : 'auto', '--permission-prompt-tool', 'stdio',
     '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
-    '--settings', JSON.stringify({ env: fakeEnv }),
+    '--settings', JSON.stringify({ env }),
     ...(resume ? ['--resume', sessionId] : ['--session-id', sessionId]),
     ...extraArgs,
   ];
@@ -321,19 +336,13 @@ function launchRelaySession(name, { sessionId, resume, extraArgs = [] }) {
   const logFile = join(ctrl, 'stdout.log');
   const child = spawn(process.execPath, [join(ctrl, 'relay.cjs'), ctrl, '--local'], {
     cwd: worktree,
-    env: fakeEnv,
+    env,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   children.add(child);
   const events = [];
   const canUseTool = [];
-  let seq = 0;
-  const sendLine = obj => {
-    seq++;
-    const file = join(ctrl, 'inbox', `${seq}.json`);
-    writeFileSync(`${file}.tmp`, JSON.stringify({ seq, line: JSON.stringify(obj) }));
-    renameSync(`${file}.tmp`, file);
-  };
+  const sendLine = obj => inbox.send(JSON.stringify(obj));
   let buf = '';
   let stderrBuf = '';
   child.stdout.setEncoding('utf8');
@@ -351,6 +360,17 @@ function launchRelaySession(name, { sessionId, resume, extraArgs = [] }) {
       events.push(msg);
       if (msg.type === 'control_request' && msg.request?.subtype === 'can_use_tool') {
         canUseTool.push({ toolName: msg.request.tool_name, input: msg.request.input });
+        if (readonly) {
+          const request = claudeApprovalRequest(line);
+          assert.ok(request);
+          const pending = receiveApproval(inbox, request, {
+            worktree, engine: 'claude-code', protocol: 'claude-stream', permission: 'bypassPermissions',
+            protectedDirs: [ctrl, collabDir],
+            child: { permission: 'bypassPermissions', mode: 'readonly', active: true, takenOver: false, verificationDir },
+          });
+          if (pending) inbox.answer(request.id, false, 'probe', '验证命令不应弹卡');
+          continue;
+        }
         sendLine({
           type: 'control_response',
           response: { subtype: 'success', request_id: msg.request_id, response: { behavior: 'allow', updatedInput: msg.request.input } },
@@ -360,6 +380,7 @@ function launchRelaySession(name, { sessionId, resume, extraArgs = [] }) {
   });
   return {
     ctrl,
+    inbox,
     child,
     events,
     canUseTool,
@@ -421,6 +442,7 @@ try {
   scenario = 'child-readonly';
   const ch1 = launchRelaySession('ch1', {
     sessionId: childSid,
+    readonly: true,
     resume: false,
     extraArgs: ['--disallowedTools', 'Edit,Write,NotebookEdit'],
   });
@@ -436,6 +458,8 @@ try {
   const bashStillAvailable = childReq.toolNames.includes('Bash');
   assert.equal(writeToolsRemoved, true, 'Edit/Write/NotebookEdit must be removed');
   assert.equal(bashStillAvailable, true, 'Bash must remain available for git diff / tests');
+  assert.deepEqual(ch1.inbox.approvals(), [], '写入临时脚本不应产生审批卡');
+  assert.ok(existsSync(join(verificationDir, 'probe.mjs')), '验证脚本应实际生成');
   await ch1.close();
 
   // Case 3: 父会话停机休眠后 --resume 接收 [协作回传]
@@ -459,6 +483,7 @@ try {
   scenario = 'child-resume-recheck';
   const ch2 = launchRelaySession('ch2', {
     sessionId: childSid,
+    readonly: true,
     resume: true,
     extraArgs: ['--disallowedTools', 'Edit,Write,NotebookEdit'],
   });
@@ -469,12 +494,20 @@ try {
   const childResumeReq = observedRequests.find(r => r.scenario === 'child-resume-recheck' && !r.isClassifier);
   const childResumeSawTurn1 = childResumeReq.messagesText.includes('CLAUDE_CHILD_REVIEW_TURN_1_MARKER');
   assert.ok(childResumeSawTurn1, 'child resume must preserve turn 1');
+  const approvalCards = ch1.inbox.approvals().length + ch2.inbox.approvals().length;
+  assert.equal(approvalCards, 0, '生成及复检临时脚本均不应产生审批卡');
+  assert.ok(observedRequests.some(r => r.scenario === 'child-resume-recheck' && r.toolResultSnippet?.includes('ARMIL_VERIFICATION_OK')));
+  const childRequests = ch1.canUseTool.length + ch2.canUseTool.length;
+  const autoAnswers = [ch1, ch2].flatMap(c => c.inbox.entries().filter(e => e.kind === 'approval_auto' && e.allow));
+  assert.ok(childRequests > 0, '本探针应实测至少一次真实 stdio 审批回调');
+  assert.equal(autoAnswers.length, childRequests);
   await ch2.close();
 
   console.log(JSON.stringify({
     passed: true,
     version,
     parentApprovalsDuringDelegate: p1.canUseTool.length,
+    childVerification: { requests: childRequests, autoAllowed: autoAnswers.length, approvalCards },
     ipcProbe,
     hostCounters: { httpHits, udsHits, fileBoxHits },
     readonlyTools: {

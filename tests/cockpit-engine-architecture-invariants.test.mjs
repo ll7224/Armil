@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -1041,10 +1041,19 @@ test('Invariant 11 (P2-1, P2-2, P2-6): Nested SAVEPOINT rollback, force scan gen
   // P2-1: CliScanner force:true never joins an older in-flight force scan
   const claudeBin = join(binDir, 'claude');
   const verFile = join(root, 'claude-ver.txt');
+  const oldProbeReady = join(root, 'old-probe-ready');
+  const releaseOldProbe = join(root, 'release-old-probe');
   writeFileSync(verFile, '2.1.100');
   writeExecutable(
     claudeBin,
-    `#!/bin/sh\nVER=$(cat "${verFile}")\nif [ "$VER" = "2.1.100" ]; then sleep 0.12; fi\necho "$VER"\n`,
+    `#!/bin/sh
+VER=$(cat "${verFile}")
+if [ "$VER" = "2.1.100" ]; then
+  : > "${oldProbeReady}"
+  while [ ! -f "${releaseOldProbe}" ]; do sleep 0.01; done
+fi
+echo "$VER"
+`,
   );
   const scanner = new CliScanner({
     env: { PATH: `${binDir}:/usr/bin:/bin`, HOME: hostHome },
@@ -1052,10 +1061,17 @@ test('Invariant 11 (P2-1, P2-2, P2-6): Nested SAVEPOINT rollback, force scan gen
     includeMacAppBundles: false,
   });
   const slowOldForce = scanner.scanOne('claude-code', { force: true });
-  await delay(20); // old scan has already read 2.1.100 and is sleeping
-  writeFileSync(verFile, '2.1.200'); // upgrade completes!
-  const postUpgradeForce = scanner.scanOne('claude-code', { force: true });
-  const [oldEntry, newEntry] = await Promise.all([slowOldForce, postUpgradeForce]);
+  let newEntry;
+  try {
+    const deadline = Date.now() + 2000;
+    while (!existsSync(oldProbeReady) && Date.now() < deadline) await delay(5);
+    assert.ok(existsSync(oldProbeReady), 'older probe did not read the pre-upgrade version');
+    writeFileSync(verFile, '2.1.200');
+    newEntry = await scanner.scanOne('claude-code', { force: true });
+  } finally {
+    writeFileSync(releaseOldProbe, '');
+  }
+  const oldEntry = await slowOldForce;
   assert.equal(oldEntry.version, '2.1.100');
   assert.equal(newEntry.version, '2.1.200', 'post-upgrade force:true must start fresh generation instead of joining older in-flight force scan');
   assert.equal(scanner.getCached('claude-code')?.version, '2.1.200', 'older slow scan must not overwrite newer generation cache');

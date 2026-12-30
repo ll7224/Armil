@@ -9,7 +9,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
-import { listDescendantPids, processAlive, processStartedAt, type ProcessDescendant } from './process-identity.js';
+import { listDescendantPids, processAlive, processStartedAt, processStartTimes, type ProcessDescendant } from './process-identity.js';
 import { stageLogPath } from './stage-logs.js';
 import { isShutdown, stagePrompt, type InterruptedAttempt, type SessionSwitch, type StageExecution, type StageExecutor, type StageResult } from './executor.js';
 import { approvalDetail, AttemptInbox, claudeApprovalRequest, CLAUDE_EFFORT_ID_PREFIX, CLAUDE_MODEL_ID_PREFIX, CLAUDE_SERVICE_TIER_ID_PREFIX, claudeEffortLine, claudeEffortResponse, claudeFastModeStatus, claudeInitializeCommands, claudeInitializeModels, claudeInitModel, claudeInitSkillsAndCommands, claudeInterruptLine, claudeModelLine, claudeModelResponse, claudeModeLine, claudeServiceTierLine, claudeServiceTierResponse, claudeSessionExists, claudeSessionPath, claudeSessionProcesses, claudeUserLine, checkAnswers, questionsOf, type ApprovalAnswers, type ApprovalView, type InboxEntry } from './live-input.js';
@@ -57,6 +57,7 @@ import {
   type ProcessPolicySettings,
 } from './local-processes.js';
 import {
+  capDelegationPermission,
   type DelegationExecution,
   type DelegationMode,
   type SessionCollaborationState,
@@ -64,9 +65,18 @@ import {
 import { isRelayAccount } from './account-pool.js';
 import type { Route } from './collaboration-v3.js';
 import { childExecution, childTurnOutcome, publicExecutionLabel, type ChildTurnSettlement } from './delegation-outcome.js';
-import { receiveApproval, resolvePendingApprovals, type ApprovalContext, type ChildAuthority, type ProtocolApproval } from './delegation-approvals.js';
+import { hasAgyCollabMcpConflict, receiveApproval, resolvePendingApprovals, type ApprovalContext, type ChildAuthority, type ProtocolApproval } from './delegation-approvals.js';
 import { buildAcpCollabMcpServerSpec, ensureCollabMcpScript } from './collab-mcp-server.js';
-import { createCodexReplayParser, parseCodexRollout, parseCodexRolloutContextUsage, parseCodexRolloutRounds, type CodexReplayParser } from './codex-session.js';
+import { createCodexReplayParser, parseCodexRollout, parseCodexRolloutContextUsage, selectCodexRolloutRounds, type CodexReplayParser } from './codex-session.js';
+import {
+  CODEX_EXTERNAL_LOCK_REASON,
+  codexLockMtimeIso,
+  codexThreadLockPath,
+  findExternalCodexLockHolderPids,
+  readCodexLockHolderPidsAsync,
+  readCodexLockHolderPidsSync,
+  resolveCodexExternalRolloutWindow,
+} from './codex-external.js';
 import {
   ATTEMPT_REPLAY_CACHE_DEFAULT_MAX_BYTES,
   cloneReplayStep,
@@ -79,7 +89,7 @@ import {
 } from './session-replay-cache.js';
 import { AgyNativeSubagentTracker, ClaudeNativeSubagentTracker, extractAgyNativeSubagents, extractCodexNativeSubagents, type AgyNativeSubagentsResult } from './native-subagents.js';
 import { withSystemProxyEnv } from './system-proxy.js';
-import { buildRoundError, buildSessionSystemEventsState, classifyProviderFault, classifySessionFault, claudeResultText, cloneSessionGoalState, CODEX_THREAD_STATUS_PROMPT, createClaudeReplayParser, isClaudeGoalBoundary, goalCapabilitiesForEngine, inputActor, inputAttachments, inputClientId, inputSkills, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, publicSessionError, redactSessionSecrets, rpcErrorText, roundHasSideEffects, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type NativeSubagentRecord, type SessionContextUsage, type SessionFault, type SessionGoalState, type SessionInput, type SessionQueuedInput, type SessionQueuePausedReason, type SessionRound, type SessionRoundError, type SessionRoundHandoff, type SessionRoundRetrySource, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
+import { buildRoundError, buildSessionSystemEventsState, classifyProviderFault, classifySessionFault, claudeResultText, cloneSessionGoalState, CODEX_THREAD_STATUS_PROMPT, createClaudeReplayParser, isClaudeGoalBoundary, goalCapabilitiesForEngine, inputActor, inputAttachments, inputClientId, inputSkills, isSessionIdle, mergeSessionContextUsage, parseClaudeProjectContextUsage, parseClaudeProjectRounds, publicSessionError, redactSessionSecrets, rpcErrorText, roundHasSideEffects, selectSingleRequestMetric, SESSION_STATUS_PROMPT, syncRoundInputDelivery, type IncrementalReplayParser, type NativeSubagentRecord, type SessionContextUsage, type SessionFault, type SessionGoalState, type SessionInput, type SessionQueuedInput, type SessionQueuePausedReason, type SessionRound, type SessionRoundError, type SessionRoundHandoff, type SessionRoundRetrySource, type SessionState, type SessionSystemEvent, type SingleRequestMetric } from './session.js';
 import { coerceStoredPermissionMode, defaultPermissionModeForEngine, normalizePermissionMode, type AgyPermissionMode, type CockpitPermissionMode, type UnifiedCockpitPermissionMode } from './permission.js';
 import { adaptEffortForModel, adaptServiceTierForModel, classifyRuntimeAlert, codexConfigFingerprint, codexConfigWatchFiles, isSessionModelEngine, normalizeEffortLevels, normalizeRequestedEffort, normalizeRequestedModel, normalizeRequestedServiceTier, readCodexConfiguredDefault, readCodexConfiguredEffort, validateSessionEffort, validateSessionModel, validateSessionServiceTier, type LocalModelCatalog, type SessionModelEngine, type SessionModelOption, type SessionServiceTierOption } from './session-model.js';
 import type { EngineAccountRegistry, LocalAccountRecord, LocalEngineRecord, ProjectAccountPolicy } from './engine-account-registry.js';
@@ -313,6 +323,8 @@ interface LocalRecord {
   exitAt?: string;
   managedDelegation?: boolean;
   isDelegationChild?: boolean;
+  /** 同一子会话续接时保留用户显式收紧的上限；CLI 的旧档位本身不是上限。 */
+  childPermissionLimit?: UnifiedCockpitPermissionMode;
   delegationMode?: DelegationMode;
   delegationParentWorkItemId?: string;
 }
@@ -655,7 +667,7 @@ export interface LocalCockpitSession {
   branch?: string;
   workspace?: LocalSessionWorkspace;
   resumedFrom?: number;
-  handoff?: { at: string; mode: LocalEscapeMode; command: string };
+  handoff?: { at: string; mode: LocalEscapeMode; command: string; source?: 'escape' | 'external' };
   permissionMode: CockpitPermissionMode;
   model?: {
     requested?: string;
@@ -902,6 +914,15 @@ export class LocalStageExecutor implements StageExecutor {
     checkedAt: number;
     refreshing?: boolean;
   }>();
+  /** Read-only view cache for `<CODEX_HOME>/thread-writer-locks/<threadId>.lock` so polls never block on synchronous `lsof`. */
+  private readonly codexExternalLockCache = new Map<string, {
+    lockPath: string;
+    lockSig: string;
+    held: boolean;
+    lockMtimeIso?: string;
+    checkedAt: number;
+    refreshing?: boolean;
+  }>();
   /** Parsed prefix plus the currently open round for append-only relay logs (entry + byte bounded LRU). */
   private readonly attemptReplayCache = new Map<string, AttemptReplayCache>();
   private attemptReplayCacheBytes = 0;
@@ -925,8 +946,8 @@ export class LocalStageExecutor implements StageExecutor {
   private readonly relayRequestMetricsCache = new Map<string, RelayRequestMetricsIndex>();
   /** Settled/versioned cache for per-attempt maintenance system events (/compact, /clear) to avoid full multi-MB log rereads. */
   private readonly systemEventsCache = new Map<string, { sig: string; logVersion?: string; settled: boolean; events: SessionSystemEvent[] }>();
-  /** File-version cache for historical terminal handoff transcripts. */
-  private readonly terminalDataCache = new Map<string, { sig: string; rounds: SessionRound[]; contextUsage?: SessionContextUsage }>();
+  /** File-version cache for historical terminal handoff transcripts; closed `[after, before)` windows seal once computed. */
+  private readonly terminalDataCache = new Map<string, { sig: string; sealedKey?: string; rounds: SessionRound[]; contextUsage?: SessionContextUsage }>();
   /** Short-TTL cache for verified PID start-time identities so hot follow() loops avoid spawning `ps` every 50ms. */
   private readonly verifiedProcessIdentity = new Map<number, { identity: string; verifiedAt: number }>();
   /** Lightweight version+TTL cache for Worktree four-state change status so 1.5s cockpit polls avoid git churn. */
@@ -2115,11 +2136,10 @@ export class LocalStageExecutor implements StageExecutor {
       if (!stage || stage.attempts <= 0 || stage.status === 'completed') continue;
       const record = this.effectiveAttempt(stage)?.record;
       if (!record || record.acceptedAt) continue;
-      if (this.isParkedRecord(stage, record)) {
-        hibernatedCount++;
-        continue;
-      }
-      if (record.handedOffAt) {
+      const extCodex = !record.handedOffAt && record.engine === 'codex'
+        ? this.codexExternalLockStateForView(stage, record)
+        : { held: false };
+      if (record.handedOffAt || extCodex.held) {
         elsewhereCount++;
         items.push({
           workItemId: workItem.id,
@@ -2134,10 +2154,15 @@ export class LocalStageExecutor implements StageExecutor {
           state: 'elsewhere',
           ...(record.cliVersion ? { cliVersion: record.cliVersion } : {}),
           startedAt: record.startedAt,
-          ...(record.handedOffAt ? { lastActivityAt: record.handedOffAt } : {}),
+          ...((record.handedOffAt ?? extCodex.lockMtimeIso) ? { lastActivityAt: record.handedOffAt ?? extCodex.lockMtimeIso } : {}),
           canPark: false,
-          parkBlockReason: '已交出到外部终端运行',
+          parkBlockReason: record.handedOffAt ? '已交出到外部终端运行' : '正在外部 Codex 中运行',
         });
+        continue;
+      }
+      if (this.isParkedRecord(stage, record)) {
+        hibernatedCount++;
+        continue;
       }
     }
 
@@ -2365,7 +2390,7 @@ export class LocalStageExecutor implements StageExecutor {
     codexRolloutPath?: string,
     /** 这次尝试的进程已退出（见 maybeReconcileCodexRollout） */
     ended = false,
-  ): { rounds: SessionRound[]; snapshotKeys?: Array<string | undefined>; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage; goal?: SessionGoalState; goalCleared?: boolean; hasOpenWakeup?: boolean; claudeSubagents?: ClaudeNativeSubagentTracker } {
+  ): { rounds: SessionRound[]; snapshotKeys?: Array<string | undefined>; pendingInputs: SessionInput[]; contextUsage?: SessionContextUsage; goal?: SessionGoalState; goalCleared?: boolean; hasOpenWakeup?: boolean; claudeSubagents?: ClaudeNativeSubagentTracker; codexTurnIds?: ReadonlySet<string> } {
     const engine = item.record.engine;
     const path = stageLogPath(this.options.dataDir, stage.id, item.attempt);
     const key = item.dir;
@@ -2595,6 +2620,7 @@ export class LocalStageExecutor implements StageExecutor {
       ...(cache.goalCleared ? { goalCleared: true } : {}),
       ...(hasOpenWakeup ? { hasOpenWakeup: true } : {}),
       ...(cache.claudeSubagents ? { claudeSubagents: cache.claudeSubagents } : {}),
+      ...(cache.codexParser ? { codexTurnIds: cache.codexParser.knownTurnIds() } : {}),
     };
   }
 
@@ -3194,8 +3220,11 @@ export class LocalStageExecutor implements StageExecutor {
           : undefined;
     // 账号准备可能异步等待；在落盘和启动前按当前尝试复核，不沿用调度时的旧权限。
     if (isDelegationChild) this.delegationHooks?.validateChild?.(stage.id, agent.id);
+    const childPermissionLimit = isDelegationChild ? previous?.childPermissionLimit : undefined;
+    const authority = isDelegationChild ? this.delegationHooks?.childAuthority?.(stage.id) : undefined;
     const rawPermissionMode = isDelegationChild
-      ? (this.delegationHooks?.childAuthority?.(stage.id)?.permission ?? workItem.permissionMode ?? settingsSource?.permissionMode ?? previous?.permissionMode ?? agent.permissionMode ?? defaultPermissionModeForEngine(agent.engine))
+      ? (authority ? capDelegationPermission(childPermissionLimit, authority.permission)
+        : workItem.permissionMode ?? settingsSource?.permissionMode ?? previous?.permissionMode ?? agent.permissionMode ?? defaultPermissionModeForEngine(agent.engine))
       : (settingsSource?.permissionMode ?? previous?.permissionMode ?? workItem.permissionMode ?? agent.permissionMode ?? defaultPermissionModeForEngine(agent.engine));
     const permissionMode = settingsSource?.permissionMode && sameEngineSettings && (!switching || retryingSwitch)
       ? coerceStoredPermissionMode(rawPermissionMode)
@@ -3266,6 +3295,7 @@ export class LocalStageExecutor implements StageExecutor {
       } : {}),
       ...(isDelegationChild ? {
         isDelegationChild: true, managedDelegation: childSharedWorkspace?.managed,
+        ...(childPermissionLimit ? { childPermissionLimit } : {}),
         ...(delegationMode ? { delegationMode } : {}),
         ...(workItem.parentWorkItemId ? { delegationParentWorkItemId: workItem.parentWorkItemId } : {}),
       } : {}),
@@ -3555,8 +3585,9 @@ export class LocalStageExecutor implements StageExecutor {
         ? [...command, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages',
           '--allow-dangerously-skip-permissions', '--permission-mode', claudeCliPermissionMode, '--permission-prompt-tool', 'stdio',
           ...(previousSessionId ? ['--resume', record.sessionId!] : ['--session-id', record.sessionId!]),
-          // 放开这个工作项的附件目录：读附件不用每次审批（Codex 的 workspace-write 本来就能读工作区外的文件）
+          // 放开这个工作项（以及协作父工作项）的附件目录：读附件不用每次审批（Codex 的 workspace-write 本来就能读工作区外的文件）
           '--add-dir', this.attachments.workItemDir(workItem.id),
+          ...(workItem.parentWorkItemId ? ['--add-dir', this.attachments.workItemDir(workItem.parentWorkItemId)] : []),
           ...(claudeDisallowed.length ? ['--disallowedTools', claudeDisallowed.join(',')] : []),
           ...(parentCollabAttachment ? ['--allowedTools', 'Bash(yanshi-collab *)'] : []),
           ...(requestedModel === 'default' ? [] : ['--model', requestedModel]),
@@ -3958,6 +3989,20 @@ export class LocalStageExecutor implements StageExecutor {
     let lastLongRunCheckedAt = 0;
     let lastSubagentCheckAt = 0;
     let lastSubagentSig = '';
+    // 空闲会话不占调度名额。只在已有事件和断流检查处顺带重判，不为此新增轮询
+    let reportedIdle = false;
+    const reportIdle = (view: LocalCockpitSession) => {
+      if (!execution.onIdleChange) return;
+      let idle = isSessionIdle(view);
+      if (idle && this.followUpHooks) {
+        // 排队消息马上会开新一轮；队列已暂停时才真的在等人
+        const queue = this.followUpHooks.snapshot(stage.id);
+        idle = !queue.queuedInputs.length || Boolean(queue.queuePausedReason);
+      }
+      if (idle === reportedIdle) return;
+      reportedIdle = idle;
+      execution.onIdleChange(idle);
+    };
     // relay 确认实际交付后，主卡才从「拟用」变为「请求」。每次输入仅发布一次。
     let publishedInputSeq = 0;
     const publishChildRequest = (acked: number) => {
@@ -4676,6 +4721,10 @@ export class LocalStageExecutor implements StageExecutor {
         lastStreamProgressAt = Date.now();
       }
       this.notifySessionChange(stage.id, turnSettledInBatch || boundaryChangedInBatch ? { immediate: true } : undefined);
+      // 首次回放由下方 initView 统一上报，避免历史轮次的落定造成误报
+      if (initialReplayDone && (turnSettledInBatch || (reportedIdle && meaningfulProgressInBatch))) {
+        reportIdle(this.sessionSnapshotForRuntime(stage));
+      }
       if (turnSettledInBatch) {
         void this.enforceHotProcessLru().catch(() => {});
         notifyDelegationTurnSettled();
@@ -4722,6 +4771,14 @@ export class LocalStageExecutor implements StageExecutor {
         await readOutput();
         if (!initialReplayDone) {
           initialReplayDone = true;
+          // 离线时切档：撤回与停轮已重放完毕，再追平存活子进程和下一轮启动所用的镜像。
+          if (record.isDelegationChild && !inbox.closed() && !inbox.exited()) {
+            const current = this.record(stage) ?? record;
+            const authority = this.delegationHooks?.childAuthority?.(stage.id);
+            if (authority?.active && capDelegationPermission(current.childPermissionLimit, authority.permission) !== current.permissionMode) {
+              await this.syncChildPermissionMode(stage, authority.permission, 'core');
+            }
+          }
           if (replayedMeaningfulEventAt > 0) {
             lastStreamProgressAt = replayedMeaningfulEventAt;
           }
@@ -4734,6 +4791,7 @@ export class LocalStageExecutor implements StageExecutor {
           const initView = this.sessionSnapshotForRuntime(stage);
           prevHasPendingApproval = initView.approvals.some(a => a.status === 'pending');
           prevSessionState = initView.state;
+          reportIdle(initView);
         } else {
           const nowMs = Date.now();
           const curInboxDirSig = inbox.inboxDirSig();
@@ -4766,7 +4824,11 @@ export class LocalStageExecutor implements StageExecutor {
             }
           }
           if (fallbackDue) lastInboxFallbackAt = nowMs;
-          if (inboxChanged) this.notifySessionChange(stage.id);
+          if (inboxChanged) {
+            this.notifySessionChange(stage.id);
+            // 新输入让空闲会话立刻计回名额；忙碌时的输入不会让它变空闲，不必重算快照
+            if (reportedIdle) reportIdle(this.sessionSnapshotForRuntime(stage));
+          }
         }
         // 上游响应流静默/断连看门狗：运行中且无本机工具在跑、无待审批时，超时自动断开僵死连接并触发重连/重试
         const stallTimeoutMs = resolveStreamStallTimeoutMs(this.options.streamStallTimeoutMs);
@@ -4781,6 +4843,7 @@ export class LocalStageExecutor implements StageExecutor {
           }
           prevHasPendingApproval = hasPendingApproval;
           prevSessionState = curView.state;
+          reportIdle(curView);
           const stall = evaluateStreamStall({
             state: curView.state,
             lastRound: curView.rounds.at(-1),
@@ -5197,11 +5260,16 @@ export class LocalStageExecutor implements StageExecutor {
 
     const record = this.record(stage);
     const handedOff = Boolean(record?.handedOffAt);
-    const parked = this.isParkedRecord(stage, record);
+    const externalCodex = !handedOff && !record?.acceptedAt && stage.status !== 'completed' && record?.engine === 'codex'
+      ? this.codexExternalLockStateForView(stage, record)
+      : { held: false };
+    const externallyHeld = externalCodex.held;
+    const elsewhere = handedOff || externallyHeld;
+    const parked = !externallyHeld && this.isParkedRecord(stage, record);
     const waking = stage.status === 'ready' && (Boolean(stage.resumeRequest) || stage.attempts > 0);
     const dir = record?.controlDir ?? this.dir(stage);
     let approvals: ApprovalView[] = [];
-    if (stage.status === 'claimed' && !record?.acceptedAt && !handedOff && existsSync(join(dir, 'approvals'))) {
+    if (stage.status === 'claimed' && !record?.acceptedAt && !elsewhere && existsSync(join(dir, 'approvals'))) {
       try {
         approvals = this.approvals(new AttemptInbox(dir, { readOnly: true }));
       } catch { approvals = []; }
@@ -5231,7 +5299,7 @@ export class LocalStageExecutor implements StageExecutor {
     };
     const state: SessionState = stage.status === 'completed' || record?.acceptedAt
       ? 'accepted'
-      : handedOff
+      : elsewhere
         ? 'elsewhere'
         : waking
           ? 'running'
@@ -5257,7 +5325,11 @@ export class LocalStageExecutor implements StageExecutor {
       ...(record?.branch ? { branch: record.branch } : {}),
       workspace,
       ...(record?.resumedFrom !== undefined ? { resumedFrom: record.resumedFrom } : {}),
-      ...(record?.handedOffAt ? { handoff: { at: record.handedOffAt, mode: record.handoffMode ?? 'now', command: record.handoffCommand ?? '' } } : {}),
+      ...(handedOff && record
+        ? { handoff: { at: record.handedOffAt!, mode: record.handoffMode ?? 'now', command: record.handoffCommand ?? '', source: 'escape' as const } }
+        : externallyHeld && record
+          ? { handoff: { at: externalCodex.lockMtimeIso ?? record.parkedAt ?? record.lastTurnEndedAt ?? record.startedAt, mode: 'now' as const, command: this.handoffCommand(record), source: 'external' as const } }
+          : {}),
       permissionMode: coerceStoredPermissionMode(record?.permissionMode ?? initialPermissionMode),
       model: {
         requested: normalizeRequestedModel(record?.requestedModel ?? normalizedInitialModel),
@@ -6054,6 +6126,7 @@ export class LocalStageExecutor implements StageExecutor {
     let latestReplayGoalCleared = false;
     let currentRolloutPath: string | undefined;
     let latestAttemptEntries: InboxEntry[] | undefined;
+    const knownCodexTurnIdsByThread = new Map<string, Set<string>>();
     const latestEngine = record?.engine;
     let prevChainEngine: string | undefined;
     for (const item of chain) {
@@ -6081,6 +6154,17 @@ export class LocalStageExecutor implements StageExecutor {
       const isParkedCurrent = item.attempt === stage.attempts && this.isParkedRecord(stage, item.record);
       const attemptEnded = item.attempt < stage.attempts || isParkedCurrent || stage.status === 'needs_attention' || stage.status === 'failed' || stage.status === 'completed';
       const replay = this.replayAttempt(item, stage, attemptEntries, attemptAcked, rolloutPath, attemptEnded);
+      const itemCodexThreadId = item.record.engine === 'codex'
+        ? (item.record.sessionId ?? readCodexState(item.dir).threadId)
+        : undefined;
+      if (itemCodexThreadId && replay.codexTurnIds?.size) {
+        let seenTurns = knownCodexTurnIdsByThread.get(itemCodexThreadId);
+        if (!seenTurns) {
+          seenTurns = new Set();
+          knownCodexTurnIdsByThread.set(itemCodexThreadId, seenTurns);
+        }
+        for (const tid of replay.codexTurnIds) seenTurns.add(tid);
+      }
       contextUsage = mergeSessionContextUsage(contextUsage, replay.contextUsage);
       if (sameEngineAsLatest) {
         if (replay.goalCleared) {
@@ -6446,7 +6530,11 @@ export class LocalStageExecutor implements StageExecutor {
           .map(ev => ({ ...ev, id: `a${item.attempt}-${ev.id}`, afterRound: ev.afterRound + roundBase }));
         orderedSystemEvents.push(...events);
       }
-      const terminal = this.terminalData(chain, item.attempt);
+      const terminal = this.terminalData(chain, item.attempt, {
+        attemptEnded,
+        stageCompletedAt: stage.status === 'completed' ? (item.record.acceptedAt ?? stage.updatedAt) : undefined,
+        excludeCodexTurnIds: itemCodexThreadId ? knownCodexTurnIdsByThread.get(itemCodexThreadId) : undefined,
+      });
       orderedRounds.push(...terminal.rounds);
       if (item.record.engine === 'claude-code' && replay.claudeSubagents) {
         claudeNativeSubagents.push(...replay.claudeSubagents.snapshot(roundBase, attemptEnded));
@@ -6871,7 +6959,7 @@ export class LocalStageExecutor implements StageExecutor {
           ...(record.branch ? { branch: record.branch } : {}),
         } : {}),
         ...(stage.resumedFrom ? { resumedFrom: stage.resumedFrom } : {}),
-        ...(handedOff && record ? { handoff: { at: record.handedOffAt!, mode: record.handoffMode!, command: record.handoffCommand ?? this.handoffCommand(record) } } : {}),
+        ...(handedOff && record ? { handoff: { at: record.handedOffAt!, mode: record.handoffMode!, command: record.handoffCommand ?? this.handoffCommand(record), source: 'escape' as const } } : {}),
         ...(parked && record?.parkedAt ? {
           hibernated: {
             at: record.parkedAt,
@@ -6982,9 +7070,15 @@ export class LocalStageExecutor implements StageExecutor {
     const { base } = entry;
     const { value: shared, record, currentAttemptRounds, initialSource, blockedErrText } = base;
     const blocked = stage.status === 'needs_attention' || stage.status === 'failed';
+    const externalCodex = !shared.handoff && !record?.acceptedAt && stage.status !== 'completed' && record?.engine === 'codex'
+      ? this.codexExternalLockStateForView(stage, record)
+      : { held: false };
+    const externallyHeld = externalCodex.held;
     const prior = reuseRecovery ? entry.latest : undefined;
-    const resume = prior?.resume ?? (blocked ? this.resumeStateForView(stage) : { available: false, reason: '会话仍在运行或尚无可续接记录' });
-    const restart = blocked && !resume.available
+    const resume = externallyHeld
+      ? { available: false, reason: CODEX_EXTERNAL_LOCK_REASON }
+      : (prior?.resume ?? (blocked ? this.resumeStateForView(stage) : { available: false, reason: '会话仍在运行或尚无可续接记录' }));
+    const restart = blocked && !resume.available && !externallyHeld
       ? prior?.restart ?? this.publicRestartState(this.restartStateCoreSync(stage, resume, currentAttemptRounds))
       : undefined;
     const initialPrompt = initialSource ? workspaceMeta?.initialPrompt : undefined;
@@ -7008,11 +7102,15 @@ export class LocalStageExecutor implements StageExecutor {
       workspaceMeta?.mode, workspaceMeta?.baseRef, Boolean(workspaceMeta?.pinned), initialPrompt,
       fallbackAt, resume, restart, midTurnInputCapability,
       faultAcctRec?.label ?? '', faultAcctRec?.kind ?? '', catalogSignature,
+      externallyHeld, externalCodex.lockMtimeIso ?? '',
     ]);
     return entry.project(signature, () => {
       const { agyState, piState, codexState, isGitRepo, latestModelSeq, latestEffortSeq, latestServiceTierSeq } = base;
       const goalState = shared.goal;
       let { rounds, state, systemEvents } = shared;
+      if (externallyHeld && state !== 'accepted') {
+        state = 'elsewhere';
+      }
       if (initialSource && initialPrompt?.text) {
         rounds = [{
           number: 1, state: 'interrupted', steps: [],
@@ -7050,7 +7148,7 @@ export class LocalStageExecutor implements StageExecutor {
         ...(record?.hookError ? { hookError: record.hookError } : {}),
       };
       let fault: SessionFault | undefined;
-      if (stage.status !== 'completed' && !shared.handoff && !shared.hibernated && stage.status !== 'ready') {
+      if (stage.status !== 'completed' && !shared.handoff && !shared.hibernated && !externallyHeld && stage.status !== 'ready') {
         const liveRoundErr = stage.status === 'claimed' && state !== 'running' && last?.error && last.error.kind !== 'user_cancelled'
           ? last.error
           : undefined;
@@ -7129,7 +7227,8 @@ export class LocalStageExecutor implements StageExecutor {
         const piSwitchable = Boolean(
           piState?.ready || interruptedEditable,
         );
-        const switchable = (stage.status === 'claimed' || interruptedEditable) && !record?.handedOffAt && !record?.acceptedAt
+        const elsewhereNow = Boolean(record?.handedOffAt) || externallyHeld;
+        const switchable = (stage.status === 'claimed' || interruptedEditable) && !elsewhereNow && !record?.acceptedAt
           && (viewProto === 'acp' ? acpSwitchable : viewProto === 'pi-rpc' ? piSwitchable : true);
         const modelError = record?.modelError ?? (agyErrorCurrent ? agyState?.modelError : piErrorCurrent ? piState?.modelError : undefined);
         const pending = viewProto === 'codex-rpc'
@@ -7170,7 +7269,7 @@ export class LocalStageExecutor implements StageExecutor {
           : undefined;
         const acpEffortSwitchable = Boolean((agyState?.effortConfigId || interruptedEditable || inFlightPending) && (effortMeta.supported?.length ?? 0) > 1);
         const piEffortSwitchable = Boolean((piState?.ready || interruptedEditable) && (effortMeta.supported?.length ?? 0) > 1);
-        const effortSwitchable = (stage.status === 'claimed' || interruptedEditable) && !record?.handedOffAt && !record?.acceptedAt
+        const effortSwitchable = (stage.status === 'claimed' || interruptedEditable) && !elsewhereNow && !record?.acceptedAt
           && (viewProto === 'acp' ? acpEffortSwitchable : viewProto === 'pi-rpc' ? piEffortSwitchable : true)
           && (effortMeta.supported ? effortMeta.supported.length > 1 : (viewProto !== 'acp' && viewProto !== 'pi-rpc'));
         const effortError = record?.effortError ?? (agyEffortErrorCurrent ? agyState?.effortError : piEffortErrorCurrent ? piState?.effortError : undefined);
@@ -7197,7 +7296,7 @@ export class LocalStageExecutor implements StageExecutor {
           : undefined;
         const codexGoalActive = engine === 'codex' && stage.status === 'claimed' && goalState?.status === 'active';
         const serviceTierSwitchable = (stage.status === 'claimed' || interruptedEditable)
-          && !record?.handedOffAt
+          && !elsewhereNow
           && !record?.acceptedAt
           && supportsTierEngine
           && !codexGoalActive
@@ -7246,8 +7345,21 @@ export class LocalStageExecutor implements StageExecutor {
           },
         };
       };
+      const { hibernated: sharedHibernated, ...sharedWithoutHibernated } = shared;
       return {
-        ...shared, state, rounds, workspace, resume,
+        ...sharedWithoutHibernated,
+        ...(!externallyHeld && sharedHibernated ? { hibernated: sharedHibernated } : {}),
+        ...(externallyHeld && record ? {
+          handoff: {
+            at: externalCodex.lockMtimeIso ?? record.parkedAt ?? record.lastTurnEndedAt ?? record.startedAt,
+            mode: 'now' as const,
+            command: this.handoffCommand(record),
+            source: 'external' as const,
+          },
+          canAccept: false,
+          handoffReady: { available: false, reason: '会话正在外部 Codex 中继续，请先退出后再操作' },
+        } : {}),
+        state, rounds, workspace, resume,
         ...(systemEvents ? { systemEvents } : {}),
         ...(restart ? { restart } : {}),
         ...(fault ? { fault } : {}),
@@ -7511,19 +7623,188 @@ export class LocalStageExecutor implements StageExecutor {
     return path;
   }
 
-  /** Native Codex writer locks remain the final guard when a desktop app-server has no thread id in argv. */
-  private assertNoExternalCodexSessionProcess(record: LocalRecord): void {
+  private ownCodexLockHolderOptions(record: LocalRecord): { relayPid?: number; cliPid?: number; isOwned: (pid: number) => boolean } {
+    const receipt = readJson<{ pid?: number; pidIdentity?: string }>(join(record.controlDir, 'receipts', 'state.json'));
+    const ownCliPid = record.cliPid ?? receipt?.pid;
+    const ownCliIdentity = record.cliIdentity ?? receipt?.pidIdentity;
+    const { relay, cli } = this.processStates(record, record.controlDir);
+    const liveRelayPid = relay === 'alive' ? record.relayPid : undefined;
+    const liveCliPid = ownCliPid !== undefined
+      && (cli === 'alive' || (cli === 'starting' && this.processState(ownCliPid, ownCliIdentity) === 'alive'))
+      ? ownCliPid
+      : undefined;
+    return {
+      relayPid: liveRelayPid,
+      cliPid: liveCliPid,
+      isOwned: pid => this.isOwnedByCockpit(pid, liveRelayPid, liveCliPid),
+    };
+  }
+
+  private storeCodexExternalLockCache(
+    stageId: string,
+    entry: { lockPath: string; lockSig: string; held: boolean; lockMtimeIso?: string },
+  ): void {
+    const prev = this.codexExternalLockCache.get(stageId);
+    const changed = !prev || prev.held !== entry.held || prev.lockPath !== entry.lockPath;
+    this.codexExternalLockCache.set(stageId, { ...entry, checkedAt: Date.now() });
+    if (this.codexExternalLockCache.size > 200) {
+      this.codexExternalLockCache.delete(this.codexExternalLockCache.keys().next().value!);
+    }
+    if (changed) {
+      this.sessionCache.delete(stageId);
+      this.resumeViewCache.delete(stageId);
+      this.notifySessionChange(stageId, { immediate: true });
+    }
+  }
+
+  private async refreshCodexExternalLockAsync(
+    stage: StageTask,
+    record: LocalRecord,
+    lockPath: string,
+    lockSig: string,
+  ): Promise<boolean> {
+    try {
+      const pids = await readCodexLockHolderPidsAsync(lockPath);
+      const holders = findExternalCodexLockHolderPids(pids, this.ownCodexLockHolderOptions(record));
+      const held = holders.length > 0;
+      const currentSig = fileVersion(lockPath);
+      if (!currentSig) {
+        const prev = this.codexExternalLockCache.get(stage.id);
+        this.codexExternalLockCache.delete(stage.id);
+        if (prev?.held) {
+          this.sessionCache.delete(stage.id);
+          this.resumeViewCache.delete(stage.id);
+          this.notifySessionChange(stage.id, { immediate: true });
+        }
+        return false;
+      }
+      this.storeCodexExternalLockCache(stage.id, {
+        lockPath,
+        lockSig: currentSig,
+        held,
+        ...(held ? { lockMtimeIso: codexLockMtimeIso(lockPath) } : {}),
+      });
+      return held;
+    } catch {
+      const latest = this.codexExternalLockCache.get(stage.id);
+      if (latest && latest.lockPath === lockPath) {
+        latest.refreshing = false;
+        latest.checkedAt = Date.now();
+      }
+      return latest?.held ?? false;
+    }
+  }
+
+  private codexExternalLockStateForView(
+    stage: StageTask,
+    record: LocalRecord | undefined,
+  ): { held: boolean; lockMtimeIso?: string } {
+    if (!record || record.engine !== 'codex' || record.acceptedAt || stage.status === 'completed' || stage.status === 'claimed') {
+      return { held: false };
+    }
+    const sessionId = record.sessionId ?? readCodexState(record.controlDir).threadId;
+    if (!sessionId) return { held: false };
+    const lockPath = codexThreadLockPath(this.codexHome(), sessionId);
+    const lockSig = fileVersion(lockPath);
+    if (!lockSig) {
+      const prev = this.codexExternalLockCache.get(stage.id);
+      if (prev) {
+        this.codexExternalLockCache.delete(stage.id);
+        if (prev.held) {
+          this.sessionCache.delete(stage.id);
+          this.resumeViewCache.delete(stage.id);
+          this.notifySessionChange(stage.id, { immediate: true });
+        }
+      }
+      return { held: false };
+    }
+    const ttl = Math.min(this.options.resumeViewCacheTtlMs ?? DEFAULT_RESUME_VIEW_CACHE_TTL_MS, 3_000);
+    const cached = this.codexExternalLockCache.get(stage.id);
+    if (cached && cached.lockPath === lockPath && cached.lockSig === lockSig && Date.now() - cached.checkedAt < ttl) {
+      return { held: cached.held, lockMtimeIso: cached.lockMtimeIso };
+    }
+    if (!cached?.refreshing) {
+      const placeholder = {
+        lockPath,
+        lockSig,
+        held: cached?.lockPath === lockPath ? cached.held : false,
+        ...(cached?.lockPath === lockPath && cached.lockMtimeIso ? { lockMtimeIso: cached.lockMtimeIso } : {}),
+        checkedAt: cached?.checkedAt ?? 0,
+        refreshing: true,
+      };
+      this.codexExternalLockCache.set(stage.id, placeholder);
+      void this.refreshCodexExternalLockAsync(stage, record, lockPath, lockSig);
+    }
+    return cached?.lockPath === lockPath
+      ? { held: cached.held, lockMtimeIso: cached.lockMtimeIso }
+      : { held: false };
+  }
+
+  /** 主动异步刷新单会话 Codex 外部写入锁状态（无 `.lock` 文件时零子进程、立即返回 false）。 */
+  async refreshExternalCodexLock(stage: StageTask): Promise<boolean> {
+    if (stage.status === 'completed' || stage.status === 'claimed') return false;
+    const record = this.effectiveAttempt(stage)?.record;
+    if (!record || record.engine !== 'codex' || record.acceptedAt) return false;
+    const sessionId = record.sessionId ?? readCodexState(record.controlDir).threadId;
+    if (!sessionId) return false;
+    const lockPath = codexThreadLockPath(this.codexHome(), sessionId);
+    const lockSig = fileVersion(lockPath);
+    if (!lockSig) {
+      const prev = this.codexExternalLockCache.get(stage.id);
+      if (prev) {
+        this.codexExternalLockCache.delete(stage.id);
+        if (prev.held) {
+          this.sessionCache.delete(stage.id);
+          this.resumeViewCache.delete(stage.id);
+          this.notifySessionChange(stage.id, { immediate: true });
+        }
+      }
+      return false;
+    }
+    return this.refreshCodexExternalLockAsync(stage, record, lockPath, lockSig);
+  }
+
+  /** 供激活会话 SSE 低频巡检非 `claimed` 会话的外部 rollout / transcript / 锁状态变化（零阻塞）。 */
+  externalSessionVersion(stage: StageTask): string | undefined {
+    if (stage.status === 'completed' || stage.status === 'claimed') return undefined;
+    const record = this.effectiveAttempt(stage)?.record;
+    if (!record || record.acceptedAt) return undefined;
+    if (record.engine === 'codex') {
+      const lock = this.codexExternalLockStateForView(stage, record);
+      const rollout = this.codexRolloutPath(record);
+      const rolloutVer = rollout ? (fileVersion(rollout) ?? '-') : '-';
+      return `codex:${rolloutVer}:${lock.held ? 1 : 0}`;
+    }
+    if (record.handedOffAt && record.sessionId) {
+      const transcript = record.engine === 'agy'
+        ? agyTranscriptPath(this.agyHome(), record.sessionId)
+        : claudeSessionPath(this.claudeHome(), record.sessionId);
+      const ver = transcript ? (fileVersion(transcript) ?? '-') : '-';
+      return `${record.engine}:${ver}`;
+    }
+    return undefined;
+  }
+
+  /** 同时检查 CLI `codex resume <id>` 进程与 `<CODEX_HOME>/thread-writer-locks/<id>.lock` 活跃写入句柄（覆盖 Codex 桌面端 app-server）。 */
+  private assertNoExternalCodexSessionProcess(record: LocalRecord, options?: { skipLockCheck?: boolean }): void {
     if (!record.sessionId) throw new Error('Codex 会话还没有 thread id，不能续接');
     let lines: string;
     try { lines = execFileSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }); }
     catch { throw new Error('无法检查其他 Codex 终端会话进程，请确认终端已退出'); }
+    const own = this.ownCodexLockHolderOptions(record);
     for (const line of lines.split('\n')) {
       const match = /^\s*(\d+)\s+(.+)$/.exec(line);
       if (!match) continue;
       const pid = Number(match[1]);
-      if (pid === process.pid || pid === record.relayPid || pid === record.cliPid) continue;
+      if (pid === process.pid || pid === record.relayPid || pid === record.cliPid || own.isOwned(pid)) continue;
       if (match[2].includes(record.sessionId) && /\bcodex\b/i.test(match[2]) && /\bresume\b/.test(match[2]) && processAlive(pid))
         throw new Error('Codex 会话仍在终端中运行，退出后再接回来');
+    }
+    if (options?.skipLockCheck) return;
+    const lockPath = codexThreadLockPath(this.codexHome(), record.sessionId);
+    const pids = readCodexLockHolderPidsSync(lockPath);
+    if (findExternalCodexLockHolderPids(pids, own).length > 0) {
+      throw new Error(CODEX_EXTERNAL_LOCK_REASON);
     }
   }
 
@@ -7670,35 +7951,122 @@ export class LocalStageExecutor implements StageExecutor {
     return `cd '${cwd.replaceAll("'", "'\\''")}' && ${command}`;
   }
 
-  private terminalData(chain: Array<{ attempt: number; dir: string; record: LocalRecord }>, onlyAttempt?: number): { rounds: SessionRound[]; contextUsage?: SessionContextUsage } {
+  private terminalData(
+    chain: Array<{ attempt: number; dir: string; record: LocalRecord }>,
+    onlyAttempt?: number,
+    options?: { attemptEnded?: boolean; stageCompletedAt?: string; excludeCodexTurnIds?: ReadonlySet<string> },
+  ): { rounds: SessionRound[]; contextUsage?: SessionContextUsage } {
     const seen = new Set<string>();
     const rounds: SessionRound[] = [];
     let contextUsage: SessionContextUsage | undefined;
-    for (const { attempt, record } of chain) {
+    for (let idx = 0; idx < chain.length; idx++) {
+      const { attempt, dir, record } = chain[idx];
       if (onlyAttempt !== undefined && onlyAttempt !== attempt) continue;
+      if (record.engine === 'codex') {
+        const codexState = readCodexState(dir);
+        const sessionId = record.sessionId ?? codexState.threadId;
+        if (!sessionId) continue;
+        const nextItem = chain.slice(idx + 1).find(item =>
+          item.record.engine !== 'codex' || readCodexState(item.dir).threadId === sessionId);
+        const next = nextItem?.record;
+        const nextCodexState = nextItem?.record.engine === 'codex' ? readCodexState(nextItem.dir) : undefined;
+        const receipt = readJson<{ exitedAt?: string }>(join(dir, 'receipts', 'state.json'));
+        const window = resolveCodexExternalRolloutWindow({
+          handedOffAt: record.handedOffAt,
+          attemptEnded: options?.attemptEnded ?? (idx < chain.length - 1 || Boolean(record.handedOffAt || record.parkedAt || record.acceptedAt || receipt?.exitedAt)),
+          ownedThread: this.protocolFor(record.engine, record.protocol) === 'codex-rpc' ? codexState.threadId === sessionId : Boolean(record.sessionId),
+          startedAt: record.startedAt,
+          acquiredAt: codexState.acquiredAt,
+          lastTurnEndedAt: record.lastTurnEndedAt,
+          parkedAt: record.parkedAt,
+          exitedAt: receipt?.exitedAt,
+          acceptedAt: record.acceptedAt,
+          stageCompletedAt: options?.stageCompletedAt,
+          nextBoundaryAt: nextCodexState?.acquiredAt ?? next?.startedAt,
+        });
+        if (!window) continue;
+        const preferred = nextCodexState?.sessionPath;
+        const codexPath = this.codexRolloutPath({ ...record, sessionId }, preferred);
+        if (!codexPath) continue;
+        const version = fileVersion(codexPath);
+        if (!version) continue;
+        const excludeKey = options?.excludeCodexTurnIds?.size
+          ? [...options.excludeCodexTurnIds].sort().join(',')
+          : '';
+        const cacheKey = `${record.controlDir}:${codexPath}`;
+        const sealedKey = window.before !== undefined
+          ? `codex|${window.after ?? ''}|${window.before}|${excludeKey}`
+          : undefined;
+        const sig = `codex|${version}|${window.after ?? ''}|${window.before ?? ''}|${excludeKey}`;
+        let cached = this.terminalDataCache.get(cacheKey);
+        const sealedHit = Boolean(sealedKey && cached?.sealedKey === sealedKey);
+        if (!cached || (!sealedHit && cached.sig !== sig)) {
+          let parsedRollout;
+          try {
+            parsedRollout = this.rolloutParseCache.get(codexPath, version);
+          } catch { continue; }
+          const parsed = selectCodexRolloutRounds(parsedRollout, {
+            after: window.after,
+            before: window.before,
+            excludeTurnIds: options?.excludeCodexTurnIds,
+          });
+          let terminalUsage: SessionContextUsage | undefined;
+          if (parsed.length > 0) {
+            if (window.before === undefined && parsedRollout.contextUsage) {
+              terminalUsage = parsedRollout.contextUsage;
+            } else {
+              try {
+                terminalUsage = parseCodexRolloutContextUsage(readFileSync(codexPath, 'utf8'), window.after, window.before);
+              } catch { /* ignore */ }
+            }
+          }
+          cached = {
+            sig,
+            ...(sealedKey ? { sealedKey } : {}),
+            rounds: parsed,
+            ...(terminalUsage ? { contextUsage: terminalUsage } : {}),
+          };
+          this.terminalDataCache.delete(cacheKey);
+          this.terminalDataCache.set(cacheKey, cached);
+          if (this.terminalDataCache.size > 50) {
+            this.terminalDataCache.delete(this.terminalDataCache.keys().next().value!);
+          }
+        } else {
+          this.terminalDataCache.delete(cacheKey);
+          this.terminalDataCache.set(cacheKey, cached);
+        }
+        contextUsage = mergeSessionContextUsage(contextUsage, cached.contextUsage);
+        for (let rIdx = 0; rIdx < cached.rounds.length; rIdx++) {
+          const round = cached.rounds[rIdx];
+          const input = round.inputs[0];
+          const key = input?.seq !== undefined ? `${sessionId}:${input.seq}` : `${sessionId}:anon:${round.number}:${rIdx}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          rounds.push(round);
+        }
+        continue;
+      }
       if (!record.handedOffAt || !record.sessionId) continue;
       // A writer-refused attempt has a local record but never owns the thread.
       // Only a successful acquisition closes the preceding terminal window.
-      const next = chain.slice(chain.findIndex(item => item.record === record) + 1)
-        .find(item => record.engine !== 'codex' || readCodexState(item.dir).threadId === record.sessionId)?.record;
-      const nextCodexState = record.engine === 'codex' && next ? readCodexState(next.controlDir) : undefined;
-      const preferred = nextCodexState?.sessionPath;
-      const codexPath = record.engine === 'codex' ? this.codexRolloutPath(record, preferred) : undefined;
-      const path = record.engine === 'agy' ? agyTranscriptPath(this.agyHome(), record.sessionId) : record.engine === 'codex' ? codexPath : claudeSessionPath(this.claudeHome(), record.sessionId);
+      const next = chain.slice(idx + 1)[0]?.record;
+      const path = record.engine === 'agy' ? agyTranscriptPath(this.agyHome(), record.sessionId) : claudeSessionPath(this.claudeHome(), record.sessionId);
       if (!path) continue;
       const version = fileVersion(path);
       if (!version) continue;
       const cacheKey = `${record.controlDir}:${path}`;
-      const sig = `${version}|${record.handedOffAt}|${next?.startedAt ?? ''}|${record.handoffTranscriptStep ?? ''}|${next?.resumedTranscriptStep ?? ''}|${nextCodexState?.acquiredAt ?? ''}`;
+      const sig = `${version}|${record.handedOffAt}|${next?.startedAt ?? ''}|${record.handoffTranscriptStep ?? ''}|${next?.resumedTranscriptStep ?? ''}|`;
       let cached = this.terminalDataCache.get(cacheKey);
       if (!cached || cached.sig !== sig) {
         let log: string;
         try { log = readFileSync(path, 'utf8'); } catch { continue; }
         const agyRange = { after: record.handedOffAt, before: next?.startedAt, afterStep: record.handoffTranscriptStep, throughStep: next?.resumedTranscriptStep };
-        const parsed = record.engine === 'agy' ? parseAgyTranscriptRounds(log, agyRange)
-          : record.engine === 'codex' ? parseCodexRolloutRounds(log, record.handedOffAt, nextCodexState?.acquiredAt ?? next?.startedAt) : parseClaudeProjectRounds(log, record.sessionId, record.handedOffAt, next?.startedAt);
-        const terminalUsage = record.engine === 'agy' ? parseAgyTranscriptContextUsage(log, agyRange)
-          : record.engine === 'codex' ? parseCodexRolloutContextUsage(log, record.handedOffAt, nextCodexState?.acquiredAt ?? next?.startedAt) : parseClaudeProjectContextUsage(log, record.sessionId, record.handedOffAt, next?.startedAt);
+        const parsed = record.engine === 'agy'
+          ? parseAgyTranscriptRounds(log, agyRange)
+          : parseClaudeProjectRounds(log, record.sessionId, record.handedOffAt, next?.startedAt);
+        const terminalUsage = record.engine === 'agy'
+          ? parseAgyTranscriptContextUsage(log, agyRange)
+          : parseClaudeProjectContextUsage(log, record.sessionId, record.handedOffAt, next?.startedAt);
         cached = { sig, rounds: parsed, ...(terminalUsage ? { contextUsage: terminalUsage } : {}) };
         this.terminalDataCache.delete(cacheKey);
         this.terminalDataCache.set(cacheKey, cached);
@@ -7713,7 +8081,7 @@ export class LocalStageExecutor implements StageExecutor {
       for (let rIdx = 0; rIdx < cached.rounds.length; rIdx++) {
         const round = cached.rounds[rIdx];
         const input = round.inputs[0];
-        const key = record.engine === 'agy' || record.engine === 'codex'
+        const key = record.engine === 'agy'
           ? (input?.seq !== undefined ? `${record.sessionId}:${input.seq}` : `${record.sessionId}:anon:${round.number}:${rIdx}`)
           : `${input?.at ?? ''}\n${input?.text ?? ''}`;
         if (seen.has(key)) continue;
@@ -7818,7 +8186,7 @@ export class LocalStageExecutor implements StageExecutor {
   private fileWriteBlockReason(stage: StageTask, record: LocalRecord, archived?: boolean): WorktreeFileReadOnlyReason | undefined {
     if (archived) return 'archived';
     if (record.acceptedAt || stage.status === 'completed') return 'accepted';
-    if (record.handedOffAt) return 'elsewhere';
+    if (record.handedOffAt || (record.engine === 'codex' && this.codexExternalLockStateForView(stage, record).held)) return 'elsewhere';
     if (!existsSync(record.worktree)) return 'unloaded';
     const view = this.session(stage);
     if (view.state === 'running' || view.pendingInputs.length > 0) return 'running';
@@ -8318,7 +8686,11 @@ export class LocalStageExecutor implements StageExecutor {
   private resumeStateCoreSync(
     stage: StageTask,
     options: { checkAgyDbSync: boolean },
-  ): { result: { available: boolean; reason?: string }; agyDbCheck?: { record: LocalRecord; databaseFiles: string[] } } {
+  ): {
+    result: { available: boolean; reason?: string };
+    agyDbCheck?: { record: LocalRecord; databaseFiles: string[] };
+    codexLockCheck?: { record: LocalRecord; lockPath: string; lockSig: string };
+  } {
     if (stage.status !== 'needs_attention' && stage.status !== 'failed') return { result: { available: false, reason: '只有已中断的会话可以续接' } };
     const chain = this.sessionChain(stage);
     const record = chain.at(-1)?.record;
@@ -8345,8 +8717,20 @@ export class LocalStageExecutor implements StageExecutor {
     } else if (record.engine === 'codex') {
       const sessionId = record.sessionId ?? readCodexState(record.controlDir).threadId;
       if (!sessionId || !codexSessionFiles(this.codexHome(), sessionId).length) return { result: { available: false, reason: 'Codex 会话记录已不存在' } };
-      try { this.assertNoExternalCodexSessionProcess({ ...record, sessionId }); }
+      const withId = { ...record, sessionId };
+      try { this.assertNoExternalCodexSessionProcess(withId, { skipLockCheck: !options.checkAgyDbSync }); }
       catch (error) { return { result: { available: false, reason: (error as Error).message } }; }
+      if (!options.checkAgyDbSync) {
+        const lockPath = codexThreadLockPath(this.codexHome(), sessionId);
+        const lockSig = fileVersion(lockPath);
+        if (lockSig) {
+          const cachedLock = this.codexExternalLockCache.get(stage.id);
+          if (cachedLock && cachedLock.lockPath === lockPath && cachedLock.lockSig === lockSig && cachedLock.held) {
+            return { result: { available: false, reason: CODEX_EXTERNAL_LOCK_REASON }, codexLockCheck: { record: withId, lockPath, lockSig } };
+          }
+          return { result: { available: true }, codexLockCheck: { record: withId, lockPath, lockSig } };
+        }
+      }
     } else if (!record.sessionId && !this.agyState(record.controlDir)?.sessionId) {
       return { result: { available: false, reason: 'agy ACP 会话没有保存 session id' } };
     } else {
@@ -8368,7 +8752,7 @@ export class LocalStageExecutor implements StageExecutor {
       if (record.sessionId && this.sessionFileExists(record.sessionId)) this.assertNoExternalSessionProcess(record);
     } else if (record.engine === 'codex') {
       const sessionId = record.sessionId ?? readCodexState(record.controlDir).threadId;
-      if (sessionId && codexSessionFiles(this.codexHome(), sessionId).length) this.assertNoExternalCodexSessionProcess({ ...record, sessionId });
+      if (sessionId && codexSessionFiles(this.codexHome(), sessionId).length) this.assertNoExternalCodexSessionProcess({ ...record, sessionId }, { skipLockCheck: true });
     } else {
       const sessionId = record.sessionId ?? this.agyState(record.controlDir)?.sessionId;
       if (sessionId) this.assertNoExternalAgySessionProcess({ ...record, sessionId }, { skipDbCheck: true });
@@ -8383,18 +8767,27 @@ export class LocalStageExecutor implements StageExecutor {
     if (changed) this.sessionCache.delete(stage.id);
   }
 
-  private scheduleResumeViewRefresh(stage: StageTask, expectedKey: string, pendingDbCheck?: { record: LocalRecord; databaseFiles: string[] }): void {
+  private scheduleResumeViewRefresh(
+    stage: StageTask,
+    expectedKey: string,
+    pending?: {
+      agyDbCheck?: { record: LocalRecord; databaseFiles: string[] };
+      codexLockCheck?: { record: LocalRecord; lockPath: string; lockSig: string };
+    },
+  ): void {
     const entry = this.resumeViewCache.get(stage.id);
     if (!entry || entry.key !== expectedKey || entry.refreshing) return;
     entry.refreshing = true;
     void (async () => {
       try {
         let nextResult: { available: boolean; reason?: string };
-        let dbCheck = pendingDbCheck;
-        if (!dbCheck) {
+        let dbCheck = pending?.agyDbCheck;
+        let codexCheck = pending?.codexLockCheck;
+        if (!dbCheck && !codexCheck) {
           const core = this.resumeStateCoreSync(stage, { checkAgyDbSync: false });
           nextResult = core.result;
           dbCheck = core.agyDbCheck;
+          codexCheck = core.codexLockCheck;
         } else {
           nextResult = { available: true };
         }
@@ -8402,6 +8795,14 @@ export class LocalStageExecutor implements StageExecutor {
           try {
             const pids = await this.readAgyDbHolderPidsAsync(dbCheck.databaseFiles);
             this.assertNoExternalAgyDbHolderPids(dbCheck.record, pids);
+          } catch (error) {
+            nextResult = { available: false, reason: (error as Error).message };
+          }
+        }
+        if (codexCheck) {
+          try {
+            const held = await this.refreshCodexExternalLockAsync(stage, codexCheck.record, codexCheck.lockPath, codexCheck.lockSig);
+            if (held) nextResult = { available: false, reason: CODEX_EXTERNAL_LOCK_REASON };
           } catch (error) {
             nextResult = { available: false, reason: (error as Error).message };
           }
@@ -8431,10 +8832,10 @@ export class LocalStageExecutor implements StageExecutor {
       }
       return cached.value;
     }
-    const { result, agyDbCheck } = this.resumeStateCoreSync(stage, { checkAgyDbSync: false });
+    const { result, agyDbCheck, codexLockCheck } = this.resumeStateCoreSync(stage, { checkAgyDbSync: false });
     this.resumeViewCache.set(stage.id, { key, value: result, checkedAt: Date.now() });
     if (this.resumeViewCache.size > 200) this.resumeViewCache.delete(this.resumeViewCache.keys().next().value!);
-    if (agyDbCheck) this.scheduleResumeViewRefresh(stage, key, agyDbCheck);
+    if (agyDbCheck || codexLockCheck) this.scheduleResumeViewRefresh(stage, key, { agyDbCheck, codexLockCheck });
     return result;
   }
 
@@ -10024,11 +10425,31 @@ export class LocalStageExecutor implements StageExecutor {
     return record && coerceStoredPermissionMode(record.permissionMode);
   }
   private approvalContext(stage: StageTask, record: LocalRecord): ApprovalContext {
-    const permission = coerceStoredPermissionMode(record.permissionMode);
     const authority = record.isDelegationChild ? this.delegationHooks?.childAuthority?.(stage.id) : undefined;
+    const permission = authority
+      ? capDelegationPermission(record.childPermissionLimit, authority.permission)
+      : coerceStoredPermissionMode(record.permissionMode);
+    const collabMcpServerConflict = !record.isDelegationChild && record.engine === 'agy' && record.collaborationEnabled
+      ? hasAgyCollabMcpConflict(
+          record.worktree,
+          record.accountId
+            ? [homedir(), join(this.options.dataDir, 'accounts', 'agy', record.accountId)]
+            : undefined,
+        )
+      : undefined;
+    const allowedReadonlyDirs = record.isDelegationChild
+      ? [...new Set([
+          this.attachments.workItemDir(stage.workItemId),
+          ...(record.delegationParentWorkItemId ? [this.attachments.workItemDir(record.delegationParentWorkItemId)] : []),
+        ])]
+      : undefined;
     return {
       engine: record.engine, protocol: this.protocolFor(record.engine, record.protocol), worktree: record.worktree, cwd: record.sessionCwd,
       permission, collaborationEnabled: record.collaborationEnabled,
+      expectedCollabBinPath: join(this.options.dataDir, 'local-bin', 'yanshi-collab'),
+      protectedDirs: [this.options.dataDir],
+      ...(allowedReadonlyDirs ? { allowedReadonlyDirs } : {}),
+      ...(collabMcpServerConflict !== undefined ? { collabMcpServerConflict } : {}),
       child: record.isDelegationChild ? {
         mode: record.delegationMode ?? 'readonly',
         ...(authority ?? { permission, active: !record.managedDelegation, takenOver: false }),
@@ -10036,7 +10457,7 @@ export class LocalStageExecutor implements StageExecutor {
     };
   }
   private resolvePending(stage: StageTask, record: LocalRecord, actor: string): boolean {
-    if (record.permissionMode !== 'bypassPermissions') return false;
+    if (!record.isDelegationChild && record.permissionMode !== 'bypassPermissions') return false;
     const inbox = this.inbox(stage);
     if (!resolvePendingApprovals(inbox, this.approvalContext(stage, record), actor)) return false;
     this.sessionCache.delete(stage.id);
@@ -10049,20 +10470,28 @@ export class LocalStageExecutor implements StageExecutor {
     const effective = this.effectiveAttempt(stage);
     if (!effective) throw new Error('本机会话记录不存在');
     const record = effective.record;
-    const normalized = normalizePermissionMode(record.engine, mode);
+    let normalized = normalizePermissionMode(record.engine, mode);
     const from = coerceStoredPermissionMode(record.permissionMode ?? defaultPermissionModeForEngine(record.engine));
+    let childPermissionLimit = record.childPermissionLimit;
     if (record.isDelegationChild) {
       const authority = this.delegationHooks?.childAuthority?.(stage.id);
       if (actor === 'core' && authority && authority.permission !== normalized) return { from };
+      if (actor === 'core') normalized = capDelegationPermission(childPermissionLimit, normalized);
+      if (actor !== 'core' && authority) {
+        if (capDelegationPermission(normalized, authority.permission) !== normalized) throw new Error('子会话权限不能高于主会话当前授权');
+        childPermissionLimit = normalized === authority.permission ? undefined : normalized;
+      }
     }
+    const updated = { ...record, permissionMode: normalized, childPermissionLimit };
     if (from === normalized) {
-      if (record.isDelegationChild && !interrupted && this.resolvePending(stage, record, actor)) {
+      if (childPermissionLimit !== record.childPermissionLimit) writeJson(join(effective.dir, 'local.json'), updated);
+      if (record.isDelegationChild && !interrupted && this.resolvePending(stage, updated, actor)) {
         this.notifySessionChange(stage.id, { immediate: true });
       }
       return { from };
     }
     if (interrupted) {
-      writeJson(join(effective.dir, 'local.json'), { ...record, permissionMode: normalized });
+      writeJson(join(effective.dir, 'local.json'), updated);
       this.sessionCache.delete(stage.id);
       this.notifySessionChange(stage.id, { immediate: true });
       return { from };
@@ -10091,9 +10520,9 @@ export class LocalStageExecutor implements StageExecutor {
       const claudeTargetMode = record.isDelegationChild && normalized === 'bypassPermissions' ? 'default' : normalized;
       seq = this.inbox(stage).send(nextSeq => claudeModeLine(nextSeq, claudeTargetMode), { kind: 'permission_mode', actor, text: normalized });
     }
-    writeJson(join(this.dir(stage), 'local.json'), { ...record, permissionMode: normalized });
+    writeJson(join(this.dir(stage), 'local.json'), updated);
     this.sessionCache.delete(stage.id);
-    this.resolvePending(stage, { ...record, permissionMode: normalized }, actor);
+    this.resolvePending(stage, updated, actor);
     this.notifySessionChange(stage.id, { immediate: true });
     return { from, ...(seq !== undefined ? { seq } : {}) };
   }
@@ -10104,13 +10533,14 @@ export class LocalStageExecutor implements StageExecutor {
     const effective = this.effectiveAttempt(stage);
     const record = effective?.record;
     if (!effective || !record) return;
-    const normalized = normalizePermissionMode(record.engine, mode);
+    const requested = normalizePermissionMode(record.engine, mode);
     const authority = this.delegationHooks?.childAuthority?.(stage.id);
-    if (authority && authority.permission !== normalized) return;
+    if (authority && authority.permission !== requested) return;
     if (live.available && record.sessionId) {
-      await this.setPermissionMode(stage, normalized, actor);
+      await this.setPermissionMode(stage, requested, actor);
       return;
     }
+    const normalized = capDelegationPermission(record.childPermissionLimit, requested);
     const from = coerceStoredPermissionMode(record.permissionMode ?? defaultPermissionModeForEngine(record.engine));
     if (from !== normalized) {
       writeJson(join(effective.dir, 'local.json'), { ...record, permissionMode: normalized });
@@ -11466,12 +11896,20 @@ export class LocalStageExecutor implements StageExecutor {
 
   async resumeState(stage: StageTask): Promise<{ available: boolean; reason?: string }> {
     const key = this.resumeViewKey(stage);
-    const { result, agyDbCheck } = this.resumeStateCoreSync(stage, { checkAgyDbSync: false });
+    const { result, agyDbCheck, codexLockCheck } = this.resumeStateCoreSync(stage, { checkAgyDbSync: false });
     let finalResult = result;
     if (finalResult.available && agyDbCheck) {
       try {
         const pids = await this.readAgyDbHolderPidsAsync(agyDbCheck.databaseFiles);
         this.assertNoExternalAgyDbHolderPids(agyDbCheck.record, pids);
+      } catch (error) {
+        finalResult = { available: false, reason: (error as Error).message };
+      }
+    }
+    if (codexLockCheck) {
+      try {
+        const held = await this.refreshCodexExternalLockAsync(stage, codexLockCheck.record, codexLockCheck.lockPath, codexLockCheck.lockSig);
+        finalResult = held ? { available: false, reason: CODEX_EXTERNAL_LOCK_REASON } : { available: true };
       } catch (error) {
         finalResult = { available: false, reason: (error as Error).message };
       }
@@ -11495,12 +11933,22 @@ export class LocalStageExecutor implements StageExecutor {
     const active = new Set(claimedStages.map(stage => `${stage.id}-a${stage.attempts}`));
     const survivingStages = new Set<string>();
     let cleaned = 0;
-    const entries = readdirSync(root);
-    for (const name of entries) {
-      if (!/-a\d+$/.test(name) || active.has(name)) continue;
+    // 重启电脑后旧 pid 大多已被别的进程复用。先读完全部记录再取一次进程表，据此排除，不必为每条历史启动 ps
+    const attempts = readdirSync(root).filter(name => /-a\d+$/.test(name) && !active.has(name)).map(name => {
       const dir = join(root, name);
       const record = readJson<LocalRecord>(join(dir, 'local.json'));
-      if (!record) {
+      const receipt = record ? readJson<{ pid?: number; pidIdentity?: string }>(join(dir, 'receipts', 'state.json')) : undefined;
+      return { name, dir, record, cliPid: record?.cliPid ?? receipt?.pid, cliIdentity: record?.cliIdentity ?? receipt?.pidIdentity };
+    });
+    const startTimes = processStartTimes();
+    const gone = (pid: number | undefined, identity: string | undefined): boolean => {
+      if (!pid) return false;
+      if (!processAlive(pid)) return true;
+      const started = startTimes?.get(pid);
+      return Boolean(identity && started && started !== identity);
+    };
+    for (const { name, dir, record, cliPid, cliIdentity } of attempts) {
+      if (!record || (gone(record.relayPid, record.relayIdentity) && gone(cliPid, cliIdentity))) {
         this.cleanupLegacyAttemptAgyHome(dir);
         continue;
       }

@@ -11,6 +11,7 @@ import {
   PLAN_SUBTASK_STATUSES,
   PlanDecisionActionSchema,
 } from './collaboration-v4.js';
+import { COLLABORATION_COMPLEXITIES, COLLABORATION_DECISION_STAGES } from './delegation.js';
 import { FindingSchema } from './delegation-ipc.js';
 import { ENGINE_ID_PATTERN } from './engines/index.js';
 /**
@@ -1252,6 +1253,33 @@ export const CollaborationTurnRoutingSchema = z.object({
   appliedRuleIds: z.array(z.string()).optional(),
 }).meta({ id: 'CollaborationTurnRouting' });
 
+export const CollaborationDecisionAgentChoiceSchema = z.object({
+  agentId: z.string(),
+  agentName: z.string().optional(),
+  engine: z.string().optional(),
+  model: z.string().optional(),
+  role: z.string().optional(),
+  reason: z.string(),
+  selected: z.boolean().optional(),
+}).meta({ id: 'CollaborationDecisionAgentChoice' });
+
+export const CollaborationDecisionNodeSchema = z.object({
+  id: z.string(),
+  chainId: z.string(),
+  parentWorkItemId: z.string(),
+  roundNumber: z.number().int().positive(),
+  seq: z.number().int().positive(),
+  stage: z.enum(COLLABORATION_DECISION_STAGES),
+  decision: z.string(),
+  complexity: z.enum(COLLABORATION_COMPLEXITIES).optional(),
+  rationale: z.string(),
+  agentChoices: z.array(CollaborationDecisionAgentChoiceSchema).optional(),
+  evidence: z.array(z.string()).optional(),
+  delegationId: z.string().optional(),
+  source: z.enum(['model', 'auto']),
+  createdAt: z.string(),
+}).meta({ id: 'CollaborationDecisionNode' });
+
 export const SessionCollaborationStateSchema = z.object({
   deliveryGap: z.string().optional(),
   deliveryGapDelegationIds: z.array(z.string()).optional(),
@@ -1267,6 +1295,7 @@ export const SessionCollaborationStateSchema = z.object({
   blockedDelegationIds: z.array(z.string()).optional(),
   pendingApprovals: z.array(DelegationPendingApprovalSchema).optional(),
   delegations: z.array(DelegationRecordSchema),
+  decisions: z.array(CollaborationDecisionNodeSchema).optional(),
   lifecycle: CollaborationLifecycleStateSchema.optional(),
   lastRouting: CollaborationTurnRoutingSchema.optional(),
   envReady: z.boolean().optional(),
@@ -1438,7 +1467,12 @@ export const SessionSchema = z.object({
   contextUsage: SessionContextUsageSchema.optional(),
   goal: SessionGoalStateSchema.optional().describe('本机驾驶舱会话当前的原生目标模式状态'),
   collaboration: SessionCollaborationStateSchema.optional().describe('本机驾驶舱会话的自主协作策略、活跃委派与子任务状态'),
-  handoff: z.object({ at: z.string(), mode: z.enum(['now', 'wait', 'interrupt']), command: z.string() }).optional(),
+  handoff: z.object({
+    at: z.string(),
+    mode: z.enum(['now', 'wait', 'interrupt']),
+    command: z.string(),
+    source: z.enum(['escape', 'external']).optional(),
+  }).optional(),
   history: SessionHistoryMetaSchema.optional().describe('历史轮次摘要；summary 驾驶舱响应只返回最近一页，旧轮次由 session-history 取回'),
   handoffReady: z.object({ available: z.boolean(), round: z.number().int().optional(), reason: z.string().optional() }).optional(),
   changes: z.object({ files: z.number().int(), additions: z.number().int(), deletions: z.number().int() }).optional(),
@@ -2279,7 +2313,7 @@ const SCHEMAS = [
   WorkItemControlSchema, WorkItemControlsSchema, ErrorSchema, AttachmentSchema, NewWorkItemSchema, WorkItemSchema, StageTaskSchema, WorkItemDetailSchema,
   ProjectSummarySchema, SnapshotSchema, SessionSchema, SessionRoundSchema, SessionHistoryMetaSchema, SessionHistoryPageSchema, CockpitProjectSchema, CockpitProjectsAddSchema, CockpitProjectAddItemResultSchema, CockpitProjectsAddResponseSchema, CockpitProjectInspectSchema, CockpitProjectInspectResultSchema, CockpitProjectPatchSchema, CockpitProjectPatchResponseSchema, CockpitProjectsOrderSchema, CockpitProjectsOrderResponseSchema, CockpitProjectRemoveSchema, CockpitProjectRemoveResponseSchema, CockpitSessionItemSchema, CockpitSchema, InterventionSchema, InterventionSummarySchema, InterventionCorrectionSchema, SessionEscapeSchema, LocalEscapeResultSchema, SessionSwitchSchema, SessionSwitchResultSchema, SessionSwitchCancelSchema, SessionHandoffSourceSchema, SessionHandoffSchema, SessionHandoffResponseSchema, LocalDiffFileSchema, LocalRoundDiffSchema, LocalDiffResponseSchema, WorktreeFileSchema, WorktreeFileWriteSchema, WorktreeFileWriteResultSchema, WorktreeFileWriteConflictSchema, WorktreeTreeEntrySchema, WorktreeTreeResponseSchema, StageLogSchema, TokenSchema,
   DiffSummarySchema, CleanupTaskSchema,
-  TaskEventSchema, WorkItemEventsSchema, SyncEventSchema, ResetEventSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, SessionArchiveSchema, SessionArchiveResultSchema, SessionWorkspaceSchema, WorktreeChangeStatusSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryItemSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicySettingsSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryItemSchema, ProcessInventorySummarySchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionDeleteResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, SessionEffortStateSchema, SessionEffortChangeSchema, CockpitEngineStatusSchema, CockpitEngineRefreshSchema, CockpitEngineRefreshResponseSchema, SessionSystemEventSchema, StageCommandSchema, StageCommandResultSchema, StageRetryInputSchema, StageRetryInputResultSchema, FollowUpDeliveryModeSchema, StageQueueUpdateSchema, StageQueueSteerSchema, SessionQueuedInputSchema, WorkItemGoalModeSchema, SessionGoalCapabilitiesSchema, SessionGoalStateSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageGoalActionResultSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, DiscoveredSkillSchema, CockpitSkillsSnapshotSchema, SkillContentResultSchema, SkillToggleResultSchema, CockpitSlashCatalogSchema, McpRedactedEntrySchema, DiscoveredMcpServerSchema, McpEngineSummarySchema, CockpitMcpSnapshotSchema, CockpitMcpRefreshSchema, CockpitMcpToggleSchema, CockpitMcpUpsertSchema, CockpitMcpDeleteSchema, CockpitMcpMutationResultSchema, CollaborationStrategySchema, CollaborationStrategyScopeSchema, CollaborationReturnTargetSchema, CollaborationTurnBindingSchema, CollaborationReviewerSpecSchema, SafetyRedlineCodeSchema, SafetyRedlineHitSchema, SessionCollaborationPolicyInputSchema, SessionCollaborationPolicySchema, CollaborationDefaultUpdateSchema, CollaborationDefaultResponseSchema, CollaborationRouteSchema, CollaborationRoutesResponseSchema, CollaborationUsageSummarySchema, ChainExecutionSummarySchema, PlanSubtaskSchema, PlanOpenQuestionSchema, CollaborationPlanSchema, CollaborationDeliveryTestResultSchema, CollaborationDeliveryReportSchema, CollaborationLifecycleStateSchema, DelegationRecordSchema, DelegationPendingApprovalSchema, SessionCollaborationStateSchema, StageCollaborationPatchSchema, StageCollaborationPlanDecisionSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, StageCollaborationDismissSchema, TaskCommandSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema, DelegationDetailResponseSchema, DelegationActionResponseSchema,
+  TaskEventSchema, WorkItemEventsSchema, SyncEventSchema, ResetEventSchema, WorkItemArchiveSchema, WorkItemArchiveResultSchema, SessionArchiveSchema, SessionArchiveResultSchema, SessionWorkspaceSchema, WorktreeChangeStatusSchema, SessionWorktreeUnloadResultSchema, SessionWorktreeRehydrateResultSchema, SessionWorktreePinSchema, SessionWorktreePinResultSchema, SessionWorktreeApplyResultSchema, SessionWorktreeBranchSchema, SessionWorktreeBranchResultSchema, SessionWorktreeDiscardSnapshotResultSchema, WorktreeSettingsPatchSchema, WorktreeSettingsSchema, WorktreeInventoryItemSchema, WorktreeInventoryResponseSchema, WorktreeCleanupRequestSchema, WorktreeCleanupResultSchema, ProcessPolicySettingsSchema, ProcessPolicyPatchSchema, ProcessPolicyUpdateResponseSchema, ProcessInventoryItemSchema, ProcessInventorySummarySchema, ProcessInventoryResponseSchema, SessionParkRequestSchema, SessionParkResultSchema, ParkIdleProcessesResultSchema, SessionDeletePreviewSchema, SessionDeleteSchema, SessionDeleteResultSchema, PermissionModeSchema, SessionModelOptionSchema, SessionModelStateSchema, SessionModelChangeSchema, SessionEffortStateSchema, SessionEffortChangeSchema, CockpitEngineStatusSchema, CockpitEngineRefreshSchema, CockpitEngineRefreshResponseSchema, SessionSystemEventSchema, StageCommandSchema, StageCommandResultSchema, StageRetryInputSchema, StageRetryInputResultSchema, FollowUpDeliveryModeSchema, StageQueueUpdateSchema, StageQueueSteerSchema, SessionQueuedInputSchema, WorkItemGoalModeSchema, SessionGoalCapabilitiesSchema, SessionGoalStateSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageGoalActionResultSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, DiscoveredSkillSchema, CockpitSkillsSnapshotSchema, SkillContentResultSchema, SkillToggleResultSchema, CockpitSlashCatalogSchema, McpRedactedEntrySchema, DiscoveredMcpServerSchema, McpEngineSummarySchema, CockpitMcpSnapshotSchema, CockpitMcpRefreshSchema, CockpitMcpToggleSchema, CockpitMcpUpsertSchema, CockpitMcpDeleteSchema, CockpitMcpMutationResultSchema, CollaborationStrategySchema, CollaborationStrategyScopeSchema, CollaborationReturnTargetSchema, CollaborationTurnBindingSchema, CollaborationReviewerSpecSchema, SafetyRedlineCodeSchema, SafetyRedlineHitSchema, SessionCollaborationPolicyInputSchema, SessionCollaborationPolicySchema, CollaborationDefaultUpdateSchema, CollaborationDefaultResponseSchema, CollaborationRouteSchema, CollaborationRoutesResponseSchema, CollaborationUsageSummarySchema, ChainExecutionSummarySchema, PlanSubtaskSchema, PlanOpenQuestionSchema, CollaborationPlanSchema, CollaborationDeliveryTestResultSchema, CollaborationDeliveryReportSchema, CollaborationLifecycleStateSchema, DelegationRecordSchema, DelegationPendingApprovalSchema, CollaborationDecisionAgentChoiceSchema, CollaborationDecisionNodeSchema, SessionCollaborationStateSchema, StageCollaborationPatchSchema, StageCollaborationPlanDecisionSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, StageCollaborationDismissSchema, TaskCommandSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema, DelegationDetailResponseSchema, DelegationActionResponseSchema,
 ];
 
 /** OpenAPI 引用与常用响应片段的简写 */

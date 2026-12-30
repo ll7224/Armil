@@ -2292,8 +2292,19 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string; run?: (db
     `,
   },
   {
-    // v78：本机管家的外观与显式只读范围；不授予会话控制能力。
+    // v78：Dream 复用 Agent 接入中心的订阅账号，保留原有仅本地设置。
     version: 78,
+    sql: `
+      ALTER TABLE collab_brain_settings ADD COLUMN dream_use_subscriptions INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE collab_brain_settings ADD COLUMN reflector_account_id TEXT;
+      ALTER TABLE collab_dream_runs ADD COLUMN account_id TEXT;
+      -- 旧核心开启 Dream 时承诺仅在本地整理，升级不能视为同意消耗订阅。
+      UPDATE collab_brain_settings SET dream_use_subscriptions = 0 WHERE dream_enabled = 1;
+    `,
+  },
+  {
+    // v79：本机管家的外观与显式只读范围；不授予会话控制能力。
+    version: 79,
     sql: `
       CREATE TABLE IF NOT EXISTS steward_settings (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -2310,8 +2321,8 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string; run?: (db
     `,
   },
   {
-    // v79：把 v78 的行无损迁入 read，授权代次不复用。升级不产生外发或托管权。
-    version: 79,
+    // v80：把 v79 的行无损迁入 read，授权代次不复用。升级不产生外发或托管权。
+    version: 80,
     sql: `
       CREATE TABLE IF NOT EXISTS steward_access (
         generation INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2370,8 +2381,8 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string; run?: (db
     `,
   },
   {
-    // v80：ST-06 受信检查定义、按约定版本固定的逐条要求、不可变回执与受控引用；回执直存 SQLite 且内嵌定义快照，不设检查外键防撤权回滚。
-    version: 80,
+    // v81：ST-06 受信检查定义、按约定版本固定的逐条要求、不可变回执与受控引用；回执直存 SQLite 且内嵌定义快照，不设检查外键防撤权回滚。
+    version: 81,
     sql: `
       CREATE TABLE IF NOT EXISTS steward_checks (
         id TEXT PRIMARY KEY NOT NULL,
@@ -2481,8 +2492,8 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string; run?: (db
     `,
   },
   {
-    // v81：直派授权独立换代。先记动作，再入队；仅成功建会话的动作进入托管。
-    version: 81,
+    // v82：直派授权独立换代。先记动作，再入队；仅成功建会话的动作进入托管。
+    version: 82,
     sql: `
       CREATE TABLE IF NOT EXISTS steward_dispatch_access (
         generation INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2532,8 +2543,8 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string; run?: (db
     `,
   },
   {
-    // v82：ST-05 普通询问约定已定答案与逐项送达回执；绝不存第二份审批结论，撤权与释放直接清理。
-    version: 82,
+    // v83：ST-05 普通询问约定已定答案与逐项送达回执；绝不存第二份审批结论，撤权与释放直接清理。
+    version: 83,
     sql: `
       CREATE TABLE IF NOT EXISTS steward_settled_answers (
         id TEXT PRIMARY KEY NOT NULL,
@@ -2595,8 +2606,8 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string; run?: (db
     `,
   },
   {
-    // v83：ST-07 定向补证与有上限自动返工 + 共享容量续办占位（不篡改 session_intake_queue 历史；保留不可变审计链并按 access_generation 隔离可见性）。
-    version: 83,
+    // v84：ST-07 定向补证与有上限自动返工 + 共享容量续办占位（不篡改 session_intake_queue 历史；保留不可变审计链并按 access_generation 隔离可见性）。
+    version: 84,
     sql: `
       CREATE TABLE IF NOT EXISTS steward_continuation_slots (
         work_item_id TEXT PRIMARY KEY NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
@@ -2698,7 +2709,7 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string; run?: (db
     `,
   },
   {
-    version: 84,
+    version: 85,
     run: db => ensureColumn(db, 'steward_decision_deliveries', 'manage_generation', 'INTEGER'),
     sql: `
       CREATE TABLE IF NOT EXISTS steward_accept_access (
@@ -2785,7 +2796,7 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string; run?: (db
     `,
   },
   {
-    version: 85,
+    version: 86,
     run: db => ensureColumn(db, 'work_items', 'session_origin', 'TEXT'),
     sql: `
       CREATE TABLE IF NOT EXISTS steward_memories (
@@ -2847,8 +2858,8 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string; run?: (db
     `,
   },
   {
-    // v86：ST-09 成果审阅、样例与局部对比、不可变版本与反馈账本，并为续办占位表区分 owner_kind 防止返工/成果反馈互杀
-    version: 86,
+    // v87：ST-09 成果审阅、样例与局部对比、不可变版本与反馈账本，并为续办占位表区分 owner_kind 防止返工/成果反馈互杀
+    version: 87,
     run: db => ensureColumn(db, 'steward_continuation_slots', 'owner_kind', "TEXT NOT NULL DEFAULT 'rework'"),
     sql: `
       CREATE TABLE IF NOT EXISTS steward_results (
@@ -2962,8 +2973,8 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string; run?: (db
     `,
   },
   {
-    // v87：ST-11 安静不等于失联——持久化事件游标、健康降级、专注静默窗口与分通道去重表（按 host_id + dedup_key + channel 隔离）
-    version: 87,
+    // v88：ST-11 安静不等于失联——持久化事件游标、健康降级、专注静默窗口与分通道去重表（按 host_id + dedup_key + channel 隔离）
+    version: 88,
     sql: `
       CREATE TABLE IF NOT EXISTS steward_attention_cursor (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -2992,8 +3003,8 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string; run?: (db
     `,
   },
   {
-    // v88：ST-13 可追溯的历史学习与遗忘——独立于 Dream Mode 的增量学习配置、预算、游标、来源版本、带冲突/有效期条目与防复活墓碑
-    version: 88,
+    // v89：ST-13 可追溯的历史学习与遗忘——独立于 Dream Mode 的增量学习配置、预算、游标、来源版本、带冲突/有效期条目与防复活墓碑
+    version: 89,
     sql: `
       CREATE TABLE IF NOT EXISTS steward_learning_config (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -3081,8 +3092,8 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string; run?: (db
     `,
   },
   {
-    // v89：ST-14 一次纠偏、多项工作各自落地——项目级纠偏指令与逐目标投递/生效/跳过/人工接手台账
-    version: 89,
+    // v90：ST-14 一次纠偏、多项工作各自落地——项目级纠偏指令与逐目标投递/生效/跳过/人工接手台账
+    version: 90,
     sql: `
       CREATE TABLE IF NOT EXISTS steward_directives (
         id TEXT PRIMARY KEY NOT NULL,
@@ -3127,8 +3138,8 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string; run?: (db
     `,
   },
   {
-    // v90：ST-15 把人的判断容量计入调度——人类注意力/并发/额度策略与多目标准入/样例先行/释放调度队列
-    version: 90,
+    // v91：ST-15 把人的判断容量计入调度——人类注意力/并发/额度策略与多目标准入/样例先行/释放调度队列
+    version: 91,
     sql: `
       CREATE TABLE IF NOT EXISTS steward_capacity_policy (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -3174,8 +3185,8 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string; run?: (db
     `,
   },
   {
-    // v91：ST-16 长期托管，但不为了忙而制造工作——项目级长期职责、事件去重审计与复用/越界建议表
-    version: 91,
+    // v92：ST-16 长期托管，但不为了忙而制造工作——项目级长期职责、事件去重审计与复用/越界建议表
+    version: 92,
     sql: `
       CREATE TABLE IF NOT EXISTS steward_charters (
         id TEXT PRIMARY KEY NOT NULL,
@@ -3242,8 +3253,8 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string; run?: (db
     `,
   },
   {
-    // v92：ST-17 可选的跨端成果视图——按设备显式对象级授权与跨端单次消费防重放台账
-    version: 92,
+    // v93：ST-17 可选的跨端成果视图——按设备显式对象级授权与跨端单次消费防重放台账
+    version: 93,
     sql: `
       CREATE TABLE IF NOT EXISTS steward_companion_grants (
         device_id TEXT PRIMARY KEY NOT NULL,

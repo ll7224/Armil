@@ -14,9 +14,11 @@ const BrainSettingsPatchSchema = z.object({
   adaptiveRoutingEnabled: z.boolean().optional(),
   fastLoopEnabled: z.boolean().optional(),
   dreamEnabled: z.boolean().optional(),
+  dreamUseSubscriptions: z.boolean().optional(),
   slowLoopAutoCanary: z.boolean().optional(),
   reflectorRouteMode: z.enum(['auto_cheapest', 'pinned']).optional(),
   reflectorAgentId: z.string().trim().max(64).refine(v => !v.startsWith('-'), 'Agent 标识无效').nullable().optional(),
+  reflectorAccountId: z.string().trim().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/i).nullable().optional(),
   reflectorModel: z.string().trim().max(160).refine(v => !v.startsWith('-'), '模型名称不能以连字符开头').nullable().optional(),
   reflectorEffort: z.string().trim().max(32).refine(v => !v.startsWith('-'), '推理强度格式无效').nullable().optional(),
   dailyMaxRuns: z.number().int().min(1).max(20).optional(),
@@ -83,12 +85,20 @@ export async function handleCollabBrainRoute(
   const path = url.pathname;
   if (!path.startsWith('/api/v1/collaboration/brain')) return false;
   const method = req.method ?? 'GET';
-
-  const overviewOpts = (forDevice = false) => ({
-    ...(forDevice ? { forDevice: true } : {}),
-    modelReflectorAvailable: Boolean(ctx.modelReflectorAvailable),
-    ...(ctx.supportedReflectorEngines ? { supportedReflectorEngines: ctx.supportedReflectorEngines } : {}),
-  });
+  const overview = (projectId?: string) => {
+    const options = ctx.dreamRunner.subscriptionOptions(projectId);
+    const brain = ctx.brainStore.buildOverview(projectId, {
+      forDevice: !ctx.isAdmin,
+      modelReflectorAvailable: options ? options.routes.some(route => !route.unavailable) : Boolean(ctx.modelReflectorAvailable),
+      ...(ctx.supportedReflectorEngines ? { supportedReflectorEngines: ctx.supportedReflectorEngines } : {}),
+    });
+    if (options && ctx.isAdmin) {
+      brain.subscriptionRoutes = options.routes;
+      brain.selectedReflectorRouteId = options.selected?.id;
+      if (projectId) brain.pendingEpisodesCount = ctx.brainStore.countPendingDreamEpisodes(projectId).total;
+    }
+    return brain;
+  };
 
   if (path === '/api/v1/collaboration/brain' && method === 'GET') {
     const projectId = url.searchParams.get('projectId')?.trim() || undefined;
@@ -96,9 +106,7 @@ export async function handleCollabBrainRoute(
       ctx.send(res, 404, { error: '驾驶舱项目不存在' });
       return true;
     }
-    ctx.send(res, 200, {
-      brain: ctx.brainStore.buildOverview(projectId, overviewOpts(!ctx.isAdmin)),
-    });
+    ctx.send(res, 200, { brain: overview(projectId) });
     return true;
   }
 
@@ -118,7 +126,7 @@ export async function handleCollabBrainRoute(
     const settings = ctx.brainStore.updateSettings(parsed.data);
     ctx.send(res, 200, {
       settings,
-      brain: ctx.brainStore.buildOverview(undefined, overviewOpts()),
+      brain: overview(),
     });
     return true;
   }
@@ -141,7 +149,7 @@ export async function handleCollabBrainRoute(
     }, { allowOverwritePinned: true });
     ctx.send(res, 200, {
       rule,
-      brain: ctx.brainStore.buildOverview(parsed.data.projectId, overviewOpts()),
+      brain: overview(parsed.data.projectId),
     });
     return true;
   }
@@ -191,11 +199,15 @@ export async function handleCollabBrainRoute(
       ctx.send(res, 400, { error: parsed.error.issues[0]?.message ?? '触发参数无效' });
       return true;
     }
+    if (parsed.data.projectId && !ctx.isValidProject(parsed.data.projectId)) {
+      ctx.send(res, 404, { error: '驾驶舱项目不存在' });
+      return true;
+    }
     try {
       const run = await ctx.dreamRunner.runDreamNow({ trigger: 'manual', projectId: parsed.data.projectId });
       ctx.send(res, 200, {
         run,
-        brain: ctx.brainStore.buildOverview(parsed.data.projectId, overviewOpts()),
+        brain: overview(parsed.data.projectId),
       });
     } catch (error) {
       ctx.send(res, 409, { error: error instanceof Error ? error.message : String(error) });
@@ -244,7 +256,7 @@ export async function handleCollabBrainRoute(
       const result = ctx.brainStore.importBrainSnapshot(parsed.data.snapshot, { projectId: parsed.data.projectId });
       ctx.send(res, 200, {
         ...result,
-        brain: ctx.brainStore.buildOverview(parsed.data.projectId, overviewOpts()),
+        brain: overview(parsed.data.projectId),
       });
     } catch (error) {
       ctx.send(res, 400, { error: error instanceof Error ? error.message : '导入快照格式无效' });
@@ -267,7 +279,7 @@ export async function handleCollabBrainRoute(
     const result = ctx.brainStore.resetBrain(parsed.data);
     ctx.send(res, 200, {
       ...result,
-      brain: ctx.brainStore.buildOverview(parsed.data.scope === 'project' ? parsed.data.projectId : undefined, overviewOpts()),
+      brain: overview(parsed.data.scope === 'project' ? parsed.data.projectId : undefined),
     });
     return true;
   }

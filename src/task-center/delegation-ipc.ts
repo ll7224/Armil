@@ -15,7 +15,11 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync,
 import { join } from 'node:path';
 import { z } from 'zod/v4';
 import type { DeliverIpcParams, PlanStepIpcParams, PlanSubmitIpcParams } from './collaboration-v4.js';
-import type { DelegationMode } from './delegation.js';
+import {
+  COLLABORATION_COMPLEXITIES,
+  COLLABORATION_DECISION_STAGES,
+  type DelegationMode,
+} from './delegation.js';
 
 function safeEqualString(actual: unknown, expected: string): boolean {
   if (typeof actual !== 'string') return false;
@@ -25,7 +29,28 @@ function safeEqualString(actual: unknown, expected: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
-export type DelegationIpcAction = 'delegate' | 'agents' | 'status' | 'receipt' | 'plan' | 'plan_step' | 'deliver';
+export type DelegationIpcAction = 'delegate' | 'agents' | 'status' | 'receipt' | 'plan' | 'plan_step' | 'deliver' | 'decide';
+
+export const DecisionAgentChoiceSchema = z.object({
+  agentId: z.string().trim().min(1).max(64),
+  agentName: z.string().trim().min(1).max(120).optional(),
+  engine: z.string().trim().min(1).max(64).optional(),
+  model: z.string().trim().min(1).max(160).optional(),
+  role: z.string().trim().min(1).max(120).optional(),
+  reason: z.string().trim().min(1).max(400),
+  selected: z.boolean().optional(),
+}).strict();
+
+export const DecisionIpcSchema = z.object({
+  stage: z.enum(COLLABORATION_DECISION_STAGES),
+  decision: z.string().trim().min(1).max(240),
+  rationale: z.string().trim().min(1).max(2000),
+  complexity: z.enum(COLLABORATION_COMPLEXITIES).optional(),
+  agentChoices: z.array(DecisionAgentChoiceSchema).max(8).optional(),
+  evidence: z.array(z.string().trim().min(1).max(300)).max(12).optional(),
+  delegationId: z.string().trim().min(1).max(128).optional(),
+}).strict();
+export type DecisionIpcParams = z.infer<typeof DecisionIpcSchema>;
 
 export const FindingSchema = z.object({
   decision: z.enum(['adopted', 'rejected', 'pending']), evidence: z.string().trim().min(1).max(500),
@@ -68,7 +93,8 @@ export type DelegationIpcParams =
   | DelegationReceipt
   | PlanSubmitIpcParams
   | PlanStepIpcParams
-  | DeliverIpcParams;
+  | DeliverIpcParams
+  | DecisionIpcParams;
 
 export interface DelegationIpcRequest {
   version: 1;

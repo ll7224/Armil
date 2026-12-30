@@ -12,12 +12,12 @@ import { StewardChecks } from '../src/task-center/steward/checks.ts';
 import { canonicalizeDirectory } from '../src/task-center/project-registry.ts';
 import { stewardFixture } from './helpers/steward.mjs';
 
-test('v78 已启用时仅迁移可读范围，反复勾选、改名不重置代次，停用不保留写权', t => {
-  const dir = mkdtempSync(join(tmpdir(), 'steward-v78-'));
+test('v79 已启用时仅迁移可读范围，反复勾选、改名不重置代次，停用不保留写权', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'steward-v79-'));
   const path = join(dir, 'old.db');
   const old = new DatabaseSync(path);
-  for (const m of MIGRATIONS.filter(m => m.version <= 78)) old.exec(m.sql);
-  old.exec('PRAGMA user_version = 78; UPDATE steward_settings SET enabled=1,version=5');
+  for (const m of MIGRATIONS.filter(m => m.version <= 79)) old.exec(m.sql);
+  old.exec('PRAGMA user_version = 79; UPDATE steward_settings SET enabled=1,version=5');
   old.prepare('INSERT INTO steward_grants VALUES(?,?)').run('one', canonicalizeDirectory(dir));
   old.close();
   const {db,backupPath} = openDatabase(path);
@@ -134,12 +134,12 @@ test('撤权事件写入失败与项目变更一起回滚；显示字段不改�
   assert.deepEqual(p.read(), named);
 });
 
-test('v79→v81 升级备份；先取消勾选再隐藏项目、停用再启用，旧受信检查定义均不复活且不阻断隐藏', t => {
-  const dir = mkdtempSync(join(tmpdir(), 'steward-v79-'));
-  const path = join(dir, 'v79.db');
+test('v80→v82 升级备份；先取消勾选再隐藏项目、停用再启用，旧受信检查定义均不复活且不阻断隐藏', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'steward-v80-'));
+  const path = join(dir, 'v80.db');
   const old = new DatabaseSync(path);
-  for (const m of MIGRATIONS.filter(m => m.version <= 79)) old.exec(m.sql);
-  old.exec('PRAGMA user_version = 79; UPDATE steward_settings SET enabled=1,version=3');
+  for (const m of MIGRATIONS.filter(m => m.version <= 80)) old.exec(m.sql);
+  old.exec('PRAGMA user_version = 80; UPDATE steward_settings SET enabled=1,version=3');
   old.prepare("INSERT INTO steward_access(project_id,canonical_dir,purpose) VALUES(?,?,'read')").run('repo', canonicalizeDirectory(dir));
   old.close();
   const { db, backupPath } = openDatabase(path);
@@ -206,7 +206,7 @@ test('v79→v81 升级备份；先取消勾选再隐藏项目、停用再启用�
   assert.equal(checks.list('relay').items.length, 0);
 });
 
-test('上游 v77 只有自主决策链，无管家表；原库备份与 v81 均保留真实决策', t => {
+test('上游 v77 只有自主决策链，无管家表；原库备份与 v93 均保留真实决策', t => {
   const dir = mkdtempSync(join(tmpdir(), 'steward-upstream-'));
   const path = join(dir, 'v77.db');
   const old = new DatabaseSync(path);
@@ -230,4 +230,52 @@ test('上游 v77 只有自主决策链，无管家表；原库备份与 v81 均�
   }
   for (const name of ['settings','access','checks','dispatch_access','dispatches'])
     assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE name=?").get('steward_'+name));
+});
+
+test('上游 v78（v1.3.8 生产库含 Dream 订阅列）无损升级至 v93：自动备份、保留本地 Dream 设置并初始化全部管家表', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'steward-upstream-v78-'));
+  const path = join(dir, 'v78.db');
+  const old = new DatabaseSync(path);
+  for (const m of MIGRATIONS.filter(m => m.version <= 78)) {
+    m.run?.(old);
+    old.exec(m.sql);
+  }
+  old.exec('PRAGMA user_version = 78');
+  const work = new TaskStore(old).createWorkItem({ projectId: 'relay', template: 'session', title: '线上 v1.3.8', goal: '升级验证' });
+  old.prepare(`INSERT INTO session_collaboration_decisions
+    (id,chain_id,parent_work_item_id,seq,stage,decision,rationale,created_at)
+    VALUES ('d78','c78',?,1,'assess','保持本地反思','升级测试','2026-12-30')`).run(work.id);
+  old.prepare(`INSERT OR REPLACE INTO collab_brain_settings
+    (id, adaptive_routing_enabled, fast_loop_enabled, dream_enabled, dream_use_subscriptions, reflector_account_id, updated_at)
+    VALUES (1, 1, 1, 1, 0, 'acc-sub-1', '2026-12-30T00:00:00.000Z')`).run();
+  old.close();
+
+  const { db, backupPath } = openDatabase(path);
+  const backup = new DatabaseSync(backupPath, { readOnly: true });
+  t.after(() => { backup.close(); db.close(); rmSync(dir, { recursive: true, force: true }); });
+  assert.ok(backupPath && existsSync(backupPath));
+  assert.equal(backup.prepare('PRAGMA user_version').get().user_version, 78);
+  assert.equal(backup.prepare("SELECT name FROM sqlite_master WHERE name GLOB 'steward_*'").get(), undefined);
+  assert.equal(LATEST_SCHEMA_VERSION, 93);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 93);
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+
+  const brainRow = db.prepare('SELECT dream_enabled, dream_use_subscriptions, reflector_account_id FROM collab_brain_settings WHERE id = 1').get();
+  assert.equal(brainRow.dream_enabled, 1);
+  assert.equal(brainRow.dream_use_subscriptions, 0);
+  assert.equal(brainRow.reflector_account_id, 'acc-sub-1');
+  assert.equal(db.prepare('SELECT decision FROM session_collaboration_decisions WHERE id = ?').get('d78').decision, '保持本地反思');
+  assert.equal(db.prepare('SELECT enabled, display_name, icon_id FROM steward_settings WHERE id = 1').get().enabled, 0);
+
+  for (const name of [
+    'settings', 'access', 'mandates', 'messages', 'checks', 'evidence',
+    'dispatch_access', 'dispatches', 'settled_answers', 'decision_deliveries',
+    'continuation_slots', 'reworks', 'accept_access', 'acceptances',
+    'memories', 'memory_tombstones', 'results', 'result_feedback',
+    'attention_cursor', 'attention_seen', 'learning_config', 'learning_items',
+    'directives', 'directive_targets', 'capacity_policy', 'capacity_queue',
+    'charters', 'charter_events', 'companion_grants', 'companion_decisions',
+  ]) {
+    assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE name=?").get('steward_' + name), `missing steward_${name}`);
+  }
 });

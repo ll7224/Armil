@@ -115,6 +115,31 @@ rl.on('line', line => {
 });
 `);
 
+  // 这里验证 HTTP 对不支持暂停/恢复的引擎返回 400，不要依赖本机 Claude 账号或模型响应。
+  const fakeClaude = join(root, 'fake-claude-http.cjs');
+  writeFileSync(fakeClaude, `
+const emit = message => console.log(JSON.stringify(message));
+const session_id = process.argv[process.argv.indexOf('--session-id') + 1];
+let callback_id;
+emit({ type: 'system', subtype: 'init', session_id, model: 'claude-test' });
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request') {
+    if (msg.request.subtype === 'initialize') callback_id = msg.request.hooks.UserPromptSubmit[0].hookCallbackIds[0];
+    emit({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
+  } else if (msg.type === 'user') {
+    emit({ type: 'user', isReplay: true, message: msg.message });
+    emit({ type: 'control_request', request_id: 'boundary', request: {
+      subtype: 'hook_callback', callback_id, input: { prompt: msg.message.content },
+    } });
+  } else if (msg.type === 'control_response' && msg.response.request_id === 'boundary') {
+    emit({ type: 'assistant', message: { content: [{ type: 'text', text: '状态：完成' }] } });
+    emit({ type: 'result', subtype: 'success', is_error: false, result: '状态：完成' });
+  }
+});
+`);
+
   const config = parseTaskCenterConfig({
     executor: 'local',
     dataDir,
@@ -133,6 +158,7 @@ rl.on('line', line => {
   const local = new LocalStageExecutor({
     dataDir,
     worktreeDir,
+    command: [process.execPath, fakeClaude],
     codexCommand: [process.execPath, fakeCodex],
     agyCredentialIsolation: false,
     env: { ...process.env, CODEX_HOME: codexHome },

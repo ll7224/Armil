@@ -7,12 +7,18 @@
  * - 子 → 父汇总本批所有已终态子任务结论（上限 8,000 字/条，超长截断并附完整日志路径指针）、write 改动 stat 与 readonly 越权告警。
  */
 import type { BriefingFile } from './handoff-briefing.js';
+import { delegationVerificationDir } from './delegation-permissions.js';
 import { buildFullCycleParentHint } from './collaboration-v4.js';
 import type { DelegationMode, DelegationRecord, SessionCollaborationPolicy } from './delegation.js';
 
 export const DELEGATION_CALLBACK_CONCLUSION_MAX_CHARS = 8_000;
 const CHANGE_FILES_PREVIEW_LIMIT = 40;
 const childDecisions = '主会话全量放开时，授权范围内的执行细节请自行决定，不向用户询问方向。提问被跳过不代表获批，不要重复提问；确实受阻时说明证据、建议和缺少的决定，以「状态：等你回答」交回主会话。';
+
+function verificationHint(id: string): string[] {
+  const dir = delegationVerificationDir(id);
+  return dir ? [`- 主会话全量放开时，验证脚本和夹具请放在本任务专用目录 \`${dir}\` 的子目录（如 \`check/\`），按需创建、跨轮复用。只清理自己创建的子目录和文件，保留专用目录本身，不要清空公共临时目录。`] : [];
+}
 
 function formatFilesList(files: readonly BriefingFile[] | undefined): string {
   if (!files || files.length === 0) return '（当前工作区相对起点无文件改动）';
@@ -56,11 +62,12 @@ export function buildChildDelegationPrompt(input: ChildDelegationPromptInput): s
     input.instruction,
     '',
     `## 执行边界`,
-    `- 工作区目录：\`${input.worktree}\`（与主会话共享，可直接查看最新未提交改动）。`,
+    `- 工作区目录：\`${input.worktree}\`（与主会话共享，可直接查看最新未提交改动${/\s/.test(input.worktree) ? '；路径含空格，Shell 命令优先用相对路径或双引号包裹路径' : ''}）。`,
     input.mode === 'readonly'
       ? '- **只读硬约束**：严禁修改、新建、删除或格式化任何仓库文件，严禁执行 git commit/checkout/reset 等写操作；仅进行代码审查、问题定位、只读命令检查（如 diff、单测校验、类型检查），输出清晰可执行的问题清单与修复建议。'
       : '- **可写模式**：允许直接在当前工作区修改文件，请保持改动收敛并说明修改了哪些文件与验证结果。',
-    '- **绝对安全红线（未经用户明确批准严禁触发）**：① 严禁删除文件/目录或执行 `git reset --hard` / `git clean` / `git checkout --` 等破坏性历史操作；② 严禁读写当前工作区之外的路径、提权命令（`sudo`）或修改 `~/.ssh`、`~/.claude`、`~/.codex`、`~/.gemini`、`/etc` 等系统/用户配置；③ 严禁读取、打印或外传 `.env`、私钥（`id_rsa`/`*.pem`/`*.key`）、凭据文件或敏感环境变量。',
+    ...verificationHint(input.delegationId),
+    '- **绝对安全红线（未经用户明确批准严禁触发）**：禁止执行 `git reset --hard`、`git clean`、`git checkout --` 等破坏性操作。除自建临时验证产物外，禁止删除文件或修改工作区外的路径。禁止提权、访问宿主核心数据和敏感配置、读取或外传 `.env`、私钥、凭据及敏感环境变量。全量放开时可只读查看用户目录下其他项目的非隐藏、非敏感文件。',
     `- ${childDecisions}`,
     '- 本子会话不允许再委派其他 Agent；完成任务后直接给出完整结论即可，底座会自动把结论回传给主会话。',
   ];
@@ -101,6 +108,7 @@ export function buildChildContinuePrompt(input: ChildContinuePromptInput): strin
     '',
     '## 本轮复检要求',
     input.instruction,
+    ...verificationHint(input.delegationId),
     childDecisions,
   ];
   if (input.mode === 'readonly') {
@@ -273,11 +281,12 @@ export function buildParentCollaborationHint(
     );
   } else {
     lines.push(
-      '- **当前协作模式：按需自主**（由你结合任务复杂度、风险与对话意图自主判断是否需要其他 Agent 协助）：',
-      '  - **建议主动介入的契机**：① 完成重大功能更新、跨模块重构、核心逻辑/状态机/安全/并发改动后，主动请异构引擎或用户预设强模型做只读把关；② 用户在对话中直接提及或暗示需要其他 Agent 协助/复核/给第二意见时，直接顺势委派；③ 面临复杂架构权衡或连续排查/单测受阻时，主动寻求第二视角。',
-      '  - **保持克制原则**：针对大功能后的小范围修复、局部样式/文案微调、简单问答，默认自己直接闭环，不要为了协作而拉起冗余子任务。',
-      '  - **透明与安全边界**：自主委派时请附带 `--reason "<一句话说明为何请其介入>"` 并在回复中简要告知用户；默认优先使用 `--mode readonly`，确需修改时用 `--mode write`。轻量模式下主会话全量放开时，授权内写任务直接启动。全流程按已批方案和写委派开关执行。显式预确认和安全检查始终生效。',
-      '- 派发示例：`yanshi-collab delegate --to <agent|codex|claude|agy> --title "一句话主题" --reason "触发原因" --task "具体校验要求" [--mode readonly|write] [--model <模型>] [--effort <强度>] [--continue <delegationId>]`。',
+      '- **当前协作模式：目标驱动的自主闭环**（完全由主模型依据事实自主决策是否拆解、是否委派、选哪个本地 Agent 及是否需要独立验证，不做机械套流程）：',
+      '  - **先研判、有依据地决策**：面对非琐碎任务，先评估难易程度、改动风险与本地可用 Agent 能力（需要精确模型与历史可靠性/命中率数据时调用 `yanshi-collab agents` / `collab_agents`），并用 `yanshi-collab decide` / `collab_decide` 记录你的关键判断（`stage`: `assess`/`plan`/`delegate`/`verify`/`deliver`/`skip`、`complexity`、`decision`、`rationale`、`agentChoices`、`evidence`），让用户可在右侧实时查看你的自主决策链路。',
+      '  - **按需动态分工与验证**：简单问答、文案/样式微调或明确运维指令直接独立完成（可记一条 `stage=skip` 说明依据）；涉及核心逻辑、跨模块重构、数据库/鉴权/并发高风险改动、或遇到卡点时，按各本地 Agent 所长自主委派只读审查、独立验证或分工执行。',
+      '  - **透明与安全边界**：自主委派时请附带 `--reason "<选人及委派依据>"`；默认优先使用 `--mode readonly`，确需分工改代码时用 `--mode write`。轻量模式下主会话全量放开时，授权内写任务直接启动。显式预确认和安全红线始终生效。',
+      '- 决策记录示例：`yanshi-collab decide --stage assess --complexity moderate --decision "独立实现后端并委派 Codex 做只读边界核验" --rationale "改动涉及状态机与 SQLite 迁移，Codex 历史复核命中率高" --evidence "src/task-center/db.ts,src/task-center/store.ts"`。',
+      '- 派发示例：`yanshi-collab delegate --to <agent|codex|claude|agy> --title "一句话主题" --reason "选人及委派依据" --task "具体校验要求" [--mode readonly|write] [--model <模型>] [--effort <强度>] [--continue <delegationId>]`。',
     );
   }
 

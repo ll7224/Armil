@@ -28,6 +28,9 @@ import {
   safetyTierLabel,
   shortModelLabel,
   type CockpitAgent,
+  type CollaborationComplexity,
+  type CollaborationDecisionNode,
+  type CollaborationDecisionStage,
   type CollaborationPresetRecord,
   type DelegationPendingApproval,
   type DelegationRecord,
@@ -45,6 +48,7 @@ import type {
 import type { WorkbenchDelegationTab } from '../workbench.js';
 import { esc } from './dom.js';
 import { agentEngineClass, agentEngineIcon, ICONS } from './icons.js';
+import { approvalContext, permissionLabel, safetyReasons, turnPermission, childRequestKey } from './session-approvals.js';
 import { questionCardHtml, type QuestionDraft } from './question-card.js';
 
 const SVG_CHECK = '<svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.2 9.4 3.1 3.1 6.5-6.8"/></svg>';
@@ -309,6 +313,7 @@ export interface DelegationWorkbenchRenderOptions {
   tab: WorkbenchDelegationTab;
   agents: readonly CockpitAgent[];
   roundsHtml: string;
+  mountRounds?: boolean;
   renderApprovalCard: (approval: StageApproval, stageId: string, attempt: number, delegationId: string) => string;
   busy?: boolean;
   nowMs?: number;
@@ -356,7 +361,9 @@ export function buildDelegationWorkbenchParts(opts: DelegationWorkbenchRenderOpt
   const canReassign = status === 'rate_limited' || status === 'failed' || status === 'cancelled';
   const otherAgents = agents.filter(a => a.id !== tab.targetAgentId);
   const childRounds = tab.item?.session.rounds ?? [];
-  const touchedFiles = extractSubtaskTouchedFiles(childRounds, worktree ?? tab.item?.session.worktree, breachFiles);
+  const showRounds = Boolean(roundsHtml || opts.mountRounds);
+  const touchedFiles = outlineOpen || (showRounds && status === 'completed' && tab.mode === 'readonly')
+    ? extractSubtaskTouchedFiles(childRounds, worktree ?? tab.item?.session.worktree, breachFiles) : [];
 
   const metaParts: string[] = [info.name];
   metaParts.push(modeText);
@@ -447,7 +454,7 @@ export function buildDelegationWorkbenchParts(opts: DelegationWorkbenchRenderOpt
     ? `<div class="wb-dlg-approvals" data-wb-dlg-approvals>${pendingApprovals.map(a => renderApprovalCard(a, childStageId, childAttempt, tab.delegationId)).join('')}</div>`
     : '';
 
-  const readonlyReceiptHtml = tab.mode === 'readonly' && breachFiles.length === 0 && status === 'completed' && del?.readonlyVerification === 'clean' && Boolean(roundsHtml)
+  const readonlyReceiptHtml = tab.mode === 'readonly' && breachFiles.length === 0 && status === 'completed' && del?.readonlyVerification === 'clean' && showRounds
     ? `<div class="wb-dlg-readonly-receipt" data-wb-dlg-readonly-receipt>
         <span class="wb-dlg-receipt-left">${SVG_SHIELD}<span><strong>只读边界完整</strong> · 本子任务未修改任何工作区文件</span></span>
         ${touchedFiles.length > 0 && !outlineOpen ? `<button type="button" class="wb-dlg-receipt-link" data-wb-dlg-open-outline>查看涉及的 ${touchedFiles.length} 个文件 ${SVG_CHEV_RIGHT}</button>` : ''}
@@ -456,7 +463,7 @@ export function buildDelegationWorkbenchParts(opts: DelegationWorkbenchRenderOpt
 
   const scrollBodyHtml = tab.loading && !tab.item
     ? '<p class="wb-dlg-empty">正在加载子会话记录…</p>'
-    : roundsHtml
+    : showRounds
       ? `<div class="wb-dlg-rounds" data-wb-dlg-rounds>${roundsHtml}</div>${readonlyReceiptHtml}`
       : '<p class="wb-dlg-empty">子会话已创建，等待首轮输出…</p>';
 
@@ -548,13 +555,12 @@ export function buildDelegationWorkbenchParts(opts: DelegationWorkbenchRenderOpt
 /**
  * CD-04：右侧分屏工作台内的「子会话透视」视图（默认 100% 单栏阅读，按需展开右侧专属子任务大纲）。
  */
-export function delegationWorkbenchHtml(opts: DelegationWorkbenchRenderOptions): string {
-  const parts = buildDelegationWorkbenchParts(opts);
+export function delegationWorkbenchHtml(opts: DelegationWorkbenchRenderOptions, parts = buildDelegationWorkbenchParts(opts)): string {
   const hasOutline = Boolean(parts.outlineHtml);
   return `<div class="wb-dlg-shell${hasOutline ? ' has-outline' : ''}" data-wb-delegation="${esc(opts.tab.delegationId)}">
     <div class="wb-dlg-main">
       <div data-wb-dlg-head-slot>${parts.headHtml}</div>
-      <div class="wb-dlg-scroll" data-wb-dlg-scroll>${parts.scrollBodyHtml}</div>
+      <div class="wb-dlg-scroll" data-wb-dlg-scroll tabindex="0" aria-label="子任务记录">${parts.scrollBodyHtml}</div>
       <div data-wb-dlg-approvals-slot>${parts.approvalsHtml}</div>
       <div data-wb-dlg-compose-slot>${parts.footerHtml}</div>
     </div>
@@ -665,8 +671,32 @@ export function deliveryGapBarHtml(
   return `<div class="cv-gap" role="status">${esc(collab.deliveryGap + named)} <button type="button" data-collab-timeline-open>查看协作</button>${abandonBtn}${hideBtn}</div>`;
 }
 
+const DECISION_STAGE_LABELS: Record<CollaborationDecisionStage, string> = {
+  assess: '研判',
+  plan: '方案',
+  delegate: '选人委派',
+  execute: '执行调整',
+  verify: '验证决策',
+  deliver: '闭环收口',
+  skip: '独立直通',
+};
+
+const COMPLEXITY_LABELS: Record<CollaborationComplexity, string> = {
+  simple: '简单',
+  moderate: '中等',
+  complex: '复杂',
+};
+
+function formatDecisionClock(iso: string): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 /**
- * B+C 融合：右侧分屏工作台内的「协作链路时间线」总览视图（与子会话透视/Diff 共享右侧工作台）。
+ * B+C 融合：右侧分屏工作台内的「自主决策与协作链路」可视化视图（与子会话透视/Diff 共享右侧工作台）。
  */
 export function collaborationTimelineWorkbenchHtml(opts: {
   collab: SessionCollaborationState | undefined;
@@ -691,6 +721,7 @@ export function collaborationTimelineWorkbenchHtml(opts: {
   const strategy = normalizeCollaborationStrategyUi(policy?.strategy);
   const strategyText = policy?.enabled ? collaborationStrategyLabel(strategy) : '未开启';
   const delegations = collab?.delegations ?? [];
+  const decisions = collab?.decisions ?? [];
   const active = delegations.filter(d => isActiveDelegationStatus(d.status));
   /** 核心点名的、结果还卡在未处理发现上的任务 */
   const gapIds = new Set(collab?.deliveryGapDelegationIds ?? []);
@@ -730,48 +761,172 @@ export function collaborationTimelineWorkbenchHtml(opts: {
       </div>`
     : '';
 
-  // 按父轮次分组构建时间线（每轮内按链路序号/创建时间稳定升序）
-  const byRound = new Map<number, DelegationRecord[]>();
-  for (const d of delegations) {
-    const bucket = byRound.get(d.parentRoundNumber) ?? [];
-    bucket.push(d);
-    byRound.set(d.parentRoundNumber, bucket);
+  const delegationById = new Map<string, DelegationRecord>();
+  for (const d of delegations) delegationById.set(d.id, d);
+
+  // 为每条已关联到决策节点的委派只绑一次（优先 delegate 阶段，否则按首个匹配），避免重复渲染
+  const primaryDecisionForDelegation = new Map<string, string>();
+  for (const dec of decisions) {
+    if (!dec.delegationId || !delegationById.has(dec.delegationId)) continue;
+    const prev = primaryDecisionForDelegation.get(dec.delegationId);
+    if (!prev || dec.stage === 'delegate') {
+      primaryDecisionForDelegation.set(dec.delegationId, dec.id);
+    }
   }
-  for (const bucket of byRound.values()) {
-    bucket.sort((a, b) => {
-      if (a.chainId === b.chainId && a.chainSeq !== b.chainSeq) return a.chainSeq - b.chainSeq;
-      const aRunTs = Date.parse(a.startedAt ?? a.finishedAt ?? a.createdAt);
-      const bRunTs = Date.parse(b.startedAt ?? b.finishedAt ?? b.createdAt);
-      if (Number.isFinite(aRunTs) && Number.isFinite(bRunTs) && aRunTs !== bRunTs) return aRunTs - bRunTs;
-      if (a.chainSeq !== b.chainSeq) return a.chainSeq - b.chainSeq;
-      const at = Date.parse(a.createdAt);
-      const bt = Date.parse(b.createdAt);
-      if (Number.isFinite(at) && Number.isFinite(bt) && at !== bt) return at - bt;
-      return a.id.localeCompare(b.id);
+  const linkedDelegationIds = new Set(primaryDecisionForDelegation.keys());
+
+  type FlowEntry =
+    | { kind: 'decision'; round: number; ts: number; order: number; node: CollaborationDecisionNode; linked?: DelegationRecord }
+    | { kind: 'delegation'; round: number; ts: number; order: number; delegation: DelegationRecord };
+
+  const entriesByRound = new Map<number, FlowEntry[]>();
+  const pushEntry = (entry: FlowEntry) => {
+    const bucket = entriesByRound.get(entry.round) ?? [];
+    bucket.push(entry);
+    entriesByRound.set(entry.round, bucket);
+  };
+
+  for (const dec of decisions) {
+    const linked = dec.delegationId && primaryDecisionForDelegation.get(dec.delegationId) === dec.id
+      ? delegationById.get(dec.delegationId)
+      : undefined;
+    const ts = Date.parse(dec.createdAt);
+    pushEntry({
+      kind: 'decision',
+      round: dec.roundNumber || linked?.parentRoundNumber || 1,
+      ts: Number.isFinite(ts) ? ts : 0,
+      order: dec.seq,
+      node: dec,
+      linked,
     });
   }
-  const roundNums = [...byRound.keys()].sort((a, b) => a - b);
+
+  for (const d of delegations) {
+    if (linkedDelegationIds.has(d.id)) continue;
+    const ts = Date.parse(d.startedAt ?? d.finishedAt ?? d.createdAt);
+    pushEntry({
+      kind: 'delegation',
+      round: d.parentRoundNumber,
+      ts: Number.isFinite(ts) ? ts : 0,
+      order: 10_000 + d.chainSeq,
+      delegation: d,
+    });
+  }
+
+  for (const bucket of entriesByRound.values()) {
+    bucket.sort((a, b) => {
+      if (a.ts !== b.ts) return a.ts - b.ts;
+      return a.order - b.order;
+    });
+  }
+  const roundNums = [...entriesByRound.keys()].sort((a, b) => a - b);
+
+  const renderDelegationFoot = (d: DelegationRecord) => {
+    const isActive = isActiveDelegationStatus(d.status);
+    const canDiff = d.changedFilesCount > 0 || Boolean(d.readonlyBreachFiles?.length);
+    const snippet = singleLineExcerpt(d.error || (isActive ? d.livePreview : d.conclusion) || delegationStatusLabel(d.status), 120);
+    return `${executionHtml(d)}
+      <p class="wb-tl-snippet">${esc(snippet)}</p>
+      <div class="wb-tl-actions">
+        <button type="button" class="dlg-card-action" data-dlg-open="${esc(d.id)}">透视子会话 ${SVG_CHEV_RIGHT}</button>
+        ${canDiff ? `<button type="button" class="dlg-card-action" data-dlg-diff="${esc(d.id)}">改动（${d.changedFilesCount || d.readonlyBreachFiles?.length || 0}）${SVG_CHEV_RIGHT}</button>` : ''}
+        ${isActive && !d.task ? `<button type="button" class="dlg-card-action is-danger" data-dlg-cancel="${esc(d.id)}"${busy ? ' disabled' : ''}>取消</button>` : ''}
+      </div>`;
+  };
 
   let timelineBodyHtml = '';
-  if (delegations.length === 0) {
+  if (delegations.length === 0 && decisions.length === 0) {
     timelineBodyHtml = `<div class="wb-tl-empty" data-wb-tl-empty>
-      <p class="wb-tl-empty-title">${policy?.enabled ? '本会话已开启自主协作，当前 0 次委派' : '本会话尚未触发协作子任务'}</p>
+      <p class="wb-tl-empty-title">${policy?.enabled ? '本会话已开启自主协作，等待主 Agent 研判与决策' : '本会话尚未触发协作子任务'}</p>
       <div class="wb-tl-empty-actions">
         <button type="button" class="btn-ink" data-collab-dispatch-preset="${dispatchPreset}"${dispatchDisabled ? ' disabled' : ''}>${esc(dispatchLabel)}</button>
       </div>
     </div>`;
   } else {
     const groupsHtml = roundNums.map(roundNum => {
-      const list = byRound.get(roundNum)!;
-      const nodesHtml = list.map((d, idx) => {
+      const list = entriesByRound.get(roundNum)!;
+      const roundDecCount = list.filter(e => e.kind === 'decision').length;
+      const roundDelCount = list.filter(e => e.kind === 'delegation' || Boolean(e.linked)).length;
+      const countSummary = roundDecCount > 0 && roundDelCount > 0
+        ? `${roundDecCount} 步决策 · ${roundDelCount} 项委派`
+        : roundDecCount > 0
+          ? `${roundDecCount} 步决策`
+          : `${roundDelCount} 项委派`;
+
+      const nodesHtml = list.map((entry, idx) => {
+        const isLast = idx === list.length - 1;
+        if (entry.kind === 'decision') {
+          const dec = entry.node;
+          const d = entry.linked;
+          const dotTone = d
+            ? statusToneClass(d)
+            : dec.stage === 'deliver'
+              ? 'is-ended'
+              : dec.stage === 'skip'
+                ? 'is-muted'
+                : 'is-accent';
+          const stageLabel = DECISION_STAGE_LABELS[dec.stage] ?? dec.stage;
+          const complexityHtml = dec.complexity
+            ? `<span class="wb-dec-complexity">${esc(COMPLEXITY_LABELS[dec.complexity])}</span>`
+            : '';
+          const rightMetaHtml = d
+            ? `<div class="wb-tl-card-right">
+                <span class="dlg-status-pill ${statusToneClass(d)}">${esc(d.task && gapIds.has(d.id) ? taskStatus(d) : delegationStatusLabel(d.status))}</span>
+                <span class="n wb-tl-elapsed" data-dlg-elapsed="${esc(d.id)}">${esc(formatDelegationElapsed(d, nowMs))}</span>
+              </div>`
+            : `<span class="n wb-dec-time">${esc(formatDecisionClock(dec.createdAt))}</span>`;
+          const choicesHtml = dec.agentChoices?.length
+            ? `<div class="wb-dec-choices" data-wb-dec-choices>${dec.agentChoices.map(c => {
+                const info = agentDisplay(agents, c.agentId, c.engine ?? '');
+                const chosen = c.selected !== false;
+                const modelMeta = c.model && c.model !== 'default'
+                  ? shortModelLabel(info.agent?.models ?? [], c.model, c.model)
+                  : '';
+                const subMeta = [modelMeta, c.role].filter(Boolean).join(' · ');
+                return `<div class="wb-dec-choice${chosen ? ' is-selected' : ' is-skipped'}">
+                  <div class="wb-dec-choice-head">
+                    <span class="agent-engine-mark ${agentEngineClass(info.engine)}" aria-hidden="true">${agentEngineIcon(info.engine)}</span>
+                    <strong class="wb-dec-choice-name">${esc(c.agentName || info.name)}</strong>
+                    ${subMeta ? `<span class="wb-dec-choice-meta n">${esc(subMeta)}</span>` : ''}
+                    <span class="wb-dec-choice-flag${chosen ? ' is-selected' : ''}">${chosen ? '选定' : '跳过'}</span>
+                  </div>
+                  <div class="wb-dec-choice-reason">${esc(c.reason)}</div>
+                </div>`;
+              }).join('')}</div>`
+            : '';
+          const evidenceHtml = dec.evidence?.length
+            ? `<div class="wb-dec-evidence" data-wb-dec-evidence>${dec.evidence.map(ev => `<span class="wb-dec-ev-tag n">${esc(ev)}</span>`).join('')}</div>`
+            : '';
+          const linkedFootHtml = d
+            ? `<div class="wb-dec-linked">${renderDelegationFoot(d)}</div>`
+            : '';
+          return `<div class="wb-tl-node wb-dec-node ${dotTone}" data-wb-dec-node="${esc(dec.id)}" data-wb-dec-stage="${esc(dec.stage)}"${d ? ` data-wb-tl-node="${esc(d.id)}"` : ''}>
+            <div class="wb-tl-axis">
+              <span class="wb-tl-dot ${dotTone}" aria-hidden="true"></span>
+              ${isLast ? '' : '<span class="wb-tl-line" aria-hidden="true"></span>'}
+            </div>
+            <div class="wb-dec-body">
+              <div class="wb-dec-head">
+                <div class="wb-dec-tags">
+                  <span class="wb-dec-stage${dec.source === 'model' ? ' is-model' : ''}">${esc(stageLabel)}</span>
+                  ${complexityHtml}
+                  ${d ? `<span class="dlg-pill ${d.mode === 'write' ? 'is-write' : 'is-readonly'}">${esc(delegationModeLabel(d.mode))}</span>` : ''}
+                </div>
+                ${rightMetaHtml}
+              </div>
+              <div class="wb-dec-title">${esc(dec.decision)}</div>
+              <p class="wb-dec-rationale">${esc(dec.rationale)}</p>
+              ${choicesHtml}
+              ${evidenceHtml}
+              ${linkedFootHtml}
+            </div>
+          </div>`;
+        }
+
+        const d = entry.delegation;
         const info = agentDisplay(agents, d.targetAgentId, d.targetEngine);
         const tone = statusToneClass(d);
-        const isLast = idx === list.length - 1;
         const elapsed = formatDelegationElapsed(d, nowMs);
-        const isActive = isActiveDelegationStatus(d.status);
-        const canDiff = d.changedFilesCount > 0 || Boolean(d.readonlyBreachFiles?.length);
-        const snippet = singleLineExcerpt(d.error || (isActive ? d.livePreview : d.conclusion) || delegationStatusLabel(d.status), 110);
-        // 子会话跑完≠已收口：结果卡在未处理完的发现上时，改用透视页同款任务状态，别再只写「已完成」。
         const statusText = d.task && gapIds.has(d.id) ? taskStatus(d) : delegationStatusLabel(d.status);
         return `<div class="wb-tl-node ${tone}" data-wb-tl-node="${esc(d.id)}">
           <div class="wb-tl-axis">
@@ -792,20 +947,14 @@ export function collaborationTimelineWorkbenchHtml(opts: {
               </div>
             </div>
             <div class="wb-tl-title">${esc(d.title)}</div>
-            ${executionHtml(d)}
-            <p class="wb-tl-snippet">${esc(snippet)}</p>
-            <div class="wb-tl-actions">
-              <button type="button" class="dlg-card-action" data-dlg-open="${esc(d.id)}">透视子会话 ${SVG_CHEV_RIGHT}</button>
-              ${canDiff ? `<button type="button" class="dlg-card-action" data-dlg-diff="${esc(d.id)}">改动（${d.changedFilesCount || d.readonlyBreachFiles?.length || 0}）${SVG_CHEV_RIGHT}</button>` : ''}
-              ${isActive && !d.task ? `<button type="button" class="dlg-card-action is-danger" data-dlg-cancel="${esc(d.id)}"${busy ? ' disabled' : ''}>取消</button>` : ''}
-            </div>
+            ${renderDelegationFoot(d)}
           </div>
         </div>`;
       }).join('');
       return `<section class="wb-tl-round" data-wb-tl-round="${roundNum}">
         <div class="wb-tl-round-head">
           <span class="wb-tl-round-badge n">第 ${roundNum} 轮</span>
-          <span class="wb-tl-round-count">${list.length} 项委派</span>
+          <span class="wb-tl-round-count">${esc(countSummary)}</span>
         </div>
         <div class="wb-tl-list">${nodesHtml}</div>
       </section>`;
@@ -826,9 +975,10 @@ export function collaborationTimelineWorkbenchHtml(opts: {
       <div class="wb-dlg-head-main">
         <div class="wb-dlg-title-row">
           ${modeSwitchHtml ? '' : `<span class="wb-tl-icon" aria-hidden="true">${ICONS.collab}</span>
-          <strong class="wb-dlg-title">协作链路</strong>`}
+          <strong class="wb-dlg-title">决策与协作链路</strong>`}
           <span class="dlg-status-pill ${readinessTone}">${esc(readinessLabel)}</span>
           <span class="dlg-pill is-muted">${esc(policy?.lifecycleMode === 'full_cycle' ? '全流程闭环' : strategyText)}</span>
+          ${decisions.length > 0 ? `<span class="dlg-pill is-muted n">${decisions.length} 步决策</span>` : ''}
           <span class="collab-dock-quota n">${used}/${limit}</span>
         </div>
         ${chainSummaryHtml}
@@ -843,7 +993,7 @@ export function collaborationTimelineWorkbenchHtml(opts: {
 }
 
 /**
- * B+C 融合：会话顶栏右侧常驻「协作脉冲胶囊」（点击展开右侧协作链路抽屉）。
+ * B+C 融合：会话顶栏右侧常驻「协作脉冲胶囊」（点击展开右侧自主决策与协作链路抽屉）。
  */
 export function sessionCollabHeaderPillHtml(opts: {
   collab: SessionCollaborationState | undefined;
@@ -853,7 +1003,8 @@ export function sessionCollabHeaderPillHtml(opts: {
   nowMs?: number;
 }): string {
   const { collab, agents, sessionRunning, timelineOpen, nowMs = Date.now() } = opts;
-  if (!collab || (!collab.policy.enabled && collab.delegations.length === 0)) return '';
+  const decisionsCount = collab?.decisions?.length ?? 0;
+  if (!collab || (!collab.policy.enabled && collab.delegations.length === 0 && decisionsCount === 0)) return '';
   const delegations = collab.delegations;
   const active = delegations.filter(d => isActiveDelegationStatus(d.status));
   const needsMe = Boolean(
@@ -903,6 +1054,10 @@ export function sessionCollabHeaderPillHtml(opts: {
     tone = 'is-done';
     dotHtml = `<span class="collab-pill-check" aria-hidden="true">${SVG_CHECK}</span>`;
     labelHtml = `<span>已协作 · ${delegations.length} 次</span>`;
+  } else if (decisionsCount > 0) {
+    tone = 'is-done';
+    dotHtml = `<span class="collab-pill-check" aria-hidden="true">${SVG_CHECK}</span>`;
+    labelHtml = `<span>决策链路 · ${decisionsCount} 步</span>`;
   } else if (sessionRunning) {
     tone = 'is-ready';
     dotHtml = '<span class="collab-pill-dot is-ready" aria-hidden="true"></span>';
@@ -913,7 +1068,7 @@ export function sessionCollabHeaderPillHtml(opts: {
     labelHtml = `<span>${esc(strategyShort)} · 未委派</span><span class="collab-pill-quota n">${used}/${limit}</span>`;
   }
 
-  return `<button type="button" class="session-collab-pill ${tone}${timelineOpen ? ' is-open' : ''}" data-collab-timeline-open aria-pressed="${timelineOpen ? 'true' : 'false'}" title="打开右侧协作链路总览">${dotHtml}${labelHtml}</button>`;
+  return `<button type="button" class="session-collab-pill ${tone}${timelineOpen ? ' is-open' : ''}" data-collab-timeline-open aria-pressed="${timelineOpen ? 'true' : 'false'}" title="打开右侧自主决策与协作链路">${dotHtml}${labelHtml}</button>`;
 }
 
 export interface SessionOverviewAnchorOptions {
@@ -1390,6 +1545,7 @@ export function delegationFeedCardsHtml(
   opts: {
     activeDelegationId?: string;
     expandedConclusionIds?: ReadonlySet<string>;
+    expandedActivityIds?: ReadonlySet<string>;
     busy?: boolean;
     nowMs?: number;
     renderMarkdown?: (md: string) => string;
@@ -1449,8 +1605,8 @@ export function delegationFeedCardsHtml(
     }
     if (d.status === 'failed' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed') {
       if (d.error) bodyHtml += `<p class="dlg-card-error">${esc(singleLineExcerpt(d.error, 180))}</p>`;
-    } else if (isActive && d.livePreview) {
-      bodyHtml += `<p class="dlg-card-preview">${esc(stripMarkdownForExcerpt(d.livePreview, 150))}</p>`;
+    } else if (isActive) {
+      bodyHtml += `<p class="dlg-card-preview" data-dlg-preview="${esc(d.id)}">${esc(stripMarkdownForExcerpt(d.livePreview, 150))}</p>`;
     } else if (d.conclusion) {
       const expanded = Boolean(opts.expandedConclusionIds?.has(d.id));
       const excerpt = verdictInfo?.summary || stripMarkdownForExcerpt(d.conclusion, 150);
@@ -1483,6 +1639,25 @@ export function delegationFeedCardsHtml(
       );
     }
 
+    const inspect = `<button type="button" class="dlg-inspect-btn"  data-dlg-open="${esc(d.id)}" aria-expanded="${isSelected}" title="${isSelected ? '收起透视' : '在右侧透视子任务详情'}"><span>${isSelected ? '收起透视' : '透视'}</span>${SVG_CHEV_RIGHT}</button>`;
+    const needsAttention = breachCount || d.startApprovalStatus === 'pending' || d.task?.hold || d.task?.stopping
+      || d.status === 'failed' || d.status === 'rate_limited' || d.status === 'stop_unconfirmed'
+      || d.readonlyVerification === 'unverifiable' || verdictInfo?.tone === 'is-warn' || d.error;
+    if (!needsAttention) {
+      return `<div class="dlg-card dlg-activity ${tone}${inGroup ? ' is-in-group' : ''}${isSelected ? ' is-selected' : ''}" data-dlg-card="${esc(d.id)}" data-dlg-status="${esc(d.status)}">
+        <details data-dlg-activity="${esc(d.id)}"${opts.expandedActivityIds?.has(d.id) ? ' open' : ''}>
+          <summary title="${esc(d.title)}">
+            <span class="agent-engine-mark ${agentEngineClass(info.engine)}" aria-hidden="true">${agentEngineIcon(info.engine)}</span>
+            <span class="dlg-activity-agent">${esc(info.name)}</span>
+            <span class="dlg-activity-title">${esc(d.title)}</span>
+            ${statusHtml}${SVG_CHEV_RIGHT}
+          </summary>
+          <div class="dlg-activity-detail"><span class="dlg-card-meta">${esc(modeText)} · <span data-dlg-elapsed="${esc(d.id)}">${esc(elapsed)}</span></span>${recheckHtml}
+            ${bodyHtml}${extraActions.length ? `<div class="dlg-card-foot">${extraActions.join('')}</div>` : ''}
+          </div>
+        </details>${inspect}
+      </div>`;
+    }
     return `<div class="dlg-card ${tone}${inGroup ? ' is-in-group' : ''}${isSelected ? ' is-selected' : ''}" data-dlg-card="${esc(d.id)}" data-dlg-status="${esc(d.status)}">
       <div class="dlg-card-head">
         <div class="dlg-card-who" title="${esc(d.title)}">
@@ -1493,7 +1668,7 @@ export function delegationFeedCardsHtml(
         <div class="dlg-card-right">
           ${statusHtml}
           <span class="dlg-card-elapsed n" data-dlg-elapsed="${esc(d.id)}">${esc(elapsed)}</span>
-          <button type="button" class="dlg-inspect-btn" data-dlg-open="${esc(d.id)}" aria-expanded="${isSelected}" title="${isSelected ? '收起透视' : '在右侧透视子任务详情'}"><span>${isSelected ? '收起透视' : '透视'}</span>${SVG_CHEV_RIGHT}</button>
+          ${inspect}
         </div>
       </div>
       ${bodyHtml}
@@ -1678,6 +1853,8 @@ export function delegationApprovalCardsHtml(
     rejectionDrafts?: ReadonlyMap<string, string>;
     decisionKeyFor?: (item: DelegationPendingApproval) => string;
     lockedKeys?: ReadonlySet<string>;
+    worktree?: (item: DelegationPendingApproval) => string | undefined;
+    startKey?: (item: DelegationPendingApproval) => string | undefined;
   } = {},
 ): string {
   if (!approvals || !approvals.length) return '';
@@ -1689,6 +1866,8 @@ export function delegationApprovalCardsHtml(
     const disabledAttr = busy ? ' disabled' : '';
     const info = agentDisplay(agents, item.targetAgentId, item.targetEngine);
     const attempt = item.childAttempt ?? 1;
+    const key = opts.startKey?.(item) ?? childRequestKey(item);
+    const turn = turnPermission(item.targetEngine, item);
     if (item.questions && item.questions.length > 0) {
       const stageApproval: StageApproval = {
         id: item.approvalId,
@@ -1705,38 +1884,35 @@ export function delegationApprovalCardsHtml(
           <span>子任务 ${esc(info.name)} · ${esc(item.title)} 向你提问</span>
           <button type="button" class="dlg-bubble-inspect" data-dlg-open="${esc(item.delegationId)}">在右侧透视 ›</button>
         </div>
-        ${questionCardHtml(stageApproval, info.name, opts.questionDrafts?.get(item.approvalId) ?? new Map(), {
-          disabledAttr,
+        ${questionCardHtml(stageApproval, info.name, opts.questionDrafts?.get(key) ?? new Map(), {
+          disabledAttr, requestKey: key,
           submitAttrs: `data-dlg-approve="allow" ${baseAttrs}`,
           skipAttrs: `data-dlg-approve="deny" ${baseAttrs}`,
         })}
       </div>`;
     }
-    const rejectionDraft = opts.rejectionDrafts?.get(item.approvalId) ?? '';
+    const rejectionDraft = opts.rejectionDrafts?.get(key) ?? '';
     const safetyHits = item.safetyHits ?? [];
     const hasSafetyRedline = safetyHits.length > 0;
-    const safetyTagsHtml = hasSafetyRedline
-      ? `<div class="dlg-safety-hits" data-dlg-safety-hits>${safetyHits.map(hit =>
-          `<div class="dlg-safety-hit" data-safety-code="${esc(hit.code)}"><span class="dlg-safety-tag">红线拦截 · ${esc(hit.label)}</span><span class="dlg-safety-reason">${esc(hit.reason)}</span></div>`,
-        ).join('')}</div>`
-      : '';
+    const safetyTagsHtml = safetyReasons(safetyHits);
     if (item.kind === 'write_delegation' || item.kind === 'delegation_start') {
-      return `<div class="dlg-bubble-approval is-safety-redline is-write-gate" data-approval-card="${esc(item.approvalId)}" data-dlg-bubble-approval="${esc(item.approvalId)}" data-dlg-write-gate="${esc(item.delegationId)}" data-child-stage-id="${esc(item.childStageId)}" data-child-attempt="${attempt}" data-dlg-id="${esc(item.delegationId)}"${keyAttr} role="alert">
+      return `<div class="dlg-bubble-approval is-safety-redline is-write-gate" data-request-key="${esc(key)}" data-approval-card="${esc(item.approvalId)}" data-dlg-bubble-approval="${esc(item.approvalId)}" data-dlg-write-gate="${esc(item.delegationId)}" data-child-stage-id="${esc(item.childStageId)}" data-child-attempt="${attempt}" data-dlg-id="${esc(item.delegationId)}"${keyAttr} role="alert">
         <div class="dlg-bubble-badge">
           <span class="agent-engine-mark ${agentEngineClass(info.engine)}" aria-hidden="true">${agentEngineIcon(info.engine)}</span>
           <span>主 Agent 请求委派 ${esc(info.name)} 直接修改工作区代码 · ${esc(item.title)}</span>
         </div>
         ${safetyTagsHtml}
         ${item.detail ? `<div class="dlg-bubble-body"><code class="dlg-bubble-detail">${esc(item.detail)}</code></div>` : ''}
-        <label class="sr" for="dlg-approval-msg-${esc(item.approvalId)}">拒绝说明</label>
-        <textarea id="dlg-approval-msg-${esc(item.approvalId)}" class="dlg-bubble-note" data-approval-message rows="2" maxlength="2000" placeholder="拒绝时说明原因（如：请你自己修改或改用只读校验）"${disabledAttr}>${esc(rejectionDraft)}</textarea>
+        ${approvalContext(opts.worktree?.(item), item.targetEngine, turn)}
+      <label class="sr" for="dlg-approval-msg-${esc(key)}">拒绝说明</label>
+        <textarea id="dlg-approval-msg-${esc(key)}" class="dlg-bubble-note" hidden data-approval-message rows="2" maxlength="2000" placeholder="拒绝时说明原因（如：请你自己修改或改用只读校验）"${disabledAttr}>${esc(rejectionDraft)}</textarea>
         <div class="dlg-bubble-actions">
           <button type="button" class="btn-grease" data-dlg-start-approve="allow" data-dlg-id="${esc(item.delegationId)}"${busy ? ' disabled' : ''}>批准并启动修改</button>
-          <button type="button" class="btn-line" data-dlg-start-approve="deny" data-dlg-id="${esc(item.delegationId)}"${busy ? ' disabled' : ''}>拒绝并说明</button>
+          <button type="button" class="btn-line" data-dlg-start-approve="deny" data-dlg-id="${esc(item.delegationId)}"${busy ? ' disabled' : ''}>拒绝并说明…</button>
         </div>
       </div>`;
     }
-    return `<div class="dlg-bubble-approval${hasSafetyRedline ? ' is-safety-redline' : ''}" data-approval-card="${esc(item.approvalId)}" data-dlg-bubble-approval="${esc(item.approvalId)}" data-child-stage-id="${esc(item.childStageId)}" data-child-attempt="${attempt}" data-dlg-id="${esc(item.delegationId)}"${keyAttr} role="alert">
+    return `<div class="dlg-bubble-approval${hasSafetyRedline ? ' is-safety-redline' : ''}" data-request-key="${esc(key)}" data-approval-card="${esc(item.approvalId)}" data-dlg-bubble-approval="${esc(item.approvalId)}" data-child-stage-id="${esc(item.childStageId)}" data-child-attempt="${attempt}" data-dlg-id="${esc(item.delegationId)}"${keyAttr} role="alert">
       <div class="dlg-bubble-badge">
         <span class="agent-engine-mark ${agentEngineClass(info.engine)}" aria-hidden="true">${agentEngineIcon(info.engine)}</span>
         <span>子任务 ${esc(info.name)} 等你批准 · ${esc(item.title)}</span>
@@ -1747,11 +1923,12 @@ export function delegationApprovalCardsHtml(
         <span class="dlg-bubble-tool">${esc(item.tool)}</span>
         ${item.detail ? `<code class="dlg-bubble-detail">${esc(item.detail)}</code>` : ''}
       </div>
-      <label class="sr" for="dlg-approval-msg-${esc(item.approvalId)}">拒绝说明</label>
-      <textarea id="dlg-approval-msg-${esc(item.approvalId)}" class="dlg-bubble-note" data-approval-message rows="2" maxlength="2000" placeholder="拒绝时说明原因"${disabledAttr}>${esc(rejectionDraft)}</textarea>
+      ${approvalContext(opts.worktree?.(item), item.targetEngine, turn)}
+      <label class="sr" for="dlg-approval-msg-${esc(key)}">拒绝说明</label>
+      <textarea id="dlg-approval-msg-${esc(key)}" class="dlg-bubble-note" hidden data-approval-message rows="2" maxlength="2000" placeholder="拒绝时说明原因"${disabledAttr}>${esc(rejectionDraft)}</textarea>
       <div class="dlg-bubble-actions">
-        <button type="button" class="btn-grease" data-dlg-approve="allow" data-approval-id="${esc(item.approvalId)}" data-child-stage-id="${esc(item.childStageId)}" data-child-attempt="${attempt}"${busy ? ' disabled' : ''}>允许这一次</button>
-        <button type="button" class="btn-line" data-dlg-approve="deny" data-approval-id="${esc(item.approvalId)}" data-child-stage-id="${esc(item.childStageId)}" data-child-attempt="${attempt}"${busy ? ' disabled' : ''}>拒绝并说明</button>
+        <button type="button" class="btn-grease" data-dlg-approve="allow" data-approval-id="${esc(item.approvalId)}" data-child-stage-id="${esc(item.childStageId)}" data-child-attempt="${attempt}"${busy ? ' disabled' : ''}>${permissionLabel(item.targetEngine, item)}</button>
+        <button type="button" class="btn-line" data-dlg-approve="deny" data-approval-id="${esc(item.approvalId)}" data-child-stage-id="${esc(item.childStageId)}" data-child-attempt="${attempt}"${busy ? ' disabled' : ''}>拒绝并说明…</button>
       </div>
     </div>`;
   }).join('');

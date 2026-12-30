@@ -113,7 +113,7 @@ ST-01～12 首版闭环（概览/对话/托管/直派/决定/受信检查/返工
 ## 2. 架构不变量与防漂移红线
 
 - 回环+管理员门禁，设备/远端 403 且 SSE 零泄漏；旧核心按能力位降级。
-- SQLite v77 留上游；v78～87 首版；v88～92 ST-13～17 学习/纠偏/容量/长期托管/跨端授权与单次消费。分代撤权不复活；自动动作均用 `actor:'steward'`、不写 `interventions`。
+- SQLite v77～78 留上游；v79～88 首版；v89～93 ST-13～17 学习/纠偏/容量/长期托管/跨端授权与单次消费。分代撤权不复活；自动动作均用 `actor:'steward'`、不写 `interventions`。
 - 暂停/收回不等锁；`UserPriority` 排除 `acceptedAt`；返工≤2 次且同失败止损；成果反馈用 `owner_kind:'result_feedback'`；代验需黑盒 `verified`、零主观项/纠偏拦截且保全 ≤48 KiB。
 - ST-09 服务端实算回归/`O_NOFOLLOW`；ST-10 首轮 `local_admin` nonce 围栏与墓碑；ST-11 `attention-key.ts` 分通道去重与降级。
 - ST-13 学习与 Dream 独立、断点游标、召回禁授权、墓碑防复活；ST-14 纠偏仅限托管项目、联动派发/代验、单目标隔离、人接手标 `skipped_human_owned`。

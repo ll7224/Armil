@@ -294,15 +294,14 @@ test('MA-01: Two-tier CliScanner scanFast (<100ms, zero spawn) and ACP v2->v1 fa
   assert.equal(ompFast?.hostAuthDetected, 'api-key');
   assert.deepEqual(ompFast?.suggestedCommand, [join(binDir, 'omp'), '--mode', 'rpc']);
 
-  // Empty config is not evidence of sign-in. Exercise the explicit local auth hint without a credential.
-  const empty = new CliScanner({ env: { PATH: binDir, HOME: homeDir }, platform: 'linux', includeMacAppBundles: false });
-  assert.equal(empty.scanFast().find(x => x.engine === 'omp')?.hostAuthDetected, 'none');
-  writeFileSync(join(homeDir, '.omp', 'settings.json'), JSON.stringify({ authenticated: true }));
+  // Without an API key, an empty settings file is not evidence of an OAuth login.
   const configOnlyScanner = new CliScanner({
     env: { PATH: binDir, HOME: homeDir },
     platform: 'linux',
     includeMacAppBundles: false,
   });
+  assert.equal(configOnlyScanner.scanFast().find(x => x.engine === 'omp')?.hostAuthDetected, 'none');
+  writeFileSync(join(homeDir, '.omp', 'settings.json'), JSON.stringify({ oauthAccount: { accountUuid: 'acct-1' } }));
   assert.equal(configOnlyScanner.scanFast().find(x => x.engine === 'omp')?.hostAuthDetected, 'oauth');
 
   // Tier 2 scanOne on dsh gets version

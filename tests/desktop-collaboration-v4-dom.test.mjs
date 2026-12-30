@@ -87,7 +87,9 @@ test('CollaborationPanel lifecycle page toggles full_cycle, scope, risk gate, de
   assert.equal(activePolicy.enabled, true);
   assert.equal(lifecycleLabel(activePolicy), '开启 · 仅本轮');
   const btnOn = settingsButtons(activePolicy, 'session', false, panel, [], false);
-  assert.ok(btnOn.includes('全流程闭环'));
+  assert.ok(btnOn.includes('自主协作'));
+  assert.ok(btnOn.includes('aria-pressed="true"'));
+  assert.ok(!btnOn.includes('data-cv-open="review"'), 'composer must expose only a single unified 自主协作 button');
 
   // Turn-scoped full_cycle must NOT leak into global defaults
   const snapTurn = defaultPolicySnapshot(activePolicy);

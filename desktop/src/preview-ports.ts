@@ -178,17 +178,19 @@ export function mergePreviewPorts(output: readonly PreviewPort[], local: readonl
 export class PreviewPorts {
   private key = '';
   private fields = new Map<string, FieldIndex>();
+  private readonly historyPorts = new Map<string, PreviewPort>();
   private rounds?: readonly SessionRound[];
   private ports: readonly PreviewPort[] = [];
 
   clear(): void {
     this.key = '';
     this.fields.clear();
+    this.historyPorts.clear();
     this.rounds = undefined;
     this.ports = [];
   }
 
-  update(scope: PreviewScope, rounds: readonly SessionRound[]): readonly PreviewPort[] {
+  update(scope: PreviewScope, rounds: readonly SessionRound[], tailOnly = false): readonly PreviewPort[] {
     const key = previewScopeKey(scope);
     if (this.key !== key) {
       this.clear();
@@ -197,14 +199,18 @@ export class PreviewPorts {
     if (this.rounds === rounds) return this.ports;
     const excluded = corePort(scope.coreUrl);
     const next = new Map<string, FieldIndex>();
-    const unique = new Map<string, PreviewPort>();
+    const tail = rounds.at(-1);
+    const reuseHistory = tailOnly && this.rounds && this.rounds.length === rounds.length && this.rounds.at(-1)?.number === tail?.number;
+    if (!reuseHistory) this.historyPorts.clear();
+    let unique = this.historyPorts;
     const add = (id: string, text?: string) => {
       if (!text) return;
       const field = indexField(text, this.fields.get(id), excluded);
-      next.set(id, field);
+      if (unique !== this.historyPorts) next.set(id, field);
       collect(field, unique);
     };
-    for (const round of rounds) {
+    for (const round of reuseHistory && tail ? [tail] : rounds) {
+      if (round === tail) unique = new Map(this.historyPorts);
       for (const step of round.steps) {
         if (step.kind === 'reasoning') continue;
         const id = round.number + ':' + step.id;

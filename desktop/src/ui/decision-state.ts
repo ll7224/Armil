@@ -133,11 +133,15 @@ export class DecisionStateStore {
     if (notify) this.emit();
   }
 
-  setRejectionExpanded(key: string, expanded: boolean): void {
+  setRejectionExpanded(key: string, expanded: boolean, notify = true): void {
     const prev = this.drafts.get(key) ?? {};
     if (Boolean(prev.rejectionExpanded) === expanded) return;
     this.drafts.set(key, { ...prev, rejectionExpanded: expanded });
-    this.emit();
+    if (notify) this.emit();
+  }
+
+  clearDraft(key: string, notify = true): void {
+    if (this.drafts.delete(key) && notify) this.emit();
   }
 
   hasQuestionDrafts(key: string): boolean {

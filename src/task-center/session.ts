@@ -7,6 +7,24 @@ export const SESSION_STATUS_PROMPT = '停下来时最后一行写 `状态：完�
 /** Codex 线程级 developerInstructions 使用的状态约定：允许目标模式下持续自主续跑，不在单轮结束时过早放弃目标。 */
 export const CODEX_THREAD_STATUS_PROMPT = `${SESSION_STATUS_PROMPT} 若当前线程处于活跃目标模式（Goal Mode），仅在目标完成、暂停或受阻停下时输出状态行，不要因单轮结束而提前放弃目标。`;
 export type SessionState = 'running' | 'question' | 'review' | 'waiting' | 'interrupted' | 'elsewhere' | 'accepted';
+
+/**
+ * 会话是否停下来等人：这一轮已结束，没有待送达输入、待审批或会自动续跑的目标。
+ * 只用于判断是否占并发名额；用过后台 Bash 的会话也算空闲（能否休眠另看 parkBlockReason）。
+ */
+export function isSessionIdle(view: {
+  state: SessionState;
+  pendingInputs: readonly unknown[];
+  approvals: ReadonlyArray<{ status: string }>;
+  goal?: Pick<SessionGoalState, 'status'>;
+}): boolean {
+  return ['review', 'question', 'waiting', 'interrupted'].includes(view.state)
+    && view.pendingInputs.length === 0
+    && !view.approvals.some(approval => approval.status === 'pending')
+    && view.goal?.status !== 'active'
+    && view.goal?.status !== 'cancelling';
+}
+
 export type SessionStepKind = 'text' | 'reasoning' | 'read' | 'search' | 'edit' | 'command' | 'compact' | 'goal_check' | 'other';
 export type SessionFaultKind = 'network' | 'auth' | 'quota' | 'client_not_allowed' | 'forbidden' | 'model_unavailable' | 'user_cancelled' | 'process_fatal';
 

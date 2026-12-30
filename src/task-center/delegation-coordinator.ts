@@ -40,6 +40,7 @@ import {
   isActiveDelegationStatus,
   isTerminalDelegationStatus,
   normalizeCollaborationPolicy,
+  type CollaborationAgentChoice,
   type DelegationBlockedReason,
   type DelegationChainState,
   type DelegationExecution,
@@ -56,6 +57,7 @@ import {
   type CallbackDelegationItem,
 } from './delegation-briefing.js';
 import {
+  DecisionIpcSchema,
   ensureCollabDir,
   ReceiptSchema,
   FileBoxHostWatcher,
@@ -1124,8 +1126,7 @@ export class DelegationCoordinator {
     }
     const chainId = `ch_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`;
     this.store.ensureDelegationChain(chainId, parentWorkItemId, policy.maxDelegationsPerChain, directive, binding);
-    const shouldCreateLifecycle = (policy.lifecycleMode === 'full_cycle' && !isL0FastPath && routingDecision?.tier !== 'L0')
-      || (routingDecision?.tier === 'L3');
+    const shouldCreateLifecycle = policy.lifecycleMode === 'full_cycle' && !isL0FastPath && routingDecision?.tier !== 'L0';
     if (shouldCreateLifecycle) {
       this.store.upsertCollaborationLifecycle(parentWorkItemId, {
         chainId,
@@ -1254,16 +1255,53 @@ export class DelegationCoordinator {
     }
 
     if (req.action === 'agents') {
+      const ctx = this.runtime.getParentContext(parentWorkItemId);
       const allowed = this.resolveAllowedAgents(parentWorkItemId).filter(a => policy.version !== 3 || policy.processEnabled || policy.reviewers?.some(r => r.agentId === a.id));
+      const allRoutes = this.routesForParent(parentWorkItemId).filter(r => !r.unavailable && allowedRoute(policy, r));
+      const rawStats = this.brainStore ? this.brainStore.listRouteStats(parent.projectId) : [];
+      const nowMs = this.now();
+      const currentChainId = this.activeChains.get(parentWorkItemId) ?? this.store.getLatestDelegationChain(parentWorkItemId)?.chainId;
+      const currentChain = currentChainId ? this.store.getDelegationChain(currentChainId) : undefined;
       const agents = allowed.map(a => {
         const matchedIdx = policy.reviewers?.findIndex(r => r.agentId === a.id) ?? -1;
         const matchedSpec = matchedIdx >= 0 ? policy.reviewers?.[matchedIdx] : undefined;
+        const agentRoutes = allRoutes.filter(r => r.agentId === a.id);
+        const seenModelKeys = new Set<string>();
+        const availableRoutes = agentRoutes
+          .filter(r => {
+            const k = `${r.model || ''}::${r.effort || ''}`;
+            if (seenModelKeys.has(k)) return false;
+            seenModelKeys.add(k);
+            return true;
+          })
+          .slice(0, 6)
+          .map(r => ({
+            ...(r.model ? { model: r.model } : {}),
+            ...(r.effort ? { effort: r.effort } : {}),
+            ...(r.routeLabel ? { routeLabel: r.routeLabel } : {}),
+          }));
+        const engineStats = rawStats
+          .filter(s => s.engine === a.engine)
+          .sort((x, y) => Number(y.scope === 'project') - Number(x.scope === 'project') || y.sampleCount - x.sampleCount);
+        const primaryStat = engineStats.find(s => !a.model || s.model === a.model) ?? engineStats[0];
+        const coolingDown = engineStats.some(s => s.cooldownUntil && Date.parse(s.cooldownUntil) > nowMs);
         return {
           id: a.id,
           name: a.name,
           engine: a.engine,
+          isCurrentParent: ctx?.parentAgentId === a.id,
           ...(a.model ? { defaultModel: a.model } : {}),
           permissionMode: a.permissionMode,
+          ...(availableRoutes.length > 0 ? { availableRoutes } : {}),
+          ...(primaryStat ? {
+            stats: {
+              samples: primaryStat.sampleCount,
+              reliability: Math.round(primaryStat.ewmaReliability * 100) / 100,
+              hitRate: Math.round(primaryStat.ewmaHitRate * 100) / 100,
+              latencyMs: Math.round(primaryStat.ewmaLatencyMs),
+              coolingDown,
+            },
+          } : coolingDown ? { stats: { samples: 0, reliability: 1, hitRate: 0, latencyMs: 0, coolingDown: true } } : {}),
           ...(matchedSpec ? {
             preferredRole: matchedSpec.focus || (matchedIdx === 0 ? 'primary_reviewer' : `reviewer_${matchedIdx + 1}`),
             ...(matchedSpec.model ? { preferredModel: matchedSpec.model } : {}),
@@ -1271,10 +1309,19 @@ export class DelegationCoordinator {
           } : {}),
         };
       });
+      const parentAgent = ctx ? this.runtime.listAgents(parent.projectId).find(a => a.id === ctx.parentAgentId) : undefined;
       return {
         ok: true,
         data: {
           agents,
+          context: {
+            ...(ctx?.parentAgentId ? { parentAgentId: ctx.parentAgentId } : {}),
+            ...(parentAgent?.engine ? { parentEngine: parentAgent.engine } : {}),
+            ...(ctx?.parentRoundNumber ? { currentRoundNumber: ctx.parentRoundNumber } : {}),
+            activeChainUsed: currentChain?.usedCount ?? 0,
+            activeChainLimit: currentChain?.maxLimit ?? policy.maxDelegationsPerChain,
+            ...(currentChain?.directive?.routing?.tier ? { routingTier: currentChain.directive.routing.tier } : {}),
+          },
           policy: {
             strategy: policy.strategy,
             ...(policy.strategyScope ? { strategyScope: policy.strategyScope } : {}),
@@ -1283,6 +1330,10 @@ export class DelegationCoordinator {
           },
         },
       };
+    }
+
+    if (req.action === 'decide') {
+      return this.handleDecideIpc(parent, req.params);
     }
 
     if (req.action === 'status') {
@@ -1335,6 +1386,60 @@ export class DelegationCoordinator {
     }
 
     return { ok: false, code: 'UNKNOWN_ACTION', error: `不支持的协作动作：${String(req.action)}` };
+  }
+
+  private handleDecideIpc(
+    parent: WorkItem,
+    rawParams: unknown,
+  ): Omit<DelegationIpcResponse, 'requestId'> {
+    const parsed = DecisionIpcSchema.safeParse(rawParams);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'INVALID_DECISION',
+        error: `决策参数校验失败：${parsed.error.issues[0]?.message ?? '请提供 stage、decision 与 rationale'}`,
+      };
+    }
+    const ctx = this.runtime.getParentContext(parent.id);
+    const chainId = this.currentChainId(parent.id);
+    const roundNumber = ctx?.parentRoundNumber ?? 1;
+    const allAgents = this.runtime.listAgents(parent.projectId);
+    const enrichedChoices: CollaborationAgentChoice[] | undefined = parsed.data.agentChoices?.map(c => {
+      const matched = allAgents.find(a => a.id === c.agentId || a.engine === c.agentId);
+      return {
+        agentId: matched?.id ?? c.agentId,
+        agentName: c.agentName ?? matched?.name,
+        engine: c.engine ?? matched?.engine,
+        model: c.model ?? matched?.model,
+        ...(c.role ? { role: c.role } : {}),
+        reason: c.reason,
+        selected: c.selected ?? true,
+      };
+    });
+    const saved = this.store.appendCollaborationDecision({
+      chainId,
+      parentWorkItemId: parent.id,
+      roundNumber,
+      stage: parsed.data.stage,
+      decision: parsed.data.decision,
+      ...(parsed.data.complexity ? { complexity: parsed.data.complexity } : {}),
+      rationale: parsed.data.rationale,
+      ...(enrichedChoices?.length ? { agentChoices: enrichedChoices } : {}),
+      ...(parsed.data.evidence?.length ? { evidence: parsed.data.evidence } : {}),
+      ...(parsed.data.delegationId ? { delegationId: parsed.data.delegationId } : {}),
+      source: 'model',
+    });
+    if (ctx) this.runtime.notifyParentChanged(parent.id, ctx.parentStageId);
+    return {
+      ok: true,
+      data: { decision: saved },
+    };
+  }
+
+  private tryAutoAppendDecision(input: Parameters<TaskStore['appendCollaborationDecision']>[0]): void {
+    try {
+      this.store.appendCollaborationDecision({ ...input, source: 'auto' });
+    } catch { /* best-effort: never fail primary collaboration flow */ }
   }
 
   private handlePlanIpc(
@@ -1408,6 +1513,20 @@ export class DelegationCoordinator {
       plan,
       updatedAt: nowIso,
     }, `agent:${ctx.parentAgentId}`);
+    this.tryAutoAppendDecision({
+      chainId,
+      parentWorkItemId: parent.id,
+      roundNumber: ctx.parentRoundNumber,
+      stage: 'plan',
+      decision: `提交执行方案 v${plan.version}：${plan.goalSummary.slice(0, 120)}`,
+      complexity: plan.riskLevel === 'high' ? 'complex' : plan.riskLevel === 'medium' ? 'moderate' : 'simple',
+      rationale: plan.architectureSummary?.trim() || `拆解为 ${plan.subtasks.length} 项子任务（风险等级：${plan.riskLevel}）`,
+      evidence: [
+        `${plan.subtasks.length} 项子任务`,
+        ...plan.affectedAreas.slice(0, 4),
+        ...(plan.escalationReasons.length ? [`门控提示：${plan.escalationReasons[0]}`] : []),
+      ],
+    });
     this.runtime.notifyParentChanged(parent.id, ctx.parentStageId);
     const isPendingUser = gate.approvalStatus === 'pending_user';
     return {
@@ -1606,6 +1725,18 @@ export class DelegationCoordinator {
       deliveryReport,
       updatedAt: nowIso,
     }, `agent:${ctx.parentAgentId}`);
+    this.tryAutoAppendDecision({
+      chainId,
+      parentWorkItemId: parent.id,
+      roundNumber: ctx.parentRoundNumber,
+      stage: 'deliver',
+      decision: '闭环验证通过并完成交付',
+      rationale: parsed.data.summary.slice(0, 400),
+      evidence: [
+        ...testCommands.slice(0, 5).map(t => `${t.passed ? '✓' : '✗'} ${t.command}`),
+        ...(verificationWaiverReason ? [`免测依据：${verificationWaiverReason.slice(0, 80)}`] : []),
+      ],
+    });
     // P2-3：交付完成后即时尝试回收单轮全流程策略（运行中轮次安全跳过，待停轮 onParentRoundSettled 兜底回收）
     this.maybeRevertTurnScopedStrategy(parent.id);
     this.runtime.notifyParentChanged(parent.id, ctx.parentStageId);
@@ -1795,6 +1926,21 @@ export class DelegationCoordinator {
         });
         await this.launchChild(continuedRes.delegation, ctx.worktree, prompt, true);
       }
+      if (continuedRes.continued) {
+        this.tryAutoAppendDecision({
+          chainId,
+          parentWorkItemId: parent.id,
+          roundNumber: ctx.parentRoundNumber,
+          stage: 'execute',
+          decision: `复检续接：${continuedRes.delegation.title}（第 ${continuedRes.delegation.continuedFromRun} 次）`,
+          rationale: (evidence || task).slice(0, 300),
+          delegationId: continuedRes.delegation.id,
+          evidence: [
+            ...(continuedRes.delegation.focusFiles?.slice(0, 4) ?? []),
+            ...(evidence ? [`新增证据：${evidence.slice(0, 80)}`] : []),
+          ],
+        });
+      }
       this.runtime.notifyParentChanged(parent.id, ctx.parentStageId);
       return {
         ok: true,
@@ -1952,6 +2098,31 @@ export class DelegationCoordinator {
 
     if (createdRes.created && createdRes.delegation.startApprovalStatus !== 'pending') {
       await this.launchChild(createdRes.delegation, ctx.worktree, childGoalPrompt, false);
+    }
+    if (createdRes.created) {
+      const choiceReason = triggerReason || params.intent?.trim() || task.split('\n')[0].slice(0, 160);
+      this.tryAutoAppendDecision({
+        chainId,
+        parentWorkItemId: parent.id,
+        roundNumber: ctx.parentRoundNumber,
+        stage: 'delegate',
+        decision: `委派 ${target.name}：${title}`,
+        rationale: triggerReason || params.intent?.trim() || task.slice(0, 300),
+        agentChoices: [{
+          agentId: target.id,
+          agentName: target.name,
+          engine: target.engine,
+          ...(resolvedModel || target.model ? { model: resolvedModel ?? target.model } : {}),
+          role: mode === 'write' ? '可写执行' : '只读校验',
+          reason: choiceReason,
+          selected: true,
+        }],
+        evidence: [
+          ...(focusFiles?.slice(0, 4) ?? []),
+          ...(params.expected?.trim() ? [`预期：${params.expected.trim().slice(0, 80)}`] : []),
+        ],
+        delegationId: createdRes.delegation.id,
+      });
     }
     this.runtime.notifyParentChanged(parent.id, ctx.parentStageId);
 
@@ -3086,8 +3257,22 @@ export class DelegationCoordinator {
   async reconcileOnStartup(): Promise<void> {
     const parentsToCheck = new Set<string>();
     const seenIds = new Set<string>();
+    // 主进程可能在切档成功、子任务镜像尚未更新之间退出。先按父会话对齐数据库，
+    // 工具请求仍由执行器追平撤回/停轮日志后重评，不能在这里抢答。
+    const active = this.store.listActiveDelegations();
+    const modes = new Map<string, UnifiedCockpitPermissionMode | undefined>();
+    const updated = new Map<string, DelegationRecord>();
+    for (const d of active) {
+      const parentId = d.parentWorkItemId;
+      if (updated.has(d.id)) continue;
+      if (!modes.has(parentId)) modes.set(parentId, this.runtime.getParentContext(parentId)?.parentPermissionMode);
+      const mode = modes.get(parentId);
+      if (mode && d.effectivePermissionMode !== mode) {
+        for (const child of this.store.syncChildDelegationsPermissionMode(parentId, mode)) updated.set(child.id, child);
+      }
+    }
     const candidates = [
-      ...this.store.listActiveDelegations(),
+      ...active.map(d => updated.get(d.id) ?? d),
       ...this.store.listUndeliveredDelegations(),
     ].filter(d => {
       if (seenIds.has(d.id)) return false;
@@ -3383,6 +3568,7 @@ export class DelegationCoordinator {
       ? this.buildChainSummary(parentWorkItemId, summaryChainId, { chain: summaryChainId === chain?.chainId ? chain : undefined, delegations })
       : undefined;
     const lifecycle = chain ? this.store.getCollaborationLifecycle(chain.chainId) : undefined;
+    const decisions = this.store.listCollaborationDecisions(parentWorkItemId);
     const delivery = assessDelivery(policy, chain, delegations, lifecycle ? { lifecycle } : undefined);
 
     return {
@@ -3397,6 +3583,7 @@ export class DelegationCoordinator {
       ...(block.blockedDelegationIds?.length ? { blockedDelegationIds: block.blockedDelegationIds } : {}),
       ...(pendingApprovals.length > 0 ? { pendingApprovals } : {}),
       delegations: enrichedDelegations,
+      ...(decisions.length > 0 ? { decisions } : {}),
       ...(lifecycle ? { lifecycle } : {}),
       ...(chain?.directive?.routing ? { lastRouting: chain.directive.routing } : {}),
       deliveryGap: delivery.gap,

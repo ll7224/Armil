@@ -12,13 +12,19 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { filterCollabToolsForTier, type CollabTier } from './collab-router.js';
 import type { DeliverIpcParams, PlanStepIpcParams, PlanSubmitIpcParams } from './collaboration-v4.js';
-import { sendFileBoxRequest, type DelegationIpcDelegateParams, type DelegationReceipt, type FileBoxClientOptions } from './delegation-ipc.js';
+import {
+  sendFileBoxRequest,
+  type DecisionIpcParams,
+  type DelegationIpcDelegateParams,
+  type DelegationReceipt,
+  type FileBoxClientOptions,
+} from './delegation-ipc.js';
 import type { AcpMcpStdioServerSpec } from './engines/drivers/acp-driver.js';
 
 export const COLLAB_MCP_SERVER_NAME = 'armil-collab';
 
 export interface CollabMcpToolDefinition {
-  name: 'collab_agents' | 'collab_delegate' | 'collab_continue' | 'collab_status' | 'collab_receipt' | 'collab_plan' | 'collab_plan_step' | 'collab_deliver';
+  name: 'collab_agents' | 'collab_delegate' | 'collab_continue' | 'collab_status' | 'collab_decide' | 'collab_receipt' | 'collab_plan' | 'collab_plan_step' | 'collab_deliver';
   description: string;
   inputSchema: Record<string, unknown>;
 }
@@ -26,7 +32,7 @@ export interface CollabMcpToolDefinition {
 export const COLLAB_MCP_TOOLS: readonly CollabMcpToolDefinition[] = [
   {
     name: 'collab_agents',
-    description: '列出当前会话可委派的本地协作 Agent 列表、协议、安全防护等级及默认角色偏好。',
+    description: '列出当前会话可委派的本地协作 Agent 能力画像（引擎、默认与可用模型、权限、历史可靠性/命中率/冷却状态及复核偏好），作为主 Agent 自主选人与分工的真实依据。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
@@ -74,6 +80,40 @@ export const COLLAB_MCP_TOOLS: readonly CollabMcpToolDefinition[] = [
       type: 'object',
       properties: { delegationId: { type: 'string' } },
       additionalProperties: false,
+    },
+  },
+  {
+    name: 'collab_decide',
+    description: '记录主 Agent 的自主决策节点（任务复杂度研判、为何独立直通或拆解协作、为何选择某本地 Agent 及具体依据），立即落盘并实时渲染到右侧协作决策链路图，绝不阻塞执行。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['stage', 'decision', 'rationale'],
+      properties: {
+        stage: { type: 'string', enum: ['assess', 'plan', 'delegate', 'execute', 'verify', 'deliver', 'skip'], description: '决策阶段：assess 研判 / plan 方案 / delegate 选人委派 / execute 执行调整 / verify 验证决策 / deliver 闭环收口 / skip 独立直通' },
+        decision: { type: 'string', description: '一句话决策结论' },
+        rationale: { type: 'string', description: '做出该决策的具体依据（任务难易、改动风险、本地 Agent 能力与历史表现等）' },
+        complexity: { type: 'string', enum: ['simple', 'moderate', 'complex'], description: '主模型自主判定的任务复杂度（可选）' },
+        agentChoices: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['agentId', 'reason'],
+            properties: {
+              agentId: { type: 'string' },
+              agentName: { type: 'string' },
+              engine: { type: 'string' },
+              model: { type: 'string' },
+              role: { type: 'string' },
+              reason: { type: 'string' },
+              selected: { type: 'boolean' },
+            },
+          },
+        },
+        evidence: { type: 'array', items: { type: 'string' }, description: '支撑依据标签（如涉及文件、测试命令、Agent 统计指标等）' },
+        delegationId: { type: 'string', description: '可选关联的子任务 delegationId' },
+      },
     },
   },
   {
@@ -305,6 +345,8 @@ export async function handleCollabMcpRpcRequest(
     } else if (toolName === 'collab_status') {
       const delegationId = typeof args.delegationId === 'string' && args.delegationId.trim() ? args.delegationId.trim() : undefined;
       ipcRes = await sendFileBoxRequest(client, 'status', delegationId ? { delegationId } : undefined);
+    } else if (toolName === 'collab_decide') {
+      ipcRes = await sendFileBoxRequest(client, 'decide', args as DecisionIpcParams);
     } else if (toolName === 'collab_receipt') {
       ipcRes = await sendFileBoxRequest(client, 'receipt', args as DelegationReceipt);
     } else if (toolName === 'collab_plan') {

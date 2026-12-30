@@ -170,6 +170,41 @@ interface ResolvedOAuthIdentity {
   routeLabel?: string;
 }
 
+/** 登录与单轮反思使用同一套账号指纹；只返回脱敏身份，不暴露原始凭据。 */
+export function codexLoginIdentity(accountDir: string): ResolvedOAuthIdentity {
+  try {
+    const parsed = JSON.parse(readFileSync(join(accountDir, 'auth.json'), 'utf8')) as {
+      tokens?: { id_token?: string; account_id?: string; access_token?: string };
+      id_token?: string;
+      account_id?: string;
+      OPENAI_API_KEY?: string;
+    };
+    const idToken = parsed?.tokens?.id_token ?? parsed?.id_token;
+    const claims = decodeJwtPayload(idToken);
+    const email = typeof claims?.email === 'string' ? claims.email : undefined;
+    const sub = typeof claims?.sub === 'string' ? claims.sub : (parsed?.tokens?.account_id ?? parsed?.account_id);
+    const accountKey = sub ? `sub:${sha256Prefix(sub)}` : email ? `email:${sha256Prefix(email.toLowerCase())}` : undefined;
+    return {
+      ...(accountKey ? { accountKey } : {}),
+      ...(maskEmail(email) ? { accountLabel: maskEmail(email) } : {}),
+      routeLabel: 'ChatGPT',
+    };
+  } catch { /* ignore */ }
+  return { routeLabel: 'ChatGPT' };
+}
+
+export function claudeLoginIdentity(parsed: { email?: unknown; accountUuid?: unknown; subscriptionType?: unknown }): ResolvedOAuthIdentity {
+  const email = typeof parsed?.email === 'string' && parsed.email.trim() ? parsed.email.trim() : undefined;
+  const uuid = typeof parsed?.accountUuid === 'string' && parsed.accountUuid.trim() ? parsed.accountUuid.trim() : undefined;
+  const sub = typeof parsed?.subscriptionType === 'string' && parsed.subscriptionType.trim() ? parsed.subscriptionType.trim() : undefined;
+  const accountKey = uuid ? `sub:${sha256Prefix(uuid)}` : email ? `email:${sha256Prefix(email.toLowerCase())}` : undefined;
+  return {
+    ...(accountKey ? { accountKey } : {}),
+    ...(maskEmail(email) ? { accountLabel: maskEmail(email) } : {}),
+    routeLabel: sub ? `Claude ${sub}` : 'Claude 官方直连',
+  };
+}
+
 async function resolvePostLoginIdentity(
   engine: SessionModelEngine,
   accountDir: string,
@@ -191,27 +226,7 @@ async function resolvePostLoginIdentity(
     return { routeLabel: 'Antigravity' };
   }
 
-  if (engine === 'codex') {
-    try {
-      const parsed = JSON.parse(readFileSync(join(accountDir, 'auth.json'), 'utf8')) as {
-        tokens?: { id_token?: string; account_id?: string; access_token?: string };
-        id_token?: string;
-        account_id?: string;
-        OPENAI_API_KEY?: string;
-      };
-      const idToken = parsed?.tokens?.id_token ?? parsed?.id_token;
-      const claims = decodeJwtPayload(idToken);
-      const email = typeof claims?.email === 'string' ? claims.email : undefined;
-      const sub = typeof claims?.sub === 'string' ? claims.sub : (parsed?.tokens?.account_id ?? parsed?.account_id);
-      const accountKey = sub ? `sub:${sha256Prefix(sub)}` : email ? `email:${sha256Prefix(email.toLowerCase())}` : undefined;
-      return {
-        ...(accountKey ? { accountKey } : {}),
-        ...(maskEmail(email) ? { accountLabel: maskEmail(email) } : {}),
-        routeLabel: 'ChatGPT',
-      };
-    } catch { /* ignore */ }
-    return { routeLabel: 'ChatGPT' };
-  }
+  if (engine === 'codex') return codexLoginIdentity(accountDir);
 
   // claude-code: call `claude auth status --json` inside isolated CLAUDE_CONFIG_DIR
   const base = baseBinaryForLogin('claude-code', baseCommand);
@@ -222,23 +237,7 @@ async function resolvePostLoginIdentity(
       encoding: 'utf8',
       maxBuffer: 128 * 1024,
     });
-    const parsed = JSON.parse(stdout.trim()) as {
-      email?: unknown;
-      accountUuid?: unknown;
-      orgUuid?: unknown;
-      subscriptionType?: unknown;
-      authMethod?: unknown;
-      loggedIn?: unknown;
-    };
-    const email = typeof parsed?.email === 'string' && parsed.email.trim() ? parsed.email.trim() : undefined;
-    const uuid = typeof parsed?.accountUuid === 'string' && parsed.accountUuid.trim() ? parsed.accountUuid.trim() : undefined;
-    const sub = typeof parsed?.subscriptionType === 'string' && parsed.subscriptionType.trim() ? parsed.subscriptionType.trim() : undefined;
-    const accountKey = uuid ? `sub:${sha256Prefix(uuid)}` : email ? `email:${sha256Prefix(email.toLowerCase())}` : undefined;
-    return {
-      ...(accountKey ? { accountKey } : {}),
-      ...(maskEmail(email) ? { accountLabel: maskEmail(email) } : {}),
-      routeLabel: sub ? `Claude ${sub}` : 'Claude 官方直连',
-    };
+    return claudeLoginIdentity(JSON.parse(stdout.trim()));
   } catch {
     return { routeLabel: 'Claude 官方直连' };
   }

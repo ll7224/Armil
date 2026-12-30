@@ -157,3 +157,26 @@ test('leaving the cockpit while its final core check is pending cancels the term
   await until(() => !h.app.busy);
   assert.equal(h.launches.length, 0);
 });
+
+test('external Codex takeover renders passive takeover banner without terminal buttons and disables composer with external placeholder', async t => {
+  const h = await harness(t, { engine: 'codex', elsewhere: true });
+  h.item.session.handoff = {
+    at: '2026-11-21T01:05:00.000Z',
+    mode: 'now',
+    command: 'codex resume session-123',
+    source: 'external',
+  };
+  h.item.session.resume = { available: false, reason: '会话正在外部 Codex 中打开，关闭后再接回来' };
+  await h.app.refresh();
+  const recovery = h.root.querySelector('.session-recovery');
+  assert.ok(recovery, 'external takeover must render recovery banner');
+  assert.equal(recovery.dataset.elsewhereSource, 'external');
+  assert.match(recovery.textContent, /已在外部 Codex 接管/);
+  assert.match(recovery.textContent, /外部新增对话会自动同步到这里/);
+  assert.match(recovery.textContent, /会话正在外部 Codex 中打开，关闭后再接回来/);
+  assert.equal(h.root.querySelector('[data-session-terminal]'), null, 'passive Codex takeover must not show open-terminal button');
+  assert.equal(h.root.querySelector('[data-session-copy-command]'), null, 'passive Codex takeover must not show copy-command button');
+  assert.equal(h.root.querySelector('[data-session-resume]'), null, 'resume button stays hidden while external writer holds the lock');
+  assert.equal(h.root.querySelector('[name="input"]').disabled, true);
+  assert.match(h.root.querySelector('[data-composer-editor="session"]').dataset.placeholder, /会话正在外部 Codex 中打开/);
+});

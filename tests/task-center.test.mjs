@@ -664,6 +664,47 @@ test('project and global concurrency limits both hold', async t => {
   assert.equal(tight.peak.get('*'), 2);
 });
 
+test('a run waiting for a person frees its project, agent and global slots, then counts again when it resumes', async t => {
+  const { db } = openDatabase(tempDbPath(t));
+  t.after(() => db.close());
+  const store = new TaskStore(db);
+  const oneSlotAgent = new AgentRegistry([{
+    id: 'worker', role: '单并发测试员', capabilities: ['classify', 'test', 'report'], engine: 'claude-code', provider: 'anthropic',
+    model: 'claude-test', skills: [], projects: [project.id], maxConcurrency: 1,
+  }], [{ ...project, models: {} }]);
+  const executor = gatedExecutor();
+  const idle = new Map();
+  const run = executor.run;
+  executor.run = execution => { idle.set(execution.workItem.id, execution.onIdleChange); return run(execution); };
+  const runner = new TaskScheduler(store, executor, [project], { agents: oneSlotAgent, owner: 'core', leaseMs, pollIntervalMs: 60_000, globalConcurrency: 1 });
+  const [first, second, third] = ['一', '二', '三'].map(title => publish(store, project.id, title));
+  const status = item => store.listStageTasks(item.id)[0].status;
+  const settle = () => new Promise(resolve => setTimeout(resolve, 20));
+  t.after(() => runner.stop());
+
+  runner.start();
+  await settle();
+  assert.deepEqual([first, second, third].map(status), ['claimed', 'ready', 'ready']);
+
+  // 轮询间隔是一分钟：能马上补位说明是让出名额触发的
+  idle.get(first.id)(true);
+  idle.get(first.id)(true);
+  await settle();
+  assert.deepEqual([first, second, third].map(status), ['claimed', 'claimed', 'ready'], '只多放一个，重复上报不重复让名额');
+  assert.equal(runner.running.length, 2, '空闲会话仍被认领');
+  assert.equal(runner.activeRuns.length, 1);
+
+  // 空闲会话收到消息直接继续，不排队；之后要等两个都让出名额才放新的
+  idle.get(first.id)(false);
+  assert.equal(runner.activeRuns.length, 2, '允许短暂超过上限');
+  idle.get(second.id)(true);
+  await settle();
+  assert.equal(status(third), 'ready', '仍有一个在干活，不再放新的');
+  idle.get(first.id)(true);
+  await settle();
+  assert.equal(status(third), 'claimed');
+});
+
 test('claims left by another core are recovered through inspection and never end up with two owners', async t => {
   const { db } = openDatabase(tempDbPath(t));
   t.after(() => db.close());

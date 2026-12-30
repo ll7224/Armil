@@ -415,7 +415,7 @@ export function estimateAttemptReplayCacheBytes(cache: {
 }
 
 export interface ParsedCodexRollout {
-  rounds: readonly (SessionRound & { codexTurnId: string; settled: boolean })[];
+  rounds: readonly (SessionRound & { codexTurnId: string; settled: boolean; startedAt?: string })[];
   /** rollout 中所有已出现 task_complete / turn_complete / turn_aborted 的 turn_id（含无独立用户消息事件的续轮） */
   settledTurnIds?: ReadonlySet<string>;
   contextUsage?: SessionContextUsage;

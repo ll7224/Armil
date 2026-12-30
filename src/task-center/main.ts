@@ -31,6 +31,7 @@ import { CliUpdateManager } from './cli-updater.js';
 import { EngineLifecycleCoordinator } from './engine-lifecycle-coordinator.js';
 import { AccountAuthManager } from './account-auth.js';
 import { AccountPoolSelector } from './account-pool.js';
+import { DreamSubscriptions } from './collab-dream-subscriptions.js';
 import { applyAccountEnvironment, prepareAccountEnvironment } from './account-isolation.js';
 import { AttachmentStore } from './attachments.js';
 import { loadTaskCenterConfig, modelEnvironment } from './config.js';
@@ -223,17 +224,6 @@ if (modelCatalog && executor instanceof LocalStageExecutor) {
     }
   });
 }
-// 核心启动前清理不再对应活动会话的本机 relay。活动会话留给 scheduler
-// 通过 inspectInterrupted 核对，避免启动阶段和接回阶段同时操作同一进程。
-if (executor instanceof LocalStageExecutor) {
-  try {
-    const cleaned = await executor.reconcileOrphans(store);
-    if (cleaned > 0) console.log(`[task-center] 已清理 ${cleaned} 个本机驾驶舱孤儿会话`);
-  } catch (error) {
-    console.error(`[task-center] 本机驾驶舱孤儿会话扫描失败：${(error as Error).message}`);
-  }
-}
-
 const scheduler = new TaskScheduler(store, executor, () => projectRegistry.allProjects(), {
   owner,
   agents,
@@ -515,7 +505,7 @@ const stopIntakeStoreSub = store.onEvents(() => {
 });
 
 const coreRuntime = createCoreRuntimeInspector({
-  isConfigRestartRequired: () => setup.view().restartRequired,
+  isConfigRestartRequired: () => setup.isRestartRequired(),
 });
 const engineCoordinator = nativeLocal && engineAccounts && cliScanner && cliUpdater && executor instanceof LocalStageExecutor
   ? new EngineLifecycleCoordinator({
@@ -564,6 +554,9 @@ const server = createTaskCenterServer({
     ...(engineCoordinator ? { engineCoordinator } : {}),
     ...(authManager ? { authManager } : {}),
     ...(accountPool ? { accountPool } : {}),
+    ...(engineAccounts && accountPool ? { dreamSubscriptions: new DreamSubscriptions({
+      registry: engineAccounts, pool: accountPool, catalog: modelCatalog, dataDir: config.dataDir,
+    }) } : {}),
     ...(config.pricing.length ? { pricing: config.pricing } : {}),
   } } : {}),
 }, config.listen.tls);
@@ -592,45 +585,95 @@ server.listen(config.listen.port, config.listen.host, () => {
       pendingSidecarBootstrapToken = undefined;
     }
   }
+  if (!sidecarManaged) return beginBackgroundWork();
+  // 桌面端接下来核验 /health 与 whoami，whoami 要读到连接关闭才算收完、单次只等 3 秒，超时会杀掉核心。
+  // 所以身份核验通过后再留出收尾时间；401 时桌面端会换令牌重验，不能算通过。一直没等到就到点开始
+  backgroundTimer = setTimeout(beginBackgroundWork, HOST_VERIFY_TIMEOUT_MS);
+  server.on('request', (req, res) => {
+    if (backgroundStarted || !req.url?.startsWith('/api/v1/auth/whoami')) return;
+    res.once('finish', () => {
+      if (backgroundStarted || res.statusCode !== 200) return;
+      clearTimeout(backgroundTimer);
+      backgroundTimer = setTimeout(beginBackgroundWork, HOST_VERIFY_SETTLE_MS);
+    });
+  });
 });
 
-scheduler.start();
-// P1-02：启动时先全量对账历史非终态队列项（收口已删除/归档/失效会话），再派发新任务
-intakeQueue.reconcileActiveItems(item => {
-  if (!item.workItemId) return 'missing';
-  return buildIntakeSnapshotForWorkItem(item.workItemId);
-});
-if (modelCatalog || skillCatalog) {
-  const startWarm = (activeEngines: ReturnType<EngineAccountRegistry['enabledEngines']>) => {
-    if (modelCatalog) {
-      modelCatalog.startMonitoring(activeEngines);
-      void modelCatalog.warm(activeEngines).catch(() => {});
+/** 内置核心等桌面端完成身份核验的上限；自动拉起时桌面端可能不再核验 */
+const HOST_VERIFY_TIMEOUT_MS = 15_000;
+/** 身份核验通过后，留给连接关闭和桌面端收尾的时间 */
+const HOST_VERIFY_SETTLE_MS = 500;
+/** 首轮维护推迟到就绪之后，避开桌面端核验健康与加载首屏的时段 */
+const FIRST_SWEEP_DELAY_MS = 30_000;
+let backgroundTimer: NodeJS.Timeout | undefined;
+let firstSweepTimer: NodeJS.Timeout | undefined;
+let backgroundStarted = false;
+
+function beginBackgroundWork(): void {
+  if (backgroundStarted || shuttingDown) return;
+  backgroundStarted = true;
+  clearTimeout(backgroundTimer);
+  void startBackgroundWork().catch(error => console.error('[task-center] 启动后台任务失败', error));
+}
+
+/**
+ * 监听成功并交出就绪握手后才开始的工作。
+ * 旧会话核对、接回和 Git 引用清理的耗时随历史增长；放在就绪之前会让桌面端等满 40 秒后杀掉核心，之后每次启动都重演。
+ */
+async function startBackgroundWork(): Promise<void> {
+  // 先清理不再对应活动会话的本机 relay，再启动调度。活动会话留给 scheduler
+  // 通过 inspectInterrupted 核对，避免清理和接回同时操作同一进程。
+  if (executor instanceof LocalStageExecutor) {
+    try {
+      const cleaned = await executor.reconcileOrphans(store);
+      if (cleaned > 0) console.log(`[task-center] 已清理 ${cleaned} 个本机驾驶舱孤儿会话`);
+    } catch (error) {
+      console.error(`[task-center] 本机驾驶舱孤儿会话扫描失败：${(error as Error).message}`);
     }
-    if (skillCatalog) {
-      // 实时监视全部活跃本机项目的技能目录；0 项目时不预热，热增删项目时同步刷新监听列表（LP-01）
-      const activeLocalProjects = projectRegistry.activeCockpitProjects();
-      skillCatalog.startMonitoring(activeEngines, activeLocalProjects);
-      projectRegistry.subscribe(() => {
-        skillCatalog.updateMonitoredProjects(projectRegistry.activeCockpitProjects());
-      });
-      if (activeLocalProjects[0]) {
-        void skillCatalog.warm(activeEngines, activeLocalProjects[0].workspaceDir).catch(() => {});
+  }
+  if (shuttingDown) return;
+  scheduler.start();
+  firstSweepTimer = setTimeout(() => retention.start(), FIRST_SWEEP_DELAY_MS);
+  // P1-02：启动时先全量对账历史非终态队列项（收口已删除/归档/失效会话），再派发新任务
+  try {
+    intakeQueue.reconcileActiveItems(item => {
+      if (!item.workItemId) return 'missing';
+      return buildIntakeSnapshotForWorkItem(item.workItemId);
+    });
+  } catch (error) {
+    console.error('[task-center] 异步任务队列启动对账失败', error);
+  }
+  if (modelCatalog || skillCatalog) {
+    const startWarm = (activeEngines: ReturnType<EngineAccountRegistry['enabledEngines']>) => {
+      if (modelCatalog) {
+        modelCatalog.startMonitoring(activeEngines);
+        void modelCatalog.warm(activeEngines).catch(() => {});
       }
+      if (skillCatalog) {
+        // 实时监视全部活跃本机项目的技能目录；0 项目时不预热，热增删项目时同步刷新监听列表（LP-01）
+        const activeLocalProjects = projectRegistry.activeCockpitProjects();
+        skillCatalog.startMonitoring(activeEngines, activeLocalProjects);
+        projectRegistry.subscribe(() => {
+          skillCatalog.updateMonitoredProjects(projectRegistry.activeCockpitProjects());
+        });
+        if (activeLocalProjects[0]) {
+          void skillCatalog.warm(activeEngines, activeLocalProjects[0].workspaceDir).catch(() => {});
+        }
+      }
+    };
+    if (engineCoordinator && engineAccounts) {
+      // 驾驶舱零配置冷启动自动 Preflight 扫描 + 异步远端版本缓存预热（禁用引擎默认跳过，零 SSE 噪声）
+      void engineCoordinator.start({ autoToggleIfUnconfigured: config.agents.length === 0 })
+        .catch(() => {})
+        .finally(() => {
+          startWarm(engineAccounts.enabledEngines());
+        });
+    } else {
+      const configuredEngines = [...new Set(config.agents.map(agent => agent.engine).filter(isSessionModelEngine))];
+      startWarm(configuredEngines);
     }
-  };
-  if (engineCoordinator && engineAccounts) {
-    // 驾驶舱零配置冷启动自动 Preflight 扫描 + 异步远端版本缓存预热（禁用引擎默认跳过，零 SSE 噪声）
-    void engineCoordinator.start({ autoToggleIfUnconfigured: config.agents.length === 0 })
-      .catch(() => {})
-      .finally(() => {
-        startWarm(engineAccounts.enabledEngines());
-      });
-  } else {
-    const configuredEngines = [...new Set(config.agents.map(agent => agent.engine).filter(isSessionModelEngine))];
-    startWarm(configuredEngines);
   }
 }
-retention.start();
 
 /** 锁心跳：与续租同频；发现锁被接管则立即停机，避免两个核心同时调度 */
 const lockHeartbeat = setInterval(() => {
@@ -648,6 +691,8 @@ async function shutdown(signal: string): Promise<void> {
   console.log(`[task-center] 收到 ${signal}，正在停止`);
   clearInterval(pruneTimer);
   clearInterval(lockHeartbeat);
+  clearTimeout(backgroundTimer);
+  clearTimeout(firstSweepTimer);
   engineCoordinator?.stop();
   authManager?.stop();
   modelCatalog?.stop();

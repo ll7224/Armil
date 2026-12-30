@@ -177,6 +177,7 @@ fs.writeFileSync(rollout, '');
 const emit = obj => process.stdout.write(JSON.stringify(obj) + '\\n');
 let n = 0;
 let activeTurnId = null;
+let verificationDir;
 
 function finishTurn(tid, text) {
   emit({ method: 'item/completed', params: { threadId, turnId: tid, item: { id: 'm-' + tid, type: 'agentMessage', text } } });
@@ -188,6 +189,11 @@ rl.on('line', line => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
   if (msg.id === 901 && msg.result?.decision === 'accept') {
+    emit({ method: 'item/commandExecution/requestApproval', id: 903, params: { turnId: activeTurnId,
+      command: 'rm -rf "' + verificationDir + '/baseline"' } });
+    return;
+  }
+  if (msg.id === 903 && msg.result?.decision === 'accept') {
     emit({ method: 'item/tool/requestUserInput', id: 902, params: { turnId: activeTurnId,
       questions: [{ id: 'choice', question: '怎么实现？', options: [{ label: '默认项' }] }] } });
     return;
@@ -245,6 +251,8 @@ rl.on('line', line => {
       return;
     }
     if (promptText.includes('CHILD_DECIDE') && !process.env.YANSHI_COLLAB_DIR) {
+      verificationDir = promptText.split('本任务专用目录 ')[1]?.split(String.fromCharCode(96))[1];
+      if (!verificationDir) throw Error('missing verification dir in child prompt');
       const expected = msg.params.sandboxPolicy?.type === 'readOnly' ? 'untrusted' : 'on-request';
       if (msg.params.approvalPolicy !== expected) throw Error('missing host proxy: ' + msg.params.approvalPolicy);
       emit({ method: 'item/commandExecution/requestApproval', id: 901, params: { turnId: tid, command: 'git status' } });

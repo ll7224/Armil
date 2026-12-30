@@ -452,9 +452,9 @@ export function routeCollaborationTurn(input: RoutingInput): TurnRoutingDecision
 
 const STAMPS: Record<CollabTier, string> = {
   L0: '直通】覆盖历史协作流程：本轮禁止委派其他 Agent，禁止提交审批方案或发起跨引擎方案质疑。直接处理，必要时向用户确认。',
-  L1: '按需轻协】优先独立完成，仅按用户点名或明确卡点委派，不提交审批方案。',
-  L2: '交付复核】主会话实现并自测后安排独立只读复核，处理发现并回执，不提交审批方案。',
-  L3: '全流程闭环】按当前阶段推进方案论证与审批、逐项执行、测试复核与交付。',
+  L1: '轻量自主】由主 Agent 自主判断：简单改动优先直接独立闭环，遇到卡点、跨端风险或用户点名时再按需委派；关键判断可用 collab_decide / yanshi-collab decide 记录依据。',
+  L2: '协作把关】涉及多文件、跨模块或高风险路径：主 Agent 自主决定分工与复核节奏（先查 collab_agents 结合本地 Agent 能力与历史表现选人，并留下决策依据），验证闭环后收口。',
+  L3: '深度自主闭环】高复杂度或跨子系统任务：主 Agent 先研判难易与拆解思路，按本地 Agent 擅长能力自主安排分工与独立验证，并用 collab_decide 记录关键决策链路。',
 };
 
 export function buildTurnRoutingStamp(decision: TurnRoutingDecision): string {

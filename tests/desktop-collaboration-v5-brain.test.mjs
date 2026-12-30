@@ -113,6 +113,44 @@ test('反思模型：自动选最省不显示下拉；手动指定列出当前�
   assert.equal(at(localOnly, 'route'), null);
 });
 
+test('订阅自动显示首选；指定账号不会混入同模型的其他账号或中转，用当前项目整理', async () => {
+  const subscriptions = [
+    route(), route({ id: 'r2', accountId: 'acc-2', accountLabel: '备用号', effort: 'medium' }),
+    route({ id: 'r3', accountId: 'acc-2', accountLabel: '备用号', effort: 'high' }),
+  ];
+  const on = settings({ dreamEnabled: true, dreamUseSubscriptions: true });
+  const data = { modelReflectorAvailable: true, subscriptionRoutes: subscriptions, selectedReflectorRouteId: 'r2' };
+  const auto = view(overview({ ...data, settings: on }));
+  assert.match(text(auto), /当前首选：Codex · 备用号 · gpt-mini/);
+  assert.match(text(auto), /脱敏的协作记录.*消耗订阅额度/);
+  assert.equal(at(auto, 'account'), null);
+  const calls = [];
+  const client = {
+    patchCollaborationBrainSettings: async patch => calls.push(patch),
+    triggerCollaborationBrainDream: async id => { calls.push(id); return { run: run() }; },
+  };
+  const send = (act, value, id = '') => brainRequest(client, { act, id, value }, { projectId: 'p1', routes: ROUTES, subscriptionRoutes: subscriptions });
+  await send('mode', at(auto, 'mode', 'local').dataset.brainValue, 'local');
+  assert.deepEqual(calls.pop(), { dreamUseSubscriptions: false });
+  await send('mode', at(auto, 'mode', 'pinned').dataset.brainValue, 'pinned');
+  const pinned = { ...on, ...calls.pop() };
+  const first = view(overview({ ...data, selectedReflectorRouteId: undefined, settings: pinned }));
+  const choices = at(first, 'account').options;
+  assert.deepEqual([...choices].map(o => o.textContent), ['请选择', 'Codex · 开发号', 'Codex · 备用号']);
+  await send('account', choices[2].value);
+  const patch = calls.pop();
+  assert.deepEqual(patch, { reflectorAccountId: 'acc-2', reflectorAgentId: 'codex', reflectorModel: 'gpt-mini', reflectorEffort: 'medium', reflectorRouteMode: 'pinned' });
+  const configured = view(overview({ ...data, settings: { ...pinned, ...patch } }));
+  assert.deepEqual([...at(configured, 'effort').options].map(o => o.value), ['medium', 'high']);
+  await send('route', at(configured, 'route').value);
+  assert.deepEqual(calls.pop(), patch);
+  await send('dream', '');
+  assert.equal(calls.pop(), 'p1');
+  const unavailable = view(overview({ modelReflectorAvailable: false, subscriptionRoutes: [], settings: on }));
+  assert.ok(unavailable.querySelector('[data-open-engines-view]'));
+  assert.match(text(unavailable), /暂无可用订阅/);
+});
+
 test('规则按项目 / 全局 / 出厂分组，带来源、状态、置信度、命中与证据，可锁定与删除', () => {
   const el = view(overview({ rules: [
     rule(), rule({ id: 'g1', scope: 'global', source: 'user', status: 'pinned', summary: '<img src=x onerror=1>' }),
@@ -214,7 +252,7 @@ test('设置面板规则区按能力显示「协作认知 · Dream」，原有�
   panel.brainEntry = true;
   const html = panel.html(policy, []);
   assert.match(html, /data-brain-act="open"><span>协作认知 · Dream/);
-  assert.match(html, /data-cv-page="lifecycle"/);
+  assert.match(html, /data-cv-page="review"/);
 });
 
 test('就地更新按键匹配：保留焦点、未提交文本，删除一行不会把焦点串到下一行', () => {

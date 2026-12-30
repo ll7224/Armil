@@ -172,6 +172,7 @@ function decorateSessionInterventions(session: LocalSession, store: TaskStore, w
   let minSeenSeq = Number.POSITIVE_INFINITY;
   for (let i = decorated.length - 1; i >= 0 && remainingBySeq.size > 0; i--) {
     const round = decorated[i];
+    if (round.source === 'terminal') continue;
     if (round.diff && round.diff.attempt !== stage.attempts) break;
     const roundSeqs = round.inputs.map(input => input.seq).filter(seq => Number.isFinite(seq) && seq > 0);
     if (roundSeqs.length > 0) {
@@ -225,6 +226,7 @@ export interface TaskCenterApiDeps {
     delegationCoordinator?: DelegationCoordinator;
     dreamReflector?: import('./collab-dream-runner.js').ReflectorModelInvoker;
     toollessTextRunner?: ToollessTextRunner;
+    dreamSubscriptions?: import('./collab-dream-subscriptions.js').DreamSubscriptions;
     registrySync?: AcpRegistrySyncService;
     cliInstaller?: CliInstallManager;
     cliUpdater?: CliUpdateManager;
@@ -266,6 +268,8 @@ export interface TaskCenterApiDeps {
   maxSseReplayEvents?: number;
   /** 激活会话 SSE 增量流的合并节流间隔（毫秒），默认 50ms */
   sessionStreamThrottleMs?: number;
+  /** 激活会话 SSE 对非 claimed 会话的外部 rollout / 写入锁低频巡检间隔（毫秒），默认 2000ms */
+  externalSessionPollMs?: number;
   controls?: Pick<TaskScheduler, 'workItemControls' | 'controlWorkItem' | 'requestedAgentsReason'> & Partial<Pick<TaskScheduler, 'runExclusiveSessionAction' | 'nudge'>>;
   /** 桌面接入配置；旧核心与只读调用者可以不启用 */
   setup?: SetupService;
@@ -1064,8 +1068,10 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
   let lastCockpitActiveMs = Date.now();
   const collabDreamRunner = new CollabDreamRunner({
     brainStore: collabBrainStore,
-    listAvailableRoutes: () => {
+    subscriptions: deps.cockpit?.dreamSubscriptions,
+    listAvailableRoutes: projectId => {
       if (!delegationCoordinator) return [];
+      if (projectId) return getCockpitProjectSet().has(projectId) ? delegationCoordinator.routesForProject(projectId) : [];
       const seen = new Map<string, import('./collaboration-v3.js').Route>();
       for (const pid of getCockpitProjectIds()) {
         for (const r of delegationCoordinator.routesForProject(pid)) {
@@ -1087,7 +1093,9 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         const st = store.listStageTasks(w.id)[0];
         if (!st || st.status !== 'claimed') return false;
         try {
-          return deps.cockpit?.executor.session(st).state === 'running';
+          const session = deps.cockpit?.executor.session(st);
+          if (session?.lastActivityAt) lastCockpitActiveMs = Math.max(lastCockpitActiveMs, Date.parse(session.lastActivityAt) || 0);
+          return session?.state === 'running';
         } catch { return false; }
       });
       if (running) {
@@ -2715,11 +2723,26 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const unregister = sseStreams(deps.tokens).add(token, () => res.end(), Math.min(heartbeatMs, deps.tokenCheckMs ?? SSE_TOKEN_CHECK_MS));
       const heartbeat = setInterval(() => guard(() => { if (!waitingDrain && authorized()) res.write(': ping\n\n'); }), heartbeatMs);
       heartbeat.unref?.();
-      // 兜底轻量轮询：捕获无 executor 推送的外部状态或 ack 变化（仅在 claimed 时触发）
+      // 兜底轻量轮询：捕获无 executor 推送的外部状态或 ack 变化（claimed 高频；needs_attention/failed 低频感知外部 Codex 锁与 rollout 新增轮次）
       const fallbackCheck = setInterval(() => guard(() => {
         if (store.getStageTask(stageId)?.status === 'claimed') scheduleEmit();
       }), Math.max(250, throttleMs * 5));
       fallbackCheck.unref?.();
+      let lastExternalVersion = typeof cockpit.executor.externalSessionVersion === 'function'
+        ? cockpit.executor.externalSessionVersion(initialStage)
+        : undefined;
+      const externalCheck = setInterval(() => guard(() => {
+        const currentStage = store.getStageTask(stageId);
+        if (!currentStage || currentStage.status === 'claimed' || currentStage.status === 'completed') return;
+        const nextVersion = typeof cockpit.executor.externalSessionVersion === 'function'
+          ? cockpit.executor.externalSessionVersion(currentStage)
+          : undefined;
+        if (nextVersion !== lastExternalVersion) {
+          lastExternalVersion = nextVersion;
+          scheduleEmit();
+        }
+      }), Math.max(100, deps.externalSessionPollMs ?? 2_000));
+      externalCheck.unref?.();
 
       res.on('close', () => {
         unsubExecutor();
@@ -2727,11 +2750,18 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
         unregister();
         clearInterval(heartbeat);
         clearInterval(fallbackCheck);
+        clearInterval(externalCheck);
         res.off('drain', onDrain);
         if (drainTimer) { clearTimeout(drainTimer); drainTimer = undefined; }
         if (throttleTimer) clearTimeout(throttleTimer);
       });
-      emit(true);
+      if (typeof cockpit.executor.refreshExternalCodexLock === 'function') {
+        await cockpit.executor.refreshExternalCodexLock(initialStage).catch(() => false);
+        lastExternalVersion = typeof cockpit.executor.externalSessionVersion === 'function'
+          ? cockpit.executor.externalSessionVersion(store.getStageTask(stageId) ?? initialStage)
+          : lastExternalVersion;
+      }
+      if (!res.writableEnded) emit(true);
       return;
     }
     const cockpitSessionSingleMatch = /^\/api\/v1\/cockpit\/sessions\/([^/]+)$/.exec(path);
@@ -2751,6 +2781,9 @@ export function createTaskCenterHandler(deps: TaskCenterApiDeps): RequestListene
       const rawLimit = url.searchParams.get('limit');
       const limit = rawLimit === null ? 10 : Number(rawLimit);
       if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new HttpError(400, 'limit 必须是 1 到 50 之间的整数');
+      if (typeof cockpit.executor.refreshExternalCodexLock === 'function') {
+        await cockpit.executor.refreshExternalCodexLock(stage).catch(() => false);
+      }
       const built = buildCockpitSessionItem(cockpit, workItem, stage, { summary, limit, includeChangeStatus: true });
       const asOf = nextAsOf();
       const labels = collectDeviceActorLabels([built.item]);

@@ -1,5 +1,5 @@
 /**
- * 驾驶舱自主协作 v5：本机协作大脑持久化存储（SQLite v76）。
+ * 驾驶舱自主协作 v5：本机协作大脑持久化存储（SQLite v76、v78）。
  *
  * 原则：
  * - Local-First：全部数据存于本机 SQLite，零默认云端上报；
@@ -24,6 +24,7 @@ import {
 import type { OfflineReplayReport } from './collab-replay.js';
 import type { EpisodeOutcomeLabel } from './collab-telemetry.js';
 import { redactSessionSecrets } from './session.js';
+import type { Route } from './collaboration-v3.js';
 
 export type ReflectorRouteMode = 'auto_cheapest' | 'pinned';
 
@@ -31,9 +32,11 @@ export interface CollabBrainSettings {
   adaptiveRoutingEnabled: boolean;
   fastLoopEnabled: boolean;
   dreamEnabled: boolean;
+  dreamUseSubscriptions: boolean;
   slowLoopAutoCanary: boolean;
   reflectorRouteMode: ReflectorRouteMode;
   reflectorAgentId?: string;
+  reflectorAccountId?: string;
   reflectorModel?: string;
   reflectorEffort?: string;
   dailyMaxRuns: number;
@@ -44,9 +47,10 @@ export interface CollabBrainSettings {
 }
 
 export type CollabBrainSettingsPatch = Partial<
-  Omit<CollabBrainSettings, 'updatedAt' | 'reflectorAgentId' | 'reflectorModel' | 'reflectorEffort'>
+  Omit<CollabBrainSettings, 'updatedAt' | 'reflectorAgentId' | 'reflectorAccountId' | 'reflectorModel' | 'reflectorEffort'>
 > & {
   reflectorAgentId?: string | null;
+  reflectorAccountId?: string | null;
   reflectorModel?: string | null;
   reflectorEffort?: string | null;
 };
@@ -116,6 +120,7 @@ export interface CollabDreamRunRecord {
   trigger: CollabDreamTrigger;
   status: CollabDreamRunStatus;
   engine?: string;
+  accountId?: string;
   model?: string;
   effort?: string;
   episodesAnalyzed: number;
@@ -155,6 +160,9 @@ export interface CollabBrainOverview {
   modelReflectorAvailable: boolean;
   /** 仅当核心限定无工具反思引擎时返回（如 ['claude-code']）；缺省表示不限引擎 */
   supportedReflectorEngines?: string[];
+  /** 仅本机管理员可见。空数组表示当前项目没有可接入的订阅。 */
+  subscriptionRoutes?: Route[];
+  selectedReflectorRouteId?: string;
   settings: CollabBrainSettings;
   todayUsage: {
     runsToday: number;
@@ -209,7 +217,7 @@ function clampInt(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, Math.round(val)));
 }
 
-function sanitizeFreeTextForShare(raw: string, maxLen = 160): string {
+export function sanitizeFreeTextForShare(raw: string, maxLen = 160): string {
   return redactSessionSecrets(raw)
     .replace(/(?:https?:\/\/|file:\/\/)[^\s，。；"')]+/gi, '[链接已隐藏]')
     .replace(/(?:~|[A-Za-z]:)?(?:\/|\\)(?:Users|home|private|var|tmp|etc|Volumes|opt)[^\s，。；"')]+/gi, '[路径已隐藏]')
@@ -227,7 +235,7 @@ function sanitizeRelativePathPatterns(raw: readonly string[] | undefined): strin
     .slice(0, 24);
 }
 
-function sanitizeActionPayloadForExport(
+export function sanitizeActionPayloadForExport(
   actionKind: CollabRuleActionKind,
   payload: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -312,6 +320,7 @@ export class CollabBrainStore {
         adaptiveRoutingEnabled: true,
         fastLoopEnabled: true,
         dreamEnabled: false,
+        dreamUseSubscriptions: true,
         slowLoopAutoCanary: true,
         reflectorRouteMode: 'auto_cheapest',
         dailyMaxRuns: 3,
@@ -325,9 +334,11 @@ export class CollabBrainStore {
       adaptiveRoutingEnabled: Boolean(row.adaptive_routing_enabled),
       fastLoopEnabled: Boolean(row.fast_loop_enabled),
       dreamEnabled: Boolean(row.dream_enabled),
+      dreamUseSubscriptions: Boolean(row.dream_use_subscriptions),
       slowLoopAutoCanary: Boolean(row.slow_loop_auto_canary),
       reflectorRouteMode: row.reflector_route_mode === 'pinned' ? 'pinned' : 'auto_cheapest',
       ...(typeof row.reflector_agent_id === 'string' && row.reflector_agent_id ? { reflectorAgentId: row.reflector_agent_id } : {}),
+      ...(typeof row.reflector_account_id === 'string' && row.reflector_account_id ? { reflectorAccountId: row.reflector_account_id } : {}),
       ...(typeof row.reflector_model === 'string' && row.reflector_model ? { reflectorModel: row.reflector_model } : {}),
       ...(typeof row.reflector_effort === 'string' && row.reflector_effort ? { reflectorEffort: row.reflector_effort } : {}),
       dailyMaxRuns: Number(row.daily_max_runs ?? 3),
@@ -344,10 +355,12 @@ export class CollabBrainStore {
       adaptiveRoutingEnabled: patch.adaptiveRoutingEnabled ?? cur.adaptiveRoutingEnabled,
       fastLoopEnabled: patch.fastLoopEnabled ?? cur.fastLoopEnabled,
       dreamEnabled: patch.dreamEnabled ?? cur.dreamEnabled,
+      dreamUseSubscriptions: patch.dreamUseSubscriptions ?? cur.dreamUseSubscriptions,
       slowLoopAutoCanary: patch.slowLoopAutoCanary ?? cur.slowLoopAutoCanary,
       reflectorRouteMode: patch.reflectorRouteMode === 'pinned' ? 'pinned'
         : patch.reflectorRouteMode === 'auto_cheapest' ? 'auto_cheapest' : cur.reflectorRouteMode,
       reflectorAgentId: patch.reflectorAgentId === null ? undefined : (patch.reflectorAgentId?.trim() || cur.reflectorAgentId),
+      reflectorAccountId: patch.reflectorAccountId === null ? undefined : (patch.reflectorAccountId?.trim() || cur.reflectorAccountId),
       reflectorModel: patch.reflectorModel === null ? undefined : (patch.reflectorModel?.trim() || cur.reflectorModel),
       reflectorEffort: patch.reflectorEffort === null ? undefined : (patch.reflectorEffort?.trim() || cur.reflectorEffort),
       dailyMaxRuns: patch.dailyMaxRuns !== undefined ? clampInt(patch.dailyMaxRuns, 1, 20) : cur.dailyMaxRuns,
@@ -359,16 +372,18 @@ export class CollabBrainStore {
     this.db.prepare(`
       INSERT INTO collab_brain_settings (
         id, adaptive_routing_enabled, fast_loop_enabled, dream_enabled, slow_loop_auto_canary,
-        reflector_route_mode, reflector_agent_id, reflector_model, reflector_effort,
+        dream_use_subscriptions, reflector_route_mode, reflector_agent_id, reflector_account_id, reflector_model, reflector_effort,
         daily_max_runs, daily_token_budget, idle_minutes, min_episodes_per_dream, updated_at
-      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         adaptive_routing_enabled = excluded.adaptive_routing_enabled,
         fast_loop_enabled = excluded.fast_loop_enabled,
         dream_enabled = excluded.dream_enabled,
+        dream_use_subscriptions = excluded.dream_use_subscriptions,
         slow_loop_auto_canary = excluded.slow_loop_auto_canary,
         reflector_route_mode = excluded.reflector_route_mode,
         reflector_agent_id = excluded.reflector_agent_id,
+        reflector_account_id = excluded.reflector_account_id,
         reflector_model = excluded.reflector_model,
         reflector_effort = excluded.reflector_effort,
         daily_max_runs = excluded.daily_max_runs,
@@ -381,8 +396,10 @@ export class CollabBrainStore {
       next.fastLoopEnabled ? 1 : 0,
       next.dreamEnabled ? 1 : 0,
       next.slowLoopAutoCanary ? 1 : 0,
+      next.dreamUseSubscriptions ? 1 : 0,
       next.reflectorRouteMode,
       next.reflectorAgentId ?? null,
+      next.reflectorAccountId ?? null,
       next.reflectorModel ?? null,
       next.reflectorEffort ?? null,
       next.dailyMaxRuns,
@@ -391,7 +408,7 @@ export class CollabBrainStore {
       next.minEpisodesPerDream,
       next.updatedAt,
     );
-    if (cur.dreamEnabled && !next.dreamEnabled) {
+    if (cur.dreamEnabled && (!next.dreamEnabled || (cur.dreamUseSubscriptions && !next.dreamUseSubscriptions))) {
       this.bumpEpoch();
     }
     return next;
@@ -1028,6 +1045,7 @@ export class CollabBrainStore {
       trigger: String(row.trigger) as CollabDreamTrigger,
       status: String(row.status) as CollabDreamRunStatus,
       ...(typeof row.engine === 'string' && row.engine ? { engine: row.engine } : {}),
+      ...(typeof row.account_id === 'string' && row.account_id ? { accountId: row.account_id } : {}),
       ...(typeof row.model === 'string' && row.model ? { model: row.model } : {}),
       ...(typeof row.effort === 'string' && row.effort ? { effort: row.effort } : {}),
       episodesAnalyzed: Number(row.episodes_analyzed ?? 0),
@@ -1073,7 +1091,7 @@ export class CollabBrainStore {
     if (!cur) return undefined;
     this.db.prepare(`
       UPDATE collab_dream_runs SET
-        status = ?, engine = ?, model = ?, effort = ?,
+        status = ?, engine = ?, account_id = ?, model = ?, effort = ?,
         episodes_analyzed = ?, rules_added = ?, rules_updated = ?, rules_deprecated = ?,
         mutations_proposed = ?, input_tokens = ?, output_tokens = ?, duration_ms = ?,
         summary = ?, error = ?, finished_at = ?
@@ -1081,6 +1099,7 @@ export class CollabBrainStore {
     `).run(
       patch.status ?? cur.status,
       patch.engine ?? cur.engine ?? null,
+      patch.accountId ?? cur.accountId ?? null,
       patch.model ?? cur.model ?? null,
       patch.effort ?? cur.effort ?? null,
       patch.episodesAnalyzed ?? cur.episodesAnalyzed,
@@ -1115,7 +1134,7 @@ export class CollabBrainStore {
         COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)), 0) AS tokens
       FROM collab_dream_runs
       WHERE substr(started_at, 1, 10) = ?
-        AND (status IN ('running', 'completed') OR (status = 'failed' AND (engine IS NOT NULL OR COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) > 0)))
+        AND (status IN ('running', 'completed') OR engine IS NOT NULL OR COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) > 0)
     `).get(dayPrefix) as { runs?: number; tokens?: number } | undefined;
     return {
       runsToday: Number(row?.runs ?? 0),
@@ -1297,6 +1316,10 @@ export class CollabBrainStore {
       : rawRouteStats;
     const mutations = this.listMutations({ projectId, limit: 20 });
     const dreamRuns = this.listDreamRuns(15);
+    if (forDevice) {
+      delete settings.reflectorAccountId;
+      for (const run of dreamRuns) delete run.accountId;
+    }
     const nowMs = this.now();
     const pendingRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM collab_episodes WHERE dream_processed_at IS NULL').get() as { cnt?: number } | undefined;
     const epStats = projectId

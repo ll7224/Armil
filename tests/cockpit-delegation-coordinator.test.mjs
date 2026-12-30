@@ -9,6 +9,9 @@ import { DelegationCoordinator } from '../src/task-center/delegation-coordinator
 import { childExecution, childTurnOutcome } from '../src/task-center/delegation-outcome.ts';
 import { buildParentCollaborationHint, buildTurnCollaborationDirective } from '../src/task-center/delegation-briefing.ts';
 import { sendFileBoxRequest } from '../src/task-center/delegation-ipc.ts';
+import { isSafeYanshiCollabCommand } from '../src/task-center/delegation.ts';
+import { handleCollabMcpRpcRequest } from '../src/task-center/collab-mcp-server.ts';
+import { CollabBrainStore } from '../src/task-center/collab-brain-store.ts';
 
 function createHarness() {
   const dir = mkdtempSync(join(tmpdir(), 'yanshi-cd02-'));
@@ -521,6 +524,105 @@ test('Subtask permissions strictly follow parent permission mode on delegate, --
       title: '手动补派跟随权限',
     });
     assert.equal(manual.delegations[0].effectivePermissionMode, 'bypassPermissions');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('Autonomous decision chain: collab_decide MCP/IPC, enriched collab_agents stats, auto-capture on delegate, and non-blocking L3', async () => {
+  const h = createHarness();
+  try {
+    const { db, store, coordinator, parent, parentStage } = h;
+    const brain = new CollabBrainStore(db);
+    brain.upsertRouteStat({
+      statKey: 'p1|feature|codex|gpt-5.3-codex|acc1',
+      scope: 'project',
+      projectId: 'p1',
+      taskKind: 'feature',
+      engine: 'codex',
+      model: 'gpt-5.3-codex',
+      accountId: 'acc1',
+      sampleCount: 12,
+      ewmaHitRate: 0.88,
+      ewmaReliability: 0.96,
+      ewmaLatencyMs: 24500,
+      authBlockStreak: 0,
+      updatedAt: '2026-12-04T09:59:00.000Z',
+    });
+    coordinator.setBrainStore(brain);
+    const attached = coordinator.attachParentSession(parent.id, parentStage.id, 1);
+
+    // 1. Unified autonomous session (lifecycleMode !== 'full_cycle') routed to L3 MUST NOT auto-create blocking lifecycle row
+    const l3ChainId = coordinator.beginUserChain(parent.id, '大型架构重构，涉及多个子系统拆分', { attempt: 1, roundNumber: 1 });
+    assert.equal(store.getCollaborationLifecycle(l3ChainId), undefined, 'normal unified autonomous session must not hijack L3 into blocking lifecycle');
+
+    // 2. isSafeYanshiCollabCommand allows `yanshi-collab decide`
+    assert.equal(isSafeYanshiCollabCommand('yanshi-collab decide --stage assess --decision "直接实现" --rationale "改动范围小"'), true);
+
+    // 3. collab_agents returns enriched capability, isCurrentParent, context, and historical brain stats
+    const agentsRes = await sendFileBoxRequest({
+      dir: attached.collabDir,
+      nonce: attached.nonce,
+      stageId: parentStage.id,
+    }, 'agents');
+    assert.equal(agentsRes.ok, true);
+    const codexAgent = agentsRes.data.agents.find(a => a.id === 'local-codex');
+    const agyAgent = agentsRes.data.agents.find(a => a.id === 'local-agy');
+    assert.equal(agyAgent.isCurrentParent, true);
+    assert.equal(codexAgent.isCurrentParent, false);
+    assert.equal(codexAgent.stats.samples, 12);
+    assert.equal(codexAgent.stats.hitRate, 0.88);
+    assert.equal(codexAgent.stats.reliability, 0.96);
+    assert.equal(agentsRes.data.context.parentAgentId, 'local-agy');
+
+    // 4. collab_decide via MCP records model-driven decision with auto-enriched agent metadata
+    const mcpDecide = await handleCollabMcpRpcRequest({
+      id: 'dec-1',
+      method: 'tools/call',
+      params: {
+        name: 'collab_decide',
+        arguments: {
+          stage: 'assess',
+          complexity: 'complex',
+          decision: '主 Agent 负责核心状态机实现，委派 Codex 做只读边界与回归复核',
+          rationale: '涉及多模块重构且 Codex 在本项目历史复核命中率 88%、可靠性 96%',
+          agentChoices: [
+            { agentId: 'local-codex', role: '边界与回归审查', reason: '历史命中率 88%，擅长边界排查', selected: true },
+            { agentId: 'local-claude', reason: '当前任务无需双路并行，避免冗余耗时', selected: false },
+          ],
+          evidence: ['src/task-center/db.ts', 'codex 命中率 88% (12 样本)'],
+        },
+      },
+    }, { dir: attached.collabDir, nonce: attached.nonce, stageId: parentStage.id });
+    assert.notEqual(mcpDecide.result.isError, true);
+    const parsedDec = JSON.parse(mcpDecide.result.content[0].text);
+    assert.equal(parsedDec.ok, true);
+    assert.equal(parsedDec.data.decision.source, 'model');
+    assert.equal(parsedDec.data.decision.agentChoices[0].agentName, 'Codex');
+    assert.equal(parsedDec.data.decision.agentChoices[0].engine, 'codex');
+
+    // 5. delegate automatically captures a linked 'delegate' decision node
+    const delRes = await sendFileBoxRequest({
+      dir: attached.collabDir,
+      nonce: attached.nonce,
+      stageId: parentStage.id,
+    }, 'delegate', {
+      to: 'local-codex',
+      title: '边界与并发回归核验',
+      reason: '核心状态机改动需独立视角核查竞态',
+      task: '只读核验边界与回归风险',
+      mode: 'readonly',
+      files: ['src/task-center/store.ts'],
+    });
+    assert.equal(delRes.ok, true);
+    const state = coordinator.buildCollaborationState(parent.id);
+    assert.equal(state.decisions.length, 2);
+    assert.equal(state.decisions[0].stage, 'assess');
+    assert.equal(state.decisions[1].stage, 'delegate');
+    assert.equal(state.decisions[1].source, 'auto');
+    assert.equal(state.decisions[1].delegationId, delRes.data.delegationId);
+    assert.equal(state.decisions[1].agentChoices[0].agentId, 'local-codex');
+    assert.deepEqual(state.decisions[1].evidence, ['src/task-center/store.ts']);
   } finally {
     h.cleanup();
   }

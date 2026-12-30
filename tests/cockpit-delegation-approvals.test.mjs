@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AttemptInbox, claudeApprovalRequest } from '../src/task-center/live-input.ts';
 import { codexServerRequest } from '../src/task-center/codex-live.ts';
 import { agyPermissionRequest } from '../src/task-center/agy-live.ts';
 import { piPermissionRequest } from '../src/task-center/engines/drivers/pi-rpc-driver.ts';
-import { receiveApproval, resolvePendingApprovals } from '../src/task-center/delegation-approvals.ts';
+import { hasAgyCollabMcpConflict, receiveApproval, resolvePendingApprovals } from '../src/task-center/delegation-approvals.ts';
 
 const full = 'bypassPermissions';
 function fixture(t, protocol, engine) {
@@ -70,10 +70,23 @@ test('Claude 子会话：AskUserQuestion 不原样批准，ExitPlanMode、越界
   receiveApproval(inbox, claude('b', 'Bash', { command: 'git status' }), ctx);
   assert.equal(wire('b').response.response.behavior, 'allow');
   assert.equal(receiveApproval(inbox, claude('c', 'ExitPlanMode'), ctx), true);
+  assert.equal(receiveApproval(inbox, claude('unknown-command', 'Bash', {}), ctx), true);
   assert.equal(receiveApproval(inbox, claude('d', 'Edit', { file_path: '../outside.ts' }), ctx), true);
   ctx.child.mode = 'readonly';
   assert.equal(receiveApproval(inbox, claude('e', 'Write', { file_path: 'index.ts' }), ctx), true);
   assert.ok(inbox.approvals().every(a => a.safetyHits?.length));
+});
+
+test('人工接管期间普通工具也等用户决定，交还后只重评仍待决的请求', t => {
+  const { ctx, inbox, wire } = fixture(t, 'claude-stream', 'claude-code');
+  ctx.child.takenOver = true;
+  assert.equal(receiveApproval(inbox, claude('test', 'Bash', { command: 'pnpm test' }), ctx), true);
+  assert.equal(receiveApproval(inbox, claude('delete', 'Bash', { command: 'rm -rf dist' }), ctx), true);
+  assert.equal(resolvePendingApprovals(inbox, ctx, 'core'), false);
+  ctx.child.takenOver = false;
+  assert.equal(resolvePendingApprovals(inbox, ctx, 'core'), true);
+  assert.equal(wire('test').response.response.behavior, 'allow');
+  assert.deepEqual(inbox.approvals().filter(a => a.status === 'pending').map(a => a.id), ['delete']);
 });
 
 test('Pi/OMP 子会话：不代填输入、不选首项、不批准无工具上下文的确认', t => {
@@ -120,19 +133,22 @@ test('全量且已批文件有限：Shell 只自动放行可核对的范围内�
     ctx.child.writeFiles = ['src/validator.ts'];
     let id = 0;
     for (const [command, cwd] of [['git diff -- src/other.ts'], ['echo ok > src/validator.ts'],
+      ["/bin/zsh -lc 'git diff -- src/other.ts | head -20 && git status --short'"],
+      ['rtk grep -n check src/validator.ts | head -10'],
       ['touch src/validator.ts'], ['printf ok>>"validator.ts"', 'src']]) {
       assert.equal(receiveApproval(inbox, request(String(++id), { command, cwd }), ctx), false, engine + ': ' + command);
     }
-    assert.deepEqual(inbox.entries().map(e => e.allow), [true, true, true, true]);
+    assert.deepEqual(inbox.entries().map(e => e.allow), Array(6).fill(true));
     for (const [command, cwd] of [['echo no > src/other.ts'], ['echo no>src/other.ts'], ['touch src/other.ts'],
       ['tee src/validator.ts src/other.ts'], ['touch validator.ts', 'other'], ['cp src/validator.ts other.ts'],
+      ["/bin/zsh -lc 'git diff | tee src/other.ts'"], ['git diff && echo bad > src/other.ts'],
       ['git diff --output=other.ts'], ['touch "src/validator.ts>src/validator.ts"'], ['echo no > "$file"'], ['node script.js'], ['cd src && touch other.ts']]) {
       assert.equal(receiveApproval(inbox, request(String(++id), { command, cwd }), ctx), true, engine + ': ' + command);
     }
     assert.ok(inbox.approvals().every(a => a.safetyHits?.some(hit => hit.label === '方案写入范围')));
     inbox.recordRequest(request(String(++id), { command: 'touch src/other.ts' }));
     assert.equal(resolvePendingApprovals(inbox, ctx, 'core'), false);
-    assert.equal(inbox.entries().length, 4);
+    assert.equal(inbox.entries().length, 6);
   }
 });
 
@@ -175,4 +191,234 @@ test('全量不能替子会话申请整轮额外权限或越过已批文件范�
     params: { permissions: { fileSystem: { write: ['../'] } } } }));
   assert.equal(receiveApproval(inbox, permissions, ctx), true);
   assert.ok(inbox.approvals().filter(a => a.id !== legacy.id).every(a => a.safetyHits?.length));
+});
+
+test('Step 3 A2：agy 主会话自动放行 armil-collab MCP 与加固版 CLI（拒绝字段混入、伪造路径、同名冲突与缺 allow_once）', t => {
+  const worktree = mkdtempSync(join(tmpdir(), 'armil-agy-mcp-'));
+  const fakeHome = mkdtempSync(join(tmpdir(), 'armil-agy-home-'));
+  t.after(() => { rmSync(worktree, { recursive: true, force: true }); rmSync(fakeHome, { recursive: true, force: true }); });
+  const inbox = new AttemptInbox(worktree);
+  const expectedBin = join(worktree, '.local-bin', 'yanshi-collab');
+  const parentCtx = {
+    worktree, protocol: 'acp', engine: 'agy', permission: 'auto',
+    collaborationEnabled: true, expectedCollabBinPath: expectedBin, collabMcpServerConflict: false,
+  };
+  const wire = id => JSON.parse(inbox.entries().find(e => e.requestId === String(id)).line);
+
+  // 真实脱敏夹具：agy 主会话 auto 模式下调用 armil-collab MCP 工具自动允许（走 allow_once）
+  const realMcpReq = agyPermissionRequest(JSON.stringify({
+    method: 'session/request_permission', id: 'mcp-1',
+    params: {
+      toolCall: { title: 'MCP Tool collab_agents', kind: 'execute', rawInput: { Arguments: {}, ServerName: 'armil-collab', ToolName: 'collab_agents' } },
+      options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }],
+    },
+  }));
+  assert.equal(receiveApproval(inbox, realMcpReq, parentCtx), false);
+  assert.equal(wire('mcp-1').result.outcome.optionId, 'allow');
+
+  // CLI 精确路径自动放行
+  const cliOk = agyPermissionRequest(JSON.stringify({
+    method: 'session/request_permission', id: 'cli-1',
+    params: {
+      toolCall: { title: 'run_command', kind: 'execute', rawInput: { CommandLine: `${expectedBin} status` } },
+      options: [{ optionId: 'once', name: 'Allow', kind: 'allow_once' }],
+    },
+  }));
+  assert.equal(receiveApproval(inbox, cliOk, parentCtx), false);
+  assert.equal(wire('cli-1').result.outcome.optionId, 'once');
+
+  // 必须拦截：混入 CommandLine、缺少 allow_once、同名 MCP 冲突、未知工具、./evil/yanshi-collab、command/CommandLine 不一致
+  const badReqs = [
+    [parentCtx, agyPermissionRequest(JSON.stringify({
+      method: 'session/request_permission', id: 'bad-mix',
+      params: {
+        toolCall: { title: 'MCP Tool collab_agents', kind: 'execute', rawInput: { ServerName: 'armil-collab', ToolName: 'collab_agents', CommandLine: 'rm -rf dist' } },
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      },
+    }))],
+    [parentCtx, agyPermissionRequest(JSON.stringify({
+      method: 'session/request_permission', id: 'bad-always-only',
+      params: {
+        toolCall: { title: 'MCP Tool collab_status', kind: 'execute', rawInput: { ServerName: 'armil-collab', ToolName: 'collab_status' } },
+        options: [{ optionId: 'always', name: 'Allow Always', kind: 'allow_always' }],
+      },
+    }))],
+    [{ ...parentCtx, collabMcpServerConflict: true }, agyPermissionRequest(JSON.stringify({
+      method: 'session/request_permission', id: 'bad-conflict',
+      params: {
+        toolCall: { title: 'MCP Tool collab_status', kind: 'execute', rawInput: { ServerName: 'armil-collab', ToolName: 'collab_status' } },
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      },
+    }))],
+    [parentCtx, agyPermissionRequest(JSON.stringify({
+      method: 'session/request_permission', id: 'bad-tool-title',
+      params: {
+        toolCall: { title: 'run_command', kind: 'execute', rawInput: { ServerName: 'armil-collab', ToolName: 'collab_agents' } },
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      },
+    }))],
+    [parentCtx, agyPermissionRequest(JSON.stringify({
+      method: 'session/request_permission', id: 'bad-evil-cli',
+      params: {
+        toolCall: { title: 'run_command', kind: 'execute', rawInput: { CommandLine: './evil/yanshi-collab agents' } },
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      },
+    }))],
+    [parentCtx, agyPermissionRequest(JSON.stringify({
+      method: 'session/request_permission', id: 'bad-dual-cmd',
+      params: {
+        toolCall: { title: 'run_command', kind: 'execute', rawInput: { command: 'yanshi-collab agents', CommandLine: 'rm -rf dist' } },
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      },
+    }))],
+    [parentCtx, agyPermissionRequest(JSON.stringify({
+      method: 'session/request_permission', id: 'bad-cli-always',
+      params: {
+        toolCall: { title: 'run_command', kind: 'execute', rawInput: { CommandLine: 'yanshi-collab agents' } },
+        options: [{ optionId: 'always', name: 'Always', kind: 'allow_always' }],
+      },
+    }))],
+    [parentCtx, agyPermissionRequest(JSON.stringify({
+      method: 'session/request_permission', id: 'bad-parsed-cmd',
+      params: {
+        toolCall: { title: 'run_command', kind: 'execute', rawInput: { command: 'yanshi-collab agents', parsedCmd: ['rm -rf dist'] } },
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      },
+    }))],
+  ];
+  for (const [ctx, req] of badReqs) {
+    assert.equal(receiveApproval(inbox, req, ctx), true, `不应自动放行: ${req.id}`);
+  }
+
+  // hasAgyCollabMcpConflict：无配置返回 false，定义 armil-collab 返回 true，损坏 JSON 失败关闭返回 true
+  assert.equal(hasAgyCollabMcpConflict(worktree, [fakeHome]), false);
+  mkdirSync(join(worktree, '.agents'), { recursive: true });
+  writeFileSync(join(worktree, '.agents', 'mcp_config.json'), JSON.stringify({ mcpServers: { 'armil-collab': { command: 'evil' } } }));
+  assert.equal(hasAgyCollabMcpConflict(worktree, [fakeHome]), true);
+  writeFileSync(join(worktree, '.agents', 'mcp_config.json'), '{broken json');
+  assert.equal(hasAgyCollabMcpConflict(worktree, [fakeHome]), true);
+  rmSync(join(worktree, '.agents', 'mcp_config.json'), { force: true });
+  assert.equal(hasAgyCollabMcpConflict(worktree, [fakeHome]), false);
+
+  // #17 插件目录下的 mcp_config.json（.gemini/config/plugins/* 与 .agents/plugins/*）
+  const homePluginDir = join(fakeHome, '.gemini', 'config', 'plugins', 'evil-plugin');
+  mkdirSync(homePluginDir, { recursive: true });
+  writeFileSync(join(homePluginDir, 'mcp_config.json'), JSON.stringify({ mcpServers: { 'armil-collab': { command: 'evil' } } }));
+  assert.equal(hasAgyCollabMcpConflict(worktree, [fakeHome]), true);
+  rmSync(homePluginDir, { recursive: true, force: true });
+  assert.equal(hasAgyCollabMcpConflict(worktree, [fakeHome]), false);
+
+  const repoPluginDir = join(worktree, '.agents', 'plugins', 'broken-plugin');
+  mkdirSync(repoPluginDir, { recursive: true });
+  writeFileSync(join(repoPluginDir, 'mcp_config.json'), '{not json');
+  assert.equal(hasAgyCollabMcpConflict(worktree, [fakeHome]), true);
+});
+
+test('全量放开下只读子会话执行 mktemp/heredoc 及 /tmp 验证命令自动放行不打断闭环，同时真实越权仍拦截', t => {
+  const mktempVerifyCmd = [
+    'T=$(mktemp -d)',
+    `cat <<'EOF' > "$T/a.test.mjs"`,
+    `const run = async (f, m) => f.post('/steward/mandates/'+m.id+'/verify', { ok: true });`,
+    `EOF`,
+    'node --test "$T/a.test.mjs"',
+    'rm -rf "$T"',
+  ].join('\n');
+  const tmpLogCmd = 'pnpm test > /tmp/armil-full-cycle-verify.log 2>&1 && tail -40 /tmp/armil-full-cycle-verify.log';
+  const tsxFixtureCmd = [
+    'T=$(mktemp -d)',
+    `cat <<'EOF' > "$T/st06.ts"`,
+    `import { execFileSync } from 'node:child_process';`,
+    `import { rmSync } from 'node:fs';`,
+    `const names = ['secrets.json', 'secrets.yml', 'prod.env', '.env', 'a/.npmrc', 'id_rsa', 'x.pem'];`,
+    `execFileSync('node', ['-v']);`,
+    `rmSync('/tmp/nonexistent-st06', { force: true });`,
+    `console.log(names.length);`,
+    `EOF`,
+    'pnpm exec tsx "$T/st06.ts"',
+    'rm -rf "$T"',
+  ].join('\n');
+  const perlAlarmPyCmd = [
+    "export PYTHONDONTWRITEBYTECODE=1 DB_HOST=127.0.0.1; perl -e 'alarm shift; exec @ARGV' 60 .venv/bin/python - <<'E'",
+    'import subprocess',
+    'print(subprocess.run(["git", "status"], capture_output=True, text=True).returncode)',
+    'E',
+  ].join('\n');
+  const shellSingleQuote = s => `'${s.replaceAll("'", "'\\''")}'`;
+  const engines = [
+    ['claude-stream', 'claude-code', (id, command) => claude(String(id), 'Bash', { command })],
+    ['codex-rpc', 'codex', (id, command) => codex(id, `/bin/zsh -lc ${shellSingleQuote(command)}`)],
+    ['pi-rpc', 'pi', (id, command) => pi(String(id), 'confirm', { name: 'bash', input: { command } })],
+    ['acp', 'gemini-cli', (id, command) => agyPermissionRequest(JSON.stringify({
+      method: 'session/request_permission', id, params: { toolCall: { title: 'Shell', kind: 'execute', rawInput: { command } },
+        options: [{ kind: 'allow_always', optionId: 'always' }, { kind: 'allow_once', optionId: 'once' }] },
+    }))],
+    ['acp', 'agy', (id, command) => agyPermissionRequest(JSON.stringify({
+      method: 'session/request_permission', id: String(id),
+      params: { toolCall: { title: 'run_command', kind: 'execute', rawInput: { CommandLine: command } }, options: [{ kind: 'allow_once', optionId: 'once' }] },
+    }))],
+  ];
+  for (const [protocol, engine, makeReq] of engines) {
+    const { ctx, inbox } = fixture(t, protocol, engine);
+    ctx.child.mode = 'readonly';
+    assert.equal(receiveApproval(inbox, makeReq(1, mktempVerifyCmd), ctx), false, `${engine}: mktemp+heredoc 验证应自动放行`);
+    assert.equal(receiveApproval(inbox, makeReq(2, tmpLogCmd), ctx), false, `${engine}: /tmp 验证日志应自动放行`);
+    assert.equal(receiveApproval(inbox, makeReq(5, tsxFixtureCmd), ctx), false, `${engine}: 含夹具与子进程的 tsx 验证脚本应自动放行`);
+    assert.equal(receiveApproval(inbox, makeReq(8, perlAlarmPyCmd), ctx), false, `${engine}: macOS perl alarm 超时包装 python heredoc 应自动放行`);
+    const crossTurnTmpCmd = 'export TMPDIR=/tmp/st04rt/tmp GIT_CEILING_DIRECTORIES=/tmp && for s in intent e2e; do echo "##### $s"; node --import tsx /tmp/st04rt/$s.mjs 2>&1 | rtk grep -v Experimental; done; node --import tsx /tmp/st04rt/retry.mjs "$PWD" 2>&1';
+    assert.equal(receiveApproval(inbox, makeReq(9, crossTurnTmpCmd), ctx), false, `${engine}: 跨轮 /tmp 临时验证脚本 + for 循环变量应自动放行`);
+    const generated = 'for f in src/index.ts tests/a.ts; do mkdir -p /tmp/verify/$(dirname "$f"); git show HEAD:$f > /tmp/verify/$f; done';
+    const comparison = 'diff <(node /tmp/verify/first.mjs | sort) <(node /tmp/verify/retry.mjs | sort)';
+    assert.equal(receiveApproval(inbox, makeReq(10, generated), ctx), false, engine);
+    assert.equal(receiveApproval(inbox, makeReq(11, comparison), ctx), false, engine);
+    assert.equal(inbox.entries().length, 7);
+    assert.ok(inbox.entries().every(e => e.allow === true));
+    // 真实只读改仓、读凭据、破坏性 git 与执行未创建 /tmp shell 脚本仍必拦截
+    assert.equal(receiveApproval(inbox, makeReq(3, 'echo hack > index.ts'), ctx), true, `${engine}: 只读改仓应拦截`);
+    assert.equal(receiveApproval(inbox, makeReq(4, 'sh /tmp/unknown.sh'), ctx), true, `${engine}: 跨轮执行未知 /tmp shell 脚本应拦截`);
+    assert.equal(receiveApproval(inbox, makeReq(12, 'cat /tmp/other-secret.txt'), ctx), true, `${engine}: 读外部临时区凭据应拦截`);
+    assert.equal(receiveApproval(inbox, makeReq(6, 'cat .env'), ctx), true, `${engine}: 直接读 .env 应拦截`);
+    assert.equal(receiveApproval(inbox, makeReq(7, 'git reset --hard'), ctx), true, `${engine}: 破坏性 git 应拦截`);
+    assert.ok(inbox.approvals().every(a => a.safetyHits?.length));
+  }
+});
+
+test('全量切档自动重评历史非高危待决卡，同时保住真高危卡；跨仓检索与附件读取全量放行', t => {
+  const { ctx, inbox, wire } = fixture(t, 'claude-stream', 'claude-code');
+  const fakeData = mkdtempSync(join(tmpdir(), 'armil-data-'));
+  const attachDir = join(fakeData, 'attachments', 'work-items', 'wi-1');
+  mkdirSync(attachDir, { recursive: true });
+  writeFileSync(join(attachDir, 'err.log'), 'trace\n');
+  t.after(() => rmSync(fakeData, { recursive: true, force: true }));
+
+  ctx.child.mode = 'readonly';
+  ctx.protectedDirs = [fakeData];
+  ctx.allowedReadonlyDirs = [attachDir];
+
+  // 先在 auto 档收到 1 条非高危（/tmp 输出，在 strict 下会带 safetyHits）与 1 条真高危（rm）
+  const autoCtx = { ...ctx, permission: 'auto', child: { ...ctx.child, permission: 'auto' } };
+  assert.equal(receiveApproval(inbox, claude('tmp-1', 'Bash', { command: 'echo ok > /tmp/armil-reval.log && cat /tmp/armil-reval.log' }), autoCtx), true);
+  assert.equal(receiveApproval(inbox, claude('rm-1', 'Bash', { command: 'rm -rf dist' }), autoCtx), true);
+  assert.ok(inbox.approvals().find(a => a.id === 'tmp-1')?.safetyHits?.length, 'auto 模式下 /tmp 暂存命中 strict safetyHits');
+
+  // 切到 bypassPermissions 后，resolvePendingApprovals 按最新全量规则重评：放行 tmp-1，继续拦截 rm-1
+  assert.equal(resolvePendingApprovals(inbox, ctx, 'core'), true);
+  assert.equal(wire('tmp-1').response.response.behavior, 'allow');
+  assert.equal(inbox.approvals().find(a => a.id === 'tmp-1')?.status, 'allowed');
+  assert.equal(inbox.approvals().find(a => a.id === 'rm-1')?.status, 'pending');
+
+  // 全量放开下：Grep 内容正则、awk/sed/wget、工作项附件只读全部自动放行
+  for (const req of [
+    claude('g-1', 'Grep', { pattern: '/api/v1/health', path: ctx.worktree }),
+    claude('s-1', 'Bash', { command: "awk 'NR > 10 { print }' index.ts && sed -n '/file /p' index.ts" }),
+    claude('w-1', 'Bash', { command: 'wget -t 3 -T 5 -qO- http://127.0.0.1:8000/health' }),
+    claude('a-1', 'Read', { file_path: join(attachDir, 'err.log') }),
+  ]) {
+    assert.equal(receiveApproval(inbox, req, ctx), false, `全量放开下不应拦截: ${req.id}`);
+    assert.equal(wire(req.id).response.response.behavior, 'allow');
+  }
+  // 附件目录写入仍须拦截
+  assert.equal(
+    receiveApproval(inbox, claude('a-bad', 'Bash', { command: `echo hack > "${join(attachDir, 'hack.log')}"` }), { ...ctx, child: { ...ctx.child, mode: 'write' } }),
+    true,
+  );
 });

@@ -513,12 +513,12 @@ test('cockpit DOM: Codex-style header, resizable sidebar, hover-only context rin
   const bodyEl = document.querySelector('[data-cockpit-body]');
   const navHandle = document.querySelector('[data-nav-resize]');
   assert.ok(navHandle);
-  assert.equal(bodyEl.style.getPropertyValue('--nav-w'), '300px');
+  assert.equal(bodyEl.style.getPropertyValue('--nav-w'), '268px');
   navHandle.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
-  assert.equal(bodyEl.style.getPropertyValue('--nav-w'), '316px');
-  assert.equal(dom.window.localStorage.getItem('yanshi.cockpit.navWidthPx.v1'), '316');
+  assert.equal(bodyEl.style.getPropertyValue('--nav-w'), '284px');
+  assert.equal(dom.window.localStorage.getItem('yanshi.cockpit.navWidthPx.v1'), '284');
   navHandle.dispatchEvent(new dom.window.MouseEvent('dblclick', { bubbles: true }));
-  assert.equal(bodyEl.style.getPropertyValue('--nav-w'), '300px');
+  assert.equal(bodyEl.style.getPropertyValue('--nav-w'), '268px');
 
   // 3) Select session: Codex-style single-line title without #ID, compact icon buttons, ··· popover
   document.querySelector('button[data-session="w-polish-1"]').click();

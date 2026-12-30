@@ -15,6 +15,8 @@ owns:
   - src/task-center/delegation-outcome.ts
   - src/task-center/delegation-runtime.ts
   - src/task-center/delegation-safety.ts
+  - src/task-center/delegation-scripts.ts
+  - src/task-center/delegation-shell-values.ts
   - src/task-center/delegation-permissions.ts
   - src/task-center/delegation-approvals.ts
   - src/task-center/collaboration-defaults.ts
@@ -64,6 +66,7 @@ touches:
       - collaboration_presets
       - collaboration_defaults
       - session_collaboration_lifecycles
+      - session_collaboration_decisions
   - file: desktop/src/ui/cockpit.ts
     anchors:
       - data-collab-control
@@ -109,18 +112,17 @@ specs:
 ## 1. 功能边界
 
 - **当前提供**：
-  - **跨会话转交**：封私有快照在新 worktree 开工（含 Local → Worktree），连未送达轮与附件。
-  - **本会话交接**：同 worktree 换 Agent，优先原生续接，降级 16K `handoff-briefing`，先经 `handoff-preflight`。
-  - **自主协作（v1～v3）**：File-Box CLI（`yanshi-collab.cjs`）与 stdio MCP（`yanshi-collab-mcp.cjs`）派发子会话（只读并发 3 / 可写互斥 / `--continue` / 非阻塞唤醒）；过程与交付正交，三层记账。
-  - **全流程（v4）**：默认 `standard`，`full_cycle` 支持单轮或持续；质疑+门控 → 串行 `plan-step` → 验收 `deliver`，共用 `plan-decision` 与 Push Relay。
+  - **跨会话转交**：私有快照新 worktree 开工（含 Local → Worktree），连未送达轮与附件。
+  - **本会话交接**：同 worktree 换 Agent，优先原生续接，降级 16K `handoff-briefing`，先过 `handoff-preflight`。
+  - **自主协作（v1～v4）**：File-Box CLI（`yanshi-collab.cjs`）与 stdio MCP（`yanshi-collab-mcp.cjs`）主模型自主研判、选人与委派（`decide` 决策链路、只读并发 3 / 可写互斥 / `--continue` / 非阻塞唤醒），兼容 `full_cycle` 方案门控与交付报告。
 - **明确不管**：不做固定岗位、递归委派、群聊投票或第 4 栏；v5 见 [cockpit-collaboration-brain.md](./cockpit-collaboration-brain.md)，工作台归 [cockpit-workbench-and-inputs.md](./cockpit-workbench-and-inputs.md)，引擎归 [cockpit-engines-and-accounts.md](./cockpit-engines-and-accounts.md)。
 
 ## 2. 架构不变量与防漂移红线
 
-1. **深度 = 1**：子会话不注入 `YANSHI_COLLAB_*` 或协作 MCP，权限跟随主会话实时切档。
+1. **深度 = 1**：子会话不注入 `YANSHI_COLLAB_*` 或协作 MCP。主档位实时生效，子进程旧值不封顶；用户收紧、接管优先。
 2. **全量放开**：标准流程普通写免启动确认；全流程须开 `allowPlanWriteDelegation` 并绑定已批子任务，复用限同链同版同范围。显式预确认、接管、只读、破坏/越界/凭据红线与循环熔断仍生效。
 3. **诚实保护分级（L1/L2/L3）**：Codex 沙箱 / Claude 禁写 L1、ACP 拦截 L2、Pi/OMP 审计 L3，接力不降级。
-4. **硬授权求交集**：委派与硬授权求交集，排除与点名锁定优先。
+4. **硬授权求交集**：排除与点名锁定优先。
 5. **单调唤醒与独立记账**：活跃子任务归零后 SQLite 按 `delivered_to_parent=0` 原子唤醒一次；`auto_delegation` 不计人工介入。
 6. **活跃子任务守卫**：存在活跃子任务时 `accept/archive/escape/switch/handoff/worktree/unload` 返 `409 ACTIVE_DELEGATIONS`。
 7. **16K 预算**：`buildHandoffBriefing` ≤ 16k，未送达输入不截断。
@@ -129,22 +131,22 @@ specs:
 ## 3. 端到端代码导航
 
 - **桌面**：`session-switch.ts`、`ui/{delegation-ui,collaboration-*}.ts` → `cockpit.ts` 的 `data-collab-control`、`openDelegationTab`、`openCollabTimelineTab`；样式 `.wb-dlg`。
-- **API 路由**：`http.ts`（`handoffPreflightMatch`、`stageCollabMatch` 含 `plan-decision`、`stageDelegationsMatch`、`delegationMatch`、`/collaboration/{routes,defaults}`）与 `cockpit-engines-routes.ts`（`/cockpit/collaboration-presets`）。
+- **API**：见上方 `touches`，`stageCollabMatch` 含 `plan-decision`。
 - **编排**：`handoff-*.ts`、`delegation-*.ts`、`collaboration-*.ts`、`collab-mcp-server.ts`、`native-subagents.ts`、`yanshi-collab*.cjs`。
-- **权限**：`delegation-permissions.ts` 管启动与复用；`delegation-approvals.ts` 管即时、切档与重放。全量下方向题跳过不代答，阻塞交回主控。方案限文件时，Shell 写入目标不明或越界须确认。
-- **持久化**：SQLite `work_items`、`session_delegations`、`session_collaboration_chains`、`session_collaboration_lifecycles`（v73）、`collaboration_presets`、`collaboration_defaults`。
+- **权限**：`delegation-permissions.ts` 管启动、复用和验证目录；`delegation-runtime.ts` 取主档位；`delegation-approvals.ts` 统一即时、切档与恢复（ACP 只选 `allow_once`，全量跳过方向题）。`delegation-{safety,shell-values,scripts}.ts` 静态核对目标和临时脚本。全量放行非敏感跨仓/附件读取、跨轮临时验证和本委派专用目录内清理；破坏性操作、提权、凭据、敏感目录、越界写和方案写目标不明仍确认。
+- **持久化**：SQLite `work_items`、`session_delegations`、`session_collaboration_chains`、`session_collaboration_lifecycles`（v73）、`session_collaboration_decisions`（v77 自主决策链路）、`collaboration_presets`、`collaboration_defaults`。
 
 ## 4. 运行时如何到达
 
-- **入口**：输入框左侧 `(头像) <Agent> │ ⇄ 交接`；点 `⇄ 协作` 弹 `data-collab-control` 配自主协作、全流程闭环与复核；高风险方案在主区审批并同步「等我」/ Push Relay；工作台看链路与进度。
+- **入口**：输入框左侧 `(头像) <Agent> │ ⇄ 交接` 与统一单按钮 `⇄ 自主协作`（内嵌复核偏好、故障接力、确认与上限）；右侧工作台可视化展示自主决策链路与子会话透视。
 
 ## 5. 如何驱动与验证
 
 ```bash
 pnpm exec tsx --test tests/codex-cockpit.test.mjs tests/cockpit-{handoff,inplace-switch,multi-agent-collab-handoff}.test.mjs tests/handoff-briefing.test.mjs tests/cockpit-{delegation,collaboration}-*.test.mjs tests/desktop-delegation-*.test.mjs tests/desktop-collaboration-v4-dom.test.mjs
 ```
-- `cockpit-delegation-http`：全量派写、提问回传与切档。
-- **三引擎隔离探针**：`scripts/probes/cockpit/{codex,claude,agy}-delegation.mjs`。
+- `cockpit-delegation-http` 覆盖派写、临时清理与切档；`cockpit-session-replay-perf` 验证先重放撤回再重评。
+- **三引擎隔离探针**：`scripts/probes/cockpit/{codex,claude,agy}-delegation.mjs`；Claude 覆盖 stdio 跨轮验证免确认。
 
 ## 6. 活坑记录
 

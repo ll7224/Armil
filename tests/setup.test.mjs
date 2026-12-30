@@ -27,10 +27,12 @@ test('desktop setup saves private key and connections atomically without exposin
   const h = harness(t);
   const before = h.setup.view();
   assert.equal(before.restartRequired, false);
+  assert.equal(h.setup.isRestartRequired(), false);
   const change = SetupChangeSchema.parse({ kind: 'connection', mode: 'create', revision: before.revision,
     connection: { id: 'relay', provider: 'anthropic', baseUrl: 'https://relay.example', auth: 'bearer', headers: {} }, apiKey: 'test-private-key' });
   const saved = h.setup.save(change);
   assert.equal(saved.restartRequired, true);
+  assert.equal(h.setup.isRestartRequired(), true);
   assert.equal(saved.connections[0].keyConfigured, true);
   assert.equal(saved.connections[0].keySource, 'managed');
   assert.ok(!JSON.stringify(saved).includes('test-private-key'));
@@ -48,6 +50,7 @@ test('desktop setup saves private key and connections atomically without exposin
   assert.equal(reloaded.projects[0].issues.goal, 'keep-this-goal');
   const restarted = new SetupService(h.path, reloaded, 'disabled');
   assert.equal(restarted.view().restartRequired, false);
+  assert.equal(restarted.isRestartRequired(), false);
 });
 
 test('invalid configuration and stale edits cannot overwrite valid setup or other project data', t => {

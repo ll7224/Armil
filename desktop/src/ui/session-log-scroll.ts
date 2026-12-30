@@ -57,7 +57,7 @@ export class SessionLogScroll {
    * @param log 会话日志的滚动容器
    * @param now 取当前时刻（测试可注入）
    */
-  constructor(readonly log: HTMLElement, private readonly now: () => number = () => Date.now()) {
+  constructor(readonly log: HTMLElement, private readonly now: () => number = () => Date.now(), private readonly roundsRoot = log) {
     this.lastTop = log.scrollTop;
     // 日志自身尺寸变化（窗口缩放、输入框长高、工作台分屏拖动）时同样要贴底或保持锚点
     if (typeof ResizeObserver === 'function') {
@@ -98,6 +98,13 @@ export class SessionLogScroll {
     if (this.log.scrollTop <= 0) return;
     this.follow = false;
     this.upIntentUntil = this.now() + UP_INTENT_MS;
+  }
+
+  /** 大纲跳转先取消贴底；平滑滚动开始前可能已经有一次输出抵达。 */
+  leaveBottom(): void {
+    this.follow = false;
+    this.upIntentUntil = this.now() + UP_INTENT_MS;
+    this.anchor = undefined;
   }
 
   /** 用户在日志里点击或按键：同一任务里紧接着的重绘按用户操作处理，任务结束即失效 */
@@ -163,7 +170,7 @@ export class SessionLogScroll {
     const line = this.log.getBoundingClientRect().top;
     const path: HTMLElement[] = [];
     const tops: number[] = [];
-    let parent: Element = this.log;
+    let parent: Element = this.roundsRoot;
     for (let depth = 0; depth < MAX_ANCHOR_DEPTH; depth++) {
       let hit: HTMLElement | undefined;
       let hitTop = 0;
@@ -199,7 +206,7 @@ export class SessionLogScroll {
       break;
     }
     if (delta === undefined && anchor.key) {
-      for (const child of this.log.children) {
+      for (const child of this.roundsRoot.children) {
         const el = child as HTMLElement;
         if (anchorKey(el) !== anchor.key) continue;
         delta = el.getBoundingClientRect().top - line - anchor.tops[0];
