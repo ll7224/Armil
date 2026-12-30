@@ -282,6 +282,7 @@ function main() {
     ['local-snapshots.cjs', 0o644],
     ['yanshi-collab.cjs', 0o755],
     ['yanshi-collab-mcp.cjs', 0o755],
+    ['steward-node-test.cjs', 0o755],
   ]) {
     const src = join(repoRoot, 'scripts', 'cockpit', name);
     if (!existsSync(src)) throw new Error(`缺少必需伴生脚本：${src}`);

@@ -1,0 +1,74 @@
+@media (prefers-reduced-motion:no-preference){
+  .steward-mark.is-acting{--incline:cubic-bezier(.4,0,.2,1);--rise:cubic-bezier(.33,0,.2,1)}
+  .steward-mark.is-acting .tie{animation:steward-bow 760ms var(--incline)}
+  .steward-mark.is-acting .wing{transform-box:view-box;transform-origin:9px 6.81px;animation:steward-wing 760ms var(--incline)}
+  .steward-mark.is-acting .left{--sign:1}
+  .steward-mark.is-acting .right{--sign:-1}
+  .steward-mark.is-acting .studs{animation:steward-studs 760ms var(--incline)}
+  @keyframes steward-bow{
+    0%,92%,100%{transform:translateY(0)}
+    26%,50%{transform:translateY(2px);animation-timing-function:var(--rise)}
+  }
+  @keyframes steward-wing{
+    0%,94%,100%{transform:rotate(0deg)}
+    40%,50%{transform:rotate(0deg);animation-timing-function:var(--rise)}
+    13%{transform:rotate(calc(10deg * var(--sign)))}
+    30%{transform:rotate(calc(-3deg * var(--sign)))}
+    66%{transform:rotate(calc(-8deg * var(--sign)));animation-timing-function:var(--rise)}
+  }
+  @keyframes steward-studs{
+    0%,6%,84%,100%{transform:translateY(0)}
+    30%,50%{transform:translateY(1px);animation-timing-function:var(--rise)}
+  }
+}
+@media (prefers-reduced-motion:no-preference){
+  .steward-mark.is-acting .press{animation:steward-press 760ms var(--incline)}
+  .steward-mark.is-acting .stem{transform-origin:9px 5.5px;animation:steward-stem 760ms var(--incline)}
+  .steward-mark.is-acting .needle{transform-origin:9px 9px;animation:steward-orient 760ms var(--incline)}
+  .steward-mark.is-acting .orbit{transform-origin:9px 9px;animation:steward-tilt 760ms var(--incline)}
+  .steward-mark.is-acting .kitten{animation:steward-studs 760ms var(--incline)}
+  .steward-mark.is-acting .eyes{transform-origin:9px 9.6px;animation:steward-blink 760ms var(--incline)}
+  @keyframes steward-press{
+    0%,92%,100%{transform:translateY(0)}
+    26%,50%{transform:translateY(1.5px);animation-timing-function:var(--rise)}
+  }
+  @keyframes steward-stem{
+    0%,92%,100%{transform:scaleY(1)}
+    26%,50%{transform:scaleY(.4);animation-timing-function:var(--rise)}
+  }
+  @keyframes steward-orient{
+    0%,94%,100%{transform:rotate(0deg)}
+    26%,50%{transform:rotate(24deg);animation-timing-function:var(--rise)}
+    78%{transform:rotate(-3deg);animation-timing-function:var(--rise)}
+  }
+  @keyframes steward-tilt{
+    0%,92%,100%{transform:rotate(0deg)}
+    26%,50%{transform:rotate(-14deg);animation-timing-function:var(--rise)}
+  }
+  @keyframes steward-blink{
+    0%,84%,100%{transform:scaleY(1)}
+    26%,50%{transform:scaleY(.3);animation-timing-function:var(--rise)}
+  }
+}
+/* 机关小像：260ms 入位，停 180ms，320ms 回位。仅移动内部零件。 */
+@media (prefers-reduced-motion:no-preference){
+  .steward-mark.is-acting .armil-ear{--seat:translateY(2.5px);--return:cubic-bezier(.18,.84,.42,1.42)}
+  .steward-mark.is-acting .armil-part{--seat:translateY(1px)}
+  .steward-mark.is-acting .armil-gaze{--seat:scaleY(.25);transform-origin:9px 9px}
+  .steward-mark.is-acting .armil-bird{--seat:translateY(-1px)}
+  .steward-mark.is-acting .armil-feather{--seat:scaleY(.35);transform-origin:4px 8.5px}
+  .steward-mark.is-acting .armil-shackle,.steward-mark.is-acting .armil-tip{--seat:translateY(-1.25px)}
+  .steward-mark.is-acting :is(.armil-ear,.armil-part,.armil-gaze,.armil-bird,.armil-feather,.armil-shackle,.armil-tip){
+    animation:armil-seat 760ms cubic-bezier(.4,0,.2,1)
+  }
+  @keyframes armil-seat{
+    0%,100%{transform:none}
+    34.21%,57.895%{transform:var(--seat);animation-timing-function:var(--return,cubic-bezier(.33,0,.2,1))}
+  }
+  .steward-mark.is-acting .armil-toy{transform-origin:9px 16.25px;animation:armil-rock 760ms cubic-bezier(.4,0,.2,1)}
+  @keyframes armil-rock{
+    0%,100%{transform:rotate(0)}
+    34.21%,57.895%{transform:rotate(10deg);animation-timing-function:cubic-bezier(.33,0,.2,1)}
+    81%{transform:rotate(-4deg)}
+  }
+}

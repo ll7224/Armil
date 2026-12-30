@@ -158,6 +158,8 @@ export interface CollabBrainExportPayload {
 export interface CollabBrainOverview {
   /** 当前运行核心是否已接入外部反思模型（false 表示仅本地 0-Token 规则蒸馏） */
   modelReflectorAvailable: boolean;
+  /** 仅当核心限定无工具反思引擎时返回（如 ['claude-code']）；缺省表示不限引擎 */
+  supportedReflectorEngines?: string[];
   /** 仅本机管理员可见。空数组表示当前项目没有可接入的订阅。 */
   subscriptionRoutes?: Route[];
   selectedReflectorRouteId?: string;
@@ -1278,7 +1280,21 @@ export class CollabBrainStore {
     });
   }
 
-  buildOverview(projectId?: string, opts: { forDevice?: boolean; modelReflectorAvailable?: boolean } = {}): CollabBrainOverview {
+  /** 启动对账：将上次核心异常退出遗留的 running 反思记录标记为 failed，避免 UI 永久卡在运行中 */
+  failStaleRunningDreamRuns(reason = '核心重启，上次反思未完成'): number {
+    const finishedAt = new Date(this.now()).toISOString();
+    const res = this.db.prepare(`
+      UPDATE collab_dream_runs
+      SET status = 'failed', error = ?, finished_at = ?
+      WHERE status = 'running'
+    `).run(reason.slice(0, 400), finishedAt);
+    return Number(res.changes ?? 0);
+  }
+
+  buildOverview(
+    projectId?: string,
+    opts: { forDevice?: boolean; modelReflectorAvailable?: boolean; supportedReflectorEngines?: readonly string[] } = {},
+  ): CollabBrainOverview {
     const forDevice = Boolean(opts.forDevice);
     const settings = this.getSettings();
     const today = this.getTodayDreamUsage();
@@ -1325,6 +1341,7 @@ export class CollabBrainStore {
         `).get() as Record<string, number | null> | undefined;
     return {
       modelReflectorAvailable: Boolean(opts.modelReflectorAvailable),
+      ...(opts.supportedReflectorEngines ? { supportedReflectorEngines: [...opts.supportedReflectorEngines] } : {}),
       settings,
       todayUsage: {
         runsToday: today.runsToday,

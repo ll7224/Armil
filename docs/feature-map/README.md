@@ -22,13 +22,14 @@
 
 ---
 
-## 2. Active 核心功能路由表（13 篇，日常开发按需只读 1～2 篇）
+## 2. Active 核心功能路由表（14 篇，按需只读 1～2 篇）
 
 ### A. 驾驶舱主线（Cockpit）
 
 | 功能切片 | 一句话职责 | 遇到这些需求 / 症状时读它 |
 |---|---|---|
 | [cockpit-sessions](./features/cockpit-sessions.md) | 会话生命周期、增量 SSE、权限/模型/本地命令与终端交出接回 | 新建/追加/打断/验收/归档、SSE 卡顿断流、审批或提问卡片、`/compact` 本地命令、终端交出接回、日志回放恢复 |
+| [cockpit-steward](./features/cockpit-steward.md) | 管家：跨项目概览、直派、托管与验收依据 | 授权、待决定与待核验、意图草稿、跟踪收回、受信检查与验收依据 |
 | [cockpit-engines-and-accounts](./features/cockpit-engines-and-accounts.md) | 开放 4 协议多引擎、CLI 扫描安装、多账号池与进程治理 | 接入新 CLI/Preset/自定义 ACP/Pi-RPC、账号切换/5H7D 额度/429 轮换、Magpie 配置变更、空闲休眠与残留进程 |
 | [cockpit-projects-and-worktrees](./features/cockpit-projects-and-worktrees.md) | 本地多项目热管理、Local/Worktree、按轮快照 Diff 与卸载复水 | 添加/重定位/移除本地文件夹、新建 Worktree、按轮或累计 Diff、卸载冻结/复水/应用回本地/建分支、钩子与清理 |
 | [cockpit-workbench-and-inputs](./features/cockpit-workbench-and-inputs.md) | 右侧分屏工作台、文件链接外部打开、附件管线、技能与 `/` 菜单 | 文件树/CodeMirror 编辑与 409 冲突、打开方式/右键菜单、访达与 IDE 行列跳转、多终端、附件、外部技能过滤与 `/` 胶囊 |
@@ -58,7 +59,7 @@
   1. `core-runtime-storage-and-ops`（核心启停、迁移、健康自省、`map:check`）
   2. `cockpit-engines-and-accounts`（引擎扫描、驱动与账号池）
   3. `cockpit-projects-and-worktrees`（本地项目、Worktree 快照与 Diff）
-  4. `cockpit-sessions`（三引擎会话收发、流式回放、权限与恢复）
+  4. `cockpit-sessions` → `cockpit-steward`（会话收发、回放、权限、恢复与管家托管）
   5. `cockpit-workbench-and-inputs` → `cockpit-mcp` → `cockpit-preview-and-ports` → `cockpit-goal-mode` → `cockpit-handoff-and-collaboration`
   6. `mobile-companion-and-pairing` → `desktop-shell-and-ux`（真机/WKWebView 亮暗与窄窗渲染验收）
 
@@ -66,6 +67,6 @@
 
 ## 4. 后续开发文档落位规范
 
-- **活文档按功能模块（原地覆盖）**：新功能/重构/修坑的现态事实一律沉淀回 `docs/feature-map/features/<domain>.md`（新独立域或原切片逼近 10 KB 时新建切片并补本页路由）；横切术语进 `CONTEXT.md`，视觉铁律进 `desktop/DESIGN.md`。
-- **过程文档按时间（只读归档）**：仅中大型需求或疑难排障产出设计稿（`docs/superpowers/specs/YYYY-MM-DD-*.md`）、切片计划（`docs/plans/`）、验收证据（`docs/acceptance/`）与排障记录（`docs/diagnostics/`）；小改不新建过程文档，合入后冻结为历史档案并在对应切片 frontmatter `specs` 挂接溯源。
-- **禁止平铺散文档**：不再往 `docs/` 根目录新增单功能说明 `.md`（仅保留对外 `cockpit-quickstart.md` / `deployment.md`），也不往 `CLAUDE.md` 或 `desktop/PRODUCT.md` 追加迭代流水账。
+- **活文档按功能模块（原地覆盖）**：现态事实一律沉淀回 `docs/feature-map/features/<domain>.md`；横切术语进 `CONTEXT.md`，视觉铁律进 `desktop/DESIGN.md`。
+- **过程文档按时间（只读归档）**：仅中大型需求或排障产出设计稿（`docs/superpowers/specs/YYYY-MM-DD-*.md`）、切片计划（`docs/plans/`）、验收证据（`docs/acceptance/`）与排障记录（`docs/diagnostics/`），合入后冻结并在切片 `specs` 挂接。
+- **禁止平铺散文档**：不再往 `docs/` 根目录新增单功能 `.md`，也不往 `CLAUDE.md` 或 `desktop/PRODUCT.md` 追加流水账。

@@ -1,4 +1,6 @@
 import type { Route, TaskCommand } from '../../src/task-center/collaboration-v3.js';
+import type { CompanionResultDecide, CompanionResultDecideResponse, CompanionResultsResponse, CompanionResultSummary, StewardAcceptanceRecord, StewardAcceptanceTriggerResult, StewardAcceptanceView, StewardAcceptTrigger, StewardAttentionFocusPatch, StewardAttentionReconcile, StewardAttentionSnapshot, StewardAutoActionStats, StewardCapacityCompare, StewardCapacityComparison, StewardCapacityEnqueue, StewardCapacityItem, StewardCapacityPolicy, StewardCapacityPolicyPatch, StewardCapacityRelease, StewardCapacityState, StewardCharterCreate, StewardCharterEvent, StewardCharterEventRecord, StewardCharterPatch, StewardCharterRecord, StewardCharterSuggestionPatch, StewardCharterSuggestionRecord, StewardCompanionGrantPut, StewardCompanionGrantRecord, StewardCompanionGrantsView, StewardDecisionAct, StewardDecisionActResponse, StewardDecisionBatchAnswer, StewardDecisionBatchResponse, StewardDecisionDelivery, StewardDecisionsResponse, StewardDirectiveApply, StewardDirectiveCreate, StewardDirectivePatch, StewardDirectiveRecord, StewardDispatch, StewardDispatchOptions, StewardDispatchRequest, StewardLearningConfig, StewardLearningConfigPatch, StewardLearningForgetSource, StewardLearningIngest, StewardLearningItem, StewardLearningItemPatch, StewardLearningRecall, StewardLearningRecallResult, StewardLearningScan, StewardLearningState, StewardMemoryCreate, StewardMemoryPatch, StewardMemoryPreview, StewardMemoryPreviewResult, StewardMemoryRecord, StewardResultDirectFeedback, StewardResultFeedback, StewardResultFeedbackResponse, StewardResultPreviewRefContent, StewardResultPublish, StewardResultRecord, StewardReworkFollowUp, StewardReworkTrigger, StewardReworkTriggerResult, StewardReworkView, StewardSettledAnswerRecord, StewardSettledAnswersPut } from '../../src/task-center/steward/contract.js';
+import type { StewardCheck, StewardCheckCreate, StewardCheckPatch, StewardEvidenceRecord, StewardEvidenceRefContent, StewardEvidenceReport, StewardPost, StewardMessage, StewardMessages, StewardRequirement, StewardRequirementsPut, StewardRoutes, StewardBind, StewardControl, StewardMandate, StewardOverview, StewardPatch, StewardSettings, StewardVerifyRequest } from '../../src/task-center/steward/contract.js';
 import type { CollabBrainExportPayload, CollabBrainOverview, CollabBrainSettings, CollabBrainSettingsPatch, CollabDreamRunRecord, CollabPolicyMutationRecord } from '../../src/task-center/collab-brain-store.js';
 import type { CollabBrainRule } from '../../src/task-center/collab-router.js';
 /**
@@ -28,6 +30,22 @@ export interface HealthCapabilitiesResponse {
     dynamicEngines?: boolean;
     mcpCollaboration?: boolean;
     mcpManagement?: boolean;
+    steward?: boolean;
+    stewardMessages?: boolean;
+    stewardMandates?: boolean;
+    stewardEvidence?: boolean;
+    stewardDispatch?: boolean;
+    stewardDecisions?: boolean;
+    stewardRework?: boolean;
+    stewardAccept?: boolean;
+    stewardMemory?: boolean;
+    stewardResults?: boolean;
+    stewardAttention?: boolean;
+    stewardLearning?: boolean;
+    stewardDirectives?: boolean;
+    stewardCapacity?: boolean;
+    stewardCharters?: boolean;
+    companionResults?: boolean;
   };
   runtime?: CoreRuntimeMeta;
 }
@@ -464,6 +482,310 @@ export class CoreClient {
 
   projects(): Promise<{ projects: ProjectSummary[] }> {
     return this.request('/api/v1/projects');
+  }
+
+  stewardMessages(signal?: AbortSignal, before?: number): Promise<StewardMessages> {
+    return this.request('/api/v1/steward/messages' + (before ? '?before=' + before : ''), { signal });
+  }
+
+  stewardRoutes(signal?: AbortSignal): Promise<StewardRoutes> {
+    return this.request('/api/v1/steward/routes', { signal });
+  }
+
+  postStewardMessage(body: StewardPost, signal?: AbortSignal): Promise<StewardMessage> {
+    return this.request('/api/v1/steward/messages', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  stewardDispatchOptions(signal?: AbortSignal): Promise<StewardDispatchOptions> {
+    return this.request('/api/v1/steward/dispatch-options', { signal });
+  }
+
+  stewardDispatches(signal?: AbortSignal): Promise<{ items: StewardDispatch[] }> {
+    return this.request('/api/v1/steward/dispatches', { signal });
+  }
+
+  dispatchSteward(body: StewardDispatchRequest, signal?: AbortSignal): Promise<StewardDispatch> {
+    return this.request('/api/v1/steward/dispatches', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  stewardMandates(signal?: AbortSignal): Promise<{items: StewardMandate[]}> {
+    return this.request('/api/v1/steward/mandates', { signal });
+  }
+
+  bindSteward(body: StewardBind, signal?: AbortSignal): Promise<StewardMandate> {
+    return this.request('/api/v1/steward/mandates', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  controlSteward(id: string, body: StewardControl, signal?: AbortSignal): Promise<StewardMandate> {
+    return this.request('/api/v1/steward/mandates/' + encodeURIComponent(id) + '/control',
+      { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  stewardChecks(projectId?: string, signal?: AbortSignal): Promise<{ items: StewardCheck[] }> {
+    return this.request('/api/v1/steward/checks' + (projectId ? '?projectId=' + encodeURIComponent(projectId) : ''), { signal });
+  }
+
+  createStewardCheck(body: StewardCheckCreate, signal?: AbortSignal): Promise<StewardCheck> {
+    return this.request('/api/v1/steward/checks', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  patchStewardCheck(id: string, body: StewardCheckPatch, signal?: AbortSignal): Promise<StewardCheck> {
+    return this.request('/api/v1/steward/checks/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify(body), signal });
+  }
+
+  stewardRequirements(mandateId: string, signal?: AbortSignal): Promise<{ items: StewardRequirement[] }> {
+    return this.request('/api/v1/steward/mandates/' + encodeURIComponent(mandateId) + '/requirements', { signal });
+  }
+
+  putStewardRequirements(mandateId: string, body: StewardRequirementsPut, signal?: AbortSignal): Promise<{ items: StewardRequirement[] }> {
+    return this.request('/api/v1/steward/mandates/' + encodeURIComponent(mandateId) + '/requirements',
+      { method: 'PUT', body: JSON.stringify(body), signal });
+  }
+
+  stewardEvidence(mandateId: string, signal?: AbortSignal, fresh = false): Promise<StewardEvidenceReport> {
+    return this.request('/api/v1/steward/mandates/' + encodeURIComponent(mandateId) + '/evidence' + (fresh ? '?fresh=1' : ''), { signal });
+  }
+
+  verifyStewardMandate(mandateId: string, body: StewardVerifyRequest, signal?: AbortSignal): Promise<StewardEvidenceRecord> {
+    return this.request('/api/v1/steward/mandates/' + encodeURIComponent(mandateId) + '/verify',
+      { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  stewardEvidenceRef(refId: string, signal?: AbortSignal): Promise<StewardEvidenceRefContent> {
+    return this.request('/api/v1/steward/evidence-refs/' + encodeURIComponent(refId), { signal });
+  }
+
+  stewardOverview(badgeOnly: boolean, signal?: AbortSignal): Promise<StewardOverview> {
+    return this.request('/api/v1/steward/overview' + (badgeOnly ? '?view=badge' : ''), { signal });
+  }
+
+  stewardDecisions(signal?: AbortSignal): Promise<StewardDecisionsResponse> {
+    return this.request('/api/v1/steward/decisions', { signal });
+  }
+
+  actStewardDecision(body: StewardDecisionAct, signal?: AbortSignal): Promise<StewardDecisionActResponse> {
+    return this.request('/api/v1/steward/decisions/act', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  answerStewardDecisionBatch(body: StewardDecisionBatchAnswer, signal?: AbortSignal): Promise<StewardDecisionBatchResponse> {
+    return this.request('/api/v1/steward/decisions/answer-batch', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  stewardRework(mandateId: string, signal?: AbortSignal): Promise<StewardReworkView> {
+    return this.request('/api/v1/steward/mandates/' + encodeURIComponent(mandateId) + '/rework', { signal });
+  }
+
+  triggerStewardRework(mandateId: string, body: StewardReworkTrigger, signal?: AbortSignal): Promise<StewardReworkTriggerResult> {
+    return this.request('/api/v1/steward/mandates/' + encodeURIComponent(mandateId) + '/rework', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  followUpStewardClosedWork(body: StewardReworkFollowUp, signal?: AbortSignal): Promise<{ ok: true; sourceWorkItemId: string; message: unknown }> {
+    return this.request('/api/v1/steward/rework/follow-up', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  stewardAcceptances(signal?: AbortSignal, limit = 50): Promise<{ items: StewardAcceptanceRecord[]; stats: StewardAutoActionStats }> {
+    return this.request('/api/v1/steward/acceptances?limit=' + encodeURIComponent(String(limit)), { signal });
+  }
+
+  stewardMandateAcceptance(mandateId: string, signal?: AbortSignal): Promise<StewardAcceptanceView> {
+    return this.request('/api/v1/steward/mandates/' + encodeURIComponent(mandateId) + '/acceptance', { signal });
+  }
+
+  acceptStewardMandate(mandateId: string, body: StewardAcceptTrigger, signal?: AbortSignal): Promise<StewardAcceptanceTriggerResult> {
+    return this.request('/api/v1/steward/mandates/' + encodeURIComponent(mandateId) + '/accept', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  stewardMemories(signal?: AbortSignal, filters?: { projectId?: string; scope?: string; status?: string }): Promise<{ items: StewardMemoryRecord[]; hostId: string }> {
+    const q = new URLSearchParams();
+    if (filters?.projectId) q.set('projectId', filters.projectId);
+    if (filters?.scope) q.set('scope', filters.scope);
+    if (filters?.status) q.set('status', filters.status);
+    const suffix = q.size ? `?${q.toString()}` : '';
+    return this.request('/api/v1/steward/memories' + suffix, { signal });
+  }
+
+  createStewardMemory(body: StewardMemoryCreate, signal?: AbortSignal): Promise<{ created: boolean; skippedTombstone?: boolean; item?: StewardMemoryRecord }> {
+    return this.request('/api/v1/steward/memories', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  patchStewardMemory(id: string, body: StewardMemoryPatch, signal?: AbortSignal): Promise<StewardMemoryRecord> {
+    return this.request('/api/v1/steward/memories/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify(body), signal });
+  }
+
+  deleteStewardMemory(id: string, signal?: AbortSignal): Promise<{ deleted: boolean; id: string }> {
+    return this.request('/api/v1/steward/memories/' + encodeURIComponent(id), { method: 'DELETE', signal });
+  }
+
+  previewStewardMemory(body: StewardMemoryPreview, signal?: AbortSignal): Promise<StewardMemoryPreviewResult> {
+    return this.request('/api/v1/steward/memories/preview', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  stewardResults(signal?: AbortSignal, mandateId?: string): Promise<{ hostId: string; items: StewardResultRecord[] }> {
+    const q = mandateId ? `?mandateId=${encodeURIComponent(mandateId)}` : '';
+    return this.request('/api/v1/steward/results' + q, { signal });
+  }
+
+  publishStewardResult(mandateId: string, body: StewardResultPublish, signal?: AbortSignal): Promise<StewardResultRecord> {
+    return this.request('/api/v1/steward/mandates/' + encodeURIComponent(mandateId) + '/results', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  submitStewardResultFeedback(resultId: string, body: StewardResultFeedback, signal?: AbortSignal): Promise<StewardResultFeedbackResponse> {
+    return this.request('/api/v1/steward/results/' + encodeURIComponent(resultId) + '/feedback', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  directStewardResultFeedback(body: StewardResultDirectFeedback, signal?: AbortSignal): Promise<{ routed: boolean; reason?: string; feedback?: StewardResultFeedbackResponse }> {
+    return this.request('/api/v1/steward/results/direct-feedback', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  stewardResultPreviewRef(resultId: string, refId: string, signal?: AbortSignal): Promise<StewardResultPreviewRefContent> {
+    return this.request('/api/v1/steward/results/' + encodeURIComponent(resultId) + '/preview-refs/' + encodeURIComponent(refId), { signal });
+  }
+
+  stewardAttention(signal?: AbortSignal): Promise<StewardAttentionSnapshot> {
+    return this.request('/api/v1/steward/attention', { signal });
+  }
+
+  patchStewardAttentionFocus(body: StewardAttentionFocusPatch, signal?: AbortSignal): Promise<StewardAttentionSnapshot> {
+    return this.request('/api/v1/steward/attention/focus', { method: 'PATCH', body: JSON.stringify(body), signal });
+  }
+
+  reconcileStewardAttention(body: StewardAttentionReconcile = {}, signal?: AbortSignal): Promise<StewardAttentionSnapshot> {
+    return this.request('/api/v1/steward/attention/reconcile', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  stewardLearning(opts?: { projectId?: string; includeRaw?: boolean }, signal?: AbortSignal): Promise<StewardLearningState> {
+    const params = new URLSearchParams();
+    if (opts?.projectId) params.set('projectId', opts.projectId);
+    if (opts?.includeRaw) params.set('includeRaw', '1');
+    const q = params.toString();
+    return this.request('/api/v1/steward/learning' + (q ? `?${q}` : ''), { signal });
+  }
+
+  patchStewardLearningConfig(body: StewardLearningConfigPatch, signal?: AbortSignal): Promise<StewardLearningConfig> {
+    return this.request('/api/v1/steward/learning/config', { method: 'PATCH', body: JSON.stringify(body), signal });
+  }
+
+  scanStewardLearning(body: StewardLearningScan = {}, signal?: AbortSignal): Promise<{ scannedProjects: string[]; added: number; updated: number; skippedUnchanged: number; skippedTombstoned: number; budgetReached: boolean; items: StewardLearningItem[] }> {
+    return this.request('/api/v1/steward/learning/scan', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  ingestStewardLearning(body: StewardLearningIngest, signal?: AbortSignal): Promise<{ outcome: 'added' | 'updated' | 'skipped_tombstoned' | 'skipped_unchanged'; item?: StewardLearningItem }> {
+    return this.request('/api/v1/steward/learning/ingest', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  recallStewardLearning(body: StewardLearningRecall, signal?: AbortSignal): Promise<StewardLearningRecallResult> {
+    return this.request('/api/v1/steward/learning/recall', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  patchStewardLearningItem(id: string, body: StewardLearningItemPatch, signal?: AbortSignal): Promise<StewardLearningItem> {
+    return this.request('/api/v1/steward/learning/items/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify(body), signal });
+  }
+
+  forgetStewardLearningItem(id: string, signal?: AbortSignal): Promise<{ deleted: true; id: string; tombstoned: true }> {
+    return this.request('/api/v1/steward/learning/items/' + encodeURIComponent(id), { method: 'DELETE', signal });
+  }
+
+  forgetStewardLearningSource(body: StewardLearningForgetSource, signal?: AbortSignal): Promise<{ deletedCount: number; tombstonedSource: true }> {
+    return this.request('/api/v1/steward/learning/forget-source', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  stewardDirectives(projectId?: string, signal?: AbortSignal): Promise<{ items: StewardDirectiveRecord[] }> {
+    const q = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+    return this.request('/api/v1/steward/directives' + q, { signal });
+  }
+
+  createStewardDirective(body: StewardDirectiveCreate, signal?: AbortSignal): Promise<{ directive: StewardDirectiveRecord; replayed: boolean }> {
+    return this.request('/api/v1/steward/directives', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  patchStewardDirective(id: string, body: StewardDirectivePatch, signal?: AbortSignal): Promise<StewardDirectiveRecord> {
+    return this.request('/api/v1/steward/directives/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify(body), signal });
+  }
+
+  applyStewardDirective(id: string, body: StewardDirectiveApply = {}, signal?: AbortSignal): Promise<StewardDirectiveRecord> {
+    return this.request('/api/v1/steward/directives/' + encodeURIComponent(id) + '/apply', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  stewardCapacity(signal?: AbortSignal): Promise<StewardCapacityState> {
+    return this.request('/api/v1/steward/capacity', { signal });
+  }
+
+  patchStewardCapacityPolicy(body: StewardCapacityPolicyPatch, signal?: AbortSignal): Promise<StewardCapacityPolicy> {
+    return this.request('/api/v1/steward/capacity/policy', { method: 'PATCH', body: JSON.stringify(body), signal });
+  }
+
+  enqueueStewardCapacity(body: StewardCapacityEnqueue, signal?: AbortSignal): Promise<{ item: StewardCapacityItem; deduplicated: boolean }> {
+    return this.request('/api/v1/steward/capacity/enqueue', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  releaseStewardCapacity(body: StewardCapacityRelease = {}, signal?: AbortSignal): Promise<{ releasedActionKey?: string; promoted: StewardCapacityItem[]; state: StewardCapacityState }> {
+    return this.request('/api/v1/steward/capacity/release', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  compareStewardCapacity(body: StewardCapacityCompare, signal?: AbortSignal): Promise<StewardCapacityComparison> {
+    return this.request('/api/v1/steward/capacity/compare', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  stewardCharters(projectId?: string, signal?: AbortSignal): Promise<{ items: StewardCharterRecord[] }> {
+    const q = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+    return this.request('/api/v1/steward/charters' + q, { signal });
+  }
+
+  createStewardCharter(body: StewardCharterCreate, signal?: AbortSignal): Promise<StewardCharterRecord> {
+    return this.request('/api/v1/steward/charters', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  patchStewardCharter(id: string, body: StewardCharterPatch, signal?: AbortSignal): Promise<StewardCharterRecord> {
+    return this.request('/api/v1/steward/charters/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify(body), signal });
+  }
+
+  evaluateStewardCharterEvent(id: string, body: StewardCharterEvent, signal?: AbortSignal): Promise<{ event: StewardCharterEventRecord; suggestion?: StewardCharterSuggestionRecord; charter: StewardCharterRecord; replayed: boolean }> {
+    return this.request('/api/v1/steward/charters/' + encodeURIComponent(id) + '/events', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  patchStewardCharterSuggestion(id: string, body: StewardCharterSuggestionPatch, signal?: AbortSignal): Promise<StewardCharterSuggestionRecord> {
+    return this.request('/api/v1/steward/charter-suggestions/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify(body), signal });
+  }
+
+  stewardCompanionGrants(signal?: AbortSignal): Promise<StewardCompanionGrantsView> {
+    return this.request('/api/v1/steward/companion/grants', { signal });
+  }
+
+  putStewardCompanionGrant(body: StewardCompanionGrantPut, signal?: AbortSignal): Promise<StewardCompanionGrantRecord> {
+    return this.request('/api/v1/steward/companion/grants', { method: 'PUT', body: JSON.stringify(body), signal });
+  }
+
+  companionResults(signal?: AbortSignal): Promise<CompanionResultsResponse> {
+    return this.request('/api/v1/companion/results', { signal });
+  }
+
+  companionResult(id: string, signal?: AbortSignal): Promise<CompanionResultSummary> {
+    return this.request('/api/v1/companion/results/' + encodeURIComponent(id), { signal });
+  }
+
+  decideCompanionResult(id: string, body: CompanionResultDecide, signal?: AbortSignal): Promise<CompanionResultDecideResponse> {
+    return this.request('/api/v1/companion/results/' + encodeURIComponent(id) + '/decide', { method: 'POST', body: JSON.stringify(body), signal });
+  }
+
+  reconcileStewardDecisions(signal?: AbortSignal): Promise<{ delivered: StewardDecisionDelivery[] }> {
+    return this.request('/api/v1/steward/decisions/reconcile', { method: 'POST', body: '{}', signal });
+  }
+
+  stewardSettledAnswers(mandateId: string, signal?: AbortSignal): Promise<{ items: StewardSettledAnswerRecord[] }> {
+    return this.request('/api/v1/steward/mandates/' + encodeURIComponent(mandateId) + '/settled-answers', { signal });
+  }
+
+  putStewardSettledAnswers(mandateId: string, body: StewardSettledAnswersPut, signal?: AbortSignal): Promise<{ items: StewardSettledAnswerRecord[] }> {
+    return this.request('/api/v1/steward/mandates/' + encodeURIComponent(mandateId) + '/settled-answers',
+      { method: 'PUT', body: JSON.stringify(body), signal });
+  }
+
+  stewardSettings(signal?: AbortSignal): Promise<StewardSettings> {
+    return this.request('/api/v1/steward/settings', { signal });
+  }
+
+  updateStewardSettings(patch: StewardPatch, signal?: AbortSignal): Promise<StewardSettings> {
+    return this.request('/api/v1/steward/settings', { method: 'PATCH', body: JSON.stringify(patch), signal });
   }
 
   cockpit(

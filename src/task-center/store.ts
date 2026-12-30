@@ -6,6 +6,7 @@
  * 2. 认领 / 续租 / 完成都带「持有者」条件，失去认领的一方无法再写入结果；
  * 3. 每次状态变更在同一事务内追加一条事件（events），提交后通知订阅者，供 SSE 推送与断线补发。
  */
+import { stopTracking } from './steward/control-fence.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { isBlockedStage, isBlockedStatus, WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput } from './stage-control.js';
@@ -129,6 +130,8 @@ export interface WorkItem {
   sourceUpdatedAt?: string;
   /** 发布人：在飞书发布的为 feishu:<显示名>（#105）；桌面端发布与旧记录没有 */
   publishedBy?: string;
+  /** 会话发起来源（ST-10）：仅 local_admin 发起的普通会话允许接收共享背景记忆 */
+  sessionOrigin?: 'local_admin' | 'device' | 'remote_admin' | 'steward_dispatch';
   /** 进入终态（completed / failed）的时间；清理按它计时 */
   endedAt?: string;
   /** 被管理员停止或拒绝的时间与原因；据此关闭草稿 PR、按期删除远端分支 */
@@ -257,6 +260,8 @@ export interface NewWorkItem {
   requestedAgents?: Record<string, string>;
   /** 发布人：在飞书发布的为 feishu:<显示名>；桌面端发布不填 */
   publishedBy?: string;
+  /** 会话发起来源（ST-10）：由 HTTP 层按认证身份与回环校验写入，不信任客户端传参 */
+  sessionOrigin?: 'local_admin' | 'device' | 'remote_admin' | 'steward_dispatch';
   /** 绑定的远端机器（PC-04）；调用方先核对机器存在、未吊销且允许该项目 */
   machineId?: string;
   /** 新建本机会话时固定的 Claude 权限模式；不填则由 Agent 默认决定 */
@@ -363,6 +368,9 @@ export type TaskEvent =
   | { seq: number; type: 'stage_task.stale_result'; createdAt: string; payload: { workItemId: string; stageId: string; attempt: number; outcome: 'completed' | 'failed' | 'needs_attention' | 'rework' | 'released'; detail?: string } }
   /** 驾驶舱本地项目列表变更（LP-01）：添加、恢复、更新、重排或软移除，经 SSE 同步各桌面窗口 */
   | { seq: number; type: 'cockpit.projects.updated'; createdAt: string; payload: { action: CockpitProjectsEventAction; projectIds: string[] } }
+  | { seq: number; type: 'steward.settings.updated'; createdAt: string; payload: { version: number } }
+  | { seq: number; type: 'steward.changed'; createdAt: string; payload: { area: 'messages' | 'mandates' | 'evidence' | 'dispatches' | 'decisions' | 'rework' | 'acceptance' | 'memory' | 'results' | 'attention' | 'learning' | 'directives' | 'capacity' | 'charters' | 'companion' } }
+  | { seq: number; type: 'companion.result.updated'; createdAt: string; payload: { hostId: string; resultId: string; projectId: string; workItemId: string; artifactVersion: string; resultSeq: number; action: 'published' | 'decided' | 'revoked'; resolvedByScope?: 'local_admin' | 'remote_desktop' | 'mobile_cockpit' } }
   /** 驾驶舱本机引擎配置或扫描状态变更（AP-01） */
   | { seq: number; type: 'cockpit.engines.updated'; createdAt: string; payload: { action: CockpitEnginesEventAction; engines: string[] } }
   /** 驾驶舱多账号池状态变更（AP-01） */
@@ -510,6 +518,7 @@ function toWorkItem(row: Row): WorkItem {
   if (row.collaboration_json != null) item.collaboration = normalizeCollaborationPolicy(JSON.parse(row.collaboration_json as string) as Partial<SessionCollaborationPolicy>);
   if (row.parent_work_item_id != null) item.parentWorkItemId = row.parent_work_item_id as string;
   if (row.published_by != null) item.publishedBy = row.published_by as string;
+  if (row.session_origin != null) item.sessionOrigin = row.session_origin as WorkItem['sessionOrigin'];
   if (row.source_updated_at != null) item.sourceUpdatedAt = row.source_updated_at as string;
   if (row.ended_at != null) item.endedAt = row.ended_at as string;
   if (row.stopped_at != null) item.stoppedAt = row.stopped_at as string;
@@ -727,6 +736,13 @@ export class TaskStore {
   }
 
   /** 记下人在执行中补充的消息（PC-07）：只是记录，送达由转发进程的回执说明 */
+  /** 检查指定阶段尝试是否已存在人工验收记录（用于 ST-08 区分人工结案与管家代验，绝不追写管家验证通过）。 */
+  hasHumanAcceptanceIntervention(stageId: string, attempt: number): boolean {
+    const row = this.stmt(`SELECT 1 FROM interventions
+      WHERE stage_id = ? AND attempt = ? AND category = 'acceptance' AND actor <> 'steward' LIMIT 1`).get(stageId, attempt);
+    return Boolean(row);
+  }
+
   recordStageInput(stage: StageTask, inputSeq: number, body: string, actor: string, intervention?: Omit<NewIntervention, 'createdAt'>): void {
     this.transaction(() => {
       const at = new Date(this.now()).toISOString();
@@ -1043,6 +1059,9 @@ export class TaskStore {
         }, { defaultStrategyScope: 'turn' }))
         : null,
       input.parentWorkItemId ?? null, at, at);
+    if (input.sessionOrigin) {
+      this.stmt('UPDATE work_items SET session_origin = ? WHERE id = ?').run(input.sessionOrigin, id);
+    }
     this.insertStages(id, 0, stages, at, opts?.initialStageStatus ?? 'ready');
     this.appendEvent('work_item.created', { workItem: this.getWorkItem(id)!, stages: this.listStageTasks(id) }, at);
     return id;
@@ -1349,6 +1368,10 @@ export class TaskStore {
       const stage = this.getStageTask(stageId)!;
       this.appendEvent('stage_task.updated', { stageTask: stage }, at);
       this.setWorkItemStatus(stage.workItemId, 'needs_attention', at);
+      // ST-08：若管家已发出验收关闭（accepted）但阶段落入 needs_attention，诚实标为 failed 防永久卡死
+      const failedAcc = this.stmt(`UPDATE steward_acceptances SET outcome = 'failed', error = ?, updated_at = ?
+        WHERE stage_id = ? AND attempt = ? AND outcome = 'accepted'`).run(reason.slice(0, 400), at, stage.id, stage.attempts);
+      if (failedAcc.changes) this.appendEvent('steward.changed', { area: 'acceptance' }, at);
     });
     return marked;
   }
@@ -1564,7 +1587,7 @@ export class TaskStore {
   /**
    * 验收已休眠（needs_attention）的驾驶舱会话阶段，无需重新拉起 CLI 进程即可原子收敛到 completed。
    */
-  acceptParkedSession(stageId: string, attempt: number, result: string): boolean {
+  acceptParkedSession(stageId: string, attempt: number, result: string, stewardActionKey?: string): boolean {
     const at = new Date(this.now()).toISOString();
     let accepted = false;
     this.transaction(() => {
@@ -1582,6 +1605,15 @@ export class TaskStore {
       accepted = true;
       const updated = this.getStageTask(stageId)!;
       this.appendEvent('stage_task.updated', { stageTask: updated }, at);
+      // ST-08：休眠会话由管家代验时，必须在 stopTracking 触发器之前同事务把该 action_key 落定为 completed
+      if (stewardActionKey) {
+        this.stmt("UPDATE steward_actions SET state = 'sent' WHERE action_key = ?").run(stewardActionKey);
+        const settled = this.stmt(`UPDATE steward_acceptances SET outcome = 'completed', completed_at = ?, updated_at = ?
+          WHERE action_key = ? AND stage_id = ? AND attempt = ? AND actor = 'steward' AND outcome = 'pending'`)
+          .run(at, at, stewardActionKey, stageId, attempt);
+        if (settled.changes) this.appendEvent('steward.changed', { area: 'acceptance' }, at);
+      }
+      stopTracking(this, updated.workItemId, '会话已验收', true);
       this.unlockNext(updated, at);
     });
     return accepted;
@@ -1610,7 +1642,17 @@ export class TaskStore {
       this.appendEvent('stage_task.updated', { stageTask: stage }, at);
       if (status === 'failed') {
         this.setWorkItemStatus(stage.workItemId, 'failed', at);
+        const failedAcc = this.stmt(`UPDATE steward_acceptances SET outcome = 'failed', error = ?, updated_at = ?
+          WHERE stage_id = ? AND attempt = ? AND outcome = 'accepted'`).run((outcome.error ?? '阶段执行失败').slice(0, 400), at, stage.id, stage.attempts);
+        if (failedAcc.changes) this.appendEvent('steward.changed', { area: 'acceptance' }, at);
         return;
+      }
+      if (stage.status === 'completed') {
+        // ST-08：活跃会话 0 退出完成时，同事务把管家已受理的 accepted 升级为真正的 completed
+        const settledAcc = this.stmt(`UPDATE steward_acceptances SET outcome = 'completed', completed_at = ?, updated_at = ?
+          WHERE stage_id = ? AND attempt = ? AND actor = 'steward' AND outcome = 'accepted'`).run(at, at, stage.id, stage.attempts);
+        if (settledAcc.changes) this.appendEvent('steward.changed', { area: 'acceptance' }, at);
+        stopTracking(this, stage.workItemId, '会话已验收', true);
       }
       this.unlockNext(stage, at);
     });
@@ -1759,6 +1801,28 @@ export class TaskStore {
     this.setWorkItemStatus(id, 'failed', at);
   }
 
+  recordStewardSettingsUpdated(version: number): void {
+    this.runInTransaction(() => this.appendEvent('steward.settings.updated', { version }, new Date(this.now()).toISOString()));
+  }
+
+  recordStewardChanged(area: 'messages' | 'mandates' | 'evidence' | 'dispatches' | 'decisions' | 'rework' | 'acceptance' | 'memory' | 'results' | 'attention' | 'learning' | 'directives' | 'capacity' | 'charters' | 'companion'): void {
+    this.runInTransaction(() => this.appendEvent('steward.changed', { area }, new Date(this.now()).toISOString()));
+  }
+
+  /** ST-17：记录脱敏跨端成果变更事件（仅含对象标识与版本，不含正文/路径，经正向投影仅发往获准该项目的设备）。 */
+  recordCompanionResultUpdated(payload: {
+    hostId: string;
+    resultId: string;
+    projectId: string;
+    workItemId: string;
+    artifactVersion: string;
+    resultSeq: number;
+    action: 'published' | 'decided' | 'revoked';
+    resolvedByScope?: 'local_admin' | 'remote_desktop' | 'mobile_cockpit';
+  }): void {
+    this.runInTransaction(() => this.appendEvent('companion.result.updated', payload, new Date(this.now()).toISOString()));
+  }
+
   /** 记录驾驶舱本地项目变更事件，经 SSE 实时同步给所有已连接桌面窗口（LP-01） */
   recordCockpitProjectsUpdated(action: CockpitProjectsEventAction, projectIds: readonly string[]): void {
     const at = new Date(this.now()).toISOString();
@@ -1822,6 +1886,7 @@ export class TaskStore {
         if (changes !== 1) { skipped.push({ id, reason: '任务状态已变化，请刷新' }); continue; }
         const updated = this.getWorkItem(id)!;
         this.appendEvent('work_item.updated', { workItem: updated }, at);
+        if (archived) stopTracking(this, id, '会话已归档', true);
         this.appendEvent('work_item.archived', { workItemId: id, archived, actor }, at);
         changed.push(updated);
       }
@@ -1863,6 +1928,9 @@ export class TaskStore {
               .run('会话已归档，可取消归档后继续', at, stage.id);
             this.appendEvent('stage_task.updated', { stageTask: this.getStageTask(stage.id)! }, at);
           }
+          const failedAcc = this.stmt(`UPDATE steward_acceptances SET outcome = 'failed', error = '会话在验收落定前已归档', updated_at = ?
+            WHERE stage_id = ? AND attempt = ? AND outcome = 'accepted'`).run(at, stage.id, stage.attempts);
+          if (failedAcc.changes) this.appendEvent('steward.changed', { area: 'acceptance' }, at);
         }
         if (item.status === 'completed' || item.status === 'failed') {
           this.stmt('UPDATE work_items SET archived_at = ?, updated_at = ? WHERE id = ?').run(at, at, workItemId);
@@ -1901,6 +1969,7 @@ export class TaskStore {
       }
       const updated = this.getWorkItem(workItemId)!;
       this.appendEvent('work_item.updated', { workItem: updated }, at);
+      if (archived) stopTracking(this, workItemId, '会话已归档', true);
       this.appendEvent('work_item.archived', { workItemId, archived, actor }, at);
       result = { workItem: updated, changed: true };
     });
@@ -2040,6 +2109,7 @@ export class TaskStore {
           status = CASE WHEN status IN ('completed', 'failed') THEN status ELSE 'failed' END,
           ended_at = COALESCE(ended_at, ?) WHERE id = ?`).run(at, at, at, child.id);
       }
+      stopTracking(this, workItemId, '会话已删除', true);
       this.appendEvent('work_item.deleted', { workItemId, actor }, at);
     });
   }

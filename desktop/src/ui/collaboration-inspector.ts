@@ -157,7 +157,7 @@ function basis(tab: WorkbenchDelegationTab, d: DelegationRecord, policy: Session
   const items = [['为什么协作',reason],['结束条件',t.expected],['选择依据',`${authors[t.origin]} · ${routeText(t.route)}`],
     ['权限',`${d.mode === 'write' ? '可写' : '只读'} · 跟随主会话（${permissionModeLabel[d.effectivePermissionMode]}） · L${t.route.tier} ${layers[t.route.tier]}`],
     ['本次锁定',locked.join(' · ') || '未点名，在授权范围内选择'],['故障接力',t.relayStopped ? '已手动停止' : relayLabel(policy)]];
-  const log = (tab.controls ?? []).map(({ actor, at, command }) => `<p>${esc(clock(at))}　${esc(actor === 'core' ? '核心' : actor.startsWith('agent:') ? '主 Agent' : actor.startsWith('mobile:') ? '你（移动端）' : '你')} · ${esc(cmdLabels[command.action])}${command.reason ? ' · '+esc(command.reason) : ''}${command.findings?.map(f => ` · ${esc(f.evidence)}：${esc(f.reason)}`).join('') ?? ''}</p>`).join('');
+  const log = (tab.controls ?? []).map(({ actor, at, command }) => `<p>${esc(clock(at))}　${esc(actor === 'core' ? '核心' : actor === 'steward' ? '管家（自动）' : actor.startsWith('agent:') ? '主 Agent' : actor.startsWith('mobile:') ? '你（移动端）' : actor.startsWith('desktop:') ? '你（远端桌面）' : '你')} · ${esc(cmdLabels[command.action])}${command.reason ? ' · '+esc(command.reason) : ''}${command.findings?.map(f => ` · ${esc(f.evidence)}：${esc(f.reason)}`).join('') ?? ''}</p>`).join('');
   return `<div class="cv-story">${items.map(([label,detail])=>`<strong>${label}</strong><p>${esc(detail)}</p>`).join('')}${log ? `<strong>操作记录</strong>${log}` : ''}</div>`;
 }
 export interface InspectorOptions {

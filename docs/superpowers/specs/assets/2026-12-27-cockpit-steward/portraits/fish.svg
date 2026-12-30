@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="180" height="180" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none" class="nodding" role="img" aria-label="管家 · 鱼钥">
+  <style>
+    svg:root{color:#181818}
+    @media (prefers-color-scheme:dark){svg:root{color:#f5f5f7}}
+    @media (prefers-reduced-motion:no-preference){
+      .nodding .armil-shackle,.nodding .armil-tip{--seat:translateY(-1.25px)}
+      .nodding .armil-shackle,.nodding .armil-tip{
+        animation:armil-seat 760ms cubic-bezier(.4,0,.2,1)
+      }
+      @keyframes armil-seat{
+        0%,100%{transform:none}
+        34.21%,57.895%{transform:var(--seat);animation-timing-function:var(--return,cubic-bezier(.33,0,.2,1))}
+      }
+    }
+  </style>
+  <g class="armil-shackle">
+    <path d="M5 7.75V5a2 2 0 0 1 4 0V6.25"/>
+    <path class="armil-tip" d="M9 6.25V7.75"/>
+  </g>
+  <path d="M5 6.5v1.25M1.75 11Q7 3.5 12.5 11L16.25 8V14L12.5 11Q7 18.5 1.75 11Z"/>
+  <circle cx="5.25" cy="10.75" r="1" stroke="none" fill="currentColor"/>
+</svg>

@@ -133,22 +133,29 @@ function effortsOf(routes: readonly Route[], agentId: string, model: string): st
 function reflectorPickerHtml(brain: CollabBrainOverview, loaded: readonly Route[] | undefined, off: string): string {
   const routes = loaded ?? [];
   const { reflectorAgentId: agentId = '', reflectorModel: model = 'default', reflectorEffort: effort } = brain.settings;
-  const agents = new Map<string, { name: string; models: Map<string, boolean> }>();
+  const supportedEngines = brain.supportedReflectorEngines ? new Set(brain.supportedReflectorEngines) : undefined;
+  const agents = new Map<string, { name: string; engine: string; supported: boolean; models: Map<string, boolean> }>();
   for (const r of routes) {
-    const agent = agents.get(r.agentId) ?? { name: r.name, models: new Map<string, boolean>() };
+    const engineSupported = !supportedEngines || supportedEngines.has(r.engine);
+    const agent = agents.get(r.agentId) ?? { name: r.name, engine: r.engine, supported: engineSupported, models: new Map<string, boolean>() };
     agent.models.set(r.model, Boolean(agent.models.get(r.model)) || !r.unavailable);
     agents.set(r.agentId, agent);
   }
   const known = agents.get(agentId)?.models.has(model) ?? false;
-  const groups = [...agents].map(([id, agent]) => `<optgroup label="${esc(agent.name)}">${[...agent.models].map(([name, ready]) => {
+  const groups = [...agents].map(([id, agent]) => `<optgroup label="${esc(agent.name)}${agent.supported ? '' : ' · 暂不支持无工具反思'}">${[...agent.models].map(([name, ready]) => {
     const picked = id === agentId && name === model;
-    return `<option value="${esc(JSON.stringify([id, name]))}"${picked ? ' selected' : ''}${ready ? '' : ' disabled'}>${esc(agent.name)} · ${esc(modelText(name))}${ready ? '' : '（不可用）'}</option>`;
+    const selectable = agent.supported && ready;
+    const suffix = !agent.supported ? '（暂不支持无工具反思）' : !ready ? '（不可用）' : '';
+    return `<option value="${esc(JSON.stringify([id, name]))}"${picked ? ' selected' : ''}${selectable ? '' : ' disabled'}>${esc(agent.name)} · ${esc(modelText(name))}${suffix}</option>`;
   }).join('')}</optgroup>`).join('');
   const missing = agentId ? `${agents.get(agentId)?.name ?? agentId} · ${modelText(model)}${loaded ? '（不在当前项目）' : ''}` : '请选择';
   const efforts = effortsOf(routes, agentId, model);
   if (effort && !efforts.includes(effort)) efforts.push(effort);
+  const unsupportedNotice = supportedEngines && [...agents.values()].some(a => !a.supported)
+    ? `<p class="wb-brain-note" data-brain-supported-engines>仅支持机械无工具隔离的本机订阅或官方账号（当前支持：${[...supportedEngines].map(e => esc(engineLabel(e))).join('、')}）。</p>`
+    : '';
   return `<label class="wb-brain-row"><span>Agent 与模型</span><select ${act('route')}${off}>${known ? '' : `<option value="" selected disabled>${esc(missing)}</option>`}${groups}</select></label>
-    ${efforts.length > 1 ? `<label class="wb-brain-row"><span>推理强度</span><select ${act('effort')}${off}>${effort ? '' : '<option value="" selected disabled>未指定</option>'}${efforts.map(e => `<option value="${esc(e)}"${e === effort ? ' selected' : ''}>${esc(e)}</option>`).join('')}</select></label>` : ''}`;
+    ${efforts.length > 1 ? `<label class="wb-brain-row"><span>推理强度</span><select ${act('effort')}${off}>${effort ? '' : '<option value="" selected disabled>未指定</option>'}${efforts.map(e => `<option value="${esc(e)}"${e === effort ? ' selected' : ''}>${esc(e)}</option>`).join('')}</select></label>` : ''}${unsupportedNotice}`;
 }
 
 function subscriptionPickerHtml(brain: CollabBrainOverview, off: string): string {

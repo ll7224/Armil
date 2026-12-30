@@ -1,0 +1,518 @@
+@import './motion.css';
+
+/* 复用会话所在的网格；保留后台编辑器和日志原有的布局尺寸与滚动位置。 */
+.cockpit-body.is-steward-view .cockpit-content { visibility: hidden; pointer-events: none; }
+.steward-view {
+  position: absolute; inset: 0; grid-column: -2 / -1;
+  display: flex; flex-direction: column; min-width: 0; min-height: 0;
+  font: 400 14px/1.6 var(--ui); color: var(--text-primary); background: var(--canvas);
+}
+.steward-shell {
+  position: relative; flex: 1; min-width: 0; min-height: 0;
+  display: grid; grid-template-columns: minmax(0, 1fr);
+}
+.steward-shell.is-evidence-open {
+  grid-template-columns: minmax(0, 1fr) clamp(320px, var(--workbench-w, 46%), 70%);
+}
+.steward-main {
+  container-type: inline-size;
+  display: flex; flex-direction: column; min-width: 0; min-height: 0;
+}
+.cockpit-body:has(.cockpit-sidebar) .steward-view { grid-row: -2 / -1; }
+@media (max-width: 620px) { .steward-view { grid-row: -2 / -1; } }
+.steward-view button, .steward-entry, .steward-return {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  min-height: 32px; padding: 4px 8px; border-radius: var(--radius-sm); border: none;
+  color: var(--text-secondary); background: transparent; font: 500 14px/1.4 var(--ui);
+}
+.steward-view button:hover:not(:disabled), .steward-return:hover { background: var(--surface); color: var(--text-primary); }
+.steward-view button:disabled { cursor: default; }
+.steward-mark, .steward-view svg, .steward-return svg { display: block; flex: none; }
+.steward-entry [data-entry-mark], .steward-name-field [data-preview], .steward-back {
+  display: grid; place-items: center; width: 24px; height: 24px; flex: none;
+}
+.steward-back { transform: rotate(180deg); }
+.steward-entry {
+  display: flex; flex: none; justify-content: flex-start; gap: 8px; height: 40px; padding: 0 12px; margin: 0 12px;
+  color: var(--text-primary); text-align: left;
+}
+.steward-entry:hover { background: var(--cockpit-nav-hover, var(--surface-hover)); }
+.steward-entry[aria-current="true"] { background: var(--surface-hover); }
+.is-steward-view .cockpit-nav :is(.cockpit-session, .cockpit-nav-new).is-selected:not(:hover) {
+  background: transparent; box-shadow: none; border-color: transparent;
+}
+.steward-entry [data-steward-status] { margin-left: auto; color: var(--text-secondary); font: 400 13px/1.4 var(--ui); flex: none; }
+.steward-entry [data-steward-status]:empty { display: none; }
+[data-steward-name], .steward-return span:last-child, .steward-source span:first-child {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.steward-return { pointer-events: auto; flex: none; max-width: 32%; padding-inline: 0 4px; font-size: 13px; }
+.steward-main > header {
+  display: flex; gap: 4px; align-items: center; padding: 12px 20px; color: var(--text-secondary);
+}
+.steward-host, .steward-view [data-steward-scope] { flex: none; }
+.steward-host span { margin-left: 4px; color: var(--text-secondary); }
+.steward-view [data-steward-profile] { min-width: 0; font: 600 18px/1.4 var(--ui); color: var(--text-primary); }
+.steward-view [data-steward-profile] > svg { color: var(--text-secondary); }
+.steward-view [data-steward-scope] { margin-left: auto; }
+[data-heading-mark] { display: none; }
+.is-nav-collapsed [data-heading-mark] { display: grid; width: 24px; height: 24px; flex: none; place-items: center; }
+.steward-reader { flex: 1 1 220px; overflow: auto; min-height: 200px; padding: 0 32px; }
+.steward-reader:focus-visible { outline-offset: -4px; }
+[data-steward-list] { max-width: 720px; margin-inline: auto; padding-block: clamp(24px, 6vh, 64px) 64px; }
+.steward-view h2 { margin: 0; font: 600 18px/1.4 var(--ui); color: var(--text-primary); }
+.steward-view h3, .steward-reader summary { margin: 32px 0 0; font: 500 14px/1.6 var(--ui); color: var(--text-secondary); }
+.steward-reader summary { cursor: pointer; width: fit-content; }
+.steward-reader summary:hover { color: var(--text-primary); }
+.steward-reader article {
+  display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 20px;
+  padding: 12px 0; border-bottom: 1px solid var(--border); scroll-margin: 16px;
+}
+.steward-source { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.steward-source span:last-child { flex: none; color: var(--text-secondary); }
+.steward-reader article:has(p) { padding-block: 20px 24px; }
+.steward-reader article:has(p) .steward-source { grid-column: 1 / -1; color: var(--text-secondary); }
+.steward-reader article:has(p) .steward-source span:last-child { color: var(--accent); }
+.steward-reader article p { font: 500 16px/1.6 var(--ui); overflow-wrap: anywhere; white-space: pre-wrap; margin: 0; user-select: text; }
+.steward-reader article button { margin-right: -8px; }
+.steward-reader article:has(p) button { color: var(--accent); }
+.steward-blank p, .steward-editor p { margin: 8px 0 20px; color: var(--text-secondary); }
+.steward-view .steward-primary { padding: 8px 16px; background: var(--text-primary); color: var(--canvas); }
+.steward-view .steward-primary:hover:not(:disabled) { background: var(--text-primary); color: var(--canvas); opacity: .85; }
+.steward-view .steward-primary:disabled { opacity: .4; }
+
+.steward-editor {
+  width: min(392px, 100vw - 32px); max-height: calc(100vh - 48px); margin: auto; padding: 0;
+  background: var(--canvas); color: var(--text-primary); border: 1px solid var(--border);
+  box-shadow: var(--popover-shadow); border-radius: var(--radius-lg);
+}
+.steward-editor::backdrop { background: rgb(0 0 0 / .14); }
+.steward-editor fieldset { min-inline-size: 0; padding: 24px; margin: 0; border: 0; }
+.steward-editor footer { display: flex; align-items: center; gap: 8px; margin-top: 20px; }
+.steward-editor [data-cancel] { margin-left: auto; }
+.steward-editor .steward-error:not(:empty) { margin-top: 12px; color: var(--text-primary); }
+.steward-projects { max-height: 38vh; overflow: auto; }
+.steward-projects label { display: flex; align-items: center; gap: 8px; padding: 8px; border-radius: var(--radius-sm); overflow-wrap: anywhere; cursor: pointer; }
+.steward-projects input { width: 16px; height: 16px; flex: none; accent-color: var(--accent); margin: 0; }
+.steward-name-field { display: flex; align-items: center; gap: 12px; margin: 20px 0 16px; }
+.steward-name-field input { min-width: 0; flex: 1; font: inherit; color: inherit; padding: 8px 12px; background: var(--canvas); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.steward-options { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; }
+.steward-options label { position: relative; cursor: pointer; }
+.steward-options input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.steward-options span { display: grid; justify-items: center; gap: 4px; font-size: 13px; border-radius: var(--radius-sm); padding: 8px 0; }
+.steward-projects label:hover, .steward-options label:hover span { background: var(--surface); }
+.steward-options input:checked + span { background: var(--surface-hover); color: var(--text-primary); }
+.steward-options input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: -2px; }
+@container (max-width: 620px) {
+  .steward-main > header { padding: 8px; }
+  .steward-reader { padding: 0 16px; }
+  [data-steward-list] { padding-block: 16px 40px; }
+  .steward-reader article { column-gap: 8px; }
+  .steward-reader article:has(p) { padding: 12px 0; }
+  .steward-compose { width: calc(100% - 24px); padding-block: 8px 12px; }
+  .steward-tools { column-gap: 6px; }
+  .steward-tools:has([data-ask]:not([hidden])) [data-route-hint] { order: 2; width: 100%; }
+}
+@media (max-width: 620px) {
+  .steward-entry { margin-inline: 8px; height: 36px; }
+  .steward-editor fieldset { padding: 16px; }
+}
+
+/* The original composer stays mounted in the session. Only the steward's own input lives here. */
+.steward-view [hidden] { display: none !important; }
+.steward-state { flex: none; color: var(--text-secondary); font: 400 13px/1.5 var(--ui); }
+.steward-reader:has([data-tracking]:not([hidden]), [data-history]:not([hidden])) [data-steward-list] { padding-bottom: 0; }
+[data-tracking], [data-history], [data-dispatch-log] { max-width: 720px; margin: 32px auto; }
+.steward-view .steward-contract {
+  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between;
+  padding-block: 12px; border-bottom: 1px solid var(--border); gap: 4px 16px;
+}
+.steward-contract > div { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; color: var(--text-secondary); }
+.steward-contract > div button:first-child { margin-left: -8px; }
+.steward-view .steward-contract [data-steward-source] { color: var(--text-primary); overflow-wrap: anywhere; }
+.steward-contract details { width: 100%; }
+.steward-reader :is(.steward-contract,.steward-turn) summary { margin-top: 4px; font-size: 13px; }
+.steward-contract textarea { display: block; margin: 8px 0; min-height: 76px; padding: 8px; width: 100%; resize: vertical; }
+.steward-turn { padding-block: 16px; user-select: text; overflow-wrap: anywhere; border-top: 1px solid var(--border); }
+.steward-turn p { white-space: pre-wrap; font: 400 15px/1.6 var(--ui); margin: 4px 0 8px; }
+.steward-turn ul { padding-inline-start: 20px; }
+.steward-line { color: var(--text-secondary); font-size: 13px; }
+.steward-line:not(:first-child) { margin-top: 16px; }
+.steward-compose { margin-inline: auto; width: min(744px, 100% - 48px); padding-block: 12px 24px; }
+[data-steward-warning]:not(:empty) { color: var(--text-secondary); margin: 0 12px 8px; }
+.steward-field { padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--canvas); }
+.steward-field:focus-within { border-color: var(--text-secondary); }
+.steward-field textarea {
+  display: block; width: 100%; resize: none; background: none; border: none; padding: 0 4px;
+  font: 400 15px/1.6 var(--ui); color: var(--text-primary); outline: none; box-shadow: none;
+}
+.steward-field textarea::placeholder { color: var(--text-secondary); }
+.steward-tools { margin-top: 8px; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; color: var(--text-secondary); font-size: 13px; }
+.steward-tools select { width: auto; max-width: 36%; border: none; padding: 4px 2px; background: var(--canvas); font: inherit; color: inherit; }
+.steward-tools label { display: flex; align-items: center; gap: 4px; }
+.steward-tools .steward-primary { margin-left: auto; border-radius: 50%; padding: 7px; }
+.steward-editor:has(.steward-grid) { width: min(476px, 100vw - 32px); }
+.steward-grid > div { display: grid; align-items: center; grid-template-columns: minmax(0,1fr) 68px 88px; padding: 8px 4px; overflow-wrap: anywhere; }
+.steward-grid > div > :not(:first-child) { justify-self: center; }
+.steward-grid > div:first-child { color: var(--text-secondary); background: var(--canvas); position: sticky; top: 0; }
+.steward-grid > div:not(:first-child):hover { background: var(--surface); }
+.steward-editor:has(.has-dispatch) { width: min(576px, 100vw - 32px); border-radius: 24px; }
+.steward-editor:has(.has-dispatch) fieldset { padding: 36px; }
+.steward-grid.has-dispatch { max-height: 48vh; margin-top: 16px; }
+.steward-grid.has-dispatch > div { grid-template-columns: minmax(0,1fr) 56px 80px 80px; }
+.steward-editor:has(.has-accept) { width: min(640px, 100vw - 32px); }
+.steward-grid.has-accept > div { grid-template-columns: minmax(0,1fr) 52px 76px 76px; }
+.steward-grid.has-dispatch.has-accept > div { grid-template-columns: minmax(0,1fr) 48px 72px 72px 72px; }
+.steward-grid [data-policy] { padding: 4px 4px 12px; font-size: 14px; }
+.steward-grid [data-policy] summary { cursor: pointer; color: var(--text-secondary); }
+.steward-grid [data-policy] > div { padding: 8px 0 0 16px; }
+.steward-grid .steward-choices { display: flex; flex-wrap: wrap; margin: 0 0 8px -8px; }
+.steward-dispatch { font: 400 14px/1.6 var(--ui); margin: 4px 0; overflow-wrap: anywhere; }
+.steward-dispatch button { color: var(--accent); }
+.steward-dispatch [data-dispatch-project] { margin-left: 8px; background: var(--surface); }
+.steward-route { margin-top: 16px; }
+.steward-route summary { cursor: pointer; color: var(--text-secondary); }
+[data-account-options] label { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+[data-account-options] :is(select,input:not([type=checkbox])), .steward-contract textarea { color: inherit; background: var(--canvas); font: inherit; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+[data-account-options] :is(select,input:not([type=checkbox])) { min-width: 0; width: 65%; padding: 4px 8px; margin-left: auto; }
+[data-account-options] label:has(input[type=checkbox]) { gap: 8px; cursor: pointer; }
+[data-account-options] input[type=checkbox] { width: 16px; height: 16px; flex: none; accent-color: var(--accent); margin: 0; }
+.steward-route-unsupported { font-size: 12px; color: var(--text-secondary); margin: 4px 0 8px; overflow-wrap: anywhere; }
+
+/* ST-06: 主区一句实况结论 + 右侧独立验收依据工作台抽屉（不触碰后台普通会话工作台） */
+.steward-verdict-line {
+  width: 100%; margin: 4px 0 2px; font-size: 13px; color: var(--text-secondary); overflow-wrap: anywhere;
+}
+.steward-verdict-line[data-verdict="verified"] { color: var(--text-primary); }
+.steward-verdict-line:is([data-verdict="failed"], [data-verdict="check_changed"]) { color: var(--stop, #c8322b); }
+.steward-evidence-pane {
+  display: flex; flex-direction: column; min-width: 0; min-height: 0;
+  border-left: 1px solid var(--border); background: var(--canvas);
+}
+.steward-ev-head {
+  display: flex; align-items: center; gap: 6px; padding: 10px 16px; border-bottom: 1px solid var(--border);
+}
+.steward-ev-title { font: 600 14px/1.4 var(--ui); color: var(--text-primary); margin-right: auto; }
+.steward-ev-body { flex: 1; min-height: 0; overflow: auto; padding: 16px 20px 28px; user-select: text; }
+.steward-ev-body h3 { margin: 0 0 8px; font: 600 16px/1.4 var(--ui); color: var(--text-primary); }
+.steward-ev-body h4 { margin: 20px 0 8px; font: 600 13px/1.4 var(--ui); color: var(--text-secondary); }
+.steward-ev-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
+.steward-ev-pill {
+  display: inline-flex; align-items: center; padding: 2px 8px; border-radius: var(--radius-sm);
+  font: 500 12px/1.5 var(--ui); background: var(--surface); color: var(--text-primary); border: 1px solid var(--border);
+}
+.steward-ev-pill[data-tone="verified"] { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.steward-ev-pill:is([data-tone="failed"], [data-tone="check_changed"]) { border-color: var(--stop, #c8322b); color: var(--stop, #c8322b); }
+.steward-ev-summary { margin: 0 0 12px; font: 500 14px/1.6 var(--ui); color: var(--text-primary); }
+.steward-ev-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.steward-ev-trustnote { margin: 0 0 12px; font-size: 12px; color: var(--text-secondary); }
+.steward-ev-error { margin: 8px 0; font-size: 13px; color: var(--stop, #c8322b); }
+.steward-ev-alert, .steward-ev-risks {
+  margin: 12px 0; padding: 10px 12px; border-radius: var(--radius-sm); background: var(--surface); border: 1px solid var(--border);
+}
+.steward-ev-alert h4, .steward-ev-risks h4 { margin-top: 0; }
+.steward-ev-alert ul, .steward-ev-risks ul, .steward-ev-sub ul { margin: 4px 0 0; padding-inline-start: 18px; font-size: 13px; }
+.steward-ev-reqs { list-style: none; padding: 0; margin: 0; }
+.steward-ev-reqs li { padding: 10px 0; border-bottom: 1px solid var(--border); }
+.steward-ev-reqs li p { margin: 4px 0 0; font-size: 13px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.steward-ev-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.steward-ev-dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 12px; margin: 0; font-size: 13px; }
+.steward-ev-dl dt { color: var(--text-secondary); white-space: nowrap; }
+.steward-ev-dl dd { margin: 0; overflow-wrap: anywhere; }
+.steward-ev-sub { margin-top: 10px; font-size: 13px; }
+.steward-ev-receipt { padding: 10px 0; border-bottom: 1px solid var(--border); }
+.steward-ev-receipt p { margin: 4px 0; font-size: 13px; }
+.steward-ev-stale { color: var(--stop, #c8322b); }
+.steward-ev-refs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.steward-ev-refs button { font-size: 12px; border: 1px solid var(--border); min-height: 28px; }
+.steward-ev-refbox {
+  margin: 12px 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface);
+}
+.steward-ev-refbox pre {
+  margin: 8px 0 0; padding: 8px; max-height: 260px; overflow: auto; font: 400 12px/1.5 var(--mono);
+  white-space: pre-wrap; overflow-wrap: anywhere;
+  background: var(--canvas); border: 1px solid var(--border); border-radius: var(--radius-sm);
+}
+@media (max-width: 820px) {
+  .steward-shell.is-evidence-open { grid-template-columns: minmax(0, 1fr); }
+  .steward-evidence-pane { position: absolute; inset: 0; z-index: 4; border-left: none; }
+}
+
+/* ST-05: 输入框上方的当前决定栏（单层扁平、90% 中性灰 + 10% 单一强调蓝、4px 栅格） */
+.steward-decision-dock {
+  margin: 8px auto 8px; padding-top: 8px; width: min(744px, 100% - 48px);
+  max-height: min(34vh, 280px); overflow-y: auto; flex-shrink: 0;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.steward-decision-tabs {
+  display: flex; flex-wrap: wrap; gap: 4px;
+}
+.steward-decision-tabs button {
+  min-height: 28px; padding: 4px 12px; font-size: 13px; border-radius: var(--radius-sm);
+  border: 1px solid var(--border); background: var(--canvas); color: var(--text-secondary);
+}
+.steward-decision-tabs button.is-active {
+  border-color: var(--accent); color: var(--accent); background: var(--accent-soft);
+}
+.steward-decision-card {
+  display: flex; flex-direction: column; gap: 12px;
+  padding: 16px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface);
+}
+.steward-decision-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.steward-decision-who { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.steward-decision-who strong { font: 600 14px/1.4 var(--ui); color: var(--text-primary); overflow-wrap: anywhere; }
+.steward-decision-who span { font: 400 13px/1.4 var(--ui); color: var(--text-secondary); }
+.steward-decision-head button { color: var(--accent); flex: none; }
+.steward-decision-meta {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; margin: 0; font-size: 13px;
+}
+.steward-decision-meta dt { color: var(--text-secondary); white-space: nowrap; }
+.steward-decision-meta dd { margin: 0; color: var(--text-primary); overflow-wrap: anywhere; }
+.steward-decision-meta dd[data-scope-known="false"] { font-weight: 500; }
+.steward-decision-cmd {
+  display: block; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--canvas); color: var(--text-primary); font: 400 13px/1.5 var(--mono);
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.steward-decision-safety {
+  display: flex; flex-direction: column; gap: 4px; padding: 8px 12px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--canvas); font-size: 13px;
+}
+.steward-decision-safety > div { display: flex; flex-wrap: wrap; gap: 4px 8px; }
+.steward-decision-safety strong { font-weight: 600; color: var(--text-primary); }
+.steward-decision-safety span { color: var(--text-secondary); }
+.steward-decision-goal, .steward-decision-question {
+  margin: 0; font: 400 14px/1.6 var(--ui); color: var(--text-primary); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.steward-decision-areas { display: flex; flex-wrap: wrap; gap: 4px; }
+.steward-decision-areas code {
+  padding: 2px 8px; border-radius: var(--radius-sm); background: var(--canvas);
+  border: 1px solid var(--border); font: 400 12px/1.4 var(--mono);
+}
+.steward-decision-card textarea, .steward-decision-card input[type="text"] {
+  display: block; width: 100%; padding: 8px 12px; border: 1px solid var(--border);
+  border-radius: var(--radius-sm); background: var(--canvas); color: var(--text-primary);
+  font: 400 14px/1.5 var(--ui); resize: vertical;
+}
+.steward-decision-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.steward-decision-actions .steward-decision-deny {
+  min-height: 32px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--canvas); color: var(--stop, #c8322b); font-weight: 500;
+}
+.steward-decision-actions .steward-decision-deny:hover:not(:disabled) { border-color: var(--stop, #c8322b); }
+.steward-decision-reject { display: flex; flex-direction: column; gap: 8px; }
+.steward-decision-status { font-size: 13px; color: var(--text-secondary); }
+.steward-decision-error { font-size: 13px; font-weight: 500; color: var(--stop, #c8322b); }
+.steward-decision-remember {
+  display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-secondary); cursor: pointer;
+}
+.steward-decision-remember input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+.steward-decision-targets { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.steward-decision-targets li { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; }
+.steward-decision-targets label { display: flex; align-items: center; gap: 8px; min-width: 0; cursor: pointer; }
+.steward-decision-targets input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); flex: none; }
+.steward-decision-targets button { color: var(--accent); flex: none; }
+.steward-decision-plan-qs { display: flex; flex-direction: column; gap: 8px; }
+.steward-decision-qrow { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.steward-decision-qopts { display: flex; flex-wrap: wrap; gap: 4px; }
+.steward-decision-qopts button {
+  min-height: 28px; padding: 4px 10px; border: 1px solid var(--border); background: var(--canvas);
+}
+.steward-decision-qopts button.is-selected { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.steward-delivery-strip {
+  padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-md);
+  background: var(--surface); font-size: 13px; color: var(--text-secondary);
+}
+.steward-delivery-head { font-weight: 500; color: var(--text-primary); margin-bottom: 4px; }
+.steward-delivery-strip ul { margin: 0; padding-inline-start: 18px; }
+@container (max-width: 620px) {
+  .steward-decision-dock { width: calc(100% - 24px); }
+  .steward-decision-card { padding: 12px; }
+}
+.steward-rework-line {
+  margin-top: 4px; font-size: 13px; color: var(--text-secondary);
+}
+.steward-ev-rework {
+  margin: 12px 0; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface); display: flex; flex-direction: column; gap: 8px; font-size: 13px;
+}
+.steward-ev-rework p { margin: 0; color: var(--text-secondary); line-height: 1.5; }
+.steward-ev-rework-list { margin: 0; padding-inline-start: 18px; color: var(--text-secondary); }
+.steward-ev-rework [data-evidence-rework] {
+  min-height: 32px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--canvas); color: var(--accent); font-weight: 500;
+}
+.steward-ev-accept {
+  margin: 12px 0; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface); display: flex; flex-direction: column; gap: 8px; font-size: 13px;
+}
+.steward-ev-accept p { margin: 0; color: var(--text-secondary); line-height: 1.5; }
+.steward-ev-accept[data-accept-status="completed"] { border-color: var(--accent); }
+[data-acceptances] { max-width: 720px; margin: 24px auto; }
+.steward-view .steward-acceptance-item {
+  padding: 12px 0; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; align-items: stretch; gap: 4px;
+}
+.steward-acceptance-item .steward-ev-row { width: 100%; }
+.steward-acceptance-item details { width: 100%; }
+.steward-acceptance-item [data-steward-source] { color: var(--text-primary); font-weight: 500; margin-left: -8px; }
+.steward-acceptance-item details summary { cursor: pointer; font-size: 13px; color: var(--text-secondary); }
+.steward-acceptance-item details p { font-size: 13px; margin: 4px 0; }
+.steward-acceptance-item details ul { margin: 4px 0 0; padding-inline-start: 18px; font-size: 13px; color: var(--text-secondary); }
+
+/* ST-10: 共享背景记忆（单层中性灰 + 4px 栅格，绝不喧宾夺主） */
+[data-memories] { max-width: 720px; margin: 24px auto; }
+.steward-memory-list { display: flex; flex-direction: column; }
+.steward-view .steward-memory-item {
+  padding: 12px 0; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; align-items: stretch; gap: 4px;
+}
+.steward-memory-item .steward-ev-row { width: 100%; }
+.steward-memory-item .steward-line { margin: 0; font-size: 13px; color: var(--text-secondary); }
+.steward-memory-body { margin: 2px 0 4px; font-size: 14px; line-height: 1.6; color: var(--text-primary); overflow-wrap: anywhere; }
+.steward-memory-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.steward-memory-actions button { min-height: 28px; padding: 0 10px; font-size: 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--canvas); color: var(--text-secondary); }
+.steward-memory-actions [data-memory-confirm] { color: var(--accent); border-color: var(--accent); }
+.steward-memory-preview-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+.steward-memory-preview-bar select { min-height: 32px; padding: 4px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--canvas); color: inherit; font: inherit; font-size: 13px; }
+.steward-memory-preview-bar button { min-height: 32px; padding: 0 12px; font-size: 13px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text-primary); }
+.steward-memory-preview-box { margin-top: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+.steward-memory-preview-box pre { margin: 6px 0 0; padding: 8px; max-height: 220px; overflow: auto; font: 400 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--canvas); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.steward-memory-add { margin-top: 12px; }
+.steward-memory-add summary { cursor: pointer; font-size: 13px; color: var(--accent); font-weight: 500; }
+.steward-memory-add form { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+.steward-memory-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.steward-memory-row label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-secondary); flex: 1 1 130px; min-width: 0; }
+.steward-memory-add :is(select, input, textarea) { width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--canvas); color: var(--text-primary); font: 400 13px/1.5 var(--ui); }
+.steward-memory-add .steward-memory-row input { flex: 1 1 200px; width: auto; }
+
+/* ST-09: 成果审阅与局部对比（严格禁止 content-visibility:auto，独立滚动区关闭浏览器自动锚定由代码精确补偿 ≤2px） */
+.steward-reader { overflow-anchor: none; }
+[data-results] { max-width: 720px; margin: 20px auto; display: flex; flex-direction: column; gap: 12px; }
+.steward-view .steward-result-card {
+  padding: 16px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface);
+  display: flex; flex-direction: column; align-items: stretch; gap: 8px;
+}
+.steward-result-card .steward-ev-row { width: 100%; }
+.steward-result-toolbar { display: flex; flex-wrap: wrap; gap: 8px; }
+.steward-result-toolbar button {
+  min-height: 28px; padding: 0 10px; font-size: 13px; border: 1px solid var(--border);
+  border-radius: var(--radius-sm); background: var(--canvas); color: var(--text-primary);
+}
+.steward-result-toolbar button.steward-primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+.steward-result-scroller {
+  list-style: none; margin: 0; padding: 0; max-height: 320px; overflow-y: auto; overflow-anchor: none;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--canvas);
+}
+.steward-result-row {
+  padding: 10px 12px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 4px;
+}
+.steward-result-row:last-child { border-bottom: none; }
+.steward-result-row.is-changed { background: var(--accent-soft); }
+.steward-result-row.is-regression { background: color-mix(in srgb, var(--stop, #c8322b) 6%, var(--canvas)); }
+.steward-result-badges { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.steward-result-attrs { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12px; color: var(--text-secondary); }
+.steward-result-row .steward-line { margin: 0; font-size: 13px; color: var(--text-secondary); }
+.steward-result-row-btn {
+  align-self: flex-start; min-height: 24px; padding: 0 8px; font-size: 12px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--accent);
+}
+.steward-result-composer {
+  display: flex; flex-direction: column; gap: 8px; padding: 12px;
+  border: 1px solid var(--accent); border-radius: var(--radius-sm); background: var(--canvas);
+}
+.steward-result-composer textarea {
+  width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface); color: var(--text-primary); font: 400 13px/1.5 var(--ui); resize: vertical;
+}
+.steward-result-card .steward-ev-alert ul { max-height: 112px; overflow-y: auto; }
+.steward-result-img { display: block; max-width: 100%; height: auto; border-radius: var(--radius-sm); margin-top: 8px; }
+
+/* ST-11：诚实健康降级与专注静默状态条（无左侧色条，遵循 90/10 中性基底 + 4px 栅格，使用规范变量 --border/--surface/--canvas） */
+.steward-health {
+  margin: 8px 20px 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.steward-health[data-health-tone="warn"] {
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--border));
+}
+.steward-health-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.steward-health-title { font-size: 13px; font-weight: 600; color: var(--text-primary); }
+.steward-health-meta { font-size: 12px; color: var(--text-secondary); }
+.steward-health-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.steward-health-actions button,
+.steward-blank-actions button {
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.steward-blank-actions { display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+
+/* ST-13 ~ ST-16：增强与长期托管（严格中性基底 + 4px 栅格，600px 窄窗自适应） */
+[data-governance] { max-width: 720px; margin: 24px auto; display: flex; flex-direction: column; gap: 10px; }
+.steward-gov-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.steward-gov-head h3 { margin: 0; }
+.steward-gov-head button {
+  min-height: 28px; padding: 0 10px; font-size: 12px; border: 1px solid var(--border);
+  border-radius: var(--radius-sm); background: var(--surface); color: var(--text-primary);
+}
+.steward-gov-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.steward-gov-tabs button {
+  min-height: 30px; padding: 4px 12px; font-size: 13px; border: 1px solid var(--border);
+  border-radius: var(--radius-sm); background: var(--canvas); color: var(--text-secondary);
+}
+.steward-gov-tabs button.is-active {
+  border-color: var(--accent); color: var(--accent); background: var(--accent-soft); font-weight: 500;
+}
+.steward-gov-body { display: flex; flex-direction: column; gap: 12px; }
+.steward-gov-card {
+  padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-md);
+  background: var(--surface); display: flex; flex-direction: column; gap: 8px;
+}
+.steward-gov-inline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.steward-gov-inline label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-secondary); }
+.steward-gov-card :is(select, input[type="text"], input[type="number"]) {
+  min-height: 30px; padding: 4px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--canvas); color: var(--text-primary); font: 400 13px/1.4 var(--ui);
+}
+.steward-gov-card input[type="text"] { flex: 1 1 200px; min-width: 0; }
+.steward-gov-card input[type="number"] { width: 76px; }
+.steward-gov-check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-primary); }
+.steward-gov-list { display: flex; flex-direction: column; }
+.steward-view .steward-gov-item {
+  padding: 12px 0; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; align-items: stretch; gap: 6px;
+}
+.steward-gov-item .steward-ev-row { width: 100%; }
+.steward-gov-item .steward-line { margin: 0; font: 400 13px/1.5 var(--ui); color: var(--text-secondary); }
+.steward-gov-text { margin: 0; font: 400 14px/1.55 var(--ui); color: var(--text-primary); overflow-wrap: anywhere; }
+.steward-gov-targets { margin: 0; padding-inline-start: 18px; font-size: 13px; color: var(--text-secondary); display: flex; flex-direction: column; gap: 4px; }
+.steward-gov-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.steward-gov-actions button,
+.steward-gov-card button:not(.steward-primary) {
+  min-height: 28px; padding: 0 10px; font-size: 12px; border: 1px solid var(--border);
+  border-radius: var(--radius-sm); background: var(--canvas); color: var(--text-primary);
+}
+.steward-gov-actions button.is-danger { color: var(--stop, #c8322b); }
+.steward-gov-actions button.is-danger:hover:not(:disabled) { border-color: var(--stop, #c8322b); }
+@container (max-width: 620px) {
+  [data-governance] { margin: 16px auto; }
+  .steward-gov-card input[type="text"] { flex: 1 1 100%; }
+}

@@ -9,7 +9,7 @@
  * 5. 按 Q15 分流安全审批（冒泡给人类）与文本提问（回传父 Agent 自治）；
  * 6. 维护非阻塞唤醒屏障与核心重启幂等恢复（按 delivered_to_parent=0 原子认领，防丢回调、防重复唤醒）。
  */
-import { RECEIPT_OVERWRITE_RULE, assessDelivery, evaluateDelivery, pendingUserRequest, reviewEvidence, reviewSlotKey, unresolvedFindings } from './collaboration-delivery.js';
+import { RECEIPT_OVERWRITE_RULE, assessDelivery, evaluateDelivery, pendingUserRequest, reviewEvidence, reviewRequirement, reviewSlotKey, unresolvedFindings } from './collaboration-delivery.js';
 import type { CollabBrainStore } from './collab-brain-store.js';
 import type { CollabDreamRunner } from './collab-dream-runner.js';
 import { rankRoutesWithBrainStats, routeCollaborationTurn, type TurnRoutingDecision } from './collab-router.js';
@@ -85,6 +85,12 @@ export interface DelegationTargetAgent {
   ready?: boolean;
 }
 
+interface ChildApprovalReadOptions {
+  retainSessionCache?: boolean;
+  /** 仅供允许部分结果的只读概览。审批、接管等调用未提供回调时仍须抛错。 */
+  onUnavailable?: (parentWorkItemId: string) => void;
+}
+
 /**
  * 编排器与执行底座（LocalStageExecutor / Scheduler）的解耦边界，便于单测注入 mock。
  */
@@ -130,7 +136,7 @@ export interface DelegationRuntimeAdapter {
   /** 唤醒父会话（若父已休眠则自动走 pendingWakeup / resume），将回传包作为下一轮输入投递；deliveryKey 用于父 inbox 幂等去重 */
   wakeParentSession(parentWorkItemId: string, parentStageId: string, callbackMessage: string, batchDelegationIds: readonly string[], deliveryKey?: string): Promise<void> | void;
   /** 获取某父会话下所有子会话当前挂起的工具审批 / 显式交互提问 */
-  listChildPendingApprovals(parentWorkItemId: string): DelegationPendingApproval[];
+  listChildPendingApprovals(parentWorkItemId: string, options?: ChildApprovalReadOptions): DelegationPendingApproval[];
   /** 可选：获取子会话日志绝对路径（用于超长结论指针） */
   childLogPath?(delegation: DelegationRecord): string | undefined;
   /** 可选：获取活跃子会话最新 1-2 行步骤预览（供父对话内联卡片展示） */
@@ -826,6 +832,68 @@ export class DelegationCoordinator {
       ...(checkTree ? { tree: ctx ? this.runtime.captureWorktreeTree(ctx.worktree) : undefined } : {}),
       ...(lifecycle ? { lifecycle } : {}),
     });
+  }
+
+  /**
+   * 供 ST-06 复用已采集的单一工作区树快照做纯只读协作交付评估（不触发 getParentContext、不污染回放缓存）。
+   * 当协作策略不是 v3 时明确返回 active=false，绝不将 undefined 误判为「已全部验证」。
+   */
+  assessDeliveryWithSnapshot(id: string, tree?: string): {
+    active: boolean;
+    policyVersion?: number;
+    phase?: string;
+    gap?: string;
+    reviewRequired: number;
+    reviewCompleted: number;
+    unresolvedFindingsCount: number;
+    selfReportedTests: Array<{ command: string; passed: boolean; summary?: string }>;
+    verificationWaiverReason?: string;
+  } {
+    const p = this.effectivePolicy(id);
+    const chain = this.store.getLatestDelegationChain(id);
+    const records = this.store.listDelegationsForParent(id);
+    const lifecycle = chain ? this.store.getCollaborationLifecycle(chain.chainId) : undefined;
+    const deliveryReport = lifecycle?.deliveryReport;
+    const selfReportedTests = deliveryReport?.testCommands?.map(t => ({
+      command: t.command, passed: t.passed, ...(t.summary ? { summary: t.summary } : {}),
+    })) ?? [];
+    if (p.version !== 3) {
+      return {
+        active: false,
+        ...(p.version !== undefined ? { policyVersion: p.version } : {}),
+        ...(lifecycle ? { phase: lifecycle.phase } : {}),
+        reviewRequired: 0,
+        reviewCompleted: 0,
+        unresolvedFindingsCount: 0,
+        selfReportedTests,
+        ...(deliveryReport?.verificationWaiverReason ? { verificationWaiverReason: deliveryReport.verificationWaiverReason } : {}),
+      };
+    }
+    const assessment = assessDelivery(p, chain, records, {
+      tree,
+      ...(lifecycle ? { lifecycle } : {}),
+    });
+    const req = reviewRequirement(p, chain);
+    const chainRecords = records.filter(d => d.task && d.chainId === chain?.chainId);
+    const completedEngines = new Set<string>();
+    for (let i = 0; i < req.count; i++) {
+      const slot = req.reviewers?.[i];
+      if (!slot) continue;
+      const proof = chainRecords.find(d => !completedEngines.has(d.targetEngine) && reviewEvidence(d, slot, tree));
+      if (proof) completedEngines.add(proof.targetEngine);
+    }
+    const unresolved = unresolvedFindings(records.filter(d => d.task && !d.task.waived));
+    return {
+      active: Boolean(p.enabled || chain || lifecycle),
+      policyVersion: p.version,
+      ...(lifecycle ? { phase: lifecycle.phase } : {}),
+      ...(assessment.gap ? { gap: assessment.gap } : {}),
+      reviewRequired: req.count,
+      reviewCompleted: completedEngines.size,
+      unresolvedFindingsCount: unresolved.length,
+      selfReportedTests,
+      ...(deliveryReport?.verificationWaiverReason ? { verificationWaiverReason: deliveryReport.verificationWaiverReason } : {}),
+    };
   }
 
   private async replaceAttempt(d: DelegationRecord, route: Route, cmd: TaskCommand, automatic: boolean, reason: string): Promise<DelegationRecord> {
@@ -3282,6 +3350,7 @@ export class DelegationCoordinator {
   private collectPendingApprovals(
     parentWorkItemId: string,
     activeDelegations: readonly DelegationRecord[],
+    options?: ChildApprovalReadOptions,
   ): DelegationPendingApproval[] {
     const writeStartCards: DelegationPendingApproval[] = activeDelegations
       .filter(d => d.status === 'waiting_approval' && d.startApprovalStatus === 'pending')
@@ -3311,13 +3380,14 @@ export class DelegationCoordinator {
         };
       });
     const runtimeApprovals = activeDelegations.some(d => !(d.status === 'waiting_approval' && d.startApprovalStatus === 'pending'))
-      ? (this.runtime.listChildPendingApprovals?.(parentWorkItemId) ?? [])
+      ? (this.runtime.listChildPendingApprovals?.(parentWorkItemId, options) ?? [])
       : [];
     return [...writeStartCards, ...runtimeApprovals];
   }
 
   /** 构造挂入侧栏未选中会话的轻量协作摘要：只保留状态、计数、阻塞与待审批摘要，不读取子日志预览、不携带长正文 */
   buildCollaborationSummary(parentWorkItemId: string, preloaded?: {
+    approvalRead?: ChildApprovalReadOptions;
     workItem?: WorkItem;
     delegations?: DelegationRecord[];
     latestChain?: DelegationChainState;
@@ -3357,7 +3427,7 @@ export class DelegationCoordinator {
       verbose: false,
     });
 
-    const pendingApprovals = this.collectPendingApprovals(parentWorkItemId, activeDelegations);
+    const pendingApprovals = this.collectPendingApprovals(parentWorkItemId, activeDelegations, preloaded?.approvalRead);
 
     // 侧栏仅需子任务元数据（id/status/title/targetAgentId/readonlyBreachFiles 等），裁掉大段 instruction/conclusion 正文
     const compactDelegations = delegations.map(({ conclusion: _c, instruction: _i, livePreview: _p, ...rest }) => ({
@@ -3391,7 +3461,7 @@ export class DelegationCoordinator {
   }
 
   /** 批量构造首页侧栏的轻量协作摘要，将 N×4 SQL 查询压缩为固定 2~3 次批量查询 */
-  buildCollaborationSummariesBatch(workItems: readonly WorkItem[]): Map<string, SessionCollaborationState> {
+  buildCollaborationSummariesBatch(workItems: readonly WorkItem[], approvalRead?: ChildApprovalReadOptions): Map<string, SessionCollaborationState> {
     const result = new Map<string, SessionCollaborationState>();
     const topLevel = workItems.filter(w => !w.parentWorkItemId);
     if (!topLevel.length) return result;
@@ -3425,6 +3495,7 @@ export class DelegationCoordinator {
       : new Map<string, CollaborationLifecycleState>();
     for (const w of eligible) {
       result.set(w.id, this.buildCollaborationSummary(w.id, {
+        approvalRead,
         workItem: w,
         delegations: delegationsByParent.get(w.id) ?? [],
         latestChain: latestChains.get(w.id),

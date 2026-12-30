@@ -149,7 +149,7 @@ export function planDecisionFromButton(button: HTMLElement): PlanDecisionInput |
  */
 export function planApprovalCardHtml(
   lifecycle: CollaborationLifecycleState | undefined,
-  opts: { busy?: boolean; draft?: PlanApprovalDraft } = {},
+  opts: { busy?: boolean; draft?: PlanApprovalDraft; decisionKey?: string } = {},
 ): string {
   if (!lifecycle || lifecycle.phase !== 'awaiting_plan_approval' || !lifecycle.plan) return '';
   const plan = lifecycle.plan;
@@ -157,6 +157,7 @@ export function planApprovalCardHtml(
   const disabledAttr = busy ? ' disabled' : '';
   const draftAnswers = opts.draft?.answers ?? {};
   const draftNote = opts.draft?.note ?? '';
+  const decisionKeyAttr = opts.decisionKey ? ` data-decision-key="${esc(opts.decisionKey)}"` : '';
 
   const reasonsHtml = plan.escalationReasons.length > 0
     ? `<ul class="cv-plan-reasons" data-plan-reasons>${plan.escalationReasons.map(r => `<li>${esc(r)}</li>`).join('')}</ul>`
@@ -196,7 +197,7 @@ export function planApprovalCardHtml(
       </div>`
     : '';
 
-  return `<section class="cv-plan-card" data-collab-plan-card="${esc(lifecycle.chainId)}" data-plan-version="${plan.version}" role="region" aria-label="执行方案审批">
+  return `<section class="cv-plan-card" data-collab-plan-card="${esc(lifecycle.chainId)}" data-plan-version="${plan.version}"${decisionKeyAttr} role="region" aria-label="执行方案审批">
     <header class="cv-plan-head">
       <div class="cv-plan-title-row">
         <strong>执行方案确认</strong>

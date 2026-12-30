@@ -281,7 +281,7 @@ function isSafeDevStream(raw: string): boolean {
   return cleaned === '/dev/null' || cleaned === '/dev/stdout' || cleaned === '/dev/stderr';
 }
 
-function isSensitiveCredentialPath(rawPath: string): boolean {
+export function isSensitiveCredentialPath(rawPath: string): boolean {
   const cleaned = rawPath.trim().replace(/^['"]|['"]$/g, '');
   if (!cleaned) return false;
   if (NON_FILE_URL_RE.test(cleaned)) return false;

@@ -467,11 +467,13 @@ export function replayStageKey(stage: StageTask): string {
 export class SessionReplayCache<Base, View> {
   private readonly baseCache = new Map<string, SessionReplayEntry<Base, View>>();
 
-  resolve(stage: StageTask, signature: string, replay: () => Base): SessionReplayEntry<Base, View> {
+  resolve(stage: StageTask, signature: string, replay: () => Base, retain = true): SessionReplayEntry<Base, View> {
     let entry = this.baseCache.get(stage.id);
     if (entry?.signature !== signature) {
       entry = new SessionReplayEntry(replayStageKey(stage), signature, replay());
     }
+    // 跨项目只读扫描可借用热条目，但不改变用户的 LRU 次序或挤出正在读的会话。
+    if (!retain) return entry;
     this.baseCache.delete(stage.id);
     this.baseCache.set(stage.id, entry);
     if (this.baseCache.size > 100) this.baseCache.delete(this.baseCache.keys().next().value!);

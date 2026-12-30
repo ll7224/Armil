@@ -83,6 +83,8 @@ export class OutboundWebhookError extends Error {
   }
 }
 
+type DeliveryGuard = (row: { id: string; url: string }) => boolean;
+
 export interface OutboundWebhookServiceOptions {
   db: DatabaseSync;
   fetchImpl?: typeof fetch;
@@ -343,7 +345,7 @@ export class OutboundWebhookService {
   }
 
   /** 向所有已启用且订阅该事件的 Webhook 有限并发分发（已送达或投递中的 eventKey 自动幂等跳过） */
-  async dispatch(event: OutboundWebhookEventPayload): Promise<OutboundWebhookDeliveryRecord[]> {
+  async dispatch(event: OutboundWebhookEventPayload, isAllowed?: DeliveryGuard): Promise<OutboundWebhookDeliveryRecord[]> {
     const rows = this.db
       .prepare('SELECT * FROM outbound_webhooks WHERE enabled = 1 ORDER BY created_at ASC')
       .all() as unknown as StoredWebhookRow[];
@@ -360,7 +362,7 @@ export class OutboundWebhookService {
       const legacyDelivered = this.db
         .prepare("SELECT 1 FROM outbound_webhook_deliveries WHERE webhook_id = ? AND event_key = ? AND status = 'delivered' LIMIT 1")
         .get(row.id, event.eventKey);
-      if (legacyDelivered) return false;
+      if (legacyDelivered || (isAllowed && !isAllowed({ id:row.id, url:row.url }))) return false;
       return this.claimDeliveryKey(row.id, event.eventKey);
     });
     if (claimed.length === 0) return [];
@@ -369,7 +371,7 @@ export class OutboundWebhookService {
     for (let i = 0; i < claimed.length; i += DISPATCH_CONCURRENCY) {
       const slice = claimed.slice(i, i + DISPATCH_CONCURRENCY);
       const settled = await Promise.all(slice.map(async row => {
-        const rec = await this.deliverToRow(row, event);
+        const rec = await this.deliverToRow(row, event, undefined, isAllowed);
         this.finalizeDeliveryKey(row.id, event.eventKey, rec.status === 'delivered');
         return rec;
       }));
@@ -382,6 +384,7 @@ export class OutboundWebhookService {
     row: StoredWebhookRow,
     event: OutboundWebhookEventPayload,
     maxAttempts = Math.max(1, this.retryDelaysMs.length),
+    isAllowed?: DeliveryGuard,
   ): Promise<OutboundWebhookDeliveryRecord> {
     const deliveryId = `whd_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const timestamp = event.timestamp ?? new Date(this.now()).toISOString();
@@ -411,11 +414,17 @@ export class OutboundWebhookService {
     let attempts = 0;
     const started = this.now();
 
+    const allowed = () => {
+      if (!isAllowed) return true;
+      const live = this.db.prepare('SELECT id,url FROM outbound_webhooks WHERE id=? AND enabled=1').get(row.id);
+      return live?.url === row.url && isAllowed({ id:row.id, url:live.url });
+    };
     for (let i = 0; i < maxAttempts; i++) {
       const delay = this.retryDelaysMs[i] ?? 0;
       if (i > 0 && delay > 0) {
         await new Promise(resolve => setTimeout(resolve, delay));
       }
+      if (!allowed()) { lastError = '外发授权或地址已变更'; break; }
       attempts = i + 1;
       const attemptDeadline = Date.now() + this.requestTimeoutMs;
       const remainingMs = () => Math.max(0, attemptDeadline - Date.now());
@@ -428,6 +437,7 @@ export class OutboundWebhookService {
           resolveHost: this.resolveHost,
           skipDnsWhenCustomFetch: Boolean(this.fetchImpl && !this.resolveHost),
         });
+        if (!allowed()) { lastError = '外发授权或地址已变更'; break; }
         const httpBudgetMs = remainingMs();
         if (httpBudgetMs <= 0) {
           throw new Error(`Webhook 请求超时（>${this.requestTimeoutMs}ms）`);

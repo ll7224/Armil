@@ -1,10 +1,11 @@
 import { isActiveDelegationStatus, type CockpitItem, type DelegationPendingApproval, type DelegationRecord } from '../cockpit.js';
 import type { WorkbenchDelegationTab } from '../workbench.js';
 import type { StageApproval, UnifiedPermissionMode } from '../types.js';
+import type { DecisionStateStore } from './decision-state.js';
 import { esc } from './dom.js';
 import { questionCardHtml, readQuestionDrafts, requestKey, type QuestionDraft } from './question-card.js';
 
-type Draft = { expanded: boolean; message?: string; answers?: Map<string, QuestionDraft> };
+type Draft = { expanded: boolean; message?: string; answers?: Map<string, QuestionDraft>; decisionKey?: string };
 
 export function startKey(d: DelegationRecord): string {
   const t = d.task;
@@ -38,18 +39,18 @@ export function approvalContext(worktree: string | undefined, engine: string, tu
 }
 
 export function stageCard(a: StageApproval, stage: string, attempt: number, engine: string, speaker: string,
-  worktree: string | undefined, child: boolean, escalation?: UnifiedPermissionMode): string {
+  worktree: string | undefined, child: boolean, escalation?: UnifiedPermissionMode, decisionKey?: string): string {
   const surface = child ? 'child' : 'main';
   const key = requestKey(stage, attempt, a, surface);
   const attrs = (decision: string) => child
     ? `data-dlg-approve="${decision}" data-approval-id="${esc(a.id)}" data-child-stage-id="${esc(stage)}" data-child-attempt="${attempt}"`
     : `data-approval="${esc(a.id)}" data-decision="${decision}"`;
   if (a.questions?.length) return questionCardHtml(a, speaker, new Map(), {
-    requestKey: key, surface, disabledAttr: '', submitAttrs: attrs('allow'), skipAttrs: attrs('deny'),
+    requestKey: key, decisionKey, surface, disabledAttr: '', submitAttrs: attrs('allow'), skipAttrs: attrs('deny'),
   });
   const turn = turnPermission(engine, a);
   const note = surface + '-' + key;
-  return `<section class="watch-approval" data-request-key="${esc(key)}" data-approval-card="${esc(a.id)}">
+  return `<section class="watch-approval" data-request-key="${esc(key)}" data-approval-card="${esc(a.id)}"${decisionKey ? ` data-decision-key="${esc(decisionKey)}"` : ''}>
     <p class="watch-approval-title">${esc(speaker)} 请求${/^[A-Za-z]/.test(a.tool) ? '使用 ' : ''}${esc(a.tool)}</p>
     ${safetyReasons(a.safetyHits)}
     ${a.detail ? `<code aria-label="请求摘要">${esc(a.detail)}</code>` : ''}
@@ -76,7 +77,7 @@ export class SessionApprovals {
   // Child SSE can lead the parent. Remember identities, never a cached permission to act.
   private readonly childRequests = new Map<string, { stage: string; attempt: number; state: 'unseen' | 'projected' | 'withdrawn' }>();
 
-  constructor(private readonly root: HTMLElement) {}
+  constructor(private readonly root: HTMLElement, private readonly decisionState?: DecisionStateStore) {}
 
   private cards(): HTMLElement[] {
     return [...this.root.querySelectorAll<HTMLElement>('[data-request-key]')];
@@ -146,16 +147,23 @@ export class SessionApprovals {
       if (awaitingParent) keys.add(key);
       else this.childRequests.delete(key);
     }
-    for (const key of this.drafts.keys()) if (!keys.has(key)) this.drafts.delete(key);
+    for (const [key, draft] of this.drafts) {
+      if (!keys.has(key)) {
+        if (draft.decisionKey) this.decisionState?.clearDraft(draft.decisionKey, false);
+        this.drafts.delete(key);
+      }
+    }
     for (const key of this.waiting) if (!keys.has(key)) this.waiting.delete(key);
   }
 
   private save(card: HTMLElement): void {
     const message = card.querySelector<HTMLTextAreaElement>('[data-approval-message]');
+    const dKey = card.dataset.decisionKey ?? card.closest<HTMLElement>('[data-decision-key]')?.dataset.decisionKey;
     this.drafts.set(card.dataset.requestKey!, {
       expanded: !!message && !message.hidden,
       message: message?.value,
       answers: card.hasAttribute('data-question-card') ? readQuestionDrafts(card) : undefined,
+      ...(dKey ? { decisionKey: dKey } : {}),
     });
   }
 
@@ -165,30 +173,34 @@ export class SessionApprovals {
     delete host.dataset.approvalsKey;
   }
 
+  private applyRejectionExpanded(card: HTMLElement, message: HTMLTextAreaElement, expanded: boolean): void {
+    message.hidden = !expanded;
+    const note = card.querySelector<HTMLElement>('[data-reject-note]');
+    if (note) note.hidden = !expanded;
+    const button = card.querySelector<HTMLButtonElement>('[data-decision="deny"],[data-dlg-approve="deny"],[data-dlg-start-approve="deny"]');
+    if (button) {
+      button.textContent = expanded ? '确认拒绝' : '拒绝并说明…';
+      button.setAttribute('aria-expanded', String(expanded));
+      let cancel = card.querySelector<HTMLButtonElement>('[data-cancel-rejection]');
+      if (expanded && !cancel) {
+        cancel = card.ownerDocument.createElement('button');
+        cancel.type = 'button';
+        cancel.className = 'btn-line';
+        cancel.setAttribute('data-cancel-rejection', '');
+        cancel.textContent = '取消';
+        button.after(cancel);
+      }
+      if (cancel) cancel.hidden = !expanded;
+    }
+  }
+
   private restore(card: HTMLElement): void {
     const draft = this.drafts.get(card.dataset.requestKey!);
     if (!draft) return;
     const message = card.querySelector<HTMLTextAreaElement>('[data-approval-message]');
     if (message) {
       if (message.value !== draft.message) message.value = draft.message ?? '';
-      message.hidden = !draft.expanded;
-      const note = card.querySelector<HTMLElement>('[data-reject-note]');
-      if (note) note.hidden = !draft.expanded;
-      const button = card.querySelector<HTMLButtonElement>('[data-decision="deny"],[data-dlg-approve="deny"],[data-dlg-start-approve="deny"]');
-      if (button) {
-        button.textContent = draft.expanded ? '确认拒绝' : '拒绝并说明…';
-        button.setAttribute('aria-expanded', String(draft.expanded));
-        let cancel = card.querySelector<HTMLButtonElement>('[data-cancel-rejection]');
-        if (draft.expanded && !cancel) {
-          cancel = card.ownerDocument.createElement('button');
-          cancel.type = 'button';
-          cancel.className = 'btn-line';
-          cancel.setAttribute('data-cancel-rejection', '');
-          cancel.textContent = '取消';
-          button.after(cancel);
-        }
-        if (cancel) cancel.hidden = !draft.expanded;
-      }
+      this.applyRejectionExpanded(card, message, draft.expanded);
     }
     for (const field of card.querySelectorAll<HTMLElement>('[data-question]')) {
       const value = draft.answers?.get(field.dataset.question!);
@@ -196,6 +208,48 @@ export class SessionApprovals {
       for (const option of field.querySelectorAll<HTMLInputElement>('[data-question-choice]')) option.checked = option.value === value.choice;
       const other = field.querySelector<HTMLInputElement>('[data-question-other]');
       if (other && other.value !== value.other) other.value = value.other ?? '';
+    }
+  }
+
+  private syncFromDecisionState(host: HTMLElement): void {
+    if (!this.decisionState) return;
+    for (const card of host.querySelectorAll<HTMLElement>('[data-request-key]')) {
+      const dKey = card.dataset.decisionKey ?? card.closest<HTMLElement>('[data-decision-key]')?.dataset.decisionKey;
+      if (!dKey) continue;
+      const reqKey = card.dataset.requestKey!;
+      const message = card.querySelector<HTMLTextAreaElement>('[data-approval-message]');
+      if (message && (this.decisionState.hasRejectionNote(dKey) || this.decisionState.isRejectionExpanded(dKey))) {
+        if (card.ownerDocument.activeElement !== message) {
+          if (this.decisionState.hasRejectionNote(dKey)) {
+            const note = this.decisionState.getRejectionNote(dKey);
+            if (message.value !== note) message.value = note;
+          }
+          this.applyRejectionExpanded(card, message, this.decisionState.isRejectionExpanded(dKey));
+          const prev = this.drafts.get(reqKey);
+          this.drafts.set(reqKey, {
+            ...(prev ?? { expanded: false }),
+            expanded: !message.hidden,
+            message: message.value,
+            decisionKey: dKey,
+          });
+        }
+      }
+      if (card.hasAttribute('data-question-card') && this.decisionState.hasQuestionDrafts(dKey)) {
+        const answers = this.decisionState.getQuestionDrafts(dKey);
+        for (const field of card.querySelectorAll<HTMLElement>('[data-question]')) {
+          const value = answers.get(field.dataset.question!);
+          for (const option of field.querySelectorAll<HTMLInputElement>('[data-question-choice]')) {
+            option.checked = Boolean(value && option.value === value.choice);
+          }
+          const other = field.querySelector<HTMLInputElement>('[data-question-other]');
+          if (other && card.ownerDocument.activeElement !== other) {
+            const nextVal = value?.other ?? '';
+            if (other.value !== nextVal) other.value = nextVal;
+          }
+        }
+        const prev = this.drafts.get(reqKey);
+        this.drafts.set(reqKey, { ...(prev ?? { expanded: false }), answers, decisionKey: dKey });
+      }
     }
   }
 
@@ -212,6 +266,8 @@ export class SessionApprovals {
     if (!card || !message?.hidden) return false;
     message.hidden = false;
     this.input(message);
+    const dKey = card.dataset.decisionKey ?? card.closest<HTMLElement>('[data-decision-key]')?.dataset.decisionKey;
+    if (dKey) this.decisionState?.setRejectionExpanded(dKey, true, false);
     this.restore(card);
     message.focus();
     return true;
@@ -223,6 +279,8 @@ export class SessionApprovals {
     if (!card || !message) return;
     message.hidden = true;
     this.input(message);
+    const dKey = card.dataset.decisionKey ?? card.closest<HTMLElement>('[data-decision-key]')?.dataset.decisionKey;
+    if (dKey) this.decisionState?.setRejectionExpanded(dKey, false, false);
     this.restore(card);
     card.querySelector<HTMLButtonElement>('[aria-expanded="false"]')?.focus({ preventScroll: true });
   }
@@ -267,17 +325,25 @@ export class SessionApprovals {
   }
 
   syncDisabled(host: HTMLElement, disabled: boolean): void {
+    this.syncFromDecisionState(host);
     for (const card of host.querySelectorAll<HTMLElement>('[data-request-key]')) {
-      const waiting = this.waiting.has(card.dataset.requestKey!);
+      const dKey = card.dataset.decisionKey ?? card.closest<HTMLElement>('[data-decision-key]')?.dataset.decisionKey;
+      const flight = dKey ? this.decisionState?.getFlight(dKey) : undefined;
+      const localWaiting = this.waiting.has(card.dataset.requestKey!);
+      const waiting = localWaiting || Boolean(flight);
       for (const input of card.querySelectorAll<HTMLInputElement | HTMLButtonElement>('button,input,textarea')) {
         if (!input.hasAttribute('data-dlg-open')) input.disabled = disabled || waiting;
       }
-      if (waiting && !card.querySelector('[data-awaiting-decision]')) {
+      const showAwaiting = localWaiting || flight?.state === 'succeeded_pending_removal';
+      const existingNotice = card.querySelector('[data-awaiting-decision]');
+      if (showAwaiting && !existingNotice) {
         const notice = card.ownerDocument.createElement('span');
         notice.setAttribute('data-awaiting-decision', '');
         notice.setAttribute('role', 'status');
         notice.textContent = '已提交，等待确认';
         card.append(notice);
+      } else if (!showAwaiting && existingNotice) {
+        existingNotice.remove();
       }
     }
   }

@@ -3,6 +3,7 @@
  *
  * 保持 `http.ts` 薄接线，所有参数校验与路由分发集中于此。
  */
+import { STEWARD_DISPATCH_KEY_PREFIX } from './steward/dispatch.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod/v4';
 import { COLLABORATION_DELIVERY_ACTIONS, COLLABORATION_LIFECYCLE_MODES, COLLABORATION_PLAN_APPROVAL_POLICIES } from './collaboration-v4.js';
@@ -151,6 +152,8 @@ export async function handleIntakeRoute(
       const headerIdem = typeof req.headers['x-idempotency-key'] === 'string'
         ? req.headers['x-idempotency-key'].trim()
         : undefined;
+      if (headerIdem?.startsWith(STEWARD_DISPATCH_KEY_PREFIX) || parsed.data.idempotencyKey?.startsWith(STEWARD_DISPATCH_KEY_PREFIX))
+        throw new IntakeQueueError(400,'管家保留的派发键不可用于普通入队');
       const result = ctx.queue.enqueue({
         ...parsed.data,
         ...(parsed.data.permissionMode ? { permissionMode: parsed.data.permissionMode as CockpitPermissionMode } : {}),

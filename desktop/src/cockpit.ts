@@ -1442,6 +1442,7 @@ export interface SessionDeleteResult {
 export type InterventionCategory = 'called' | 'proactive' | 'acceptance' | 'handoff' | 'escape' | 'auto_delegation';
 export interface InterventionCounts { called: number; proactive: number; acceptance: number; handoff: number; escape: number; auto_delegation?: number }
 export interface CockpitSnapshot {
+  stewardChange?: number;
   available: boolean; reason?: string;
   /** 核心是否支持激活会话 SSE 增量流（/api/v1/cockpit/sessions/:stageId/stream）；旧核心不返回 */
   sessionStream?: boolean;

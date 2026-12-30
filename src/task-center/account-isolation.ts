@@ -160,10 +160,13 @@ function prepareClaudeAccount(params: {
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       baseSettings = { ...(parsed as Record<string, unknown>) };
       delete baseSettings.apiKeyHelper;
+      delete baseSettings.apiBaseUrl;
       if (baseSettings.env && typeof baseSettings.env === 'object' && !Array.isArray(baseSettings.env)) {
         const cleanedEnv = { ...(baseSettings.env as Record<string, unknown>) };
         for (const key of Object.keys(cleanedEnv)) {
-          if (/^ANTHROPIC_|^CLAUDE_CODE_BASE_URL$/i.test(key)) delete cleanedEnv[key];
+          if (/^ANTHROPIC_|^CLAUDE_CODE_BASE_URL$|^CLAUDE_CODE_USE_(?:BEDROCK|VERTEX|FOUNDRY)$|^AWS_BEARER_TOKEN_BEDROCK$/i.test(key)) {
+            delete cleanedEnv[key];
+          }
         }
         baseSettings.env = cleanedEnv;
       }

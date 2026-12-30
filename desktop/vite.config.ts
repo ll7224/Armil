@@ -80,6 +80,13 @@ export default defineConfig({
     __ARMIL_EXPECTED_SCHEMA_VERSION__: JSON.stringify(readExpectedSchemaVersion()),
     __ARMIL_BUILD_COMMIT__: JSON.stringify(readGitCommitShort()),
   },
-  server: { port: 1420, strictPort: true },
+  server: {
+    port: 1420,
+    strictPort: true,
+    fs: {
+      allow: [desktopDir, resolve(repoRoot, 'src/task-center/steward/attention-key.ts')],
+      deny: ['.env', '.env.*', 'config', 'data', '*.db', '*.db-*'],
+    },
+  },
   build: { target: 'safari16', outDir: 'dist', emptyOutDir: true },
 });

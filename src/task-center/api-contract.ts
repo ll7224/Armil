@@ -22,6 +22,8 @@ import { ENGINE_ID_PATTERN } from './engines/index.js';
  * 使用 zod 3.25 自带的 zod/v4，因为它内置 JSON Schema 导出。
  */
 import { z } from 'zod/v4';
+import { StewardDecisionActSchema, StewardDecisionBatchAnswerSchema, StewardSettledAnswersPutSchema, StewardDispatchOptionsSchema, StewardDispatchesSchema, StewardDispatchSchema, StewardDispatchRequestSchema } from './steward/contract.js';
+import { StewardRoutesSchema, StewardMessageSchema, StewardMessagesSchema, StewardPostSchema, StewardBindSchema, StewardControlSchema, StewardMandateSchema, StewardMandatesSchema, StewardOverviewSchema, StewardPatchSchema, StewardSettingsSchema } from './steward/contract.js';
 import { STAGE_TEMPLATE_IDS, WORK_ITEM_TEMPLATES } from './templates.js';
 import { SetupChangeSchema } from './setup.js';
 import { MODEL_PROVIDERS, UPSTREAM_AUTH_MODES } from './config.js';
@@ -1677,12 +1679,16 @@ export const CockpitSchema = z.object({
   collaborationDefault: SessionCollaborationPolicySchema.optional(),
   collaborationProjectDefaults: z.record(z.string(), SessionCollaborationPolicySchema).optional(),
   items: z.array(CockpitSessionItemSchema),
+  stewardChange: z.number().int().nonnegative().optional(),
   latestEventSeq: z.number().int().nonnegative().optional().describe('快照生成时刻的核心全局事件序号，供远端桌面初始化 SSE 游标'),
   actorLabels: z.record(z.string(), z.string()).optional().describe('各会话轮次输入涉及的设备 actor 最小显示名映射（mobile:* / desktop:* -> deviceName）'),
 }).meta({ id: 'Cockpit' });
 
 /** SSE 事件：payload 为变更后的完整实体；stage_task.updated 按「有则更新、无则插入」处理 */
 export const TaskEventSchema = z.discriminatedUnion('type', [
+  z.object({ seq: z.number().int(), type: z.literal('steward.settings.updated'), createdAt: z.string(), payload: z.object({ version: z.number().int() }) }),
+  z.object({ seq: z.number().int(), type: z.literal('steward.changed'), createdAt: z.string(), payload: z.object({ area: z.enum(['messages','mandates','evidence','dispatches','decisions','rework','acceptance','memory','results','attention','learning','directives','capacity','charters','companion']) }) }),
+  z.object({ seq: z.number().int(), type: z.literal('companion.result.updated'), createdAt: z.string(), payload: z.object({ hostId: z.string(), resultId: z.string(), projectId: z.string(), workItemId: z.string(), artifactVersion: z.string(), resultSeq: z.number().int(), action: z.enum(['published','decided','revoked']), resolvedByScope: z.enum(['local_admin','remote_desktop','mobile_cockpit']).optional() }) }),
   z.object({ seq:z.number().int(), type:z.literal('cockpit.projects.updated'), createdAt:z.string(), payload:z.object({action:z.string(),projectIds:z.array(z.string())}) }),
   z.object({ seq:z.number().int(), type:z.literal('cockpit.engines.updated'), createdAt:z.string(), payload:z.object({action:z.string(),engines:z.array(z.string())}) }),
   z.object({ seq:z.number().int(), type:z.literal('cockpit.accounts.updated'), createdAt:z.string(), payload:z.object({action:z.string(),engines:z.array(z.string()),accountIds:z.array(z.string())}) }),
@@ -2098,6 +2104,22 @@ export const HealthResponseSchema = z.object({
     collaborationV3: z.boolean().optional(),
     collaborationV4: z.boolean().optional(),
     collaborationV5: z.boolean().optional(),
+    steward: z.boolean().optional(),
+    stewardMessages: z.boolean().optional(),
+    stewardMandates: z.boolean().optional(),
+    stewardEvidence: z.boolean().optional(),
+    stewardDispatch: z.boolean().optional(),
+    stewardDecisions: z.boolean().optional(),
+    stewardRework: z.boolean().optional(),
+    stewardAccept: z.boolean().optional(),
+    stewardMemory: z.boolean().optional(),
+    stewardResults: z.boolean().optional(),
+    stewardAttention: z.boolean().optional(),
+    stewardLearning: z.boolean().optional(),
+    stewardDirectives: z.boolean().optional(),
+    stewardCapacity: z.boolean().optional(),
+    stewardCharters: z.boolean().optional(),
+    companionResults: z.boolean().optional(),
     collaborationDefaults: z.boolean().optional(),
     intakeQueue: z.boolean().optional(),
     outboundWebhooks: z.boolean().optional(),
@@ -2279,6 +2301,11 @@ export const DesktopActivityRequestSchema = z.object({
 
 /** 写入 components.schemas 的全部结构，顺序即文档中的顺序 */
 const SCHEMAS = [
+  StewardSettingsSchema, StewardPatchSchema, StewardOverviewSchema,
+  StewardDispatchOptionsSchema, StewardDispatchesSchema, StewardDispatchSchema, StewardDispatchRequestSchema,
+  StewardDecisionActSchema, StewardDecisionBatchAnswerSchema, StewardSettledAnswersPutSchema,
+  StewardBindSchema, StewardControlSchema, StewardMandateSchema, StewardMandatesSchema,
+  StewardRoutesSchema, StewardMessageSchema, StewardMessagesSchema, StewardPostSchema,
   CoreManagedBySchema, CoreRuntimeMetaSchema, CoreRestartRequestSchema, CoreRestartResponseSchema,
   DevicePlatformSchema, DeviceScopeSchema,
   HealthResponseSchema, AuthWhoAmISchema, PairChallengeRequestSchema, PairChallengeResponseSchema, PairChallengeStatusResponseSchema, PairRedeemRequestSchema, PairRedeemResponseSchema, DeviceTokenViewSchema, DeviceListResponseSchema, HostIdentitySchema, HostIdentityPatchSchema, RemoteHostPolicySchema, RemoteHostPolicyPatchSchema, HostSummaryResponseSchema, HostKeepAwakeStatusSchema, HostKeepAwakePatchSchema, PushRelaySettingsSchema, PushRelayPatchSchema, PushRelayTestResultSchema, DesktopActivityRequestSchema,
@@ -2298,6 +2325,11 @@ const errors = {
 };
 
 const REQUEST_SCHEMAS = new Set<z.ZodType>([CoreRestartRequestSchema, PairChallengeRequestSchema, PairRedeemRequestSchema, HostIdentityPatchSchema, RemoteHostPolicyPatchSchema, HostKeepAwakePatchSchema, PushRelayPatchSchema, DesktopActivityRequestSchema, SessionForkSummarySchema, WorktreeFileWriteSchema, CockpitProjectsAddSchema, CockpitProjectInspectSchema, CockpitProjectPatchSchema, CockpitProjectsOrderSchema, CockpitProjectRemoveSchema, SessionHandoffSchema, StageInputSchema, StageQueueUpdateSchema, StageQueueSteerSchema, StageCommandSchema, StageRetryInputSchema, StageGoalSetSchema, StageGoalResumeSchema, StageGoalClearSchema, StageCollaborationPatchSchema, StageCollaborationPlanDecisionSchema, CollaborationDefaultUpdateSchema, StageDelegationDispatchSchema, StageCollaborationPauseSchema, StageCollaborationExtendSchema, StageCollaborationDismissSchema, TaskCommandSchema, DelegationCancelSchema, DelegationStartApprovalSchema, DelegationReassignSchema, PermissionModeSchema, SessionModelChangeSchema, SessionEffortChangeSchema, CockpitEngineRefreshSchema, CockpitSkillsRefreshSchema, CockpitSkillToggleSchema, CockpitMcpRefreshSchema, CockpitMcpToggleSchema, CockpitMcpUpsertSchema, CockpitMcpDeleteSchema, StageApprovalDecisionSchema, SetupChangeSchema, WorkItemControlSchema, NewWorkItemSchema, WorkItemArchiveSchema, SessionArchiveSchema, SessionWorktreePinSchema, SessionWorktreeBranchSchema, WorktreeSettingsPatchSchema, WorktreeCleanupRequestSchema, ProcessPolicyPatchSchema, SessionParkRequestSchema, SessionDeleteSchema]);
+
+REQUEST_SCHEMAS.add(StewardDispatchRequestSchema).add(StewardPatchSchema).add(StewardBindSchema).add(StewardControlSchema).add(StewardPostSchema);
+const mandateId = { name: 'id', in: 'path', required: true, schema: { type: 'string' } };
+const stewardErrors = { ...errors, 403: { description: '仅限本机管理员', ...json('Error') },
+  409: { description: '设置或可见范围发生变化，或能力不可用', ...json('Error') } };
 
 function componentSchemas(): Record<string, unknown> {
   // Requests are described as clients send them (defaults optional), responses as the core returns them.
@@ -2327,6 +2359,100 @@ export function buildOpenApiDocument(version: string): Record<string, unknown> {
     security: [{ adminToken: [] }],
     paths: {
       ...accountApiPaths(errors),
+      '/api/v1/steward/settings': {
+        get: { summary: '本机管理员：管家显示偏好与读取范围', responses: {
+          200: { description: '当前设置', ...json('StewardSettings') }, ...stewardErrors } },
+        patch: { summary: '按版本修改偏好，分别设置读取、外发与托管范围', requestBody: { required: true, ...json('StewardPatch') },
+          responses: { 200: { description: '保存后的设置', ...json('StewardSettings') }, ...stewardErrors } },
+      },
+      '/api/v1/steward/dispatch-options': { get: { summary: '项目引擎、Git 状态和可授权的出站地址摘要',
+        responses: { 200: { description: '派发选项', ...json('StewardDispatchOptions') }, ...stewardErrors } } },
+      '/api/v1/steward/dispatches': {
+        get: { summary: '当前范围内的派发记录', responses: { 200: { description: '近期派发', ...json('StewardDispatches') }, ...stewardErrors } },
+        post: { summary: '确认派发草稿或重派已完成项', requestBody: { required:true, ...json('StewardDispatchRequest') },
+          responses: { 200: { description: '派发结果', ...json('StewardDispatch') }, ...stewardErrors } } },
+      '/api/v1/steward/routes': { get: { summary: '可选直连文字路线及当日用量',
+        responses: { 200: { description: '不含凭据', ...json('StewardRoutes') }, ...stewardErrors } } },
+      '/api/v1/steward/messages': {
+        get: { summary: '管家对话，按当前项目权限过滤', parameters: [{ name: 'before', in: 'query', schema: { type:'integer' } }],
+          responses: { 200: { description: '消息和意图草稿', ...json('StewardMessages') }, ...stewardErrors } },
+        post: { summary: '整理消息，按明确委托和项目范围直派', requestBody: { required:true, ...json('StewardPost') },
+          responses: { 200: { description:'消息和意图草稿', ...json('StewardMessage') }, 429: { description:'已达当日上限', ...json('Error') }, ...stewardErrors } },
+      },
+      '/api/v1/steward/mandates': {
+        get: { summary: '当前托管', responses: { 200: { description: '跟踪中和已暂停', ...json('StewardMandates') }, ...stewardErrors } },
+        post: { summary: '跟踪现有主会话', requestBody: { required: true, ...json('StewardBind') },
+          responses: { 200: { description: '当前约定', ...json('StewardMandate') }, ...stewardErrors } },
+      },
+      '/api/v1/steward/mandates/{id}': { get: { summary: '当前约定', parameters: [mandateId],
+        responses: { 200: { description: '当前约定', ...json('StewardMandate') }, ...stewardErrors } } },
+      '/api/v1/steward/mandates/{id}/control': { post: { summary: '暂停、恢复、修改约定或收回', parameters: [mandateId],
+        requestBody: { required: true, ...json('StewardControl') },
+        responses: { 200: { description: '操作后的约定', ...json('StewardMandate') }, ...stewardErrors } } },
+      '/api/v1/steward/overview': { get: { summary: '本机管理员：已选项目的会话概览',
+        parameters: [{ name: 'view', in: 'query', schema: { type: 'string', enum: ['badge'] }, description: '仅入口摘要，不返回会话内容' }],
+        responses: { 200: { description: '只读概览', ...json('StewardOverview') }, ...stewardErrors } } },
+      '/api/v1/steward/decisions': { get: { summary: '本机管理员：当前待处理的原生决定投影与普通询问合并组',
+        responses: { 200: { description: '待处理决定列表与近期回执' }, ...stewardErrors } } },
+      '/api/v1/steward/decisions/act': { post: { summary: '本机管理员：按严格请求身份在管家内执行单个原生决定',
+        requestBody: { required: true, ...json('StewardDecisionAct') },
+        responses: { 200: { description: '决定已送达或持久化排队' }, ...stewardErrors } } },
+      '/api/v1/steward/decisions/answer-batch': { post: { summary: '本机管理员：对合并的同主题普通询问一次答复并逐项报告送达结果',
+        requestBody: { required: true, ...json('StewardDecisionBatchAnswer') },
+        responses: { 200: { description: '逐项送达与跳过回执' }, ...stewardErrors } } },
+      '/api/v1/steward/decisions/reconcile': { post: { summary: '本机管理员：对正在跟踪且约定已有确定答案的普通询问执行幂等自动答复',
+        responses: { 200: { description: '本次自动答复回执' }, ...stewardErrors } } },
+      '/api/v1/steward/mandates/{id}/rework': {
+        get: { summary: '本机管理员：查看托管项当前缺项定向返工诊断、尝试历史与止损建议', parameters: [mandateId],
+          responses: { 200: { description: '返工状态与诊断' }, ...stewardErrors } },
+        post: { summary: '本机管理员：对未满足客观项执行有上限的定向补证或修复返工', parameters: [mandateId],
+          responses: { 200: { description: '返工触发结果或止损说明' }, ...stewardErrors } },
+      },
+      '/api/v1/steward/rework/reconcile': { post: { summary: '本机管理员：对账返工续办占位与崩溃前待发返工',
+        responses: { 200: { description: '对账统计' }, ...stewardErrors } } },
+      '/api/v1/steward/rework/follow-up': { post: { summary: '本机管理员：对已结案成果按显式新授权发起关联修正任务',
+        responses: { 200: { description: '已通过显式新授权派发关联任务' }, ...stewardErrors } } },
+      '/api/v1/steward/acceptances': { get: { summary: '本机管理员：列出当前授权范围内已保全的管家验收记录与自动动作计数',
+        responses: { 200: { description: '验收记录与自动动作统计' }, ...stewardErrors } } },
+      '/api/v1/steward/acceptance/reconcile': { post: { summary: '本机管理员：对账在途管家验收与人工结案归属',
+        responses: { 200: { description: '验收对账统计' }, ...stewardErrors } } },
+      '/api/v1/steward/mandates/{id}/acceptance': { get: { summary: '本机管理员：查询托管项（含已结案历史）的代验门禁结论与保全依据', parameters: [mandateId],
+        responses: { 200: { description: '代验视图与已保全摘要' }, ...stewardErrors } } },
+      '/api/v1/steward/mandates/{id}/accept': { post: { summary: '本机管理员：在授权内由管家保全依据并验收结案（绝不冒充人工）', parameters: [mandateId],
+        responses: { 200: { description: '代验受理或完成结果' }, ...stewardErrors } } },
+      '/api/v1/steward/memories': {
+        get: { summary: '本机管理员：列出当前主机授权范围内的共享背景记忆', responses: { 200: { description: '记忆列表' }, ...stewardErrors } },
+        post: { summary: '本机管理员：新建共享背景记忆（支持讨论/已确认/过期与遗忘墓碑校验）', responses: { 201: { description: '已创建记忆' }, 200: { description: '命中墓碑跳过导入' }, ...stewardErrors } },
+      },
+      '/api/v1/steward/memories/{id}': {
+        patch: { summary: '本机管理员：按乐观锁版本修改记忆内容、分享开关或显式转为已确认', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '更新后的记忆' }, ...stewardErrors } },
+        delete: { summary: '本机管理员：硬删明文记忆并留哈希遗忘墓碑防复活', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '已删除' }, ...stewardErrors } },
+      },
+      '/api/v1/steward/memories/preview': {
+        post: { summary: '本机管理员：按完全相同的只读裁剪规则预览普通会话将收到的背景片段', responses: { 200: { description: '背景预览结果' }, ...stewardErrors } },
+      },
+      '/api/v1/steward/results': {
+        get: { summary: '本机管理员：列出当前主机授权范围内的成果与样例版本', responses: { 200: { description: '成果列表' }, ...stewardErrors } },
+      },
+      '/api/v1/steward/mandates/{id}/results': {
+        get: { summary: '本机管理员：列出指定托管项的成果与样例版本历史', parameters: [mandateId], responses: { 200: { description: '成果版本列表' }, ...stewardErrors } },
+        post: { summary: '本机管理员：基于当前实时工作区登记新版样例或成果并重算局部变更与回归', parameters: [mandateId], responses: { 201: { description: '已登记成果版本' }, ...stewardErrors } },
+      },
+      '/api/v1/steward/results/{id}/feedback': {
+        post: { summary: '本机管理员：绑定实际成果版本与定位提交修改意见或保留这版（旧版拒绝确认或改投）', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '反馈或保留回执' }, ...stewardErrors } },
+      },
+      '/api/v1/steward/results/{id}/preview-refs/{refId}': {
+        get: { summary: '本机管理员：受控只读读取绑定该版 SHA-256 的静态预览或图片引用', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }, { name: 'refId', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: '受控预览内容' }, ...stewardErrors } },
+      },
+      '/api/v1/steward/results/direct-feedback': {
+        post: { summary: '本机管理员：唯一指向当前活跃样例时的受控直投反馈（版本或语义存疑即拒绝）', responses: { 200: { description: '直投结果或降级原因' }, ...stewardErrors } },
+      },
+      '/api/v1/steward/mandates/{id}/settled-answers': {
+        get: { summary: '读取指定托管约定当前版本的已定普通询问答案', parameters: [mandateId],
+          responses: { 200: { description: '已定答案列表' }, ...stewardErrors } },
+        put: { summary: '绑定指定托管约定当前版本的确定普通询问答案（不含权限审批）', parameters: [mandateId],
+          requestBody: { required: true, ...json('StewardSettledAnswersPut') },
+          responses: { 200: { description: '保存后的已定答案列表' }, ...stewardErrors } } },
       '/api/v1/health': { get: { summary: '健康探活、核心运行时自省与协议能力协商（免鉴权）', security: [], responses: { 200: { description: '健康、能力清单与运行时元信息', ...json('HealthResponse') } } } },
       '/api/v1/core/restart': { post: { summary: '请求核心优雅退出并由托管进程自动拉起新版本（允许本机管理员与远端 Mac 桌面端 remote_desktop；运行中会话需 force 确认）', requestBody: { required: false, ...json('CoreRestartRequest') }, responses: { 202: { description: '已受理重启请求，响应完成后立即优雅停机', ...json('CoreRestartResponse') }, ...errors, 403: { description: '移动端返回 403 DESKTOP_ONLY', ...json('Error') }, 409: { description: '存在运行中会话未确认（ACTIVE_SESSIONS_RUNNING）或非托管模式无法自重启（CORE_MANUAL_MANAGED）', ...json('Error') } } } },
       '/api/v1/auth/pair/challenge': { post: { summary: '生成 2 分钟一次性配对码与二维码/Mac配对串（仅目标 Mac 本机管理员）', requestBody: { required: false, ...json('PairChallengeRequest') }, responses: { 201: { description: '一次性配对挑战', ...json('PairChallengeResponse') }, ...errors, 403: { description: '仅限目标 Mac 本机管理员', ...json('Error') } } } },

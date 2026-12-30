@@ -16,6 +16,7 @@ import { LocalModelCatalog, isSessionModelEngine } from './session-model.js';
 import { HostKeepAwakeService } from './host-keep-awake.js';
 import { HostIdentityService } from './host-identity.js';
 import { extractCockpitPushCandidate, PushRelayService } from './push-relay.js';
+import { protectStewardPush } from './steward/dispatch.js';
 import { IntakeQueueService } from './intake-queue.js';
 import { OutboundWebhookService } from './outbound-webhooks.js';
 import { assessDelivery } from './collaboration-delivery.js';
@@ -285,7 +286,7 @@ const buildLivePushCandidate = (stageId: string) => {
         escalationReasons: latestLifecycle.plan.escalationReasons,
       }
     : undefined;
-  return extractCockpitPushCandidate({
+  return protectStewardPush(db, item, extractCockpitPushCandidate({
     workItemId: item.parentWorkItemId ?? item.id,
     stageId: stage.id,
     archived: Boolean(item.archivedAt),
@@ -295,16 +296,16 @@ const buildLivePushCandidate = (stageId: string) => {
     waitingForDelegations,
     ...(pendingPlanApproval ? { pendingPlanApproval } : {}),
     ...(pendingApp && !item.parentWorkItemId ? { pendingApproval: { id: pendingApp.id, tool: pendingApp.tool, detail: pendingApp.detail } } : {}),
-    ...(pendingApp && item.parentWorkItemId ? {
+    ...((pendingApp || pendingQ) && item.parentWorkItemId ? {
       pendingDelegationApproval: {
         delegationId: item.id,
-        approvalId: pendingApp.id,
+        approvalId: (pendingApp ?? pendingQ)!.id,
         title: item.title,
-        tool: pendingApp.tool,
-        detail: pendingApp.detail,
+        tool: (pendingApp ?? pendingQ)!.tool,
+        detail: (pendingApp ?? pendingQ)!.questions?.[0]?.question ?? (pendingApp ?? pendingQ)!.detail,
       },
     } : {}),
-    ...(pendingQ ? { pendingQuestion: { id: pendingQ.id, prompt: pendingQ.questions?.[0]?.question ?? pendingQ.detail } } : {}),
+    ...(pendingQ && !item.parentWorkItemId ? { pendingQuestion: { id: pendingQ.id, prompt: pendingQ.questions?.[0]?.question ?? pendingQ.detail } } : {}),
     ...(session.goal ? {
       goal: {
         status: session.goal.status,
@@ -314,11 +315,12 @@ const buildLivePushCandidate = (stageId: string) => {
       },
     } : {}),
     roundNumber: session.rounds.at(-1)?.number,
-  });
+  }));
 };
 const pushRelay = new PushRelayService({
   db,
   hostIdentity,
+  recheckBeforeDispatch: true,
   isStillActionable: event => {
     const targetStageId = event.stageId ?? store.listStageTasks(event.workItemId)[0]?.id;
     if (!targetStageId) return false;
@@ -331,6 +333,12 @@ const intakeQueue = new IntakeQueueService({
   db,
   store,
   listProjects: () => projectRegistry.activeCockpitProjects(),
+  listEligibleAgents: projectId => {
+    const eligible = new Set(agents.eligible('develop', projectId)
+      .filter(a => !agents.connectionUnavailable(a)).map(a => a.id));
+    return engineAccounts?.cockpitAgents().filter(a => eligible.has(a.id))
+      .map(({ id, engine, permissionMode }) => ({ id, engine, permissionMode })) ?? [];
+  },
   listAgentIds: projectId => engineAccounts
     ? engineAccounts.cockpitAgents().filter(a => resolveCockpitAgentProjectIds(a.id).includes(projectId)).map(a => a.id)
     : [],
@@ -406,7 +414,8 @@ const syncIntakeSession = (stageId: string) => {
   if (!(executor instanceof LocalStageExecutor && nativeLocal)) return;
   const stage = store.getStageTask(stageId);
   if (!stage) return;
-  if (!intakeQueue.getItemByWorkItemId(stage.workItemId)) return;
+  const hasSlot = intakeQueue.hasContinuationSlot(stage.workItemId);
+  if (!intakeQueue.getItemByWorkItemId(stage.workItemId) && !hasSlot) return;
   const outcome = buildIntakeSnapshotForWorkItem(stage.workItemId);
   if (!outcome) return;
   if (outcome === 'missing' || outcome === 'deleted') {
@@ -416,6 +425,9 @@ const syncIntakeSession = (stageId: string) => {
   if (outcome === 'archived') {
     intakeQueue.handleWorkItemClosed(stage.workItemId, 'archived');
     return;
+  }
+  if (hasSlot && outcome.sessionState !== 'running') {
+    intakeQueue.releaseContinuationSlot(stage.workItemId, { onlyActive: true });
   }
   intakeQueue.syncSessionState(outcome);
 };
@@ -435,42 +447,59 @@ const stopPushSubscription = executor instanceof LocalStageExecutor && nativeLoc
   ? executor.subscribeAnySession((stageId, options) => coalescer.notify(stageId, options))
   : undefined;
 
-// P1-02 / P1-07：按事件序号增量过滤受影响的 workItemId（O(1)），杜绝全表重扫风暴并实时捕获归档/软删除收口
+// P1-02 / P1-07 / ST-11：按事件序号循环分批追平受影响的 workItemId，杜绝单批 500 截断与裁剪缺口漏同步
 let lastIntakeEventSeq = store.latestEventSeq();
 const stopIntakeStoreSub = store.onEvents(() => {
-  const events = store.listEventsAfter(lastIntakeEventSeq, 500);
-  if (events.length === 0) return;
-  lastIntakeEventSeq = events.at(-1)!.seq;
+  const latest = store.latestEventSeq();
+  const oldest = store.oldestEventSeq();
+  if (lastIntakeEventSeq > latest) {
+    lastIntakeEventSeq = 0;
+  }
+  const hasGap = oldest !== undefined && lastIntakeEventSeq < oldest - 1;
   const affectedWorkItemIds = new Set<string>();
   const closedWorkItems = new Map<string, 'deleted' | 'archived'>();
-  for (const evt of events) {
-    const p = evt.payload as Record<string, unknown>;
-    const wid = typeof p.workItemId === 'string'
-      ? p.workItemId
-      : (p.workItem && typeof (p.workItem as { id?: unknown }).id === 'string'
-        ? (p.workItem as { id: string }).id
-        : (p.stageTask && typeof (p.stageTask as { workItemId?: unknown }).workItemId === 'string'
-          ? (p.stageTask as { workItemId: string }).workItemId
-          : undefined));
-    if (!wid) continue;
-    if (evt.type === 'work_item.deleted') {
-      closedWorkItems.set(wid, 'deleted');
-    } else if (evt.type === 'work_item.archived' && (p as { archived?: boolean }).archived !== false) {
-      closedWorkItems.set(wid, 'archived');
-    } else {
-      affectedWorkItemIds.add(wid);
+  while (true) {
+    const events = store.listEventsAfter(lastIntakeEventSeq, 500);
+    if (events.length === 0) break;
+    lastIntakeEventSeq = events.at(-1)!.seq;
+    for (const evt of events) {
+      if (evt.type.startsWith('steward.')) continue;
+      const p = evt.payload as Record<string, unknown>;
+      const wid = typeof p.workItemId === 'string'
+        ? p.workItemId
+        : (p.workItem && typeof (p.workItem as { id?: unknown }).id === 'string'
+          ? (p.workItem as { id: string }).id
+          : (p.stageTask && typeof (p.stageTask as { workItemId?: unknown }).workItemId === 'string'
+            ? (p.stageTask as { workItemId: string }).workItemId
+            : undefined));
+      if (!wid) continue;
+      if (evt.type === 'work_item.deleted') {
+        closedWorkItems.set(wid, 'deleted');
+      } else if (evt.type === 'work_item.archived' && (p as { archived?: boolean }).archived !== false) {
+        closedWorkItems.set(wid, 'archived');
+      } else {
+        affectedWorkItemIds.add(wid);
+      }
     }
+    if (events.length < 500) break;
+  }
+  if (hasGap) {
+    intakeQueue.reconcileActiveItems(item => {
+      if (!item.workItemId) return 'missing';
+      return buildIntakeSnapshotForWorkItem(item.workItemId);
+    });
   }
   for (const [wid, kind] of closedWorkItems.entries()) {
-    if (intakeQueue.getItemByWorkItemId(wid)) {
+    if (intakeQueue.getItemByWorkItemId(wid) || intakeQueue.hasContinuationSlot(wid)) {
       intakeQueue.handleWorkItemClosed(wid, kind);
     }
   }
   for (const wid of affectedWorkItemIds) {
     if (closedWorkItems.has(wid)) continue;
     const queued = intakeQueue.getItemByWorkItemId(wid);
-    if (!queued) continue;
-    const stageId = queued.stageId ?? store.listStageTasks(wid)[0]?.id;
+    const hasSlot = intakeQueue.hasContinuationSlot(wid);
+    if (!queued && !hasSlot) continue;
+    const stageId = queued?.stageId ?? store.listStageTasks(wid)[0]?.id;
     if (stageId) syncIntakeSession(stageId);
   }
 });

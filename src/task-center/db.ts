@@ -11,7 +11,14 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 /** 只追加：已发布的迁移绝不修改，只能在后面追加新版本 */
-export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
+function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!cols.some(c => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+
+export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string; run?: (db: DatabaseSync) => void }> = [
   {
     version: 1,
     sql: `
@@ -2295,6 +2302,998 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       UPDATE collab_brain_settings SET dream_use_subscriptions = 0 WHERE dream_enabled = 1;
     `,
   },
+  {
+    // v79：本机管家的外观与显式只读范围；不授予会话控制能力。
+    version: 79,
+    sql: `
+      CREATE TABLE IF NOT EXISTS steward_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        version INTEGER NOT NULL DEFAULT 1,
+        enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0,1)),
+        display_name TEXT NOT NULL DEFAULT '管家',
+        icon_id TEXT NOT NULL DEFAULT 'bow'
+      );
+      INSERT OR IGNORE INTO steward_settings (id) VALUES (1);
+      CREATE TABLE IF NOT EXISTS steward_grants (
+        project_id TEXT PRIMARY KEY NOT NULL,
+        canonical_dir TEXT NOT NULL
+      );
+    `,
+  },
+  {
+    // v80：把 v79 的行无损迁入 read，授权代次不复用。升级不产生外发或托管权。
+    version: 80,
+    sql: `
+      CREATE TABLE IF NOT EXISTS steward_access (
+        generation INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id TEXT NOT NULL, canonical_dir TEXT NOT NULL,
+        purpose TEXT NOT NULL CHECK(purpose IN ('read','manage','outbound')),
+        UNIQUE(project_id, purpose)
+      );
+      INSERT OR IGNORE INTO steward_access(project_id,canonical_dir,purpose)
+        SELECT project_id,canonical_dir,'read' FROM steward_grants;
+      DELETE FROM steward_grants;
+      CREATE TABLE IF NOT EXISTS steward_route (
+        id INTEGER PRIMARY KEY CHECK(id=1), account_id TEXT NOT NULL, model TEXT NOT NULL,
+        daily_limit INTEGER NOT NULL, binding TEXT NOT NULL, consent TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS steward_mandates (
+        id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL, work_item_id TEXT NOT NULL, stage_id TEXT NOT NULL,
+        generation INTEGER NOT NULL, epoch INTEGER NOT NULL, revision INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('tracking','paused','released')),
+        reason TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS steward_one_controller ON steward_mandates(work_item_id)
+        WHERE state <> 'released';
+      CREATE INDEX IF NOT EXISTS steward_active_stage ON steward_mandates(stage_id)
+        WHERE state='tracking';
+      CREATE TABLE IF NOT EXISTS steward_contracts (
+        mandate_id TEXT NOT NULL REFERENCES steward_mandates(id), revision INTEGER NOT NULL,
+        original TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(mandate_id,revision)
+      );
+      CREATE TABLE IF NOT EXISTS steward_controls (
+        request_id TEXT PRIMARY KEY NOT NULL, mandate_id TEXT NOT NULL REFERENCES steward_mandates(id),
+        request TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS steward_actions (
+        action_key TEXT PRIMARY KEY NOT NULL, mandate_id TEXT NOT NULL REFERENCES steward_mandates(id),
+        epoch INTEGER NOT NULL, revision INTEGER NOT NULL, attempt INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('pending','sent','cancelled'))
+      );
+      CREATE TRIGGER IF NOT EXISTS steward_epoch_invalidates AFTER UPDATE OF epoch ON steward_mandates
+      BEGIN
+        UPDATE steward_actions SET state='cancelled' WHERE mandate_id=NEW.id AND state='pending';
+      END;
+      CREATE TRIGGER IF NOT EXISTS steward_access_lost AFTER DELETE ON steward_access
+      WHEN OLD.purpose IN ('read','manage')
+      BEGIN
+        UPDATE steward_mandates SET state='released', reason='授权已撤回', epoch=epoch+1,
+          updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+          WHERE project_id=OLD.project_id AND state<>'released';
+      END;
+      CREATE TABLE IF NOT EXISTS steward_messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, client_id TEXT NOT NULL UNIQUE, original TEXT NOT NULL,
+        project_id TEXT, scope TEXT NOT NULL, mode TEXT NOT NULL, draft TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('local','pending','answered','unavailable','unknown','revoked')),
+        reply TEXT, day TEXT, created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS steward_daily_calls ON steward_messages(day) WHERE day IS NOT NULL;
+    `,
+  },
+  {
+    // v81：ST-06 受信检查定义、按约定版本固定的逐条要求、不可变回执与受控引用；回执直存 SQLite 且内嵌定义快照，不设检查外键防撤权回滚。
+    version: 81,
+    sql: `
+      CREATE TABLE IF NOT EXISTS steward_checks (
+        id TEXT PRIMARY KEY NOT NULL,
+        project_id TEXT NOT NULL,
+        canonical_dir TEXT NOT NULL,
+        access_generation INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        adapter TEXT NOT NULL CHECK(adapter IN ('node_test')),
+        isolation_level TEXT NOT NULL CHECK(isolation_level IN ('isolated_blackbox', 'in_process')),
+        definition_version INTEGER NOT NULL DEFAULT 1,
+        definition_hash TEXT NOT NULL,
+        spec_json TEXT NOT NULL,
+        baseline_hashes_json TEXT NOT NULL,
+        baseline_contents_json TEXT NOT NULL,
+        baseline_source TEXT NOT NULL CHECK(baseline_source IN ('git_ref', 'working_tree')),
+        baseline_ref TEXT,
+        pinned_at TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS steward_checks_project ON steward_checks(project_id) WHERE enabled = 1;
+
+      CREATE TABLE IF NOT EXISTS steward_requirements (
+        id TEXT PRIMARY KEY NOT NULL,
+        mandate_id TEXT NOT NULL REFERENCES steward_mandates(id),
+        mandate_revision INTEGER NOT NULL,
+        sort_order INTEGER NOT NULL,
+        label TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('objective', 'subjective')),
+        check_id TEXT,
+        case_id TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS steward_req_mandate_rev ON steward_requirements(mandate_id, mandate_revision, sort_order);
+
+      CREATE TABLE IF NOT EXISTS steward_evidence (
+        id TEXT PRIMARY KEY NOT NULL,
+        request_id TEXT NOT NULL UNIQUE,
+        mandate_id TEXT NOT NULL REFERENCES steward_mandates(id),
+        project_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL,
+        stage_id TEXT NOT NULL,
+        access_generation INTEGER NOT NULL,
+        mandate_revision INTEGER NOT NULL,
+        mandate_epoch INTEGER NOT NULL,
+        attempt INTEGER NOT NULL,
+        round_number INTEGER NOT NULL,
+        artifact_version TEXT NOT NULL,
+        workspace_tree TEXT NOT NULL,
+        snapshot_ref TEXT,
+        artifact_hashes_json TEXT NOT NULL,
+        ignored_notice TEXT NOT NULL,
+        check_id TEXT NOT NULL,
+        check_definition_version INTEGER NOT NULL,
+        definition_hash TEXT NOT NULL,
+        definition_snapshot_json TEXT NOT NULL,
+        adapter TEXT NOT NULL,
+        isolation_level TEXT NOT NULL CHECK(isolation_level IN ('isolated_blackbox', 'in_process')),
+        state TEXT NOT NULL CHECK(state IN ('running', 'completed', 'interrupted', 'aborted')),
+        recorded_verdict TEXT NOT NULL CHECK(recorded_verdict IN ('running', 'verified', 'passed_in_process', 'failed', 'incomplete', 'check_changed', 'unavailable', 'interrupted', 'aborted')),
+        failure_kind TEXT,
+        summary TEXT NOT NULL,
+        exit_code INTEGER,
+        timed_out INTEGER NOT NULL DEFAULT 0 CHECK(timed_out IN (0, 1)),
+        passed_count INTEGER NOT NULL DEFAULT 0,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        skipped_count INTEGER NOT NULL DEFAULT 0,
+        todo_count INTEGER NOT NULL DEFAULT 0,
+        cases_json TEXT NOT NULL,
+        changed_files_json TEXT,
+        receipt_json TEXT NOT NULL,
+        receipt_sha256 TEXT NOT NULL,
+        runner_pid INTEGER,
+        runner_started_at TEXT,
+        created_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS steward_evidence_mandate ON steward_evidence(mandate_id, created_at DESC, id);
+      CREATE INDEX IF NOT EXISTS steward_evidence_running ON steward_evidence(state) WHERE state = 'running';
+
+      CREATE TABLE IF NOT EXISTS steward_evidence_refs (
+        ref_id TEXT PRIMARY KEY NOT NULL,
+        evidence_id TEXT NOT NULL REFERENCES steward_evidence(id),
+        mandate_id TEXT NOT NULL REFERENCES steward_mandates(id),
+        project_id TEXT NOT NULL,
+        access_generation INTEGER NOT NULL,
+        work_item_id TEXT NOT NULL,
+        stage_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        artifact_version TEXT NOT NULL,
+        workspace_tree TEXT NOT NULL,
+        snapshot_ref TEXT,
+        kind TEXT NOT NULL CHECK(kind IN ('receipt', 'check_file')),
+        label TEXT NOT NULL,
+        rel_path TEXT,
+        expected_sha256 TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS steward_refs_evidence ON steward_evidence_refs(evidence_id);
+
+      CREATE TRIGGER IF NOT EXISTS steward_checks_access_lost AFTER DELETE ON steward_access
+      WHEN OLD.purpose IN ('read', 'manage')
+      BEGIN
+        DELETE FROM steward_checks WHERE project_id = OLD.project_id;
+      END;
+    `,
+  },
+  {
+    // v82：直派授权独立换代。先记动作，再入队；仅成功建会话的动作进入托管。
+    version: 82,
+    sql: `
+      CREATE TABLE IF NOT EXISTS steward_dispatch_access (
+        generation INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id TEXT NOT NULL UNIQUE, canonical_dir TEXT NOT NULL,
+        allowed_engines_json TEXT NOT NULL, allowed_webhooks_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS steward_dispatches (
+        action_key TEXT PRIMARY KEY NOT NULL,
+        client_message_id TEXT NOT NULL, project_id TEXT NOT NULL,
+        read_generation INTEGER NOT NULL, manage_generation INTEGER NOT NULL, dispatch_generation INTEGER NOT NULL,
+        request_fingerprint TEXT NOT NULL, title TEXT NOT NULL, original TEXT NOT NULL, goal TEXT NOT NULL,
+        shared_json TEXT NOT NULL DEFAULT '[]', requested_engine TEXT, requested_agent_id TEXT,
+        excluded_engines_json TEXT NOT NULL DEFAULT '[]',
+        workspace_mode TEXT NOT NULL DEFAULT 'worktree' CHECK(workspace_mode IN ('worktree','local')),
+        state TEXT NOT NULL CHECK(state IN ('pending','queued','dispatched','reused','blocked','cancelled','failed')),
+        reason TEXT NOT NULL DEFAULT '', queue_item_id TEXT, work_item_id TEXT, stage_id TEXT, mandate_id TEXT,
+        reused_action_key TEXT, request_id TEXT UNIQUE, request_json TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS steward_dispatch_match ON steward_dispatches(project_id,dispatch_generation,request_fingerprint);
+      CREATE INDEX IF NOT EXISTS steward_dispatch_message ON steward_dispatches(client_message_id,created_at);
+      CREATE INDEX IF NOT EXISTS steward_dispatch_recent ON steward_dispatches(created_at DESC);
+      CREATE INDEX IF NOT EXISTS steward_dispatch_queue_key ON session_intake_queue(idempotency_key) WHERE idempotency_key IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS steward_dispatch_queue_item ON steward_dispatches(queue_item_id) WHERE queue_item_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS steward_dispatch_work ON steward_dispatches(work_item_id) WHERE work_item_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS steward_dispatch_pending ON steward_dispatches(state) WHERE state IN ('pending','queued');
+
+      CREATE TRIGGER IF NOT EXISTS steward_dispatch_scope_lost AFTER DELETE ON steward_access
+      WHEN OLD.purpose IN ('read','manage')
+      BEGIN
+        DELETE FROM steward_dispatch_access WHERE project_id=OLD.project_id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS steward_dispatch_revoked AFTER DELETE ON steward_dispatch_access
+      BEGIN
+        UPDATE session_intake_queue SET status='cancelled', last_error='派发授权已撤回',
+          finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'), updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+          WHERE dispatched_at IS NULL AND status IN ('queued','needs_routing')
+            AND (id IN (SELECT queue_item_id FROM steward_dispatches
+                   WHERE project_id=OLD.project_id AND state IN ('pending','queued'))
+              OR idempotency_key IN (SELECT action_key FROM steward_dispatches
+                   WHERE project_id=OLD.project_id AND state IN ('pending','queued') AND queue_item_id IS NULL));
+        UPDATE steward_dispatches SET state='cancelled', reason='派发授权已撤回',
+          updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+          WHERE project_id=OLD.project_id AND state IN ('pending','queued');
+      END;
+    `,
+  },
+  {
+    // v83：ST-05 普通询问约定已定答案与逐项送达回执；绝不存第二份审批结论，撤权与释放直接清理。
+    version: 83,
+    sql: `
+      CREATE TABLE IF NOT EXISTS steward_settled_answers (
+        id TEXT PRIMARY KEY NOT NULL,
+        project_id TEXT NOT NULL,
+        read_generation INTEGER NOT NULL,
+        manage_generation INTEGER NOT NULL,
+        mandate_id TEXT NOT NULL REFERENCES steward_mandates(id),
+        mandate_revision INTEGER NOT NULL,
+        topic_key TEXT NOT NULL,
+        question_summary TEXT NOT NULL,
+        answer_text TEXT NOT NULL,
+        source_kind TEXT NOT NULL CHECK(source_kind IN ('contract', 'user_answer')),
+        source_quote TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE(mandate_id, mandate_revision, topic_key)
+      );
+      CREATE INDEX IF NOT EXISTS steward_settled_mandate ON steward_settled_answers(mandate_id, mandate_revision);
+
+      CREATE TABLE IF NOT EXISTS steward_decision_deliveries (
+        id TEXT PRIMARY KEY NOT NULL,
+        batch_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        identity_key TEXT NOT NULL,
+        decision_kind TEXT NOT NULL CHECK(decision_kind IN ('question', 'text_question', 'child_question')),
+        mode TEXT NOT NULL CHECK(mode IN ('auto_settled', 'batch_user')),
+        project_id TEXT NOT NULL,
+        read_generation INTEGER NOT NULL,
+        work_item_id TEXT NOT NULL,
+        stage_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        mandate_id TEXT,
+        mandate_epoch INTEGER,
+        mandate_revision INTEGER,
+        topic_key TEXT,
+        answer_preview TEXT NOT NULL,
+        source_quote TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL CHECK(status IN ('delivered', 'skipped_stale', 'skipped_unauthorized', 'no_slot', 'failed')),
+        reason TEXT NOT NULL DEFAULT '',
+        input_seq INTEGER,
+        request_json TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE(request_id, identity_key)
+      );
+      CREATE INDEX IF NOT EXISTS steward_decision_deliveries_recent ON steward_decision_deliveries(created_at DESC, id DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS steward_auto_answer_once ON steward_decision_deliveries(mandate_id, mandate_revision, topic_key)
+        WHERE mode = 'auto_settled' AND status = 'delivered' AND mandate_id IS NOT NULL AND topic_key IS NOT NULL;
+
+      CREATE TRIGGER IF NOT EXISTS steward_settled_access_lost AFTER DELETE ON steward_access
+      WHEN OLD.purpose IN ('read', 'manage')
+      BEGIN
+        DELETE FROM steward_settled_answers WHERE project_id = OLD.project_id;
+        DELETE FROM steward_decision_deliveries WHERE project_id = OLD.project_id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS steward_settled_mandate_released AFTER UPDATE OF state ON steward_mandates
+      WHEN NEW.state = 'released'
+      BEGIN
+        DELETE FROM steward_settled_answers WHERE mandate_id = NEW.id;
+      END;
+    `,
+  },
+  {
+    // v84：ST-07 定向补证与有上限自动返工 + 共享容量续办占位（不篡改 session_intake_queue 历史；保留不可变审计链并按 access_generation 隔离可见性）。
+    version: 84,
+    sql: `
+      CREATE TABLE IF NOT EXISTS steward_continuation_slots (
+        work_item_id TEXT PRIMARY KEY NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        mandate_id TEXT NOT NULL REFERENCES steward_mandates(id),
+        project_id TEXT NOT NULL,
+        stage_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        action_key TEXT NOT NULL UNIQUE,
+        epoch INTEGER NOT NULL,
+        revision INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('reserved', 'active')) DEFAULT 'reserved',
+        acquired_at TEXT NOT NULL,
+        activated_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS steward_continuation_slots_project ON steward_continuation_slots(project_id, state);
+
+      CREATE TABLE IF NOT EXISTS steward_reworks (
+        id TEXT PRIMARY KEY NOT NULL,
+        mandate_id TEXT NOT NULL REFERENCES steward_mandates(id),
+        project_id TEXT NOT NULL,
+        read_generation INTEGER NOT NULL,
+        access_generation INTEGER NOT NULL,
+        work_item_id TEXT NOT NULL,
+        stage_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        round_number INTEGER NOT NULL,
+        epoch INTEGER NOT NULL,
+        mandate_revision INTEGER NOT NULL,
+        attempt_index INTEGER NOT NULL,
+        max_attempts INTEGER NOT NULL DEFAULT 2,
+        action_key TEXT NOT NULL UNIQUE,
+        client_message_id TEXT NOT NULL UNIQUE,
+        request_id TEXT,
+        mode TEXT NOT NULL CHECK(mode IN ('supplement_evidence', 'fix')),
+        slot_source TEXT NOT NULL CHECK(slot_source IN ('continuation_slot', 'queue_promoted')) DEFAULT 'continuation_slot',
+        queue_item_id TEXT,
+        target_summary TEXT NOT NULL,
+        target_requirements_json TEXT NOT NULL,
+        preserved_constraints_json TEXT NOT NULL,
+        failure_fingerprint TEXT NOT NULL,
+        evidence_fingerprint TEXT NOT NULL,
+        artifact_version TEXT NOT NULL,
+        per_check_versions_json TEXT NOT NULL DEFAULT '{}',
+        triggered_evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+        prompt_text TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('pending', 'sent', 'settled', 'cancelled', 'failed')),
+        input_seq INTEGER,
+        settled_round_number INTEGER,
+        settled_artifact_version TEXT,
+        error TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS steward_reworks_active_attempt ON steward_reworks(mandate_id, mandate_revision, attempt_index)
+        WHERE state IN ('pending', 'sent', 'settled');
+      CREATE INDEX IF NOT EXISTS steward_reworks_mandate_recent ON steward_reworks(mandate_id, mandate_revision, created_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS steward_reworks_request_id ON steward_reworks(request_id) WHERE request_id IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS steward_rework_status (
+        mandate_id TEXT PRIMARY KEY NOT NULL REFERENCES steward_mandates(id),
+        project_id TEXT NOT NULL,
+        read_generation INTEGER NOT NULL,
+        access_generation INTEGER NOT NULL,
+        mandate_revision INTEGER NOT NULL,
+        mandate_epoch INTEGER NOT NULL,
+        attempt INTEGER NOT NULL,
+        round_number INTEGER NOT NULL,
+        artifact_version TEXT NOT NULL DEFAULT '',
+        per_check_versions_json TEXT NOT NULL DEFAULT '{}',
+        evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+        rework_count_used INTEGER NOT NULL DEFAULT 0,
+        max_reworks INTEGER NOT NULL DEFAULT 2,
+        status TEXT NOT NULL CHECK(status IN ('idle', 'needs_verification', 'reworking', 'ready_for_accept', 'stopped_same_failure', 'stopped_max_attempts', 'blocked')),
+        blocked_reason TEXT NOT NULL DEFAULT '',
+        remaining_gaps_json TEXT NOT NULL DEFAULT '[]',
+        attempted_summary_json TEXT NOT NULL DEFAULT '[]',
+        failure_fingerprint TEXT NOT NULL DEFAULT '',
+        recommendation TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+      );
+
+      -- 关键防超限：撤权与托管状态变更只删除尚未写入 inbox 的 reserved 占位，绝不删仍在跑物理进程的 active 占位！
+      CREATE TRIGGER IF NOT EXISTS steward_rework_access_lost AFTER DELETE ON steward_access
+      WHEN OLD.purpose IN ('read', 'manage')
+      BEGIN
+        DELETE FROM steward_continuation_slots WHERE project_id = OLD.project_id AND state = 'reserved';
+        UPDATE steward_reworks SET state = 'cancelled', error = '项目授权已撤回',
+          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+          WHERE project_id = OLD.project_id AND state = 'pending';
+      END;
+      CREATE TRIGGER IF NOT EXISTS steward_rework_mandate_changed AFTER UPDATE OF state, epoch ON steward_mandates
+      WHEN NEW.state <> 'tracking' OR NEW.epoch > OLD.epoch
+      BEGIN
+        DELETE FROM steward_continuation_slots WHERE mandate_id = NEW.id AND state = 'reserved';
+        UPDATE steward_reworks SET state = 'cancelled', error = '托管状态或控制代次已变化',
+          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+          WHERE mandate_id = NEW.id AND state = 'pending' AND (NEW.state <> 'tracking' OR epoch < NEW.epoch);
+      END;
+    `,
+  },
+  {
+    version: 85,
+    run: db => ensureColumn(db, 'steward_decision_deliveries', 'manage_generation', 'INTEGER'),
+    sql: `
+      CREATE TABLE IF NOT EXISTS steward_accept_access (
+        generation INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id TEXT NOT NULL UNIQUE,
+        canonical_dir TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS steward_acceptances (
+        id TEXT PRIMARY KEY NOT NULL,
+        mandate_id TEXT NOT NULL REFERENCES steward_mandates(id),
+        project_id TEXT NOT NULL,
+        read_generation INTEGER NOT NULL,
+        manage_generation INTEGER NOT NULL,
+        accept_generation INTEGER NOT NULL,
+        work_item_id TEXT NOT NULL,
+        stage_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        round_number INTEGER NOT NULL,
+        mandate_epoch INTEGER NOT NULL,
+        mandate_revision INTEGER NOT NULL,
+        action_key TEXT NOT NULL UNIQUE,
+        request_id TEXT,
+        actor TEXT NOT NULL CHECK(actor IN ('steward', 'human', 'external')),
+        outcome TEXT NOT NULL CHECK(outcome IN ('pending', 'accepted', 'completed', 'human_accepted', 'blocked', 'failed', 'cancelled')),
+        artifact_version TEXT NOT NULL DEFAULT '',
+        per_check_versions_json TEXT NOT NULL DEFAULT '{}',
+        evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+        preserved_summary_json TEXT NOT NULL DEFAULT '{}',
+        blocked_reason TEXT NOT NULL DEFAULT '',
+        error TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        completed_at TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS steward_acceptances_one_active ON steward_acceptances(work_item_id, stage_id, attempt)
+        WHERE outcome IN ('pending', 'accepted', 'completed', 'human_accepted');
+      CREATE UNIQUE INDEX IF NOT EXISTS steward_acceptances_request_id ON steward_acceptances(request_id)
+        WHERE request_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS steward_acceptances_mandate ON steward_acceptances(mandate_id, created_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS steward_acceptances_stage_attempt ON steward_acceptances(stage_id, attempt, outcome);
+
+      -- 撤销读/管授权时级联撤销代验授权，并仅取消尚未落盘的 pending 代验与动作（绝不抹除已发出 accepted 或 completed 历史依据）
+      CREATE TRIGGER IF NOT EXISTS steward_accept_access_cascade AFTER DELETE ON steward_access
+      WHEN OLD.purpose IN ('read', 'manage')
+      BEGIN
+        DELETE FROM steward_accept_access WHERE project_id = OLD.project_id;
+        UPDATE steward_actions SET state = 'cancelled'
+          WHERE state = 'pending' AND action_key IN (
+            SELECT action_key FROM steward_acceptances WHERE project_id = OLD.project_id AND outcome = 'pending'
+          );
+        UPDATE steward_acceptances SET outcome = 'cancelled', error = '项目授权已撤回',
+          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+          WHERE project_id = OLD.project_id AND outcome = 'pending';
+      END;
+
+      -- 单独取消代验授权时，同步取消该项目的 pending 代验及关联 pending 动作
+      CREATE TRIGGER IF NOT EXISTS steward_accept_access_lost AFTER DELETE ON steward_accept_access
+      BEGIN
+        UPDATE steward_actions SET state = 'cancelled'
+          WHERE state = 'pending' AND action_key IN (
+            SELECT action_key FROM steward_acceptances WHERE project_id = OLD.project_id AND outcome = 'pending'
+          );
+        UPDATE steward_acceptances SET outcome = 'cancelled', error = '项目代验授权已撤回',
+          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+          WHERE project_id = OLD.project_id AND outcome = 'pending';
+      END;
+
+      -- 托管状态或控制代次变化时仅取消 pending，绝不取消已发出的 accepted（等待退出落定）
+      CREATE TRIGGER IF NOT EXISTS steward_accept_mandate_changed AFTER UPDATE OF state, epoch ON steward_mandates
+      WHEN NEW.state <> 'tracking' OR NEW.epoch > OLD.epoch
+      BEGIN
+        UPDATE steward_actions SET state = 'cancelled'
+          WHERE state = 'pending' AND action_key IN (
+            SELECT action_key FROM steward_acceptances WHERE mandate_id = NEW.id AND outcome = 'pending'
+              AND (NEW.state <> 'tracking' OR mandate_epoch < NEW.epoch)
+          );
+        UPDATE steward_acceptances SET outcome = 'cancelled', error = '托管状态或控制代次已变化',
+          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+          WHERE mandate_id = NEW.id AND outcome = 'pending'
+            AND (NEW.state <> 'tracking' OR mandate_epoch < NEW.epoch);
+      END;
+    `,
+  },
+  {
+    version: 86,
+    run: db => ensureColumn(db, 'work_items', 'session_origin', 'TEXT'),
+    sql: `
+      CREATE TABLE IF NOT EXISTS steward_memories (
+        id TEXT PRIMARY KEY NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        host_id TEXT NOT NULL,
+        scope TEXT NOT NULL CHECK(scope IN ('project', 'mandate', 'personal')),
+        kind TEXT NOT NULL CHECK(kind IN ('decision', 'correction', 'preference', 'constraint')),
+        status TEXT NOT NULL CHECK(status IN ('discussion', 'example', 'confirmed', 'rejected', 'superseded')),
+        project_id TEXT,
+        canonical_dir TEXT,
+        read_generation INTEGER,
+        mandate_id TEXT,
+        title TEXT NOT NULL CHECK(length(title) >= 1 AND length(title) <= 200),
+        content TEXT NOT NULL CHECK(length(content) >= 1 AND length(content) <= 1200),
+        source_label TEXT NOT NULL CHECK(length(source_label) >= 1 AND length(source_label) <= 200),
+        source_work_item_id TEXT,
+        source_fingerprint TEXT NOT NULL,
+        shared_enabled INTEGER NOT NULL CHECK(shared_enabled IN (0, 1)) DEFAULT 1,
+        expires_at_ms INTEGER,
+        superseded_by TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        CHECK(
+          (scope = 'personal' AND project_id IS NULL AND canonical_dir IS NULL AND read_generation IS NULL AND mandate_id IS NULL)
+          OR (scope = 'project' AND project_id IS NOT NULL AND canonical_dir IS NOT NULL AND read_generation IS NOT NULL AND mandate_id IS NULL)
+          OR (scope = 'mandate' AND project_id IS NOT NULL AND canonical_dir IS NOT NULL AND read_generation IS NOT NULL AND mandate_id IS NOT NULL)
+        )
+      );
+      CREATE INDEX IF NOT EXISTS steward_memories_active_idx
+        ON steward_memories(host_id, scope, project_id, read_generation, updated_at DESC)
+        WHERE status = 'confirmed' AND shared_enabled = 1;
+      CREATE INDEX IF NOT EXISTS steward_memories_host_updated
+        ON steward_memories(host_id, updated_at DESC, id DESC);
+
+      -- 仅存哈希指纹的遗忘墓碑表（绝不保留标题/正文/来源明文），防止重复导入复活已删记忆
+      CREATE TABLE IF NOT EXISTS steward_memory_tombstones (
+        host_id TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        project_id TEXT NOT NULL DEFAULT '',
+        source_fingerprint_sha256 TEXT NOT NULL,
+        deleted_at TEXT NOT NULL,
+        PRIMARY KEY (host_id, scope, project_id, source_fingerprint_sha256)
+      );
+
+      -- 撤销项目 read 授权时立即硬删对应 project/mandate 记忆（personal 不因单项目撤权被删，但绝不注入未授权项目）
+      CREATE TRIGGER IF NOT EXISTS steward_memories_access_lost AFTER DELETE ON steward_access
+      WHEN OLD.purpose = 'read'
+      BEGIN
+        DELETE FROM steward_memories WHERE project_id = OLD.project_id;
+      END;
+
+      -- 托管释放时同步清理绑定该 mandate 的事项约束记忆
+      CREATE TRIGGER IF NOT EXISTS steward_memories_mandate_released AFTER UPDATE OF state ON steward_mandates
+      WHEN NEW.state = 'released'
+      BEGIN
+        DELETE FROM steward_memories WHERE mandate_id = NEW.id;
+      END;
+    `,
+  },
+  {
+    // v87：ST-09 成果审阅、样例与局部对比、不可变版本与反馈账本，并为续办占位表区分 owner_kind 防止返工/成果反馈互杀
+    version: 87,
+    run: db => ensureColumn(db, 'steward_continuation_slots', 'owner_kind', "TEXT NOT NULL DEFAULT 'rework'"),
+    sql: `
+      CREATE TABLE IF NOT EXISTS steward_results (
+        id TEXT PRIMARY KEY NOT NULL,
+        host_id TEXT NOT NULL,
+        mandate_id TEXT NOT NULL REFERENCES steward_mandates(id),
+        project_id TEXT NOT NULL,
+        read_generation INTEGER NOT NULL,
+        manage_generation INTEGER NOT NULL,
+        work_item_id TEXT NOT NULL,
+        stage_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        round_number INTEGER NOT NULL,
+        mandate_epoch INTEGER NOT NULL,
+        mandate_revision INTEGER NOT NULL,
+        result_seq INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('sample', 'deliverable')),
+        title TEXT NOT NULL CHECK(length(title) >= 1 AND length(title) <= 200),
+        summary TEXT NOT NULL CHECK(length(summary) <= 2000),
+        artifact_version TEXT NOT NULL,
+        workspace_tree TEXT NOT NULL DEFAULT '',
+        snapshot_ref TEXT,
+        artifact_hashes_json TEXT NOT NULL DEFAULT '{}',
+        ignored_notice TEXT NOT NULL DEFAULT '',
+        base_result_id TEXT REFERENCES steward_results(id),
+        base_artifact_version TEXT,
+        kept_against_result_id TEXT REFERENCES steward_results(id),
+        items_json TEXT NOT NULL DEFAULT '[]',
+        changes_json TEXT NOT NULL DEFAULT '[]',
+        regressions_json TEXT NOT NULL DEFAULT '[]',
+        preview_refs_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        UNIQUE(mandate_id, result_seq)
+      );
+      CREATE INDEX IF NOT EXISTS steward_results_mandate_seq
+        ON steward_results(host_id, mandate_id, result_seq DESC);
+      CREATE INDEX IF NOT EXISTS steward_results_project_recent
+        ON steward_results(host_id, project_id, created_at DESC, id DESC);
+
+      CREATE TABLE IF NOT EXISTS steward_result_feedback (
+        id TEXT PRIMARY KEY NOT NULL,
+        host_id TEXT NOT NULL,
+        mandate_id TEXT NOT NULL REFERENCES steward_mandates(id),
+        project_id TEXT NOT NULL,
+        read_generation INTEGER NOT NULL,
+        manage_generation INTEGER NOT NULL,
+        work_item_id TEXT NOT NULL,
+        stage_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        round_number INTEGER NOT NULL,
+        mandate_epoch INTEGER NOT NULL,
+        mandate_revision INTEGER NOT NULL,
+        result_id TEXT NOT NULL REFERENCES steward_results(id),
+        result_seq INTEGER NOT NULL,
+        artifact_version TEXT NOT NULL,
+        base_result_id TEXT,
+        base_artifact_version TEXT,
+        anchor_id TEXT,
+        anchor_label TEXT NOT NULL DEFAULT '',
+        action TEXT NOT NULL CHECK(action IN ('revise', 'keep')),
+        feedback_text TEXT NOT NULL DEFAULT '',
+        request_id TEXT NOT NULL UNIQUE,
+        action_key TEXT NOT NULL UNIQUE,
+        client_message_id TEXT,
+        delivery_status TEXT NOT NULL CHECK(delivery_status IN ('not_applicable', 'pending', 'sent', 'settled', 'blocked', 'cancelled', 'failed')),
+        slot_source TEXT CHECK(slot_source IS NULL OR slot_source IN ('continuation_slot', 'queue_promoted')),
+        queue_item_id TEXT,
+        input_seq INTEGER,
+        request_json TEXT NOT NULL DEFAULT '{}',
+        error TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS steward_result_feedback_one_pending
+        ON steward_result_feedback(work_item_id)
+        WHERE delivery_status = 'pending';
+      CREATE UNIQUE INDEX IF NOT EXISTS steward_result_feedback_keep_once
+        ON steward_result_feedback(result_id)
+        WHERE action = 'keep';
+      CREATE INDEX IF NOT EXISTS steward_result_feedback_mandate_recent
+        ON steward_result_feedback(host_id, mandate_id, created_at DESC, id DESC);
+
+      -- 撤回读/管授权时仅删 result_feedback 所属 reserved 占位与取消 pending 反馈，绝不删 active 占位或返工占位
+      CREATE TRIGGER IF NOT EXISTS steward_results_access_lost AFTER DELETE ON steward_access
+      WHEN OLD.purpose IN ('read', 'manage')
+      BEGIN
+        DELETE FROM steward_continuation_slots WHERE project_id = OLD.project_id AND state = 'reserved' AND owner_kind = 'result_feedback';
+        UPDATE steward_actions SET state = 'cancelled'
+          WHERE state = 'pending' AND action_key IN (
+            SELECT action_key FROM steward_result_feedback WHERE project_id = OLD.project_id AND delivery_status = 'pending'
+          );
+        UPDATE steward_result_feedback SET delivery_status = 'cancelled', error = '项目授权已撤回',
+          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+          WHERE project_id = OLD.project_id AND delivery_status = 'pending';
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS steward_results_mandate_changed AFTER UPDATE OF state, epoch, revision ON steward_mandates
+      WHEN NEW.state <> 'tracking' OR NEW.epoch > OLD.epoch OR NEW.revision > OLD.revision
+      BEGIN
+        DELETE FROM steward_continuation_slots WHERE mandate_id = NEW.id AND state = 'reserved' AND owner_kind = 'result_feedback';
+        UPDATE steward_actions SET state = 'cancelled'
+          WHERE state = 'pending' AND action_key IN (
+            SELECT action_key FROM steward_result_feedback WHERE mandate_id = NEW.id AND delivery_status = 'pending'
+              AND (NEW.state <> 'tracking' OR mandate_epoch < NEW.epoch OR mandate_revision < NEW.revision)
+          );
+        UPDATE steward_result_feedback SET delivery_status = 'cancelled', error = '托管状态或约定代次已变化',
+          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+          WHERE mandate_id = NEW.id AND delivery_status = 'pending'
+            AND (NEW.state <> 'tracking' OR mandate_epoch < NEW.epoch OR mandate_revision < NEW.revision);
+      END;
+    `,
+  },
+  {
+    // v88：ST-11 安静不等于失联——持久化事件游标、健康降级、专注静默窗口与分通道去重表（按 host_id + dedup_key + channel 隔离）
+    version: 88,
+    sql: `
+      CREATE TABLE IF NOT EXISTS steward_attention_cursor (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        host_id TEXT NOT NULL DEFAULT '',
+        version INTEGER NOT NULL DEFAULT 1,
+        last_event_seq INTEGER NOT NULL DEFAULT 0,
+        last_checked_at TEXT NOT NULL,
+        health_status TEXT NOT NULL CHECK(health_status IN ('ok', 'model_failed', 'quota_exhausted', 'sleep_recovered', 'stale')) DEFAULT 'ok',
+        health_detail TEXT NOT NULL DEFAULT '',
+        focus_until TEXT,
+        focus_reason TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS steward_attention_seen (
+        host_id TEXT NOT NULL,
+        dedup_key TEXT NOT NULL,
+        channel TEXT NOT NULL CHECK(channel IN ('steward', 'desktop_native', 'push_relay')),
+        work_item_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        notified_at TEXT NOT NULL,
+        PRIMARY KEY (host_id, dedup_key, channel)
+      );
+      CREATE INDEX IF NOT EXISTS steward_attention_seen_notified
+        ON steward_attention_seen(host_id, channel, notified_at DESC);
+    `,
+  },
+  {
+    // v89：ST-13 可追溯的历史学习与遗忘——独立于 Dream Mode 的增量学习配置、预算、游标、来源版本、带冲突/有效期条目与防复活墓碑
+    version: 89,
+    sql: `
+      CREATE TABLE IF NOT EXISTS steward_learning_config (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        host_id TEXT NOT NULL DEFAULT '',
+        version INTEGER NOT NULL DEFAULT 1,
+        enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+        project_ids_json TEXT NOT NULL DEFAULT '[]',
+        daily_item_budget INTEGER NOT NULL DEFAULT 40,
+        daily_char_budget INTEGER NOT NULL DEFAULT 80000,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS steward_learning_usage (
+        day TEXT PRIMARY KEY NOT NULL,
+        items_scanned INTEGER NOT NULL DEFAULT 0,
+        chars_scanned INTEGER NOT NULL DEFAULT 0,
+        runs_count INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS steward_learning_cursors (
+        host_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        source_kind TEXT NOT NULL CHECK(source_kind IN ('session', 'doc', 'code_change', 'feedback')),
+        cursor_value TEXT NOT NULL DEFAULT '',
+        items_processed INTEGER NOT NULL DEFAULT 0,
+        last_item_id TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (host_id, project_id, source_kind)
+      );
+
+      CREATE TABLE IF NOT EXISTS steward_learning_sources (
+        host_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        source_kind TEXT NOT NULL CHECK(source_kind IN ('session', 'doc', 'code_change', 'feedback')),
+        source_id TEXT NOT NULL,
+        source_version TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (host_id, project_id, source_kind, source_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS steward_learning_items (
+        id TEXT PRIMARY KEY NOT NULL,
+        host_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        canonical_dir TEXT NOT NULL,
+        read_generation INTEGER NOT NULL,
+        source_kind TEXT NOT NULL CHECK(source_kind IN ('session', 'doc', 'code_change', 'feedback')),
+        source_id TEXT NOT NULL,
+        source_version TEXT NOT NULL,
+        source_label TEXT NOT NULL,
+        source_excerpt TEXT NOT NULL DEFAULT '',
+        topic_key TEXT NOT NULL,
+        scope TEXT NOT NULL CHECK(scope IN ('project', 'personal')) DEFAULT 'project',
+        status TEXT NOT NULL CHECK(status IN ('proposed', 'confirmed', 'rejected', 'superseded', 'expired')) DEFAULT 'proposed',
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        conflicts_with_json TEXT NOT NULL DEFAULT '[]',
+        superseded_by TEXT,
+        promoted_memory_id TEXT,
+        expires_at_ms INTEGER,
+        learned_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS steward_learning_items_scope
+        ON steward_learning_items(host_id, project_id, status, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS steward_learning_items_topic
+        ON steward_learning_items(host_id, project_id, topic_key);
+      CREATE INDEX IF NOT EXISTS steward_learning_items_source
+        ON steward_learning_items(host_id, project_id, source_kind, source_id);
+
+      CREATE TABLE IF NOT EXISTS steward_learning_tombstones (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        host_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        source_hash TEXT NOT NULL DEFAULT '',
+        reason TEXT NOT NULL DEFAULT 'forgotten',
+        created_at TEXT NOT NULL,
+        UNIQUE(host_id, project_id, fingerprint, source_hash)
+      );
+      CREATE INDEX IF NOT EXISTS steward_learning_tombstones_lookup
+        ON steward_learning_tombstones(host_id, project_id, fingerprint, source_hash);
+    `,
+  },
+  {
+    // v90：ST-14 一次纠偏、多项工作各自落地——项目级纠偏指令与逐目标投递/生效/跳过/人工接手台账
+    version: 90,
+    sql: `
+      CREATE TABLE IF NOT EXISTS steward_directives (
+        id TEXT PRIMARY KEY NOT NULL,
+        host_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        canonical_dir TEXT NOT NULL,
+        manage_generation INTEGER NOT NULL,
+        request_id TEXT NOT NULL UNIQUE,
+        version INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL CHECK(status IN ('active', 'paused', 'revoked', 'expired')) DEFAULT 'active',
+        raw_text TEXT NOT NULL,
+        scope_summary TEXT NOT NULL,
+        allowed_work_kinds_json TEXT NOT NULL DEFAULT '[]',
+        blocked_work_kinds_json TEXT NOT NULL DEFAULT '[]',
+        expires_at_ms INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS steward_directives_project
+        ON steward_directives(host_id, project_id, status, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS steward_directive_targets (
+        id TEXT PRIMARY KEY NOT NULL,
+        directive_id TEXT NOT NULL REFERENCES steward_directives(id) ON DELETE CASCADE,
+        directive_version INTEGER NOT NULL,
+        project_id TEXT NOT NULL,
+        target_kind TEXT NOT NULL CHECK(target_kind IN ('mandate', 'dispatch')),
+        target_id TEXT NOT NULL,
+        work_item_id TEXT,
+        stage_id TEXT,
+        mandate_epoch INTEGER,
+        work_kind TEXT NOT NULL,
+        impact TEXT NOT NULL CHECK(impact IN ('affected_block', 'affected_notify', 'unaffected')),
+        delivery_status TEXT NOT NULL CHECK(delivery_status IN ('pending', 'applied', 'blocked_target', 'skipped_unaffected', 'skipped_human_owned', 'needs_human', 'failed', 'superseded')),
+        client_message_id TEXT NOT NULL UNIQUE,
+        detail TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL,
+        UNIQUE(directive_id, directive_version, target_kind, target_id)
+      );
+      CREATE INDEX IF NOT EXISTS steward_directive_targets_directive
+        ON steward_directive_targets(directive_id, directive_version, delivery_status);
+    `,
+  },
+  {
+    // v91：ST-15 把人的判断容量计入调度——人类注意力/并发/额度策略与多目标准入/样例先行/释放调度队列
+    version: 91,
+    sql: `
+      CREATE TABLE IF NOT EXISTS steward_capacity_policy (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        host_id TEXT NOT NULL DEFAULT '',
+        version INTEGER NOT NULL DEFAULT 1,
+        paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
+        max_global_active INTEGER NOT NULL DEFAULT 3,
+        max_project_active INTEGER NOT NULL DEFAULT 2,
+        max_pending_human_decisions INTEGER NOT NULL DEFAULT 4,
+        max_pending_subjective_reviews INTEGER NOT NULL DEFAULT 2,
+        reserve_slots_for_manual INTEGER NOT NULL DEFAULT 1,
+        daily_dispatch_budget INTEGER NOT NULL DEFAULT 20,
+        max_retries_per_goal INTEGER NOT NULL DEFAULT 2,
+        unknown_quota_behavior TEXT NOT NULL CHECK(unknown_quota_behavior IN ('conservative', 'pause')) DEFAULT 'conservative',
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS steward_capacity_queue (
+        id TEXT PRIMARY KEY NOT NULL,
+        host_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        canonical_dir TEXT NOT NULL,
+        action_key TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        scope_fingerprint TEXT NOT NULL,
+        style_group_key TEXT NOT NULL DEFAULT '',
+        verification_mode TEXT NOT NULL CHECK(verification_mode IN ('auto_verifiable', 'subjective_sample')) DEFAULT 'auto_verifiable',
+        priority_rank INTEGER NOT NULL DEFAULT 50,
+        explicit_user_priority INTEGER NOT NULL DEFAULT 0 CHECK (explicit_user_priority IN (0, 1)),
+        urgent INTEGER NOT NULL DEFAULT 0 CHECK (urgent IN (0, 1)),
+        state TEXT NOT NULL CHECK(state IN ('pending', 'admitted', 'admitted_pilot', 'deferred_sample', 'deferred_wip', 'deferred_manual', 'deferred_budget', 'deferred_quota', 'deferred_paused', 'released', 'cancelled', 'reused')) DEFAULT 'pending',
+        reason TEXT NOT NULL DEFAULT '',
+        reuse_ref TEXT,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS steward_capacity_queue_state
+        ON steward_capacity_queue(host_id, state, explicit_user_priority DESC, priority_rank DESC, created_at ASC);
+      CREATE INDEX IF NOT EXISTS steward_capacity_queue_style
+        ON steward_capacity_queue(host_id, project_id, style_group_key, state);
+    `,
+  },
+  {
+    // v92：ST-16 长期托管，但不为了忙而制造工作——项目级长期职责、事件去重审计与复用/越界建议表
+    version: 92,
+    sql: `
+      CREATE TABLE IF NOT EXISTS steward_charters (
+        id TEXT PRIMARY KEY NOT NULL,
+        host_id TEXT NOT NULL,
+        project_id TEXT NOT NULL UNIQUE,
+        canonical_dir TEXT NOT NULL,
+        read_generation INTEGER NOT NULL,
+        manage_generation INTEGER NOT NULL,
+        dispatch_generation INTEGER NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        state TEXT NOT NULL CHECK(state IN ('active', 'paused', 'revoked', 'expired')) DEFAULT 'active',
+        scope_summary TEXT NOT NULL,
+        allowed_work_kinds_json TEXT NOT NULL DEFAULT '["stability"]',
+        excluded_work_kinds_json TEXT NOT NULL DEFAULT '["new_feature"]',
+        priority INTEGER NOT NULL DEFAULT 50,
+        max_dispatches_per_day INTEGER NOT NULL DEFAULT 3,
+        max_active_goals INTEGER NOT NULL DEFAULT 1,
+        expires_at_ms INTEGER,
+        exit_conditions_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS steward_charters_state
+        ON steward_charters(host_id, state, priority DESC);
+
+      CREATE TABLE IF NOT EXISTS steward_charter_events (
+        id TEXT PRIMARY KEY NOT NULL,
+        charter_id TEXT NOT NULL REFERENCES steward_charters(id) ON DELETE CASCADE,
+        host_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        event_key TEXT NOT NULL UNIQUE,
+        event_kind TEXT NOT NULL CHECK(event_kind IN ('idle_tick', 'regression', 'duplicate_work', 'out_of_scope_opportunity', 'manual_session_event', 'goal_completed')),
+        fingerprint TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL DEFAULT '',
+        detail TEXT NOT NULL DEFAULT '',
+        decision TEXT NOT NULL CHECK(decision IN ('dispatched', 'suggest_reuse', 'suggest_only', 'dedup_skip', 'noop', 'skipped_manual_session', 'blocked_budget', 'blocked_directive', 'blocked_capacity', 'blocked_expired', 'blocked_revoked', 'blocked_paused', 'blocked_active_cap')),
+        dispatch_action_key TEXT,
+        work_item_id TEXT,
+        model_calls INTEGER NOT NULL DEFAULT 0,
+        critical INTEGER NOT NULL DEFAULT 0 CHECK (critical IN (0, 1)),
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS steward_charter_events_charter
+        ON steward_charter_events(charter_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS steward_charter_events_fp
+        ON steward_charter_events(charter_id, fingerprint, decision);
+
+      CREATE TABLE IF NOT EXISTS steward_charter_suggestions (
+        id TEXT PRIMARY KEY NOT NULL,
+        charter_id TEXT NOT NULL REFERENCES steward_charters(id) ON DELETE CASCADE,
+        host_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        event_key TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('reuse', 'out_of_scope')),
+        title TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        reuse_ref TEXT,
+        status TEXT NOT NULL CHECK(status IN ('open', 'accepted', 'dismissed')) DEFAULT 'open',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS steward_charter_suggestions_charter
+        ON steward_charter_suggestions(charter_id, status, created_at DESC);
+    `,
+  },
+  {
+    // v93：ST-17 可选的跨端成果视图——按设备显式对象级授权与跨端单次消费防重放台账
+    version: 93,
+    sql: `
+      CREATE TABLE IF NOT EXISTS steward_companion_grants (
+        device_id TEXT PRIMARY KEY NOT NULL,
+        host_id TEXT NOT NULL,
+        scope TEXT NOT NULL CHECK(scope IN ('mobile_cockpit', 'remote_desktop')),
+        enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+        allowed_project_ids_json TEXT NOT NULL DEFAULT '[]',
+        allow_decisions INTEGER NOT NULL DEFAULT 1 CHECK (allow_decisions IN (0, 1)),
+        version INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS steward_companion_grants_host
+        ON steward_companion_grants(host_id, enabled);
+
+      CREATE TABLE IF NOT EXISTS steward_companion_decisions (
+        id TEXT PRIMARY KEY NOT NULL,
+        host_id TEXT NOT NULL,
+        result_id TEXT NOT NULL,
+        result_seq INTEGER NOT NULL,
+        artifact_version TEXT NOT NULL,
+        mandate_id TEXT NOT NULL,
+        mandate_epoch INTEGER NOT NULL,
+        mandate_revision INTEGER NOT NULL,
+        request_id TEXT NOT NULL UNIQUE,
+        action TEXT NOT NULL CHECK(action IN ('keep', 'revise')),
+        actor TEXT NOT NULL,
+        actor_scope TEXT NOT NULL CHECK(actor_scope IN ('local_admin', 'remote_desktop', 'mobile_cockpit')),
+        feedback_id TEXT,
+        request_json TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('applied', 'superseded')) DEFAULT 'applied',
+        created_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS steward_companion_decisions_once
+        ON steward_companion_decisions(result_id, artifact_version)
+        WHERE status = 'applied';
+      CREATE INDEX IF NOT EXISTS steward_companion_decisions_recent
+        ON steward_companion_decisions(host_id, created_at DESC);
+    `,
+  },
 ];
 
 /** 当前代码期望的结构版本 */
@@ -2350,6 +3349,7 @@ export function openDatabase(path: string, options: { currentOnly?: boolean; lea
           if (lockedVersion > LATEST_SCHEMA_VERSION) throw new Error(`数据库已升级到 v${lockedVersion}`);
           if (lockedVersion < migration.version) {
             noWriter();
+            migration.run?.(db);
             db.exec(migration.sql);
             const violations = db.prepare('PRAGMA foreign_key_check').all();
             if (violations.length > 0) throw new Error(`外键校验失败: ${JSON.stringify(violations.slice(0, 3))}`);

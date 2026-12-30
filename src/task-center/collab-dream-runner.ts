@@ -13,6 +13,7 @@ import type { Route } from './collaboration-v3.js';
 import type { DreamSubscriptions, SubscriptionRoute } from './collab-dream-subscriptions.js';
 import { sanitizeActionPayloadForExport, sanitizeFreeTextForShare } from './collab-brain-store.js';
 import type { ModelPrice } from './config.js';
+import { redactSessionSecrets } from './session.js';
 import {
   classifyTaskKind,
   DEFAULT_ROUTER_WEIGHTS,
@@ -45,6 +46,7 @@ export interface ReflectorInvokeResult {
 export type ReflectorModelInvoker = (
   prompt: string,
   route: Route,
+  opts?: { signal?: AbortSignal; projectId?: string },
 ) => Promise<ReflectorInvokeResult>;
 
 export interface CollabDreamRunnerDeps {
@@ -55,6 +57,10 @@ export interface CollabDreamRunnerDeps {
   /** 返回当前驾驶舱是否空闲及已空闲毫秒数；无活跃会话时空闲时间从最近活动起算 */
   getIdleStatus?: () => { idle: boolean; idleMs: number };
   invokeReflector?: ReflectorModelInvoker;
+  /** 可选机械无工具路线过滤：仅放行当前推理器支持的引擎与可用账号 */
+  supportsRoute?: (route: Route, projectId?: string) => boolean;
+  /** 单次反思模型调用超时上限（毫秒），默认 90s */
+  reflectorTimeoutMs?: number;
   now?: () => number;
 }
 
@@ -91,16 +97,21 @@ export function selectReflectorRoute(input: {
   routes: readonly SubscriptionRoute[];
   routeStats?: readonly CollabRouteStat[];
   priceForModel?: (model: string) => ModelPrice | undefined;
+  supportsRoute?: (route: Route) => boolean;
   nowMs?: number;
 }): Route | undefined {
-  const { settings, routes, routeStats = [], priceForModel, nowMs = Date.now() } = input;
+  const { settings, routes, routeStats = [], priceForModel, supportsRoute, nowMs = Date.now() } = input;
   const coolingAccounts = new Set(
     routeStats
       .filter(s => s.cooldownUntil && Date.parse(s.cooldownUntil) > nowMs)
       .map(s => `${s.engine}|${s.accountId ?? ''}`),
   );
-  const healthy = routes.filter(r => !r.unavailable && !coolingAccounts.has(`${r.engine}|${r.accountId ?? ''}`)
-    && (!r.manualOnly || (settings.reflectorRouteMode === 'pinned' && settings.reflectorAccountId === r.accountId)));
+  const healthy = routes.filter(r =>
+    !r.unavailable
+    && !coolingAccounts.has(`${r.engine}|${r.accountId ?? ''}`)
+    && (!supportsRoute || supportsRoute(r))
+    && (!r.manualOnly || (settings.reflectorRouteMode === 'pinned' && settings.reflectorAccountId === r.accountId)),
+  );
   // 全部可用账号都处于冷却时直接返回 undefined，避免再次撞向冷却账号
   if (healthy.length === 0) return undefined;
 
@@ -343,10 +354,15 @@ export function synthesizeDeterministicDreamPlan(
 export class CollabDreamRunner {
   private timer?: ReturnType<typeof setInterval>;
   private readonly shutdown = new AbortController();
+  private activeAbort?: AbortController;
   private running = false;
   private stopped = false;
 
-  constructor(private readonly deps: CollabDreamRunnerDeps) {}
+  constructor(private readonly deps: CollabDreamRunnerDeps) {
+    try {
+      this.deps.brainStore.failStaleRunningDreamRuns();
+    } catch { /* ignore in mock/read-only tests */ }
+  }
 
   private nowMs(): number {
     return (this.deps.now ?? Date.now)();
@@ -363,6 +379,8 @@ export class CollabDreamRunner {
 
   stop(): void {
     this.stopped = true;
+    this.activeAbort?.abort('stop');
+    this.activeAbort = undefined;
     this.shutdown.abort();
     if (this.timer) {
       clearInterval(this.timer);
@@ -440,12 +458,16 @@ export class CollabDreamRunner {
       ? brainStore.listPendingDreamEpisodes(1, { settledOnly })[0]?.projectId : undefined);
     const episodes = brainStore.listPendingDreamEpisodes(60, { projectId, settledOnly });
     let pickedRoute: Route | undefined;
-    if (settings.dreamEnabled && settings.dreamUseSubscriptions && episodes.length) {
+    if (settings.dreamEnabled && episodes.length) {
       if (useSubscription && projectId) pickedRoute = this.subscriptionOptions(projectId)?.selected;
-      else if (!subscriptions && invokeReflector) {
+      else if (!subscriptions && invokeReflector && settings.dreamUseSubscriptions) {
         pickedRoute = selectReflectorRoute({
-          settings, routes: this.deps.listAvailableRoutes(projectId), routeStats: brainStore.listRouteStats(projectId),
-          priceForModel: this.deps.priceForModel, nowMs: this.nowMs(),
+          settings,
+          routes: this.deps.listAvailableRoutes(projectId),
+          routeStats: brainStore.listRouteStats(projectId),
+          priceForModel: this.deps.priceForModel,
+          supportsRoute: this.deps.supportsRoute ? r => this.deps.supportsRoute!(r, projectId) : undefined,
+          nowMs: this.nowMs(),
         });
       }
     }
@@ -506,7 +528,25 @@ export class CollabDreamRunner {
         if (subscriptions && projectId) {
           invoked = await subscriptions.invoke(prompt, route, projectId, this.shutdown.signal, onSend);
         } else if (invokeReflector && onSend()) {
-          invoked = await invokeReflector(prompt, route);
+          const ac = new AbortController();
+          this.activeAbort = ac;
+          const timeoutMs = this.deps.reflectorTimeoutMs ?? 90_000;
+          const timer = setTimeout(() => ac.abort('timeout'), timeoutMs);
+          timer.unref?.();
+          try {
+            const aborted = new Promise<never>((_, reject) => {
+              ac.signal.addEventListener('abort', () => {
+                reject(new Error(ac.signal.reason === 'timeout' ? '反思模型调用超时' : '反思模型调用已中止'));
+              }, { once: true });
+            });
+            invoked = await Promise.race([
+              invokeReflector(prompt, route, { signal: ac.signal, projectId }),
+              aborted,
+            ]);
+          } finally {
+            clearTimeout(timer);
+            if (this.activeAbort === ac) this.activeAbort = undefined;
+          }
         }
       }
       if (invoked) {
@@ -518,7 +558,12 @@ export class CollabDreamRunner {
       } else {
         plan = synthesizeDeterministicDreamPlan(episodes, existingRules);
         if (plan.summary && !plan.summary.startsWith('本地规则蒸馏')) {
-          plan.summary = `${useSubscription ? '订阅不可用，已改用' : ''}本地规则蒸馏（0 Token）：${plan.summary}`;
+          const fallbackNote = useSubscription
+            ? '订阅不可用，已改用本地规则蒸馏（0 Token）：'
+            : settings.dreamEnabled && invokeReflector && !pickedRoute
+              ? '本地规则蒸馏（0 Token，当前无满足无工具隔离的可用反思模型）：'
+              : '本地规则蒸馏（0 Token）：';
+          plan.summary = `${fallbackNote}${plan.summary}`;
         }
       }
 
@@ -670,7 +715,7 @@ export class CollabDreamRunner {
       };
       return this.deps.brainStore.updateDreamRun(run.id, completedPatch) ?? { ...run, ...completedPatch };
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
+      const msg = redactSessionSecrets(error instanceof Error ? error.message : String(error));
       const failedPatch = {
         status: 'failed' as const,
         ...(inputTokens !== undefined ? { inputTokens } : {}),
@@ -679,8 +724,13 @@ export class CollabDreamRunner {
         error: msg.slice(0, 400),
         finishedAt: new Date(this.nowMs()).toISOString(),
       };
-      return this.deps.brainStore.updateDreamRun(run.id, failedPatch) ?? { ...run, ...failedPatch };
+      try {
+        return this.deps.brainStore.updateDreamRun(run.id, failedPatch) ?? { ...run, ...failedPatch };
+      } catch {
+        return { ...run, ...failedPatch };
+      }
     } finally {
+      this.activeAbort = undefined;
       this.running = false;
     }
   }

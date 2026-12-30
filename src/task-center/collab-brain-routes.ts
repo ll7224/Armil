@@ -17,10 +17,10 @@ const BrainSettingsPatchSchema = z.object({
   dreamUseSubscriptions: z.boolean().optional(),
   slowLoopAutoCanary: z.boolean().optional(),
   reflectorRouteMode: z.enum(['auto_cheapest', 'pinned']).optional(),
-  reflectorAgentId: z.string().trim().max(64).nullable().optional(),
+  reflectorAgentId: z.string().trim().max(64).refine(v => !v.startsWith('-'), 'Agent 标识无效').nullable().optional(),
   reflectorAccountId: z.string().trim().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/i).nullable().optional(),
-  reflectorModel: z.string().trim().max(160).nullable().optional(),
-  reflectorEffort: z.string().trim().max(32).nullable().optional(),
+  reflectorModel: z.string().trim().max(160).refine(v => !v.startsWith('-'), '模型名称不能以连字符开头').nullable().optional(),
+  reflectorEffort: z.string().trim().max(32).refine(v => !v.startsWith('-'), '推理强度格式无效').nullable().optional(),
   dailyMaxRuns: z.number().int().min(1).max(20).optional(),
   dailyTokenBudget: z.number().int().min(5_000).max(1_000_000).optional(),
   idleMinutes: z.number().int().min(1).max(240).optional(),
@@ -70,6 +70,7 @@ export interface CollabBrainRouteContext {
   isAdmin: boolean;
   forbiddenCode?: 'DESKTOP_ONLY' | 'HOST_ADMIN_ONLY';
   modelReflectorAvailable?: boolean;
+  supportedReflectorEngines?: readonly string[];
   readJson: (req: IncomingMessage) => Promise<unknown>;
   send: (res: ServerResponse, status: number, body: unknown) => void;
 }
@@ -89,6 +90,7 @@ export async function handleCollabBrainRoute(
     const brain = ctx.brainStore.buildOverview(projectId, {
       forDevice: !ctx.isAdmin,
       modelReflectorAvailable: options ? options.routes.some(route => !route.unavailable) : Boolean(ctx.modelReflectorAvailable),
+      ...(ctx.supportedReflectorEngines ? { supportedReflectorEngines: ctx.supportedReflectorEngines } : {}),
     });
     if (options && ctx.isAdmin) {
       brain.subscriptionRoutes = options.routes;

@@ -17,7 +17,7 @@ export function requestKey(stage: string, attempt: number, request: Pick<StageAp
 }
 
 /** 卡片按钮与禁用状态：submitAttrs / skipAttrs 是写进按钮的 data 属性（调用方负责转义），disabledAttr 为 '' 或 ' disabled' */
-export interface QuestionCardControls { requestKey?: string; surface?: string; submitAttrs: string; skipAttrs: string; disabledAttr: string }
+export interface QuestionCardControls { requestKey?: string; decisionKey?: string; surface?: string; submitAttrs: string; skipAttrs: string; disabledAttr: string }
 
 /**
  * @param drafts 重画前读出的草稿，按「题 id」保留
@@ -34,7 +34,7 @@ export function questionCardHtml(approval: StageApproval, agentName: string, dra
       : '';
     return `<fieldset class="question-item" data-question="${esc(question.id)}">${question.header ? `<legend>${esc(question.header)}</legend>` : ''}<p class="question-text">${esc(question.question)}</p>${options ? `<div class="question-options" role="radiogroup">${options}</div>` : ''}${other}</fieldset>`;
   }).join('');
-  return `<section class="watch-approval watch-question" data-approval-card="${esc(approval.id)}" data-request-key="${esc(controls.requestKey ?? approval.id)}" data-question-card><p class="watch-approval-title">${esc(agentName)} 在问你</p>${items}<div class="plate-actions"><button type="button" class="btn-grease" ${controls.submitAttrs}${disabledAttr}>提交回答</button><button type="button" class="btn-line" ${controls.skipAttrs}${disabledAttr}>跳过</button></div></section>`;
+  return `<section class="watch-approval watch-question" data-approval-card="${esc(approval.id)}" data-request-key="${esc(controls.requestKey ?? approval.id)}"${controls.decisionKey ? ` data-decision-key="${esc(controls.decisionKey)}"` : ''} data-question-card><p class="watch-approval-title">${esc(agentName)} 在问你</p>${items}<div class="plate-actions"><button type="button" class="btn-grease" ${controls.submitAttrs}${disabledAttr}>提交回答</button><button type="button" class="btn-line" ${controls.skipAttrs}${disabledAttr}>跳过</button></div></section>`;
 }
 
 /** 从提问卡片读出各题草稿 */

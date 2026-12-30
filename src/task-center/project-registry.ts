@@ -13,6 +13,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { isLocalCockpitProject, type ProjectConfig } from './config.js';
 import type { CockpitProjectsEventAction, TaskStore } from './store.js';
+import { revokeStewardRead } from './steward/settings.js';
 
 export type ProjectOrigin = 'cockpit' | 'config';
 
@@ -61,7 +62,7 @@ export interface ProjectRegistryOptions {
   /** 可选的静态配置初始置顶项目（config.local.projectId），仅用于未落库静态项目的初始顺序 */
   preferredProjectId?: string;
   /** 可选事件存储；提供后每次变更自动记录 SSE `cockpit.projects.updated` */
-  store?: Pick<TaskStore, 'recordCockpitProjectsUpdated'>;
+  store?: Pick<TaskStore, 'recordCockpitProjectsUpdated'> & Partial<Pick<TaskStore, 'runInTransaction' | 'recordStewardSettingsUpdated'>>;
   now?: () => number;
 }
 
@@ -249,7 +250,7 @@ export class ProjectRegistry {
   private readonly staticProjects: readonly ProjectConfig[];
   private readonly staticInitialOrder: ReadonlyMap<string, number>;
   private readonly defaultConcurrency: number;
-  private readonly store?: Pick<TaskStore, 'recordCockpitProjectsUpdated'>;
+  private readonly store?: ProjectRegistryOptions['store'];
   private readonly now: () => number;
   private readonly listeners = new Set<(event: ProjectChangeEvent) => void>();
 
@@ -543,6 +544,7 @@ export class ProjectRegistry {
     const finalCleanup = nextCleanup === undefined ? baseCleanup : nextCleanup;
 
     this.inTransaction(() => {
+      if (entry.canonicalDir !== nextCanonicalDir) this.revokeRead(projectId);
       if (entry.row) {
         this.db.prepare(`
           UPDATE local_projects
@@ -615,6 +617,7 @@ export class ProjectRegistry {
     }
     const at = new Date(this.now()).toISOString();
     this.inTransaction(() => {
+      this.revokeRead(projectId);
       if (entry.row) {
         this.db.prepare('UPDATE local_projects SET hidden_at = ?, updated_at = ? WHERE id = ?')
           .run(at, at, projectId);
@@ -698,7 +701,12 @@ export class ProjectRegistry {
     );
   }
 
+  private revokeRead(projectId: string): void {
+    revokeStewardRead(this.db, projectId, version => this.store?.recordStewardSettingsUpdated?.(version));
+  }
+
   private inTransaction(work: () => void): void {
+    if (this.store?.runInTransaction) return this.store.runInTransaction(work);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       work();

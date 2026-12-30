@@ -1,3 +1,5 @@
+@import './ui/steward/steward.css';
+
 /* 会话列表与全局工具共用一块中性底色。收起时，同一组工具移至顶栏。 */
 .cockpit {
   --cockpit-chrome-bg: #f5f5f7;

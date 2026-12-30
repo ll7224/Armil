@@ -6,6 +6,7 @@ group: cockpit
 summary: Per-Turn 自适应分档路由（L0～L3）、full_cycle L0 运维直通豁免、软认证拦截冷却、三层基因本机大脑、用户显式开关 Dream Mode 反思蒸馏与慢循环离线回放门禁
 keywords: [collab-v5, adaptive-routing, l0-fast-path, collaboration-brain, rsi, dream-mode, telemetry, replay, canary, playbook]
 owns:
+  - src/task-center/toolless-text-runner.ts
   - src/task-center/collab-router.ts
   - src/task-center/collab-telemetry.ts
   - src/task-center/collab-replay.ts
@@ -34,6 +35,7 @@ touches:
     anchors:
       - /api/v1/collaboration/brain
       - collaborationV5
+      - toollessTextRunner
   - file: src/task-center/db.ts
     anchors:
       - collab_brain_settings
@@ -50,6 +52,7 @@ touches:
     anchors:
       - .wb-brain
 tests:
+  - tests/toolless-subscription-routes.test.mjs
   - tests/cockpit-collab-v5-router-telemetry-replay.test.mjs
   - tests/cockpit-collab-v5-brain-store-and-dream.test.mjs
   - tests/cockpit-dream-subscriptions.test.mjs
@@ -65,7 +68,7 @@ specs:
 - **当前提供**：
   - **每轮自适应路由（L0～L3）**：解耦认知复杂度与外部副作用；确定性运维/Git/PR/部署与纯问答走 L0 直通（即使在 `full_cycle` 下亦可豁免跨引擎方案质疑）；按本轮档位裁剪暴露的 MCP 工具并注入声明式本轮边界章。
   - **快循环统计与软认证冷却（0-Token）**：识别 `Verification Required` 等上游软拦截归类为 `auth` 并触发退避冷却；以 TP/TN/FP/FN 双边奖励防偷懒退化，实时更新全局/项目级 EWMA 路由画像。
-  - **本机协作大脑与 Dream Mode（Local-First）**：三层基因合并（Layer 0 出厂先验 → Layer 1 个人全局 → Layer 2 项目级）；Dream 支持仅本地、自动选订阅、手动指定账号/模型/强度。订阅反思通过本机 Codex、Claude Code 或 Antigravity 原生 CLI 发送脱敏的协作统计、纠偏摘录和适用规则。慢循环权重变异须经离线回放门禁与 Canary 灰测。
+  - **本机协作大脑与 Dream Mode（Local-First）**：三层基因合并（Layer 0 出厂先验 → Layer 1 个人全局 → Layer 2 项目级）；Dream 支持仅本地、自动选订阅、手动指定账号/模型/强度。订阅反思通过本机 Codex、Claude Code 或 Antigravity 原生 CLI（及可选无工具 `ToollessTextRunner` 兼容模式）发送脱敏的协作统计、纠偏摘录和适用规则。慢循环权重变异须经离线回放门禁与 Canary 灰测。
   - **玻璃盒 UI（纯 3-A + 3-C）**：主对话流零新增按钮；复用右侧协作工作台切换「当前链路 | 协作认知」审阅规则、画像、进化版本、脱敏导出（含项目级 `.armil/collab-playbook.json`）与行内确认重置。
 - **明确不管**：绝不改写 `delegation-safety.ts` 四大安全红线、嵌套深度=1 或禁自动 `git push`；不上传用户数据到中心服务；不新增第 4 栏。基础协作编排见 [cockpit-handoff-and-collaboration.md](./cockpit-handoff-and-collaboration.md)。
 
@@ -80,7 +83,7 @@ specs:
 ## 3. 端到端代码导航
 
 - **纯算法引擎**：`src/task-center/collab-{router,telemetry,replay}.ts`。
-- **存储、调度与路由**：`src/task-center/collab-{brain-store,dream-runner,brain-routes}.ts`；SQLite v76、v78 落于 `src/task-center/db.ts`；薄接线于 `delegation-{coordinator,outcome,runtime}.ts`、`collab-mcp-server.ts`、`scripts/cockpit/yanshi-collab-mcp.cjs`、`http.ts`、`device-route-policy.ts`。
+- **存储、调度与路由**：`src/task-center/toolless-text-runner.ts`、`src/task-center/collab-{brain-store,dream-runner,brain-routes}.ts`；SQLite v76、v78 落于 `src/task-center/db.ts`；薄接线于 `delegation-{coordinator,outcome,runtime}.ts`、`collab-mcp-server.ts`、`scripts/cockpit/yanshi-collab-mcp.cjs`、`http.ts`、`device-route-policy.ts`。
 - **订阅反思**：`main.ts` 将接入中心注册表、账号池、模型目录接入 `collab-dream-subscriptions.ts`，`collab-dream-cli.ts` 在临时工作目录执行单轮 JSON 请求。仅本机管理员可见 `subscriptionRoutes`、`reflectorAccountId` 和运行账号。
 - **桌面玻璃盒 UI**：`desktop/src/ui/collaboration-brain.ts`；薄接线于 `desktop/src/api.ts`、`desktop/src/ui/{delegation-ui,collaboration-settings,cockpit,dom}.ts`、`desktop/src/cockpit.css`。
 
