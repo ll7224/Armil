@@ -94,9 +94,9 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
     store.recordStageInput(stage, seq, text, 'core');
   };
 
-  const readSession = (stage: Parameters<LocalStageExecutor['session']>[0]) =>
+  const readSession = (stage: Parameters<LocalStageExecutor['session']>[0], retain = true) =>
     typeof executor.sessionSnapshotForRuntime === 'function'
-      ? executor.sessionSnapshotForRuntime(stage)
+      ? executor.sessionSnapshotForRuntime(stage, { retain })
       : executor.session(stage);
 
   const runtime: DelegationRuntimeAdapter = {
@@ -248,13 +248,20 @@ export function createCockpitDelegationCoordinator(deps: DelegationRuntimeDeps):
     async wakeParentSession(parentWorkItemId: string, parentStageId: string, callbackMessage: string, _batchDelegationIds: readonly string[], deliveryKey?: string) {
       await deliverToStage(parentWorkItemId, parentStageId, callbackMessage, deliveryKey);
     },
-    listChildPendingApprovals(parentWorkItemId: string): DelegationPendingApproval[] {
+    listChildPendingApprovals(parentWorkItemId, options): DelegationPendingApproval[] {
       const active = store.listActiveDelegations(parentWorkItemId);
       const out: DelegationPendingApproval[] = [];
       for (const d of active) {
         const childStage = store.getStageTask(d.childStageId);
         if (!childStage || childStage.attempts < 1) continue;
-        const view = readSession(childStage);
+        let view: ReturnType<typeof readSession>;
+        try {
+          view = readSession(childStage, options?.retainSessionCache);
+        } catch (error) {
+          if (!options?.onUnavailable) throw error;
+          options.onUnavailable(parentWorkItemId);
+          continue;
+        }
         for (const approval of view.approvals) {
           if (approval.status !== 'pending') continue;
           out.push({

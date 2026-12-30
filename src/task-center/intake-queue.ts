@@ -18,6 +18,7 @@ import { toCollaborationDefaultInput } from './collaboration-defaults.js';
 import type { SessionCollaborationPolicy } from './delegation.js';
 import type { OutboundWebhookService } from './outbound-webhooks.js';
 import type { CockpitPermissionMode } from './permission.js';
+import { STEWARD_DISPATCH_KEY_PREFIX, finishStewardDispatch, stewardWebhookAllowed, type StewardDispatchService } from './steward/dispatch.js';
 import type { TaskStore, WorkItem } from './store.js';
 
 export const INTAKE_PRIORITIES = ['urgent', 'high', 'normal', 'low'] as const;
@@ -206,6 +207,7 @@ export interface IntakeQueueServiceOptions {
   db: DatabaseSync;
   store: TaskStore;
   listProjects: () => readonly ProjectConfig[];
+  listEligibleAgents?: (projectId: string) => readonly IntakeResolvedAgent[];
   listAgentIds?: (projectId: string) => readonly string[];
   resolveAgent?: (projectId: string, preferredAgentId?: string) => IntakeResolvedAgent | undefined;
   capRemotePermission?: (
@@ -391,6 +393,9 @@ export class IntakeQueueService {
   private readonly db: DatabaseSync;
   private readonly store: TaskStore;
   private readonly listProjects: () => readonly ProjectConfig[];
+  readonly listEligibleAgents: (projectId: string) => readonly IntakeResolvedAgent[];
+  private stewardDispatchGuard?: StewardDispatchService;
+  private readonly stewardKeyByQueueId;
   private readonly listAgentIds?: (projectId: string) => readonly string[];
   private readonly resolveAgent?: (projectId: string, preferredAgentId?: string) => IntakeResolvedAgent | undefined;
   private readonly capRemotePermission?: IntakeQueueServiceOptions['capRemotePermission'];
@@ -412,6 +417,8 @@ export class IntakeQueueService {
     this.db = options.db;
     this.store = options.store;
     this.listProjects = options.listProjects;
+    this.listEligibleAgents = options.listEligibleAgents ?? (() => []);
+    this.stewardKeyByQueueId = this.db.prepare('SELECT action_key FROM steward_dispatches WHERE queue_item_id=? LIMIT 1');
     this.listAgentIds = options.listAgentIds;
     this.resolveAgent = options.resolveAgent;
     this.capRemotePermission = options.capRemotePermission;
@@ -676,12 +683,41 @@ export class IntakeQueueService {
     return out;
   }
 
+  // The queue id remains bound even if the untrusted key is removed or replaced with another action's key.
+  private stewardKey(id: string, key?: string | null): string | undefined {
+    const binding = this.stewardKeyByQueueId.get(id);
+    return binding ? String(binding.action_key) : key?.startsWith(STEWARD_DISPATCH_KEY_PREFIX) ? key : undefined;
+  }
+
+  // Hand the private intake capability only to the installed ledger owner. No actor/source string grants it.
+  installStewardDispatchGuard(guard: StewardDispatchService) {
+    this.stewardDispatchGuard = guard;
+    return (input: EnqueueTaskInput) => {
+      if (guard !== this.stewardDispatchGuard || !input.idempotencyKey?.startsWith(STEWARD_DISPATCH_KEY_PREFIX)
+        || this.db.isTransaction) throw new IntakeQueueError(409,'管家派发入口不可用');
+      return this.enqueueTask(input,'admin',{kind:'admin'});
+    };
+  }
+
+  removeStewardDispatchGuard(guard: StewardDispatchService): void {
+    if (this.stewardDispatchGuard !== guard) return;
+    this.stewardDispatchGuard = undefined;
+    // Teardown may follow database shutdown. Never restart a stopped host service on disposal.
+    if (this.managedKeepAwake && this.db.isOpen) this.reconcileKeepAwake();
+  }
+
   /** 入队新任务（支持 idempotencyKey 幂等去重、三层项目路由锚定与调用主体权限约束持久化） */
   enqueue(
     input: EnqueueTaskInput,
     actor = 'admin',
     authContext: IntakeAuthContext = { kind: 'admin' },
   ): { item: IntakeQueueItem; deduplicated: boolean; dispatched: boolean } {
+    if (input.idempotencyKey?.trim().startsWith(STEWARD_DISPATCH_KEY_PREFIX))
+      throw new IntakeQueueError(400, '管家保留的派发键不可用于普通入队');
+    return this.enqueueTask(input,actor,authContext);
+  }
+
+  private enqueueTask(input: EnqueueTaskInput, actor: string, authContext: IntakeAuthContext) {
     const title = input.title.trim().slice(0, 200);
     const goal = input.goal.trim().slice(0, 10_000);
     if (!title || !goal) {
@@ -690,7 +726,9 @@ export class IntakeQueueService {
     const idempotencyKey = input.idempotencyKey?.trim().slice(0, 200) || undefined;
     if (idempotencyKey) {
       const existing = this.db
-        .prepare("SELECT * FROM session_intake_queue WHERE idempotency_key = ? AND status != 'cancelled' LIMIT 1")
+        .prepare(idempotencyKey.startsWith(STEWARD_DISPATCH_KEY_PREFIX)
+          ? "SELECT * FROM session_intake_queue WHERE idempotency_key = ? LIMIT 1"
+          : "SELECT * FROM session_intake_queue WHERE idempotency_key = ? AND status != 'cancelled' LIMIT 1")
         .get(idempotencyKey) as QueueRow | undefined;
       if (existing) {
         return { item: this.toItem(existing), deduplicated: true, dispatched: false };
@@ -758,6 +796,10 @@ export class IntakeQueueService {
         planApprovalPolicy,
         planChallengeRequired: true,
         deliveryAction,
+      } : idempotencyKey?.startsWith(STEWARD_DISPATCH_KEY_PREFIX) ? {
+        // Keep the admission-time ceiling even when standard mode omits lifecycle fields.
+        planApprovalPolicy,
+        deliveryAction: 'ready_for_review',
       } : {}),
     };
 
@@ -794,6 +836,12 @@ export class IntakeQueueService {
         at,
       );
       this.saveAuthConstraint(id, authContext, input.permissionMode, at);
+      // Bind identity before anyone can observe the queue row. State remains pending until the receipt or dequeue.
+      if (idempotencyKey?.startsWith(STEWARD_DISPATCH_KEY_PREFIX)) {
+        const bound = this.db.prepare(`UPDATE steward_dispatches SET queue_item_id=?
+          WHERE action_key=? AND state='pending' AND queue_item_id IS NULL`).run(id,idempotencyKey);
+        if (!bound.changes) throw new IntakeQueueError(409,'没有可绑定的待派发记录');
+      }
     });
 
     const dispatchedItems = status === 'queued' ? this.dispatchAvailable() : [];
@@ -810,6 +858,7 @@ export class IntakeQueueService {
     actor: IntakeAuthContext = { kind: 'admin' }): IntakeQueueItem {
     const item = this.getItem(id);
     if (!item) throw new IntakeQueueError(404, `队列任务不存在：${id}`);
+    if (this.stewardKey(item.id,item.idempotencyKey)) throw new IntakeQueueError(409,'请从管家重新派发');
     if (item.dispatchedAt || (item.status !== 'needs_routing' && item.status !== 'queued')) {
       throw new IntakeQueueError(409, '仅尚未创建会话的任务可更改锚定项目');
     }
@@ -854,12 +903,15 @@ export class IntakeQueueService {
     }
     // 归档事件可能已同步收口；旧取消请求不能覆盖并发重试创建的新会话。
     const at = new Date(this.now()).toISOString();
-    const result = this.db.prepare(
-      `UPDATE session_intake_queue
-       SET status = 'cancelled', last_error = ?, finished_at = ?, updated_at = ?
-       WHERE id = ? AND work_item_id IS ? AND status != 'completed'`,
-    ).run(reason.slice(0, 500), at, at, id, item.workItemId ?? null);
-    if (!result.changes) throw new IntakeQueueError(409, '队列任务已变化，请刷新后确认');
+    this.store.runInTransaction(() => {
+      const result = this.db.prepare(`UPDATE session_intake_queue
+        SET status = 'cancelled', last_error = ?, finished_at = ?, updated_at = ?
+        WHERE id = ? AND work_item_id IS ? AND status != 'completed'`)
+        .run(reason.slice(0,500),at,at,id,item.workItemId ?? null);
+      if (!result.changes) throw new IntakeQueueError(409, '队列任务已变化，请刷新后确认');
+      const key = this.stewardKey(id,item.idempotencyKey);
+      if (key) finishStewardDispatch(this.store,key,id,'cancelled',reason.slice(0,500));
+    });
     this.dispatchAvailable();
     this.reconcileKeepAwake();
     return this.getItem(id)!;
@@ -868,6 +920,7 @@ export class IntakeQueueService {
   retryItem(id: string, actor: IntakeAuthContext = { kind: 'admin' }): IntakeQueueItem {
     const item = this.getItem(id);
     if (!item) throw new IntakeQueueError(404, `队列任务不存在：${id}`);
+    if (this.stewardKey(item.id,item.idempotencyKey)) throw new IntakeQueueError(409,'请从管家重新派发');
     if (item.status !== 'failed' && item.status !== 'cancelled') {
       throw new IntakeQueueError(409, '仅失败或已取消的队列任务支持重新入队');
     }
@@ -898,10 +951,212 @@ export class IntakeQueueService {
   /**
    * 关联驾驶舱会话在外部被软删除或归档时立即收口队列项并释放并发槽位（P1-02）。
    */
+  /** 内部统一计槽（队列 running 与管家续办占位按 work_item_id 去重合并，对外 counts().running 语义不变）。 */
+  private activeSlotUsage(): { globalRunning: number; perProjectRunning: Map<string, number>; runningWorkItemIds: Set<string> } {
+    const runningWorkItemIds = new Set<string>();
+    const perProjectRunning = new Map<string, number>();
+    const countOne = (workItemId: string | null, projectId: string | null, fallbackKey: string) => {
+      const key = workItemId || fallbackKey;
+      if (runningWorkItemIds.has(key)) return;
+      runningWorkItemIds.add(key);
+      if (projectId) perProjectRunning.set(projectId, (perProjectRunning.get(projectId) ?? 0) + 1);
+    };
+    const queueRows = this.db
+      .prepare("SELECT id, work_item_id, project_id FROM session_intake_queue WHERE status = 'running'")
+      .all() as Array<{ id: string; work_item_id: string | null; project_id: string | null }>;
+    for (const r of queueRows) countOne(r.work_item_id, r.project_id, `q:${r.id}`);
+    const contRows = this.db
+      .prepare('SELECT work_item_id, project_id FROM steward_continuation_slots')
+      .all() as Array<{ work_item_id: string; project_id: string }>;
+    for (const r of contRows) countOne(r.work_item_id, r.project_id, `c:${r.work_item_id}`);
+    return { globalRunning: runningWorkItemIds.size, perProjectRunning, runningWorkItemIds };
+  }
+
+  activeContinuationCount(): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM steward_continuation_slots').get() as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  hasContinuationSlot(workItemId: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM steward_continuation_slots WHERE work_item_id = ?').get(workItemId));
+  }
+
+  listContinuationSlots(ownerKind?: 'rework' | 'result_feedback'): Array<{
+    workItemId: string;
+    mandateId: string;
+    projectId: string;
+    stageId: string;
+    attempt: number;
+    actionKey: string;
+    epoch: number;
+    revision: number;
+    state: 'reserved' | 'active';
+    ownerKind: 'rework' | 'result_feedback';
+    acquiredAt: string;
+    activatedAt?: string;
+  }> {
+    const rows = (ownerKind
+      ? this.db.prepare('SELECT * FROM steward_continuation_slots WHERE owner_kind = ? ORDER BY acquired_at ASC').all(ownerKind)
+      : this.db.prepare('SELECT * FROM steward_continuation_slots ORDER BY acquired_at ASC').all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map(r => ({
+      workItemId: String(r.work_item_id),
+      mandateId: String(r.mandate_id),
+      projectId: String(r.project_id),
+      stageId: String(r.stage_id),
+      attempt: Number(r.attempt),
+      actionKey: String(r.action_key),
+      epoch: Number(r.epoch),
+      revision: Number(r.revision),
+      state: r.state as 'reserved' | 'active',
+      ownerKind: (r.owner_kind === 'result_feedback' ? 'result_feedback' : 'rework') as 'rework' | 'result_feedback',
+      acquiredAt: String(r.acquired_at),
+      ...(typeof r.activated_at === 'string' && r.activated_at ? { activatedAt: r.activated_at } : {}),
+    }));
+  }
+
+  /**
+   * 为管家 ST-07 续办申请容量占位（遵循同一全局暂停、全局并发、单项目并发规则，绝不篡改 completed/failed/cancelled 队列历史）。
+   * - 活动队列项在 awaiting_human 时复用 sendingInput 与待投递检查转为 running；
+   * - 手工会话或已完成队列项写入 steward_continuation_slots(state='reserved')，写入 inbox 前经 activateContinuationSlot 切为 active。
+   */
+  acquireContinuationSlot(input: {
+    workItemId: string;
+    mandateId: string;
+    projectId: string;
+    stageId: string;
+    attempt: number;
+    actionKey: string;
+    epoch: number;
+    revision: number;
+    ownerKind?: 'rework' | 'result_feedback';
+    /** 成功后保持 sendingInput 锁直到发送完毕或回滚，杜绝 queue_promoted 在 await liveState 期间被 syncSessionState 翻回导致并发超限 */
+    holdSending?: boolean;
+  }): { ok: true; source: 'queue_promoted' | 'continuation_slot'; queueItemId?: string; holdingSending: boolean }
+    | { ok: false; code: 'QUEUE_PAUSED' | 'INTAKE_CAPACITY_BUSY' | 'QUEUE_BUSY'; reason: string } {
+    if (this.sendingInput.has(input.workItemId)) {
+      return { ok: false, code: 'QUEUE_BUSY', reason: '会话正在恢复或发送输入，请稍后重试' };
+    }
+    const keepHold = input.holdSending !== false;
+    this.sendingInput.add(input.workItemId);
+    let acquiredOk = false;
+    try {
+      const result = this.store.runInTransaction(() => {
+        const settings = this.getSettings();
+        if (settings.paused) {
+          return { ok: false as const, code: 'QUEUE_PAUSED' as const, reason: '值守队列当前已全局暂停，不绕过暂停控制自动返工' };
+        }
+        const existingSlot = this.db.prepare('SELECT action_key, state FROM steward_continuation_slots WHERE work_item_id = ?')
+          .get(input.workItemId) as { action_key?: string; state?: string } | undefined;
+        if (existingSlot) {
+          return { ok: false as const, code: 'QUEUE_BUSY' as const, reason: '当前会话已有在途的管家续办占位' };
+        }
+        const queueItem = this.getItemByWorkItemId(input.workItemId);
+        if (queueItem && (queueItem.status === 'running' || queueItem.status === 'queued')) {
+          return { ok: false as const, code: 'QUEUE_BUSY' as const, reason: '原会话正在队列执行或等待队列唤醒' };
+        }
+        if (this.store.listPendingDelegationDeliveries(input.workItemId).length > 0) {
+          return { ok: false as const, code: 'QUEUE_BUSY' as const, reason: '原会话存在待送达的协作子任务回传' };
+        }
+        const usage = this.activeSlotUsage();
+        const projRunning = usage.perProjectRunning.get(input.projectId) ?? 0;
+        if (usage.globalRunning >= settings.maxConcurrentSessions || projRunning >= settings.maxConcurrentPerProject) {
+          return { ok: false as const, code: 'INTAKE_CAPACITY_BUSY' as const, reason: '全局或项目并发槽位已满，暂停自动返工' };
+        }
+        const at = new Date(this.now()).toISOString();
+        if (queueItem && queueItem.status === 'awaiting_human') {
+          const promoted = this.db.prepare(`UPDATE session_intake_queue SET status = 'running', updated_at = ?
+            WHERE id = ? AND work_item_id = ? AND status = 'awaiting_human'`).run(at, queueItem.id, input.workItemId);
+          if (!promoted.changes) {
+            return { ok: false as const, code: 'QUEUE_BUSY' as const, reason: '队列状态已变化，请稍后重试' };
+          }
+          return { ok: true as const, source: 'queue_promoted' as const, queueItemId: queueItem.id, holdingSending: keepHold };
+        }
+        // 手工会话或队列已 completed/failed/cancelled：写入独立续办占位表，绝不篡改队列历史
+        const ownerKind = input.ownerKind ?? 'rework';
+        this.db.prepare(`INSERT INTO steward_continuation_slots
+          (work_item_id, mandate_id, project_id, stage_id, attempt, action_key, epoch, revision, state, owner_kind, acquired_at, activated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?, NULL)`)
+          .run(input.workItemId, input.mandateId, input.projectId, input.stageId, input.attempt, input.actionKey, input.epoch, input.revision, ownerKind, at);
+        return { ok: true as const, source: 'continuation_slot' as const, holdingSending: keepHold };
+      });
+      acquiredOk = result.ok;
+      return result;
+    } finally {
+      if (!acquiredOk || !keepHold) this.sendingInput.delete(input.workItemId);
+      this.reconcileKeepAwake();
+    }
+  }
+
+  /** 释放由 acquireContinuationSlot(holdSending=true) 持有的发送区独占锁。 */
+  releaseSendingHold(workItemId: string): void {
+    this.sendingInput.delete(workItemId);
+  }
+
+  /** 供 assertBeforeWrite 同步复检 queue_promoted 对应的队列行是否仍处于 running 状态。 */
+  isQueueItemRunning(queueItemId: string, workItemId: string): boolean {
+    const row = this.db.prepare('SELECT status FROM session_intake_queue WHERE id = ? AND work_item_id = ?')
+      .get(queueItemId, workItemId) as { status?: string } | undefined;
+    return row?.status === 'running';
+  }
+
+  /** 在紧贴 inbox.send 前同步把 reserved 占位晋升为 active，防止发送后因撤权/暂停触发器误删仍在运行的物理占位。 */
+  activateContinuationSlot(workItemId: string, actionKey: string): boolean {
+    const at = new Date(this.now()).toISOString();
+    const res = this.db.prepare(`UPDATE steward_continuation_slots
+      SET state = 'active', activated_at = ?
+      WHERE work_item_id = ? AND action_key = ? AND state = 'reserved'`)
+      .run(at, workItemId, actionKey);
+    return Number(res.changes) > 0;
+  }
+
+  /** 释放续办占位（或在发送前失败时回滚由 awaiting_human 晋升的队列行），随后立刻尝试放行等待中的队列任务。 */
+  releaseContinuationSlot(
+    workItemId: string,
+    opts?: { rollbackQueueFromWaiting?: boolean; queueItemId?: string; actionKey?: string; onlyActive?: boolean },
+  ): boolean {
+    let released = false;
+    const stateFilter = opts?.onlyActive ? " AND state = 'active'" : '';
+    if (opts?.actionKey) {
+      const r = this.db.prepare(`DELETE FROM steward_continuation_slots WHERE work_item_id = ? AND action_key = ?${stateFilter}`).run(workItemId, opts.actionKey);
+      released = Number(r.changes) > 0;
+    } else {
+      const r = this.db.prepare(`DELETE FROM steward_continuation_slots WHERE work_item_id = ?${stateFilter}`).run(workItemId);
+      released = Number(r.changes) > 0;
+    }
+    if (opts?.rollbackQueueFromWaiting) {
+      const at = new Date(this.now()).toISOString();
+      const r = opts.queueItemId
+        ? this.db.prepare(`UPDATE session_intake_queue SET status = 'awaiting_human', updated_at = ?
+            WHERE id = ? AND work_item_id = ? AND status = 'running'`).run(at, opts.queueItemId, workItemId)
+        : this.db.prepare(`UPDATE session_intake_queue SET status = 'awaiting_human', updated_at = ?
+            WHERE work_item_id = ? AND status = 'running'`).run(at, workItemId);
+      if (Number(r.changes) > 0) released = true;
+    }
+    if (released) {
+      this.dispatchAvailable();
+      this.reconcileKeepAwake();
+    }
+    return released;
+  }
+
   handleWorkItemClosed(workItemId: string, kind: 'deleted' | 'archived'): IntakeQueueItem | undefined {
+    const slotDeleted = Number(this.db.prepare('DELETE FROM steward_continuation_slots WHERE work_item_id = ?').run(workItemId).changes) > 0;
     const item = this.getItemByWorkItemId(workItemId);
-    if (!item) return undefined;
-    if (item.status === 'completed' || item.status === 'failed' || item.status === 'cancelled') return item;
+    if (!item) {
+      if (slotDeleted) {
+        this.dispatchAvailable();
+        this.reconcileKeepAwake();
+      }
+      return undefined;
+    }
+    if (item.status === 'completed' || item.status === 'failed' || item.status === 'cancelled') {
+      if (slotDeleted) {
+        this.dispatchAvailable();
+        this.reconcileKeepAwake();
+      }
+      return item;
+    }
     const at = new Date(this.now()).toISOString();
     const note = kind === 'deleted' ? '关联驾驶舱会话已被删除' : '关联驾驶舱会话已归档';
     this.db.prepare(
@@ -1030,7 +1285,7 @@ export class IntakeQueueService {
     }
   }
 
-  /** 人工输入/工具决策没有持久化回传批次，不能占不到槽却先写 inbox 或伪报受理。 */
+  /** 人工输入/工具决策没有持久化回传批次，不能占不到槽却先写 inbox 或伪报受理。仅回退本次确实从 awaiting_human 获得的槽位。 */
   async withExecutionSlot<T>(workItemId: string, send: () => Promise<T>): Promise<T> {
     if (this.sendingInput.has(workItemId)) throw new IntakeQueueError(409, '会话正在恢复，请稍后重试', 'INTAKE_CAPACITY_BUSY');
     const item = this.getItemByWorkItemId(workItemId);
@@ -1038,11 +1293,18 @@ export class IntakeQueueService {
     const busy = () => new IntakeQueueError(409, '值守队列已暂停或没有空闲执行槽，请稍后重试', 'INTAKE_CAPACITY_BUSY');
     if (item.status === 'queued' || this.store.listPendingDelegationDeliveries(workItemId).length) throw busy();
     this.sendingInput.add(workItemId);
+    let transitionedFromWaiting = false;
     try {
-      if (!this.requestResume(workItemId)) throw busy();
+      const changed = this.db.prepare(`UPDATE session_intake_queue SET status = 'queued', updated_at = ?
+        WHERE id = ? AND work_item_id = ? AND status = 'awaiting_human'`)
+        .run(new Date(this.now()).toISOString(), item.id, workItemId).changes;
+      transitionedFromWaiting = Number(changed) > 0;
+      if (!transitionedFromWaiting) throw busy();
+      this.dispatchAvailable();
+      if (this.getItemByWorkItemId(workItemId)?.status !== 'running') throw busy();
       return await send();
     } catch (error) {
-      this.releaseResumeSlot(workItemId);
+      if (transitionedFromWaiting) this.releaseResumeSlot(workItemId);
       throw error;
     } finally {
       this.sendingInput.delete(workItemId);
@@ -1082,14 +1344,9 @@ export class IntakeQueueService {
       return [];
     }
     const projectsById = new Map(this.listProjects().map(p => [p.id, p]));
-    const runningRows = this.db
-      .prepare("SELECT project_id FROM session_intake_queue WHERE status = 'running'")
-      .all() as Array<{ project_id: string | null }>;
-    let globalRunning = runningRows.length;
-    const perProjectRunning = new Map<string, number>();
-    for (const r of runningRows) {
-      if (r.project_id) perProjectRunning.set(r.project_id, (perProjectRunning.get(r.project_id) ?? 0) + 1);
-    }
+    const usage = this.activeSlotUsage();
+    let globalRunning = usage.globalRunning;
+    const perProjectRunning = usage.perProjectRunning;
 
     if (globalRunning >= settings.maxConcurrentSessions) {
       this.reconcileKeepAwake();
@@ -1104,14 +1361,17 @@ export class IntakeQueueService {
 
     for (const row of queuedRows) {
       if (globalRunning >= settings.maxConcurrentSessions) break;
-      const projectId = row.project_id;
-      if (!projectId || !projectsById.has(projectId)) continue;
+      const key = this.stewardKey(row.id,row.idempotency_key);
+      const guard = key ? this.stewardDispatchGuard : undefined;
+      if (key && !guard) continue; // startup: ordinary rows may proceed, steward rows must wait for reconciliation
+      const projectId = row.project_id ?? '';
+      if ((!projectId || !projectsById.has(projectId)) && !guard) continue;
       const projCount = perProjectRunning.get(projectId) ?? 0;
       if (projCount >= settings.maxConcurrentPerProject) continue;
 
       if (row.dispatched_at) {
         // 即使外键在删除时被置空，也绝不把续跑变成第二次建会话。
-        if (!row.work_item_id) {
+        if (!row.work_item_id || (guard && (row.idempotency_key !== key || !guard.canResume(this.toItem(row))))) {
           const at = new Date(this.now()).toISOString();
           this.db.prepare(`UPDATE session_intake_queue SET status = 'cancelled', finished_at = ?, updated_at = ?
             WHERE id = ? AND status = 'queued'`).run(at, at, row.id);
@@ -1127,44 +1387,69 @@ export class IntakeQueueService {
         continue;
       }
 
-      const item = this.toItem(row);
-      const inheritedDefault = this.store.getCollaborationDefault(projectId);
-      const baseDefault = inheritedDefault ? toCollaborationDefaultInput(inheritedDefault.policy) : undefined;
-      // P1-03：保留项目/全局默认策略中的 strategy 与 reviewers，不强制覆盖为 auto
-      const mergedCollab: Partial<SessionCollaborationPolicy> = {
-        ...baseDefault,
-        ...(item.collaboration ?? {}),
-        version: 3,
-        enabled: true,
-        processEnabled: true,
-        strategy: item.collaboration?.strategy ?? baseDefault?.strategy ?? 'auto',
-      };
-      const resolvedAgent = this.resolveAgent?.(projectId, item.agentId);
-      const eligibleAgents = this.listAgentIds?.(projectId) ?? [];
-      const chosenAgent = resolvedAgent?.id
-        ?? (item.agentId && (!eligibleAgents.length || eligibleAgents.includes(item.agentId))
-          ? item.agentId
-          : eligibleAgents[0]);
-
-      const { auth, requestedPermissionMode } = this.getAuthConstraint(item);
-      let resolvedPermissionMode: CockpitPermissionMode | undefined;
-      const workspaceMode = item.workspaceMode ?? settings.defaultWorkspaceMode;
+      if (key) guard?.beforeDequeue(key);
       try {
-        if (isMobile(auth)) assertMobileIntakePolicy({ ...mergedCollab, workspaceMode }, policyDefaults(settings));
-        if (auth.kind === 'device' && !this.capRemotePermission) throw new Error('无法确认远端权限上限');
-        if (this.capRemotePermission) {
-          const permCheck = this.capRemotePermission(
-            resolvedAgent?.engine ?? 'claude-code', requestedPermissionMode, resolvedAgent?.permissionMode, auth,
-          );
-          if (!permCheck.ok) throw new Error(permCheck.error);
-          resolvedPermissionMode = permCheck.permissionMode;
-        }
         const claimed = this.store.runInTransaction(() => {
-          const check = this.db
-            .prepare("SELECT status FROM session_intake_queue WHERE id = ?")
-            .get(item.id) as { status: IntakeQueueStatus } | undefined;
-          if (!check || check.status !== 'queued') return undefined;
-
+          const latest = this.db.prepare("SELECT * FROM session_intake_queue WHERE id=? AND status='queued' AND dispatched_at IS NULL")
+            .get(row.id) as QueueRow | undefined;
+          if (!latest) return;
+          if (latest.project_id !== row.project_id || latest.idempotency_key !== row.idempotency_key
+            || guard !== (key ? this.stewardDispatchGuard : undefined)) {
+            this.dispatchPending = true;
+            return;
+          }
+          const item = this.toItem(latest);
+          const decision = guard?.guard(item,key);
+          if (decision && !decision.allow) {
+            this.rejectDispatch(row,key,decision);
+            return;
+          }
+          const inheritedDefault = this.store.getCollaborationDefault(projectId);
+          const baseDefault = inheritedDefault ? toCollaborationDefaultInput(inheritedDefault.policy) : undefined;
+          // Ordinary rows keep the default route; a steward decision is exact, with no fallback.
+          const mergedCollab: Partial<SessionCollaborationPolicy> = {
+            ...baseDefault,
+            ...(item.collaboration ?? {}),
+            version: 3,
+            enabled: true,
+            processEnabled: true,
+            strategy: item.collaboration?.strategy ?? baseDefault?.strategy ?? 'auto',
+          };
+          const { auth, requestedPermissionMode } = this.getAuthConstraint(item);
+          const workspaceMode = item.workspaceMode ?? settings.defaultWorkspaceMode;
+          let chosenAgent: string | undefined, resolvedPermissionMode: CockpitPermissionMode | undefined;
+          if (decision) {
+            chosenAgent = decision.agent.id;
+            resolvedPermissionMode = decision.permissionMode;
+            mergedCollab.allowedAgentIds = decision.allowedAgentIds.filter(id =>
+              (!baseDefault?.allowedAgentIds || baseDefault.allowedAgentIds.includes(id)) && !baseDefault?.excludedAgentIds?.includes(id));
+            mergedCollab.deliveryAction = 'ready_for_review';
+            mergedCollab.planApprovalPolicy = [baseDefault?.planApprovalPolicy,settings.defaultPlanApprovalPolicy,
+              item.collaboration?.planApprovalPolicy].includes('always_ask') ? 'always_ask' : 'auto_unless_high_risk';
+            // In standard mode there is no plan gate, so an always_ask flag alone would be ineffective.
+            if (mergedCollab.planApprovalPolicy === 'always_ask') {
+              mergedCollab.lifecycleMode = 'full_cycle';
+              mergedCollab.lifecycleScope = 'session';
+              mergedCollab.planChallengeRequired = true;
+            }
+            const cap = this.capRemotePermission?.(decision.agent.engine, decision.permissionMode,decision.agent.permissionMode,auth);
+            if (cap && !cap.ok) throw new Error(cap.error);
+            if (cap?.permissionMode === 'default') resolvedPermissionMode = 'default';
+          } else {
+            const resolvedAgent = this.resolveAgent?.(projectId, item.agentId);
+            const eligibleAgents = this.listAgentIds?.(projectId) ?? [];
+            chosenAgent = resolvedAgent?.id ?? (item.agentId && (!eligibleAgents.length || eligibleAgents.includes(item.agentId))
+              ? item.agentId : eligibleAgents[0]);
+            if (isMobile(auth)) assertMobileIntakePolicy({ ...mergedCollab, workspaceMode }, policyDefaults(settings));
+            if (auth.kind === 'device' && !this.capRemotePermission) throw new Error('无法确认远端权限上限');
+            if (this.capRemotePermission) {
+              const permCheck = this.capRemotePermission(
+                resolvedAgent?.engine ?? 'claude-code', requestedPermissionMode, resolvedAgent?.permissionMode, auth,
+              );
+              if (!permCheck.ok) throw new Error(permCheck.error);
+              resolvedPermissionMode = permCheck.permissionMode;
+            }
+          }
           const workItem = this.store.createWorkItem({
             projectId,
             template: 'session',
@@ -1188,15 +1473,19 @@ export class IntakeQueueService {
           if (Number(upd.changes ?? 0) === 0) {
             throw new Error('队列项状态并发变更，取消重复派发');
           }
+          if (guard) {
+            if (!stageId) throw new Error('缺少派发会话的执行阶段');
+            guard.bind(item,workItem,stageId);
+          }
           return { workItem, stageId };
         });
         if (!claimed) continue;
 
         globalRunning += 1;
         perProjectRunning.set(projectId, projCount + 1);
-        const updated = this.getItem(item.id)!;
+        const updated = this.getItem(row.id)!;
         dispatched.push(updated);
-        this.emitWebhook('queue.dispatched', `dispatched:${updated.id}:${claimed.workItem.id}`, {
+        this.emitWebhook(updated,'queue.dispatched', `dispatched:${updated.id}:${claimed.workItem.id}`, {
           queueItemId: updated.id,
           projectId,
           title: updated.title,
@@ -1206,13 +1495,10 @@ export class IntakeQueueService {
           ...(updated.source ? { source: updated.source } : {}),
         });
       } catch (error) {
-        const at = new Date(this.now()).toISOString();
         const errMsg = error instanceof Error ? error.message : String(error);
-        this.db.prepare(
-          `UPDATE session_intake_queue
-           SET status = 'failed', last_error = ?, finished_at = ?, updated_at = ?
-           WHERE id = ? AND status = 'queued'`,
-        ).run(`派发失败：${errMsg}`.slice(0, 500), at, at, item.id);
+        this.store.runInTransaction(() => this.rejectDispatch(row,key,{
+          queueStatus:'failed', dispatchState:'failed', reason:('派发失败：'+errMsg).slice(0,500),
+        }));
       }
     }
 
@@ -1221,6 +1507,15 @@ export class IntakeQueueService {
     }
     this.reconcileKeepAwake();
     return dispatched;
+  }
+
+  private rejectDispatch(row: QueueRow, key: string | undefined, result: {
+    queueStatus: 'cancelled' | 'failed'; dispatchState: 'cancelled' | 'failed' | 'blocked'; reason: string;
+  }) {
+    const at = new Date(this.now()).toISOString();
+    const updated = this.db.prepare(`UPDATE session_intake_queue SET status=?,last_error=?,finished_at=?,updated_at=?
+      WHERE id=? AND status='queued' AND dispatched_at IS NULL`).run(result.queueStatus,result.reason,at,at,row.id);
+    if (updated.changes && key) finishStewardDispatch(this.store,key,row.id,result.dispatchState,result.reason);
   }
 
   /** 将真实驾驶舱会话的最新状态同步回关联的队列项，并按需触发 Webhook 与下一条出队 */
@@ -1280,7 +1575,7 @@ export class IntakeQueueService {
          WHERE id = ?`,
       ).run(errMsg.slice(0, 500), at, at, item.id);
       const updated = this.getItem(item.id)!;
-      this.emitWebhook('session.failed', `failed:${updated.id}:${snapshot.workItem.id}`, {
+      this.emitWebhook(updated,'session.failed', `failed:${updated.id}:${snapshot.workItem.id}`, {
         queueItemId: updated.id,
         projectId: updated.projectId,
         title: updated.title,
@@ -1297,13 +1592,16 @@ export class IntakeQueueService {
     if (isCompleted) {
       const report = snapshot.lifecycle?.deliveryReport;
       const summary = report?.summary || snapshot.lastConclusion?.trim().slice(0, 1000) || '已完成并验证就绪';
-      this.db.prepare(
-        `UPDATE session_intake_queue
-         SET status = 'completed', result_summary = ?, delivery_json = ?, finished_at = ?, updated_at = ?
-         WHERE id = ?`,
-      ).run(summary, report ? JSON.stringify(report) : null, at, at, item.id);
+      this.store.runInTransaction(() => {
+        this.db.prepare(
+          `UPDATE session_intake_queue
+           SET status = 'completed', result_summary = ?, delivery_json = ?, finished_at = ?, updated_at = ?
+           WHERE id = ?`,
+        ).run(summary, report ? JSON.stringify(report) : null, at, at, item.id);
+        if (this.stewardKey(item.id,item.idempotencyKey)) this.store.recordStewardChanged('dispatches');
+      });
       const updated = this.getItem(item.id)!;
-      this.emitWebhook('session.delivered', `delivered:${updated.id}:${snapshot.workItem.id}`, {
+      this.emitWebhook(updated,'session.delivered', `delivered:${updated.id}:${snapshot.workItem.id}`, {
         queueItemId: updated.id,
         projectId: updated.projectId,
         title: updated.title,
@@ -1345,7 +1643,7 @@ export class IntakeQueueService {
           : snapshot.sessionState === 'question'
             ? `${eventBase}:question:${snapshot.pendingQuestionId ?? `${snapshot.stageId}:${roundTag}`}`
             : `${eventBase}:${reason}:${snapshot.lifecycle?.phase ?? snapshot.sessionState}:${roundTag}`;
-      this.emitWebhook('session.needs_human', eventKey, {
+      this.emitWebhook(item,'session.needs_human', eventKey, {
         queueItemId: item.id,
         projectId: item.projectId,
         title: item.title,
@@ -1386,25 +1684,35 @@ export class IntakeQueueService {
   }
 
   private emitWebhook(
+    item: IntakeQueueItem,
     eventType: 'queue.dispatched' | 'session.needs_human' | 'session.delivered' | 'session.failed',
     eventKey: string,
     data: Record<string, unknown>,
   ): void {
     if (!this.webhooks) return;
+    const key = this.stewardKey(item.id,item.idempotencyKey);
+    const allowed = key
+      ? (hook: { id: string; url: string }) => key === item.idempotencyKey && stewardWebhookAllowed(this.db,key,hook) : undefined;
     void this.webhooks.dispatch({
       eventType,
       eventKey,
       hostId: this.hostIdentity?.getHostId(),
       hostName: this.hostIdentity?.getDisplayName(),
       data,
-    }).catch(() => {});
+    }, allowed).catch(() => {});
   }
 
-  private reconcileKeepAwake(): void {
+  reconcileKeepAwake(): void {
     if (!this.keepAwake) return;
     const settings = this.getSettings();
-    const counts = this.counts();
-    const hasActiveWork = !settings.paused && (counts.running > 0 || counts.queued > 0);
+    // An uninstalled guard cannot run a new steward task. Keep public counts intact and exclude only
+    // these dormant rows from the sleep decision, never existing sessions or ordinary intake.
+    const hasActiveWork = !settings.paused && (Boolean(this.db.prepare(`SELECT 1 FROM session_intake_queue q
+      WHERE status='running' OR (status='queued' AND (? OR dispatched_at IS NOT NULL OR
+        (coalesce(idempotency_key,'') NOT GLOB ? AND NOT EXISTS (
+          SELECT 1 FROM steward_dispatches d WHERE d.queue_item_id=q.id
+        )))) LIMIT 1`).get(Number(!!this.stewardDispatchGuard),STEWARD_DISPATCH_KEY_PREFIX+'*'))
+      || Boolean(this.db.prepare('SELECT 1 FROM steward_continuation_slots LIMIT 1').get()));
     if (settings.autoKeepAwake && hasActiveWork) {
       if (!this.keepAwake.status().enabled) {
         try {

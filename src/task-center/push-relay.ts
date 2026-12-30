@@ -17,6 +17,13 @@ import { isIP } from 'node:net';
 import type { DelegationRecord } from './delegation.js';
 import type { SessionGoalStatus } from './session.js';
 import type { HostIdentityService } from './host-identity.js';
+import {
+  approvalDedupKey,
+  delegationApprovalDedupKey,
+  goalAttentionDedupKey,
+  planApprovalDedupKey,
+  questionDedupKey,
+} from './steward/attention-key.js';
 
 const SETTINGS_KEY = 'push_relay';
 const MAX_SEEN_KEYS = 500;
@@ -83,7 +90,7 @@ export interface PushRelayPatchInput {
 
 export interface PushRelaySendResult {
   ok: boolean;
-  outcome: 'sent' | 'disabled' | 'duplicate' | 'suppressed_desktop_active' | 'failed';
+  outcome: 'sent' | 'disabled' | 'duplicate' | 'suppressed_desktop_active' | 'suppressed_focus' | 'not_actionable' | 'failed';
   provider: PushRelayProvider;
   status?: number;
   latencyMs?: number;
@@ -108,6 +115,15 @@ export interface PushRelayOptions {
   resolveHost?: (hostname: string) => Promise<ResolvedHostAddress[]>;
   /** 静默窗口结束后复查事件是否仍待处理；返回 false 时静默丢弃不再补发 */
   isStillActionable?: (event: MobilePushEvent) => boolean;
+  /** 设为 true 时在立即发送前也调用 isStillActionable 复核（防止另一端已提前回答的竞态推送） */
+  recheckBeforeDispatch?: boolean;
+  /** 可选专注静默窗口判定：返回 true 时暂缓推送且不写入 seen，窗口结束后重新核对 */
+  isFocusActive?: (event: MobilePushEvent) => boolean;
+  /** 可选专注静默剩余毫秒数，用于准确安排专注结束后的延迟补发定时器 */
+  remainingFocusQuietMs?: () => number;
+  /** 可选持久化分通道（push_relay）去重查询与写入，仅隔离本通道，不受 steward 通道影响 */
+  isAlreadySeen?: (key: string) => boolean;
+  recordSeen?: (event: MobilePushEvent) => void;
   allowLoopbackHttp?: boolean;
   /** 单次投递（含 DNS + 连接 + TLS + 响应）整体截止时间，默认 5000ms */
   requestTimeoutMs?: number;
@@ -327,7 +343,7 @@ export function extractCockpitPushCandidate(input: PushCandidateInput): MobilePu
   const baseStage = input.stageId ? { stageId: input.stageId } : {};
   if (input.pendingApproval) {
     return {
-      key: `${input.workItemId}:${input.attempt}:approval:${input.pendingApproval.id}`,
+      key: approvalDedupKey(input.workItemId, input.attempt, input.pendingApproval.id),
       workItemId: input.workItemId,
       ...baseStage,
       kind: 'approval',
@@ -336,25 +352,25 @@ export function extractCockpitPushCandidate(input: PushCandidateInput): MobilePu
         : input.pendingApproval.tool,
     };
   }
-  if (input.pendingDelegationApproval) {
-    const d = input.pendingDelegationApproval;
-    return {
-      key: `${input.workItemId}:delegation:${d.delegationId}:approval:${d.approvalId}`,
-      workItemId: input.workItemId,
-      ...baseStage,
-      kind: 'delegation_approval',
-      summary: d.detail ? `${d.title} · ${d.detail}` : d.title,
-    };
-  }
   if (input.pendingPlanApproval) {
     const p = input.pendingPlanApproval;
     const reason = p.escalationReasons?.[0];
     return {
-      key: `${input.workItemId}:plan:${p.chainId}:v${p.planVersion}`,
+      key: planApprovalDedupKey(input.workItemId, p.chainId, p.planVersion),
       workItemId: input.workItemId,
       ...baseStage,
       kind: 'approval',
       summary: reason ? `方案 v${p.planVersion}（${reason}）：${p.goalSummary}` : `方案 v${p.planVersion} 等待确认：${p.goalSummary}`,
+    };
+  }
+  if (input.pendingDelegationApproval) {
+    const d = input.pendingDelegationApproval;
+    return {
+      key: delegationApprovalDedupKey(input.workItemId, d.delegationId, d.approvalId),
+      workItemId: input.workItemId,
+      ...baseStage,
+      kind: 'delegation_approval',
+      summary: d.detail ? `${d.title} · ${d.detail}` : d.title,
     };
   }
   // 全量子任务的文本澄清由主 Agent 接收，不能冒充主会话向用户发推送。真实卡片和人工接管照常通知。
@@ -362,9 +378,9 @@ export function extractCockpitPushCandidate(input: PushCandidateInput): MobilePu
   if (!input.pendingQuestion && input.sessionState === 'question'
     && child?.effectivePermissionMode === 'bypassPermissions' && child.task?.owner !== 'user') return undefined;
   if (input.pendingQuestion || input.sessionState === 'question') {
-    const qid = input.pendingQuestion?.id ?? `r${input.roundNumber ?? 0}`;
+    const qid = input.pendingQuestion?.id ?? (input.roundNumber ?? 0);
     return {
-      key: `${input.workItemId}:${input.attempt}:question:${qid}`,
+      key: questionDedupKey(input.workItemId, input.attempt, qid),
       workItemId: input.workItemId,
       ...baseStage,
       kind: 'question',
@@ -373,7 +389,7 @@ export function extractCockpitPushCandidate(input: PushCandidateInput): MobilePu
   }
   if (input.goal && GOAL_ATTENTION_STATUSES.has(input.goal.status)) {
     return {
-      key: `${input.workItemId}:${input.attempt}:goal:${input.goal.status}:${input.goal.updatedAt}`,
+      key: goalAttentionDedupKey(input.workItemId, input.attempt, input.goal.status, input.goal.updatedAt),
       workItemId: input.workItemId,
       ...baseStage,
       kind: 'goal_attention',
@@ -583,6 +599,11 @@ export class PushRelayService {
   private readonly fetchImpl?: typeof fetch;
   private readonly resolveHost?: (hostname: string) => Promise<ResolvedHostAddress[]>;
   private readonly isStillActionable?: (event: MobilePushEvent) => boolean;
+  private readonly recheckBeforeDispatch: boolean;
+  private isFocusActiveFn?: (event: MobilePushEvent) => boolean;
+  private remainingFocusQuietMsFn?: () => number;
+  private isAlreadySeenFn?: (key: string) => boolean;
+  private recordSeenFn?: (event: MobilePushEvent) => void;
   private readonly allowLoopbackHttp: boolean;
   private readonly requestTimeoutMs: number;
   private readonly now: () => number;
@@ -599,9 +620,27 @@ export class PushRelayService {
     this.fetchImpl = options.fetchImpl;
     this.resolveHost = options.resolveHost;
     this.isStillActionable = options.isStillActionable;
+    this.recheckBeforeDispatch = Boolean(options.recheckBeforeDispatch);
+    this.isFocusActiveFn = options.isFocusActive;
+    this.remainingFocusQuietMsFn = options.remainingFocusQuietMs;
+    this.isAlreadySeenFn = options.isAlreadySeen;
+    this.recordSeenFn = options.recordSeen;
     this.allowLoopbackHttp = Boolean(options.allowLoopbackHttp);
     this.requestTimeoutMs = Math.max(10, Math.trunc(options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS));
     this.now = options.now ?? (() => Date.now());
+  }
+
+  /** 绑定管家专注静默窗口与 push_relay 分通道持久化去重（传 undefined 可在销毁时解绑） */
+  setStewardAttentionHooks(hooks?: {
+    isFocusActive?: (event: MobilePushEvent) => boolean;
+    remainingFocusQuietMs?: () => number;
+    isAlreadySeen?: (key: string) => boolean;
+    recordSeen?: (event: MobilePushEvent) => void;
+  }): void {
+    this.isFocusActiveFn = hooks?.isFocusActive;
+    this.remainingFocusQuietMsFn = hooks?.remainingFocusQuietMs;
+    this.isAlreadySeenFn = hooks?.isAlreadySeen;
+    this.recordSeenFn = hooks?.recordSeen;
   }
 
   stop(): void {
@@ -720,14 +759,23 @@ export class PushRelayService {
     return this.getPublicSettings();
   }
 
-  /** 分发可行动事件推送（含并发去重 + 桌面静默延后复查 + 隐私脱敏） */
+  /** 分发可行动事件推送（含并发/持久化分通道去重 + 桌面静默与专注窗口延后复查 + 发送前实时复核 + 隐私脱敏） */
   async dispatchEvent(event: MobilePushEvent): Promise<PushRelaySendResult> {
     const settings = this.readSettings();
     if (settings.provider === 'none') {
       return { ok: false, outcome: 'disabled', provider: 'none' };
     }
-    if (this.seenSet.has(event.key) || this.inFlightKeys.has(event.key)) {
+    if (this.seenSet.has(event.key) || this.inFlightKeys.has(event.key) || this.isAlreadySeenFn?.(event.key)) {
       return { ok: true, outcome: 'duplicate', provider: settings.provider };
+    }
+    if (this.recheckBeforeDispatch && this.isStillActionable && !this.isStillActionable(event)) {
+      this.deferredEvents.delete(event.key);
+      return { ok: true, outcome: 'not_actionable', provider: settings.provider };
+    }
+    if (this.isFocusActiveFn?.(event)) {
+      // H1 / P1-1：专注静默期间仅暂缓受管家托管的会话且不写入 seen，按专注剩余时长安排定时器自动复核补发
+      this.deferEvent(event);
+      return { ok: true, outcome: 'suppressed_focus', provider: settings.provider };
     }
     if (this.isDesktopActive()) {
       // 暂存待静默窗口结束后复查：若仍未处理则补发一次，若桌面已处理则自动丢弃
@@ -742,6 +790,7 @@ export class PushRelayService {
       const result = await this.deliver(settings, payload);
       if (result.ok) {
         this.rememberKey(event.key);
+        this.recordSeenFn?.(event);
       }
       return result;
     } finally {
@@ -749,7 +798,7 @@ export class PushRelayService {
     }
   }
 
-  /** 桌面活跃静默窗口结束后，复查并补发仍待处理的事件 */
+  /** 桌面活跃或专注静默窗口结束后，复查并补发仍待处理的事件 */
   async flushDeferred(): Promise<PushRelaySendResult[]> {
     if (this.deferredTimer) {
       clearTimeout(this.deferredTimer);
@@ -763,11 +812,18 @@ export class PushRelayService {
     const pending = [...this.deferredEvents.values()];
     this.deferredEvents.clear();
     const results: PushRelaySendResult[] = [];
+    let hasFocusDeferred = false;
     for (const event of pending) {
-      if (this.seenSet.has(event.key) || this.inFlightKeys.has(event.key)) continue;
+      if (this.seenSet.has(event.key) || this.inFlightKeys.has(event.key) || this.isAlreadySeenFn?.(event.key)) continue;
       if (this.isStillActionable && !this.isStillActionable(event)) continue;
+      if (this.isFocusActiveFn?.(event)) {
+        this.deferredEvents.set(event.key, event);
+        hasFocusDeferred = true;
+        continue;
+      }
       results.push(await this.dispatchEvent(event));
     }
+    if (hasFocusDeferred) this.scheduleDeferredFlush();
     return results;
   }
 
@@ -804,7 +860,16 @@ export class PushRelayService {
       clearTimeout(this.deferredTimer);
       this.deferredTimer = undefined;
     }
-    const delay = this.remainingDesktopQuietMs() + 50;
+    const desktopMs = this.remainingDesktopQuietMs();
+    const focusMs = Math.max(0, this.remainingFocusQuietMsFn?.() ?? 0);
+    // 按队列内各条事件的最小等待时长排期：非托管普通会话只等桌面静默结束，不被管家专注窗口误拖延
+    let waitMs: number | undefined;
+    for (const ev of this.deferredEvents.values()) {
+      const evWait = this.isFocusActiveFn?.(ev) ? Math.max(desktopMs, focusMs) : desktopMs;
+      waitMs = waitMs === undefined ? evWait : Math.min(waitMs, evWait);
+    }
+    // 单次 setTimeout 上限 2_147_483_000ms（32 位有符号整数上限），防止超长延迟溢出为 1ms 忙循环
+    const delay = Math.min(2_147_483_000, (waitMs ?? desktopMs) + 50);
     this.deferredTimer = setTimeout(() => {
       this.deferredTimer = undefined;
       void this.flushDeferred().catch(() => {});

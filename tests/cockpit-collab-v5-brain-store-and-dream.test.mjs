@@ -25,7 +25,7 @@ function setupDb() {
 test('SQLite v76 迁移创建全部 6 张协作大脑表并保持幂等', () => {
   const { db, cleanup } = setupDb();
   try {
-    assert.equal(LATEST_SCHEMA_VERSION, 76);
+    assert.ok(LATEST_SCHEMA_VERSION >= 76);
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'collab\\_%' ESCAPE '\\' ORDER BY name").all()
       .map(r => r.name);
     assert.deepEqual(tables, [

@@ -1676,12 +1676,17 @@ export function delegationApprovalCardsHtml(
     busy?: boolean;
     questionDrafts?: ReadonlyMap<string, ReadonlyMap<string, QuestionDraft>>;
     rejectionDrafts?: ReadonlyMap<string, string>;
+    decisionKeyFor?: (item: DelegationPendingApproval) => string;
+    lockedKeys?: ReadonlySet<string>;
   } = {},
 ): string {
   if (!approvals || !approvals.length) return '';
-  const busy = Boolean(opts.busy);
-  const disabledAttr = busy ? ' disabled' : '';
+  const globalBusy = Boolean(opts.busy);
   return approvals.map(item => {
+    const dKey = opts.decisionKeyFor?.(item);
+    const keyAttr = dKey ? ` data-decision-key="${esc(dKey)}"` : '';
+    const busy = globalBusy || Boolean(dKey && opts.lockedKeys?.has(dKey));
+    const disabledAttr = busy ? ' disabled' : '';
     const info = agentDisplay(agents, item.targetAgentId, item.targetEngine);
     const attempt = item.childAttempt ?? 1;
     if (item.questions && item.questions.length > 0) {
@@ -1694,7 +1699,7 @@ export function delegationApprovalCardsHtml(
         questions: item.questions,
       };
       const baseAttrs = `data-approval-id="${esc(item.approvalId)}" data-child-stage-id="${esc(item.childStageId)}" data-child-attempt="${attempt}"`;
-      return `<div class="dlg-bubble-approval is-question" data-dlg-bubble-approval="${esc(item.approvalId)}" data-child-stage-id="${esc(item.childStageId)}" data-child-attempt="${attempt}" data-dlg-id="${esc(item.delegationId)}">
+      return `<div class="dlg-bubble-approval is-question" data-dlg-bubble-approval="${esc(item.approvalId)}" data-child-stage-id="${esc(item.childStageId)}" data-child-attempt="${attempt}" data-dlg-id="${esc(item.delegationId)}"${keyAttr}>
         <div class="dlg-bubble-badge">
           <span class="agent-engine-mark ${agentEngineClass(info.engine)}" aria-hidden="true">${agentEngineIcon(info.engine)}</span>
           <span>子任务 ${esc(info.name)} · ${esc(item.title)} 向你提问</span>
@@ -1715,8 +1720,8 @@ export function delegationApprovalCardsHtml(
           `<div class="dlg-safety-hit" data-safety-code="${esc(hit.code)}"><span class="dlg-safety-tag">红线拦截 · ${esc(hit.label)}</span><span class="dlg-safety-reason">${esc(hit.reason)}</span></div>`,
         ).join('')}</div>`
       : '';
-    if (item.kind === 'write_delegation') {
-      return `<div class="dlg-bubble-approval is-safety-redline is-write-gate" data-approval-card="${esc(item.approvalId)}" data-dlg-bubble-approval="${esc(item.approvalId)}" data-dlg-write-gate="${esc(item.delegationId)}" data-child-stage-id="${esc(item.childStageId)}" data-child-attempt="${attempt}" data-dlg-id="${esc(item.delegationId)}" role="alert">
+    if (item.kind === 'write_delegation' || item.kind === 'delegation_start') {
+      return `<div class="dlg-bubble-approval is-safety-redline is-write-gate" data-approval-card="${esc(item.approvalId)}" data-dlg-bubble-approval="${esc(item.approvalId)}" data-dlg-write-gate="${esc(item.delegationId)}" data-child-stage-id="${esc(item.childStageId)}" data-child-attempt="${attempt}" data-dlg-id="${esc(item.delegationId)}"${keyAttr} role="alert">
         <div class="dlg-bubble-badge">
           <span class="agent-engine-mark ${agentEngineClass(info.engine)}" aria-hidden="true">${agentEngineIcon(info.engine)}</span>
           <span>主 Agent 请求委派 ${esc(info.name)} 直接修改工作区代码 · ${esc(item.title)}</span>
@@ -1731,7 +1736,7 @@ export function delegationApprovalCardsHtml(
         </div>
       </div>`;
     }
-    return `<div class="dlg-bubble-approval${hasSafetyRedline ? ' is-safety-redline' : ''}" data-approval-card="${esc(item.approvalId)}" data-dlg-bubble-approval="${esc(item.approvalId)}" data-child-stage-id="${esc(item.childStageId)}" data-child-attempt="${attempt}" data-dlg-id="${esc(item.delegationId)}" role="alert">
+    return `<div class="dlg-bubble-approval${hasSafetyRedline ? ' is-safety-redline' : ''}" data-approval-card="${esc(item.approvalId)}" data-dlg-bubble-approval="${esc(item.approvalId)}" data-child-stage-id="${esc(item.childStageId)}" data-child-attempt="${attempt}" data-dlg-id="${esc(item.delegationId)}"${keyAttr} role="alert">
       <div class="dlg-bubble-badge">
         <span class="agent-engine-mark ${agentEngineClass(info.engine)}" aria-hidden="true">${agentEngineIcon(info.engine)}</span>
         <span>子任务 ${esc(info.name)} 等你批准 · ${esc(item.title)}</span>

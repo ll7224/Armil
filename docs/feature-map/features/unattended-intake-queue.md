@@ -12,6 +12,8 @@ owns:
   - scripts/ops/enqueue.ts
   - desktop/src/ui/intake-queue-settings.ts
 touches:
+  - file: src/task-center/steward/dispatch.ts
+    anchors: [STEWARD_DISPATCH_KEY_PREFIX, reconcilePendingDispatches, stewardWebhookAllowed]
   - file: src/task-center/db.ts
     anchors:
       - session_intake_queue
@@ -28,7 +30,9 @@ touches:
     anchors:
       - data-open-intake-queue
 tests:
+  - tests/steward-dispatch.test.mjs
   - tests/unattended-intake-queue.test.mjs
+  - tests/outbound-webhooks.test.mjs
   - tests/cockpit-session-archive-delete.test.mjs
   - tests/desktop-intake-queue-dom.test.mjs
 specs:
@@ -56,6 +60,8 @@ specs:
 6. **取消先停机**：已派发任务复用会话归档的调度独占区，确认进程已停止并归档、阶段不再可认领后才取消。存在活跃子任务或无法确认停止时返回 409。
 7. **审批通知按执行隔离**：`session.needs_human` 去重键含队列项与 `workItemId`，重试新建会话后可再次通知。方案审批再按 `chainId`、`planVersion` 去重。回复时须带回该链和版本，不得代填最新值。
 
+8. **管家保留键**：`steward:dispatch:` 只接受[管家](./cockpit-steward.md)内部入队，不看 `source.channel`。队列号反查账本，键缺失或不符时拒绝出队；无守卫时跳过且未派发项不占防休眠。拒绝公开入队、改派与重试，取消同事务落账。继承项目或队列生命周期，`always_ask` 强制会话全流程与方案质疑，交付仅 `ready_for_review`。出站按当前授权逐次核对 URL 摘要，普通队列不加过滤。
+
 ## 3. 端到端代码导航
 
 - **核心模块**：`src/task-center/intake-queue.ts`、`src/task-center/outbound-webhooks.ts`、`src/task-center/intake-routes.ts`；在 `http.ts`（`handleIntakeRoute`）、`main.ts`（`syncIntakeSession`）、`device-route-policy.ts` 与 `api-contract.ts` 薄接线。
@@ -77,5 +83,5 @@ pnpm exec tsx --test tests/unattended-intake-queue.test.mjs tests/cockpit-collab
 
 ## 6. 活坑记录
 
-- **取消后的幂等键可复用**：`idx_session_intake_queue_idem` 仅对 `status != 'cancelled'` 生效，取消误发任务后允许以同一外部事件键重新入队。
+- **仅普通外部幂等键取消后可复用**：`idx_session_intake_queue_idem` 仅对 `status != 'cancelled'` 生效，取消误发任务后允许以同一外部事件键重新入队。
 - **本机桥接测试需显式放行回环**：核心默认拦截 `http://127.0.0.1` 出站 Webhook（防 SSRF）；同机运行外部桥接脚本时须显式传 `ARMIL_ALLOW_LOOPBACK_WEBHOOKS=1`。

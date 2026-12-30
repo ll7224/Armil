@@ -74,6 +74,10 @@ export function isMobileCockpitAllowedRoute(method: string, path: string): boole
   if (/^\/api\/v1\/stages\/[^/]+\/approvals\/[^/]+$/.test(path) && method === 'POST') return true;
   if (/^\/api\/v1\/delegations\/[^/]+(?:\/diff)?$/.test(path) && method === 'GET') return true;
   if (/^\/api\/v1\/delegations\/[^/]+\/(cancel|reassign|start-approval|control)$/.test(path) && method === 'POST') return true;
+  // ST-17：受限跨端成果视图（绝不放行 /api/v1/steward/*；处理器内部按设备显式对象级授权与项目范围二次校验）
+  if (path === '/api/v1/companion/results' && method === 'GET') return true;
+  if (/^\/api\/v1\/companion\/results\/[^/]+$/.test(path) && method === 'GET') return true;
+  if (/^\/api\/v1\/companion\/results\/[^/]+\/decide$/.test(path) && method === 'POST') return true;
   return false;
 }
 
@@ -157,6 +161,7 @@ export function checkDeviceRouteAccess(
 export interface DeviceEventProjectionDeps {
   getWorkItem: (workItemId: string, options?: { includeDeleted?: boolean }) => Pick<WorkItem, 'id' | 'projectId' | 'template'> | undefined;
   isCockpitProject: (projectId: string) => boolean;
+  isCompanionProjectAllowed?: (projectId: string) => boolean;
 }
 
 function isAllowedSessionWorkItem(
@@ -214,6 +219,9 @@ export function projectTaskEventForDevice(
     case 'collaboration_defaults.updated':
       if (event.payload.scope === 'global') return event;
       return event.payload.projectId && deps.isCockpitProject(event.payload.projectId) ? event : undefined;
+
+    case 'companion.result.updated':
+      return deps.isCompanionProjectAllowed?.(event.payload.projectId) ? event : undefined;
 
     default:
       return undefined;

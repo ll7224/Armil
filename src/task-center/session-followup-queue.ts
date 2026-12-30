@@ -257,6 +257,7 @@ export class SessionFollowUpQueueStore {
     stageId: string,
     queueId: string,
     patch: { text?: string; attachments?: AttachmentMeta[]; skills?: SkillRef[]; moveToTop?: boolean },
+    beforeWrite?: (stageId: string) => void,
   ): StoredFollowUpQueueRow {
     const existing = this.getRow(stageId, queueId);
     if (!existing) throw new FollowUpQueueError(404, '排队消息不存在', 'QUEUE_ITEM_NOT_FOUND');
@@ -269,6 +270,7 @@ export class SessionFollowUpQueueStore {
     if (!nextText.trim() && nextAttachments.length === 0) {
       throw new FollowUpQueueError(400, '请输入内容或附上文件', 'INVALID_QUEUE_INPUT');
     }
+    beforeWrite?.(stageId);
     let nextOrder = existing.sortOrder;
     if (patch.moveToTop) {
       const minRow = this.db.prepare(`
@@ -296,12 +298,13 @@ export class SessionFollowUpQueueStore {
     return this.getRow(stageId, queueId)!;
   }
 
-  cancel(stageId: string, queueId: string): StoredFollowUpQueueRow {
+  cancel(stageId: string, queueId: string, beforeWrite?: (stageId: string) => void): StoredFollowUpQueueRow {
     const existing = this.getRow(stageId, queueId);
     if (!existing) throw new FollowUpQueueError(404, '排队消息不存在', 'QUEUE_ITEM_NOT_FOUND');
     if (existing.status !== 'queued') {
       throw new FollowUpQueueError(409, '该消息已在发送或已送达，无法撤回', 'QUEUE_ITEM_ALREADY_DISPATCHED');
     }
+    beforeWrite?.(stageId);
     const now = new Date().toISOString();
     const res = this.db.prepare(`
       UPDATE session_queued_inputs
@@ -442,6 +445,7 @@ export interface FollowUpDispatchOptions {
 }
 
 export interface FollowUpCoordinatorDeps {
+  beforeManualChange?: (stageId: string) => void;
   db: DatabaseSync;
   withStageInputLock: <T>(stageId: string, fn: () => Promise<T>) => Promise<T>;
   getStageAndItem: (stageId: string) => { stage: StageTask; item: WorkItem } | undefined;
@@ -610,6 +614,7 @@ export class SessionFollowUpCoordinator {
 
       // 1. 显式排队：运行中或队列非空/已暂停时入队；空闲且无积压时直接作为正常新一轮下发
       if (payload.deliveryMode === 'queue') {
+        this.deps.beforeManualChange?.(stageId);
         if (!isRunning && !hasQueue && !queueState?.pausedReason && !this.hasBlockingPauseGuard(item, view)) {
           const seq = await this.deps.dispatchInput(item, stage, payload, { midTurnSteer: false });
           return { seq, deliveryMode: 'queue' };
@@ -638,6 +643,7 @@ export class SessionFollowUpCoordinator {
             'MID_TURN_STEER_UNSUPPORTED',
           );
         }
+        this.deps.beforeManualChange?.(stageId);
         if (!isRunning) {
           // 竞态平滑降级：请求进锁时本轮刚好已结束，直接作为新一轮下发
           const seq = await this.deps.dispatchInput(item, stage, payload, {
@@ -687,7 +693,7 @@ export class SessionFollowUpCoordinator {
     patch: { text?: string; attachments?: AttachmentMeta[]; skills?: SkillRef[]; moveToTop?: boolean },
   ): Promise<SessionQueuedInput> {
     return this.deps.withStageInputLock(stageId, async () => {
-      const updated = this.store.update(stageId, queueId, patch);
+      const updated = this.store.update(stageId, queueId, patch, this.deps.beforeManualChange);
       this.deps.notifyChange(stageId);
       return toPublicQueuedInput(updated);
     });
@@ -695,7 +701,7 @@ export class SessionFollowUpCoordinator {
 
   async cancelItem(stageId: string, queueId: string): Promise<void> {
     await this.deps.withStageInputLock(stageId, async () => {
-      this.store.cancel(stageId, queueId);
+      this.store.cancel(stageId, queueId, this.deps.beforeManualChange);
       this.deps.notifyChange(stageId);
     });
   }
@@ -727,6 +733,7 @@ export class SessionFollowUpCoordinator {
       const view = this.deps.getSessionView(item, stage);
       const isRunning = view.state === 'running';
 
+      this.deps.beforeManualChange?.(stageId);
       // 竞态平滑降级：点击立即引导时当前轮刚好已经结束，直接作为新一轮发送
       if (!isRunning) {
         if (this.hasPendingApprovals(view)) {
@@ -833,6 +840,7 @@ export class SessionFollowUpCoordinator {
         this.deps.notifyChange(stageId);
         throw new FollowUpQueueError(409, '请先处理上方待审批或提问卡片', 'SESSION_NOT_AVAILABLE');
       }
+      this.deps.beforeManualChange?.(stageId);
       this.store.setPaused(stageId, null);
       this.deps.notifyChange(stageId);
       const dispatchedSeq = await this.drainLocked(stageId, { ignoreLastRoundGuards: true });

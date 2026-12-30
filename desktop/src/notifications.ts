@@ -4,6 +4,26 @@ import type { onAction as tauriOnAction } from '@tauri-apps/plugin-notification'
 import { inTauri } from './credentials.js';
 import { compareDelegationsByLatestActivity, goalStatusLabel, isActiveDelegationStatus, type CockpitItem, type CockpitSnapshot, type SessionState } from './cockpit.js';
 import { callsign } from './ui/dom.js';
+import {
+  approvalDedupKey,
+  attentionConclusionFingerprint,
+  classifyAttentionUrgency,
+  delegationApprovalDedupKey,
+  delegationBlockedDedupKey,
+  delegationHoldDedupKey,
+  delegationLongRunDedupKey,
+  goalAttentionDedupKey,
+  goalCompleteDedupKey,
+  goalLongRunDedupKey,
+  isChildApprovalQuestion,
+  pickHighestPriorityChildApproval,
+  pickTopBlockedDelegation,
+  pickTopReadonlyBreach,
+  planApprovalDedupKey,
+  questionDedupKey,
+  readonlyBreachDedupKey,
+  type AttentionUrgency,
+} from '../../src/task-center/steward/attention-key.js';
 
 export type CockpitNotificationKind =
   | 'approval'
@@ -26,6 +46,15 @@ export interface CockpitNotificationCandidate {
   title: string;
   body: string;
   kind: CockpitNotificationKind;
+  urgency?: AttentionUrgency;
+}
+
+export interface StewardNotificationPolicy {
+  stewardEnabled: boolean;
+  stewardViewActive?: boolean;
+  managedWorkItemIds: ReadonlySet<string>;
+  focusActive?: boolean;
+  stewardSeenKeys?: ReadonlySet<string>;
 }
 export type CockpitNotificationResult = 'sent' | 'denied' | 'unavailable' | 'failed';
 export type CockpitNotificationPermission = 'granted' | 'denied' | 'prompt' | 'unavailable';
@@ -54,20 +83,9 @@ const STORAGE_PREFIX = 'agent-os.cockpit.notifications.seen:';
 const INITIALIZED_SUFFIX = ':initialized';
 const MAX_SEEN_KEYS = 500;
 
-function conclusionFingerprint(text?: string): string {
-  const normalized = text?.trim() ?? '';
-  if (!normalized) return '';
-  let hash = 2166136261;
-  for (let i = 0; i < normalized.length; i += 1) {
-    hash ^= normalized.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return `:c${normalized.length}-${(hash >>> 0).toString(36)}`;
-}
-
 function sessionRoundKey(item: CockpitItem): string {
   const round = item.session.rounds.at(-1);
-  return `${item.stage.attempts}:${round?.number ?? 0}${conclusionFingerprint(round?.conclusion)}`;
+  return `${item.stage.attempts}:${round?.number ?? 0}${attentionConclusionFingerprint(round?.conclusion)}`;
 }
 
 function stateKind(state: SessionState): CockpitNotificationKind | undefined {
@@ -80,17 +98,17 @@ function stateKind(state: SessionState): CockpitNotificationKind | undefined {
 
 export function cockpitNotificationCandidate(item: CockpitItem, agentName = 'Claude'): CockpitNotificationCandidate | undefined {
   if (item.workItem.archivedAt || item.session.state === 'accepted' || item.session.state === 'elsewhere') return undefined;
-  if (item.session.state === 'running') {
-    const approval = item.session.approvals.find(request => request.status === 'pending');
-    if (approval) {
-      return {
-        key: `${item.workItem.id}:${item.stage.attempts}:approval:${approval.id}`,
-        workItemId: item.workItem.id,
-        title: `#${callsign(item.workItem.id)} ${agentName} 等你批准`,
-        body: approval.detail ? `想用 ${approval.tool}：${approval.detail}` : `想用 ${approval.tool}`,
-        kind: 'approval',
-      };
-    }
+  // B2：优先捕获任意状态下的待处理原生工具审批（!questions?.length），避免非 running 状态漏检工具审批
+  const toolApproval = item.session.approvals.find(request => request.status === 'pending' && !request.questions?.length);
+  if (toolApproval) {
+    return {
+      key: approvalDedupKey(item.workItem.id, item.stage.attempts, toolApproval.id),
+      workItemId: item.workItem.id,
+      title: `#${callsign(item.workItem.id)} ${agentName} 等你批准`,
+      body: toolApproval.detail ? `想用 ${toolApproval.tool}：${toolApproval.detail}` : `想用 ${toolApproval.tool}`,
+      kind: 'approval',
+      urgency: 'urgent_once',
+    };
   }
   const collab = item.session.collaboration;
   if (collab) {
@@ -98,61 +116,43 @@ export function cockpitNotificationCandidate(item: CockpitItem, agentName = 'Cla
       const plan = collab.lifecycle.plan;
       const reason = plan.escalationReasons[0];
       return {
-        key: `${item.workItem.id}:plan:${collab.lifecycle.chainId}:v${plan.version}`,
+        key: planApprovalDedupKey(item.workItem.id, collab.lifecycle.chainId, plan.version),
         workItemId: item.workItem.id,
         title: `#${callsign(item.workItem.id)} 执行方案等你审批`,
         body: (reason ? `${reason} · ${plan.goalSummary}` : plan.goalSummary).slice(0, 180),
         kind: 'delegation_approval',
+        urgency: 'urgent_once',
       };
     }
-    const childApproval = collab.pendingApprovals?.[0];
-    if (childApproval) {
-      const label = childApproval.kind === 'question'
-        ? '子任务向你提问'
-        : childApproval.kind === 'delegation_start'
-          ? `子任务 ${childApproval.targetAgentId} 等你确认`
-          : `子任务 ${childApproval.targetAgentId} 等你批准`;
-      const questionPrompt = childApproval.kind === 'question'
-        ? (childApproval.questions?.[0]?.question?.trim() || childApproval.detail?.trim() || '')
-        : '';
-      const body = childApproval.kind === 'question'
-        ? (questionPrompt ? `${childApproval.title} · ${questionPrompt}` : childApproval.title).slice(0, 180)
-        : childApproval.kind === 'delegation_start'
-          ? (childApproval.detail ? `${childApproval.title} · ${childApproval.detail}` : childApproval.title).slice(0, 180)
-          : (childApproval.detail ? `${childApproval.title} · 想用 ${childApproval.tool}：${childApproval.detail}` : `${childApproval.title} · 想用 ${childApproval.tool}`).slice(0, 180);
+    // B2 / P1-3：先判定所有紧急协作事件（工具审批/启动确认、只读越界、协作阻断），普通子任务提问/挂起/长跑延后到目标受阻与中断之后
+    const childApproval = pickHighestPriorityChildApproval(collab.pendingApprovals);
+    if (childApproval && !isChildApprovalQuestion(childApproval)) {
+      const label = childApproval.kind === 'delegation_start'
+        ? `子任务 ${childApproval.targetAgentId} 等你确认`
+        : `子任务 ${childApproval.targetAgentId} 等你批准`;
+      const body = childApproval.kind === 'delegation_start'
+        ? (childApproval.detail ? `${childApproval.title} · ${childApproval.detail}` : childApproval.title).slice(0, 180)
+        : (childApproval.detail ? `${childApproval.title} · 想用 ${childApproval.tool}：${childApproval.detail}` : `${childApproval.title} · 想用 ${childApproval.tool}`).slice(0, 180);
       return {
-        key: `${item.workItem.id}:delegation:${childApproval.delegationId}:approval:${childApproval.approvalId}`,
+        key: delegationApprovalDedupKey(item.workItem.id, childApproval.delegationId, childApproval.approvalId),
         workItemId: item.workItem.id,
         delegationId: childApproval.delegationId,
         title: `#${callsign(item.workItem.id)} ${label}`,
         body,
         kind: 'delegation_approval',
+        urgency: 'urgent_once',
       };
     }
-    const held = [...collab.delegations]
-      .filter(d => d.task && !d.task.waived && !d.task.stopping && Boolean(d.task.hold) && d.startApprovalStatus !== 'pending')
-      .sort(compareDelegationsByLatestActivity)[0];
-    if (held) {
-      return {
-        key: `${item.workItem.id}:delegation:${held.id}:hold:${held.task!.revision}`,
-        workItemId: item.workItem.id,
-        delegationId: held.id,
-        title: `#${callsign(item.workItem.id)} 协作任务等你确认`,
-        body: `${held.title} · ${held.task!.hold}`.slice(0, 180),
-        kind: 'delegation_attention',
-      };
-    }
-    const breach = [...collab.delegations]
-      .filter(d => d.readonlyBreachFiles && d.readonlyBreachFiles.length > 0 && !d.deliveredToParent)
-      .sort(compareDelegationsByLatestActivity)[0];
+    const breach = pickTopReadonlyBreach(collab.delegations);
     if (breach) {
       return {
-        key: `${item.workItem.id}:delegation:${breach.id}:readonly_breach:${breach.continuedFromRun}:${breach.finishedAt ?? ''}`,
+        key: readonlyBreachDedupKey(item.workItem.id, breach.id, breach.continuedFromRun, breach.finishedAt),
         workItemId: item.workItem.id,
         delegationId: breach.id,
         title: `#${callsign(item.workItem.id)} 只读子任务修改了工作区`,
         body: `子任务「${breach.title}」改动了 ${breach.readonlyBreachFiles!.slice(0, 3).join('、')}，请检查改动。`,
         kind: 'delegation_attention',
+        urgency: 'urgent_once',
       };
     }
     if (collab.blockedReason) {
@@ -165,56 +165,101 @@ export function cockpitNotificationCandidate(item: CockpitItem, agentName = 'Cla
             : collab.blockedReason === 'loop_detected'
               ? '检测到重复委派循环，等你确认'
               : '协作链已达上限，可追加继续';
-      const preferredStatus = collab.blockedReason === 'stop_unconfirmed'
-        ? 'stop_unconfirmed'
-        : collab.blockedReason === 'rate_limited'
-          ? 'rate_limited'
-          : collab.blockedReason === 'consecutive_failures'
-            ? 'failed'
-            : undefined;
-      const targetDel = [...collab.delegations]
-        .filter(d => preferredStatus ? d.status === preferredStatus : (d.status === 'rate_limited' || d.status === 'failed'))
-        .sort(compareDelegationsByLatestActivity)[0]
-        ?? [...collab.delegations]
-          .filter(d => d.status === 'rate_limited' || d.status === 'failed')
-          .sort(compareDelegationsByLatestActivity)[0];
+      const targetDel = pickTopBlockedDelegation(collab.delegations, collab.blockedReason);
       return {
-        key: `${item.workItem.id}:delegation:${collab.activeChainId ?? 'chain'}:${collab.blockedReason}:${collab.activeChainUsed}:${targetDel?.id ?? ''}`,
+        key: delegationBlockedDedupKey(item.workItem.id, collab.activeChainId, collab.blockedReason, collab.activeChainUsed, targetDel?.id),
         workItemId: item.workItem.id,
         ...(targetDel ? { delegationId: targetDel.id } : {}),
         title: `#${callsign(item.workItem.id)} ${reasonTitle}`,
         body: (collab.blockedDetail ?? reasonTitle).slice(0, 180),
         kind: 'delegation_attention',
+        urgency: 'urgent_once',
+      };
+    }
+  }
+  // P1-3：目标受阻与会话中断均为紧急项（urgent_once），必须优先于可等待的子任务提问、挂起与长跑提醒
+  const goal = item.session.goal;
+  if (goal && (goal.status === 'blocked' || goal.status === 'usageLimited' || goal.status === 'budgetLimited')) {
+    const label = goalStatusLabel(goal.status);
+    return {
+      key: goalAttentionDedupKey(item.workItem.id, item.stage.attempts, goal.status, goal.updatedAt),
+      workItemId: item.workItem.id,
+      title: `#${callsign(item.workItem.id)} ${agentName} ${label}`,
+      body: (goal.statusDetail || goal.objective).slice(0, 180),
+      kind: 'goal_attention',
+      urgency: 'urgent_once',
+    };
+  }
+  if (item.session.state === 'interrupted') {
+    const round = item.session.rounds.at(-1);
+    return {
+      key: `${item.workItem.id}:${sessionRoundKey(item)}:interrupted`,
+      workItemId: item.workItem.id,
+      title: `#${callsign(item.workItem.id)} ${agentName} 会话已中断`,
+      body: round?.conclusion?.split('\n').find(Boolean)?.slice(0, 180) ?? '会话已中断',
+      kind: 'interrupted',
+      urgency: 'urgent_once',
+    };
+  }
+  if (collab) {
+    const childQuestion = pickHighestPriorityChildApproval(collab.pendingApprovals);
+    if (childQuestion && isChildApprovalQuestion(childQuestion)) {
+      const questionPrompt = childQuestion.questions?.[0]?.question?.trim() || childQuestion.detail?.trim() || '';
+      return {
+        key: delegationApprovalDedupKey(item.workItem.id, childQuestion.delegationId, childQuestion.approvalId),
+        workItemId: item.workItem.id,
+        delegationId: childQuestion.delegationId,
+        title: `#${callsign(item.workItem.id)} 子任务向你提问`,
+        body: (questionPrompt ? `${childQuestion.title} · ${questionPrompt}` : childQuestion.title).slice(0, 180),
+        kind: 'delegation_approval',
+        urgency: 'silent_badge',
+      };
+    }
+    const held = [...collab.delegations]
+      .filter(d => d.task && !d.task.waived && !d.task.stopping && Boolean(d.task.hold) && d.startApprovalStatus !== 'pending')
+      .sort(compareDelegationsByLatestActivity)[0];
+    if (held) {
+      return {
+        key: delegationHoldDedupKey(item.workItem.id, held.id, held.task!.revision),
+        workItemId: item.workItem.id,
+        delegationId: held.id,
+        title: `#${callsign(item.workItem.id)} 协作任务等你确认`,
+        body: `${held.title} · ${held.task!.hold}`.slice(0, 180),
+        kind: 'delegation_attention',
+        urgency: 'silent_badge',
       };
     }
     const longRun = collab.delegations.find(d => isActiveDelegationStatus(d.status) && d.longRunRemindedAt);
     if (longRun) {
       return {
-        key: `${item.workItem.id}:delegation:${longRun.id}:long_run:${longRun.longRunRemindedAt}`,
+        key: delegationLongRunDedupKey(item.workItem.id, longRun.id, longRun.longRunRemindedAt!),
         workItemId: item.workItem.id,
         delegationId: longRun.id,
         title: `#${callsign(item.workItem.id)} 子任务 ${longRun.targetAgentId} 已长时间运行`,
         body: `子任务「${longRun.title}」仍在执行，可点击右侧透视或取消。`,
         kind: 'delegation_long_run',
+        urgency: 'silent_badge',
       };
     }
     // 子任务运行中且未暂停自动续跑时，不因父会话处于短暂等待状态提前发完成通知
-    if (collab.waitingForDelegations && !collab.autoResumePaused && item.session.state !== 'question' && item.session.state !== 'interrupted') {
+    if (collab.waitingForDelegations && !collab.autoResumePaused && item.session.state !== 'question') {
       return undefined;
     }
   }
-  const goal = item.session.goal;
+  // 结构化提问（处于 running 或 question 状态）优先走统一 questionDedupKey，紧急度为 silent_badge（可等待）
+  const structuredQuestion = item.session.approvals.find(request => request.status === 'pending' && Boolean(request.questions?.length));
+  if (structuredQuestion) {
+    const prompt = structuredQuestion.questions?.[0]?.question?.trim() || structuredQuestion.detail;
+    return {
+      key: questionDedupKey(item.workItem.id, item.stage.attempts, structuredQuestion.id),
+      workItemId: item.workItem.id,
+      title: `#${callsign(item.workItem.id)} ${agentName} 问你`,
+      body: (prompt || '等待你回答').slice(0, 180),
+      kind: 'question',
+      urgency: 'silent_badge',
+    };
+  }
   if (goal) {
-    if (goal.status === 'blocked' || goal.status === 'usageLimited' || goal.status === 'budgetLimited') {
-      const label = goalStatusLabel(goal.status);
-      return {
-        key: `${item.workItem.id}:${item.stage.attempts}:goal:${goal.status}:${goal.updatedAt}`,
-        workItemId: item.workItem.id,
-        title: `#${callsign(item.workItem.id)} ${agentName} ${label}`,
-        body: (goal.statusDetail || goal.objective).slice(0, 180),
-        kind: 'goal_attention',
-      };
-    }
     if (goal.status === 'complete' && item.session.state !== 'running') {
       const round = item.session.rounds.at(-1);
       const latestInputAt = round?.inputs.at(-1)?.at;
@@ -227,27 +272,29 @@ export function cockpitNotificationCandidate(item: CockpitItem, agentName = 'Cla
         && Number.isFinite(latestInputMs)
         && latestInputMs > goalUpdatedMs,
       );
-      if (item.session.state !== 'question' && item.session.state !== 'interrupted' && !isSubsequentNormalRound) {
+      if (item.session.state !== 'question' && !isSubsequentNormalRound) {
         return {
-          key: `${item.workItem.id}:${item.stage.attempts}:goal:complete:${goal.startedAt}:${goal.updatedAt}`,
+          key: goalCompleteDedupKey(item.workItem.id, item.stage.attempts, goal.startedAt, goal.updatedAt),
           workItemId: item.workItem.id,
           title: `#${callsign(item.workItem.id)} ${agentName} 目标已完成`,
           body: (round?.conclusion?.split('\n').find(Boolean) ?? goal.objective).slice(0, 180),
           kind: 'goal_complete',
+          urgency: 'silent_badge',
         };
       }
     }
     if (goal.status === 'active' && goal.longRunRemindedAt) {
       return {
-        key: `${item.workItem.id}:${item.stage.attempts}:goal:long_run:${goal.longRunRemindedAt}`,
+        key: goalLongRunDedupKey(item.workItem.id, item.stage.attempts, goal.longRunRemindedAt),
         workItemId: item.workItem.id,
         title: `#${callsign(item.workItem.id)} ${agentName} 目标已长时间运行`,
         body: `目标「${goal.objective.slice(0, 120)}」仍在持续推进，可随时查看进度或解除。`,
         kind: 'goal_long_run',
+        urgency: 'silent_badge',
       };
     }
     // 活跃目标自主多轮续跑间隙，不因单轮短暂 review/waiting 误发打扰通知
-    if (goal.status === 'active' && item.session.state !== 'question' && item.session.state !== 'interrupted') {
+    if (goal.status === 'active' && item.session.state !== 'question') {
       return undefined;
     }
   }
@@ -262,6 +309,7 @@ export function cockpitNotificationCandidate(item: CockpitItem, agentName = 'Cla
     title: `#${callsign(item.workItem.id)} ${agentName} ${label}`,
     body: round?.conclusion?.split('\n').find(Boolean)?.slice(0, 180) ?? label,
     kind,
+    urgency: classifyAttentionUrgency(kind),
   };
 }
 
@@ -325,18 +373,39 @@ export class CockpitNotificationTracker {
     this.persist();
   }
 
-  newCandidates(snapshot: CockpitSnapshot): CockpitNotificationCandidate[] {
+  newCandidates(snapshot: CockpitSnapshot, policy?: StewardNotificationPolicy): CockpitNotificationCandidate[] {
     if (!this.initialized) {
       this.seed(snapshot);
       return [];
     }
     const result: CockpitNotificationCandidate[] = [];
+    let dirty = false;
     for (const candidate of cockpitNotificationCandidates(snapshot)) {
       if (this.seen.has(candidate.key)) continue;
+      // ST-11：仅对「管家已启用且正处于 tracking 托管中」的会话协调静音；非托管普通会话与旧客户端 100% 沿用原通知策略
+      const activelyManaged = Boolean(policy?.stewardEnabled && policy.managedWorkItemIds.has(candidate.workItemId));
+      if (activelyManaged) {
+        const urgency = candidate.urgency ?? classifyAttentionUrgency(candidate.kind);
+        if (urgency === 'silent_badge') {
+          // 可等待事项只更新管家入口文字，不弹原生系统通知，也不压制未来若转为紧急审批的键
+          continue;
+        }
+        if (policy?.stewardViewActive && policy?.stewardSeenKeys?.has(candidate.key)) {
+          // P1-5：仅当用户正在管家视图内直接看到该紧急决定时才由管家视图接管去重，避免后台或普通会话中无声吞没紧急审批
+          this.seen.add(candidate.key);
+          dirty = true;
+          continue;
+        }
+        if (policy?.focusActive) {
+          // 专注时段内暂缓弹窗且不写入 seen，窗口结束后基于实时状态重新判定
+          continue;
+        }
+      }
       this.seen.add(candidate.key);
+      dirty = true;
       result.push(this.hostId ? { ...candidate, hostId: this.hostId } : candidate);
     }
-    if (result.length) this.persist();
+    if (dirty) this.persist();
     return result;
   }
 

@@ -38,6 +38,7 @@ for required in \
   "$CORE_RES/scripts/cockpit/local-snapshots.cjs" \
   "$CORE_RES/scripts/cockpit/yanshi-collab.cjs" \
   "$CORE_RES/scripts/cockpit/yanshi-collab-mcp.cjs" \
+  "$CORE_RES/scripts/cockpit/steward-node-test.cjs" \
   "$CORE_RES/node_modules/node-pty/prebuilds/${NODE_PREBUILD}/pty.node" \
   "$CORE_RES/node_modules/node-pty/prebuilds/${NODE_PREBUILD}/spawn-helper"; do
   if [ ! -f "$required" ]; then

@@ -143,7 +143,7 @@ function expandUserPath(rawPath: string, worktree: string, home: string): string
   return resolve(worktree, trimmed);
 }
 
-function isSensitiveCredentialPath(rawPath: string): boolean {
+export function isSensitiveCredentialPath(rawPath: string): boolean {
   const cleaned = rawPath.trim().replace(/^['"]|['"]$/g, '');
   if (!cleaned) return false;
   const base = basename(cleaned);

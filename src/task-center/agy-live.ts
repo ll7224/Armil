@@ -854,10 +854,24 @@ export function agyPermissionRequest(line: string): Omit<ApprovalRequest, 'at'> 
     ...(typeof toolCall.kind === 'string' ? { toolKind: toolCall.kind } : {}), input, options };
 }
 
+export function hasAgyAllowOnceOption(rawOptions: unknown): boolean {
+  const options = Array.isArray(rawOptions) ? rawOptions as Array<Record<string, unknown>> : [];
+  return options.some(candidate => candidate?.kind === 'allow_once' && typeof candidate.optionId === 'string' && candidate.optionId.length > 0);
+}
+
 /** ACP has no free-form denial message field; the option itself remains one-shot. */
-export function agyApprovalLine(request: Pick<ApprovalRequest, 'id' | 'rpcId' | 'options'>, allow: boolean, _message: string): string {
+export function agyApprovalLine(
+  request: Pick<ApprovalRequest, 'id' | 'rpcId' | 'options'>,
+  allow: boolean,
+  _message: string,
+  _answers?: unknown,
+  opts?: { allowOnceOnly?: boolean },
+): string {
   const options = Array.isArray(request.options) ? request.options as Array<Record<string, unknown>> : [];
-  const preferredKinds = allow ? ['allow_once', 'allow_always'] : ['reject_once'];
+  if (allow && opts?.allowOnceOnly && !hasAgyAllowOnceOption(options)) {
+    throw new Error('ACP 协议未提供单次允许选项，不能在管家里放宽为始终允许');
+  }
+  const preferredKinds = allow ? (opts?.allowOnceOnly ? ['allow_once'] : ['allow_once', 'allow_always']) : ['reject_once'];
   const option = preferredKinds
     .map(kind => options.find(candidate => candidate.kind === kind && typeof candidate.optionId === 'string'))
     .find(Boolean);

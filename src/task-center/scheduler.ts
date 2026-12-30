@@ -368,8 +368,23 @@ export class TaskScheduler {
           this.store.setWaitingReason(ready.id, `等待协作子任务并发额度空闲（上限 ${delegationLimit}）`);
           continue;
         }
-        const chosenId = ready.retryAgentId
-          ?? (ready.attempts === 0 ? readyItem?.requestedAgents?.[ready.capability] : undefined);
+        // A released lease is not permission to change engines. Only child delegations are bounded by parent allowedAgentIds.
+        const parentPolicy = readyItem?.parentWorkItemId
+          ? this.store.getWorkItem(readyItem.parentWorkItemId)?.collaboration : undefined;
+        const requested = readyItem?.requestedAgents?.[ready.capability];
+        const parentAllowed = parentPolicy?.allowedAgentIds;
+        const retry = ready.retryAgentId;
+        // claimStage requires the recorded retry agent; only child sessions are bounded by parentAllowed.
+        if (retry && parentAllowed && !parentAllowed.includes(retry)) {
+          this.store.setWaitingReason(ready.id, '指定重试 Agent 不在允许范围内');
+          continue;
+        }
+        const pinned = readyItem?.collaboration?.allowedAgentIds !== undefined || parentAllowed !== undefined;
+        const chosenId = retry ?? (pinned || ready.attempts === 0 ? requested : undefined);
+        if (parentAllowed && (!chosenId || !parentAllowed.includes(chosenId))) {
+          this.store.setWaitingReason(ready.id, '指定协作 Agent 不在允许范围内');
+          continue;
+        }
         const chosen = chosenId ? agents.eligible(ready.capability, project.id).find(agent => agent.id === chosenId) : undefined;
         if (chosenId && !chosen) {
           this.store.setWaitingReason(ready.id, `指定 Agent ${chosenId} 不可用或不再具备阶段资格`);

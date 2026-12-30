@@ -27,7 +27,7 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 
 export const FS_SNAPSHOT_PREFIX = 'fs:';
 export const DEFAULT_FS_SNAPSHOT_MAX_FILES = 5_000;
@@ -97,6 +97,9 @@ export function parseFsSnapshotHash(ref?: string | null): string | undefined {
 /** 向上查找是否存在 `.git` 文件/目录/符号链接；用于严格隔离 Git 仓库（含受损仓库）与纯非 Git 目录。 */
 export function hasGitAncestor(dir: string): boolean {
   try {
+    // Follow Git's explicit discovery boundary, e.g. for independent projects nested under a host checkout.
+    // Always inspect the starting directory itself, including broken .git entries.
+    const ceilings = process.env.GIT_CEILING_DIRECTORIES?.split(delimiter);
     let cur = resolve(dir);
     for (;;) {
       try {
@@ -107,7 +110,7 @@ export function hasGitAncestor(dir: string): boolean {
         if (code !== 'ENOENT' && code !== 'ENOTDIR') return true;
       }
       const parent = dirname(cur);
-      if (parent === cur) return false;
+      if (parent === cur || ceilings?.includes(parent)) return false;
       cur = parent;
     }
   } catch {

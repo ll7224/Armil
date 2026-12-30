@@ -62,6 +62,7 @@ if [ "${ARMIL_SKIP_SIDECAR_CORE:-0}" != "1" ]; then
     "$CORE_RES/scripts/cockpit/local-snapshots.cjs" \
     "$CORE_RES/scripts/cockpit/yanshi-collab.cjs" \
     "$CORE_RES/scripts/cockpit/yanshi-collab-mcp.cjs" \
+    "$CORE_RES/scripts/cockpit/steward-node-test.cjs" \
     "$CORE_RES/node_modules/node-pty/prebuilds/${NODE_PREBUILD}/pty.node" \
     "$CORE_RES/node_modules/node-pty/prebuilds/${NODE_PREBUILD}/spawn-helper"; do
     if [ ! -f "$required" ]; then
@@ -111,6 +112,7 @@ if [ "${ARMIL_SKIP_SIDECAR_CORE:-0}" != "1" ]; then
   chmod 755 "$CORE_RES/scripts/cockpit/agent-os-relay"
   chmod 755 "$CORE_RES/scripts/cockpit/yanshi-collab.cjs"
   chmod 755 "$CORE_RES/scripts/cockpit/yanshi-collab-mcp.cjs"
+  chmod 755 "$CORE_RES/scripts/cockpit/steward-node-test.cjs"
   chmod 755 "$CORE_RES/node_modules/node-pty/prebuilds/${NODE_PREBUILD}/spawn-helper"
 
   echo "[desktop:build] 对内嵌核心二进制执行自底向上代码签名（identity=${SIGN_ID}）…"

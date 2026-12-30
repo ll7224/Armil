@@ -8,6 +8,7 @@ keywords: [cockpit, session, stream, sse, replay, permission, model, effort, ter
 owns:
   - src/task-center/local-executor.ts
   - src/task-center/session.ts
+  - src/task-center/session-accept.ts
   - src/task-center/session-replay-cache.ts
   - src/task-center/session-stream.ts
   - src/task-center/session-stream-stall.ts

@@ -357,6 +357,9 @@ export interface Snapshot {
 
 /** SSE 推送的看板事件；越界请求、门禁审批与产品产物事件不改变看板，但会推进序号并触发刷新「需要我决定」 */
 export type TaskEvent =
+  | { seq: number; type: 'steward.settings.updated'; createdAt: string; payload: { version: number } }
+  | { seq: number; type: 'steward.changed'; createdAt: string; payload: { area: 'messages' | 'mandates' | 'evidence' | 'dispatches' | 'decisions' | 'rework' | 'acceptance' | 'memory' | 'results' | 'attention' | 'learning' | 'directives' | 'capacity' | 'charters' | 'companion' } }
+  | { seq: number; type: 'companion.result.updated'; createdAt: string; payload: { hostId: string; resultId: string; projectId: string; workItemId: string; artifactVersion: string; resultSeq: number; action: 'published' | 'decided' | 'revoked'; resolvedByScope?: 'local_admin' | 'remote_desktop' | 'mobile_cockpit' } }
   | { seq:number;type:'coordination.updated';createdAt:string;payload:{conversationId:string} }
   | { seq: number; type: 'work_item.created'; payload: { workItem: WorkItem; stages: StageTask[] } }
   | { seq: number; type: 'work_item.updated'; payload: { workItem: WorkItem; collaborationOnly?: boolean; actor?: string } }
@@ -371,6 +374,7 @@ export type TaskEvent =
   | { seq: number; type: 'work_item.relation'; payload: { relation: WorkItemRelation } }
   | { seq: number; type: 'policy_action.updated'; payload: { action: PolicyAction } }
   | { seq: number; type: 'stage_task.input'; payload: { workItemId: string; stageId: string; attempt: number; inputSeq: number; body: string; actor: string } }
+  | { seq: number; type: 'stage_task.approval'; payload: { workItemId: string; stageId: string; attempt: number; requestId: string; allowed: boolean; actor: string } }
   | { seq: number; type: 'intervention.recorded'; payload: { intervention: { id: number; workItemId: string; category: string; subtype: string } } }
   | { seq: number; type: 'cockpit.projects.updated'; createdAt?: string; payload: { action: 'added' | 'restored' | 'updated' | 'reordered' | 'removed'; projectIds: string[] } }
   | { seq: number; type: 'cockpit.engines.updated'; createdAt?: string; payload: { action: string; engines: string[] } }

@@ -225,6 +225,8 @@ interface LocalRecord {
   cliIdentity?: string;
   resumedFrom?: number;
   acceptedAt?: string;
+  acceptedBy?: 'steward' | 'human' | 'external';
+  acceptedActionKey?: string;
   lastResultOffset?: number;
   lastTurnEndedAt?: string;
   permissionMode?: CockpitPermissionMode;
@@ -419,6 +421,16 @@ export interface LocalExecutorOptions {
   attemptReplayCacheMaxEntries?: number;
   /** 回放缓存总字节上限（含工具输入、输出与解析器估值，运行中 attempt 受保护）；缺省 32 MiB */
   attemptReplayCacheMaxBytes?: number;
+  /** ST-10：普通会话首轮只读共享背景薄钩子（严禁在 local-executor 内直连管家数据库） */
+  stewardMemoryHook?: {
+    buildInjectionBlock(ctx: {
+      workItem: WorkItem;
+      stage: StageTask;
+      project: ProjectConfig;
+      engine: string;
+      isRestartWakeup: boolean;
+    }): string;
+  };
   /** 探针/测试可以替换为假 CLI 的环境；正式入口沿用用户环境。 */
   env?: NodeJS.ProcessEnv;
 }
@@ -624,7 +636,7 @@ function sessionDirectories({ worktree, sessionCwd }: LocalRecord): { worktree: 
   return { worktree, cwdRelativeToWorktree: subdir.split(sep).join('/') };
 }
 
-interface LocalCockpitSession {
+export interface LocalCockpitSession {
   stageId: string;
   attempt: number;
   state: SessionState;
@@ -1018,6 +1030,122 @@ export class LocalStageExecutor implements StageExecutor {
     return join(this.options.dataDir, 'local-control', '_fs-snaps');
   }
 
+  private stewardFsSnapshotStoreDir(): string {
+    return join(this.options.dataDir, 'local-control', '_steward-fs-snaps');
+  }
+
+  private readonly lruExemptions = new Set<(workItemId: string) => boolean>();
+
+  /** 注册临时 LRU 卸载豁免（例如 ST-06 运行受信检查期间防止工作区被后台淘汰） */
+  registerLruExemption(predicate: (workItemId: string) => boolean): () => void {
+    this.lruExemptions.add(predicate);
+    return () => { this.lruExemptions.delete(predicate); };
+  }
+
+  /** 解析指定目录所属的 Git 仓库根目录（非 Git 目录返回 undefined） */
+  resolveGitRepoRoot(dir: string): string | undefined {
+    try {
+      if (!existsSync(dir)) return undefined;
+      const inGit = hasGitAncestor(dir) || (() => {
+        try { return hasGitAncestor(realpathSync(dir)); } catch { return true; }
+      })();
+      if (!inGit) return undefined;
+      const root = execFileSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000,
+      }).trim();
+      return root || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * 异步采集 ST-06 成果工作区树快照：
+   * - Git 仓库一律从仓库根采集（捕获子目录项目兄弟包变更），不阻塞事件循环；
+   * - 非 Git 目录使用独立 `_steward-fs-snaps` 仓储，不挤占协作快照 LRU 上限；
+   * - 可选 `anchorRef`（仅正式落盘证据时传入）挂入 `refs/agent-os/snapshots/...` 防 GC。
+   */
+  async captureStewardTreeAsync(
+    dir: string,
+    options: { anchorRef?: string } = {},
+  ): Promise<{ tree: string; isGit: boolean; repoRoot: string; snapshotRef?: string; nestedRepos: string[] } | undefined> {
+    if (!existsSync(dir)) return undefined;
+    const inGit = hasGitAncestor(dir) || (() => {
+      try { return hasGitAncestor(realpathSync(dir)); } catch { return true; }
+    })();
+    if (!inGit) {
+      const tree = captureFsSnapshot(dir, this.stewardFsSnapshotStoreDir());
+      return tree ? { tree, isGit: false, repoRoot: realpathSync(dir), nestedRepos: [] } : undefined;
+    }
+    const gitEnvStrip = [
+      'GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE',
+      'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE', 'GIT_PREFIX', 'GIT_SUPER_PREFIX',
+    ];
+    const runGit = (cwd: string, args: string[], extraEnv: Record<string, string> = {}, input?: string): Promise<string> =>
+      new Promise((resolvePromise, rejectPromise) => {
+        const env: NodeJS.ProcessEnv = { ...process.env };
+        for (const k of gitEnvStrip) delete env[k];
+        const child = execFile('git', ['-C', cwd, '--literal-pathspecs', ...args], {
+          encoding: 'utf8',
+          env: { ...env, GIT_OPTIONAL_LOCKS: '0', ...extraEnv },
+          maxBuffer: 32 * 1024 * 1024,
+          timeout: 15_000,
+        }, (err, stdout) => {
+          if (err) rejectPromise(err);
+          else resolvePromise(stdout);
+        });
+        if (input !== undefined && child.stdin) child.stdin.end(input);
+      });
+    try {
+      const repoRoot = (await runGit(dir, ['rev-parse', '--show-toplevel'])).trim();
+      if (!repoRoot) return undefined;
+      const scratch = join(this.options.dataDir, 'local-control', '_steward-snap');
+      mkdirSync(scratch, { recursive: true, mode: 0o700 });
+      const index = join(scratch, `idx-${randomUUID()}`);
+      const env = { GIT_INDEX_FILE: index, GIT_OPTIONAL_LOCKS: '0' };
+      try {
+        await runGit(repoRoot, ['read-tree', 'HEAD'], env);
+        await runGit(repoRoot, ['add', '-A', '--', '.'], env);
+        const ignoredRaw = await runGit(repoRoot, ['ls-files', '--cached', '--ignored', '--exclude-standard', '-z']);
+        const ignoredTracked = ignoredRaw.split('\0').filter(name => {
+          if (!name) return false;
+          try { lstatSync(join(repoRoot, name)); return true; } catch { return false; }
+        });
+        if (ignoredTracked.length) {
+          await runGit(repoRoot, ['add', '-f', '--pathspec-from-file=-', '--pathspec-file-nul'], env, `${ignoredTracked.join('\0')}\0`);
+        }
+        const tree = (await runGit(repoRoot, ['write-tree'], env)).trim();
+        if (!tree) return undefined;
+        // 识别子模块或嵌套 Git 仓库（160000 gitlink 与含独立 .git 的未跟踪目录），防止其内部未提交改动成为盲区。
+        const nestedSet = new Set<string>();
+        try {
+          const treeEntries = await runGit(repoRoot, ['ls-tree', '-r', '-z', tree]);
+          for (const entry of treeEntries.split('\0')) {
+            const m = /^160000\s+commit\s+[0-9a-f]+\t(.+)$/.exec(entry);
+            if (m?.[1]) nestedSet.add(m[1]);
+          }
+          const untrackedDirs = await runGit(repoRoot, ['ls-files', '--others', '--exclude-standard', '--directory', '-z']);
+          for (const rawEntry of untrackedDirs.split('\0')) {
+            if (!rawEntry || !rawEntry.endsWith('/')) continue;
+            const clean = rawEntry.replace(/\/+$/, '');
+            if (clean && existsSync(join(repoRoot, clean, '.git'))) nestedSet.add(clean);
+          }
+        } catch { /* ignore */ }
+        let snapshotRef: string | undefined;
+        if (options.anchorRef) {
+          await runGit(repoRoot, ['update-ref', options.anchorRef, tree]);
+          snapshotRef = options.anchorRef;
+        }
+        return { tree, isGit: true, repoRoot, ...(snapshotRef ? { snapshotRef } : {}), nestedRepos: [...nestedSet].sort() };
+      } finally {
+        try { rmSync(index, { force: true }); } catch { /* ignore */ }
+        try { rmSync(`${index}.lock`, { force: true }); } catch { /* ignore */ }
+      }
+    } catch {
+      return undefined;
+    }
+  }
+
   /** 采集指定工作区当前的版本快照：Git 目录使用 Git tree OID，纯非 Git 目录使用内容摘要 `fs:<sha256>`（受损 Git 或超限时失败关闭返回 undefined） */
   captureWorktreeTree(worktree: string): string | undefined {
     try {
@@ -1132,6 +1260,11 @@ export class LocalStageExecutor implements StageExecutor {
     };
   }
 
+  /** 运行期挂载 ST-10 只读共享背景钩子（由核心 HTTP 装配，不改动普通会话控制权与权限）。 */
+  setStewardMemoryHook(hook?: LocalExecutorOptions['stewardMemoryHook']): void {
+    this.options.stewardMemoryHook = hook;
+  }
+
   /** 判断某活跃父会话是否已在运行中且未注入协作环境（开启协作时给用户轻提示，空闲时可无缝休眠重建） */
   hasLiveCollaborationEnv(stage: StageTask, options: { allowCachedProcess?: boolean } = {}): { live: boolean; hasEnv: boolean; idle: boolean } {
     const record = this.record(stage);
@@ -1170,6 +1303,8 @@ export class LocalStageExecutor implements StageExecutor {
     };
   }
   private readonly sessionListeners = new Map<string, Set<() => void>>();
+  /** 正在执行 parkRun 休眠停机的阶段集合（防空闲休眠无 retire-request.json 时与验收并发竞态） */
+  private readonly parkingStages = new Set<string>();
   /** 遍历 sessions 目录找到的 Codex rollout 路径（按线程 id），见 codexRolloutPath */
   private readonly codexRolloutCache = new Map<string, { path?: string; checkedAt: number }>();
 
@@ -3155,9 +3290,36 @@ export class LocalStageExecutor implements StageExecutor {
       const agyCollabPrefix = (engineProtocol === 'acp' || engineProtocol === 'pi-rpc') && parentCollabAttachment && !resuming && !switching
         ? `${parentCollabAttachment.hintText}\n\n`
         : '';
+      const rawTaskPrompt = restartWakeupPrompt
+        ? pendingWakeup!.promptText
+        : withAttachmentNote(switching ? await this.switchBriefing(switchStage, workItem, switchRequest!, native?.attempt, previous!) : stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing), delivered);
+      /** 交接时总要发一条交接说明；普通续接不发提示词 */
+      const sendsPrompt = !resuming || switching;
+      // ST-10：仅在全新普通会话首次尝试（attempt === 1，非子会话、非 goalMode、非续接/交接/唤醒）于全部 await 后同步构建只读背景围栏
+      // 绝不写入 developerInstructions / --append-system-prompt / work_items.background，并保持 SESSION_STATUS_PROMPT 死守最末尾与 promptLabel 原样展示
+      const stewardBgBlock = !isDelegationChild
+        && sendsPrompt
+        && !restartWakeupPrompt
+        && !switching
+        && stage.attempts === 1
+        && !(initialGoalMode || restartGoalAction)
+        ? (() => {
+            try {
+              return this.options.stewardMemoryHook?.buildInjectionBlock({
+                workItem,
+                stage,
+                project: execution.project,
+                engine: agent.engine,
+                isRestartWakeup: Boolean(restartWakeupPrompt),
+              }) ?? '';
+            } catch {
+              return '';
+            }
+          })()
+        : '';
       const basePrompt = restartWakeupPrompt
-        ? `${agyCollabPrefix}${pendingWakeup!.promptText}`
-        : `${agyCollabPrefix}${withAttachmentNote(switching ? await this.switchBriefing(switchStage, workItem, switchRequest!, native?.attempt, previous!) : stagePrompt(workItem, stage, agent, execution.approvals, execution.briefing), delivered)}${codexStatusInThread ? '' : `\n\n${SESSION_STATUS_PROMPT}`}`;
+        ? `${agyCollabPrefix}${rawTaskPrompt}${stewardBgBlock ? `\n\n${stewardBgBlock}` : ''}`
+        : `${agyCollabPrefix}${rawTaskPrompt}${stewardBgBlock ? `\n\n${stewardBgBlock}` : ''}${codexStatusInThread ? '' : `\n\n${SESSION_STATUS_PROMPT}`}`;
       // Claude Code / agy 新建目标会话或重试原目标必须以行首 `/goal <目标>` 启动且不拼接破坏停止钩子的状态行后缀
       const goalWirePrompt = (initialGoalMode || restartGoalAction) && initialGoalObjective
         ? withAttachmentNote(`/goal ${initialGoalObjective}`, delivered)
@@ -3167,8 +3329,6 @@ export class LocalStageExecutor implements StageExecutor {
         : basePrompt;
       /** 会话页上这条输入显示的文字：交接时是你写的交接要求 */
       const promptLabel = switching ? switchRequest!.note?.trim() || SWITCH_DEFAULT_LABEL : restartWakeupPrompt ? pendingWakeup!.label : workItem.goal;
-      /** 交接时总要发一条交接说明；普通续接不发提示词 */
-      const sendsPrompt = !resuming || switching;
       if (sendsPrompt && agent.engine === 'claude-code') {
         inbox.send(claudeUserLine(prompt, inlineImages(delivered)), {
           kind: 'prompt',
@@ -3473,65 +3633,80 @@ export class LocalStageExecutor implements StageExecutor {
     reason: LocalParkReason,
     message: string,
   ): Promise<StageResult> {
-    const parkProto = this.protocolFor(record.engine, record.protocol);
-    const nativeSessionId = parkProto === 'acp'
-      ? this.acpState(dir, record.engine)?.sessionId
-      : parkProto === 'pi-rpc'
-        ? this.piState(dir)?.sessionId
-        : parkProto === 'codex-rpc'
-          ? readCodexState(dir).threadId
-          : undefined;
-    const escapedDescendants = this.captureEscapedDescendants(record, dir);
-    if (!inbox.closed()) inbox.close();
-    const deadline = Date.now() + GRACEFUL_PARK_WAIT_MS;
-    let stoppedGracefully = false;
-    while (Date.now() < deadline) {
-      const receipt = readJson<{ exitedAt?: string }>(join(dir, 'receipts', 'state.json'));
-      const processes = this.processStates(record, dir);
-      if (receipt?.exitedAt && processes.relay === 'dead' && processes.cli === 'dead') {
-        stoppedGracefully = true;
-        break;
+    this.parkingStages.add(stage.id);
+    try {
+      const parkProto = this.protocolFor(record.engine, record.protocol);
+      const nativeSessionId = parkProto === 'acp'
+        ? this.acpState(dir, record.engine)?.sessionId
+        : parkProto === 'pi-rpc'
+          ? this.piState(dir)?.sessionId
+          : parkProto === 'codex-rpc'
+            ? readCodexState(dir).threadId
+            : undefined;
+      const escapedDescendants = this.captureEscapedDescendants(record, dir);
+      if (!inbox.closed()) inbox.close();
+      const deadline = Date.now() + GRACEFUL_PARK_WAIT_MS;
+      let stoppedGracefully = false;
+      while (Date.now() < deadline) {
+        const receipt = readJson<{ exitedAt?: string }>(join(dir, 'receipts', 'state.json'));
+        const processes = this.processStates(record, dir);
+        if (receipt?.exitedAt && processes.relay === 'dead' && processes.cli === 'dead') {
+          stoppedGracefully = true;
+          break;
+        }
+        await delay(50);
       }
-      await delay(50);
-    }
-    if (stoppedGracefully) {
-      await this.cleanupEscapedDescendants(escapedDescendants, 'SIGTERM');
-    } else {
-      try {
-        await this.stopRecord(record, dir);
-      } catch (error) {
+      if (stoppedGracefully) {
+        await this.cleanupEscapedDescendants(escapedDescendants, 'SIGTERM');
+      } else {
+        try {
+          await this.stopRecord(record, dir);
+        } catch (error) {
+          this.sessionCache.delete(stage.id);
+          return {
+            output: this.session(stage).rounds.at(-1)?.conclusion ?? '',
+            needsAttention: `休眠停机未确认退出：${(error as Error).message}`,
+          };
+        }
+      }
+      this.cleanupAgyHome(dir, stage.id, stage.attempts);
+      const latest = this.record(stage) ?? record;
+      if (latest.acceptedAt) {
         this.sessionCache.delete(stage.id);
-        return {
-          output: this.session(stage).rounds.at(-1)?.conclusion ?? '',
-          needsAttention: `休眠停机未确认退出：${(error as Error).message}`,
-        };
+        const receipt = readJson<{ exitedAt?: string; exitCode?: number }>(join(dir, 'receipts', 'state.json'));
+        // P1-2 严格 fail-closed：仅当收到明确 exitedAt 且 exitCode === 0 才视作验收正常退出
+        if (!(receipt?.exitedAt && receipt.exitCode === 0)) {
+          return {
+            output: this.session(stage).rounds.at(-1)?.conclusion ?? '',
+            needsAttention: receipt?.exitedAt
+              ? `验收退出码异常（${receipt.exitCode ?? '未知'}）`
+              : '验收关闭后未收到正常退出回执',
+          };
+        }
+        return { output: this.session(stage).rounds.at(-1)?.conclusion ?? '' };
       }
-    }
-    this.cleanupAgyHome(dir, stage.id, stage.attempts);
-    const latest = this.record(stage) ?? record;
-    if (latest.acceptedAt) {
+      if (latest.handedOffAt) {
+        this.sessionCache.delete(stage.id);
+        return { output: this.session(stage).rounds.at(-1)?.conclusion ?? '', needsAttention: '已交出会话，可在原 worktree 接着继续' };
+      }
+      const parked: LocalRecord = {
+        ...latest,
+        ...(nativeSessionId && !latest.sessionId ? { sessionId: nativeSessionId } : {}),
+        parkedAt: new Date().toISOString(),
+        parkedReason: reason,
+        parkedMessage: message,
+      };
+      delete parked.retireAfterTurn;
+      delete parked.retireReason;
+      writeJson(join(dir, 'local.json'), parked);
+      try { unlinkSync(join(dir, 'retire-request.json')); } catch { /* ignore */ }
       this.sessionCache.delete(stage.id);
-      return { output: this.session(stage).rounds.at(-1)?.conclusion ?? '' };
+      this.resumeViewCache.delete(stage.id);
+      const view = this.session(stage);
+      return { output: view.rounds.at(-1)?.conclusion ?? '', needsAttention: message };
+    } finally {
+      this.parkingStages.delete(stage.id);
     }
-    if (latest.handedOffAt) {
-      this.sessionCache.delete(stage.id);
-      return { output: this.session(stage).rounds.at(-1)?.conclusion ?? '', needsAttention: '已交出会话，可在原 worktree 接着继续' };
-    }
-    const parked: LocalRecord = {
-      ...latest,
-      ...(nativeSessionId && !latest.sessionId ? { sessionId: nativeSessionId } : {}),
-      parkedAt: new Date().toISOString(),
-      parkedReason: reason,
-      parkedMessage: message,
-    };
-    delete parked.retireAfterTurn;
-    delete parked.retireReason;
-    writeJson(join(dir, 'local.json'), parked);
-    try { unlinkSync(join(dir, 'retire-request.json')); } catch { /* ignore */ }
-    this.sessionCache.delete(stage.id);
-    this.resumeViewCache.delete(stage.id);
-    const view = this.session(stage);
-    return { output: view.rounds.at(-1)?.conclusion ?? '', needsAttention: message };
   }
 
   /** 检查并执行三引擎统一的回收请求（切号 / 版本升级 / LRU / 手动休眠）或空闲定时休眠 */
@@ -4851,8 +5026,19 @@ export class LocalStageExecutor implements StageExecutor {
         lastActivityAt = idleCheck.lastActivityAt;
         if (idleCheck.result) {
           const parked = this.record(stage);
+          if (parked?.acceptedAt && !idleCheck.result.needsAttention) {
+            await this.unloadAfterAccept(execution.workItem, stage, execution.project);
+          }
           if (parked?.parkedAt && parked.rotationNotice) return finishRotation(parked, idleCheck.result);
           return idleCheck.result;
+        }
+        // P0-3 防崩溃挂死：若重启前已落盘 acceptedAt 但处于 400ms clearSeq 窗口内未写 inbox/close，超过 500ms 后自动补发关闭
+        const latestRecForClose = this.record(stage);
+        if (latestRecForClose?.acceptedAt && !inbox.closed()) {
+          const acceptedMs = Date.parse(latestRecForClose.acceptedAt);
+          if (!Number.isFinite(acceptedMs) || Date.now() - acceptedMs >= 500) {
+            try { inbox.close(); } catch { /* ignore */ }
+          }
         }
         const state = readJson<{ exitedAt?: string; exitCode?: number; error?: string }>(join(this.dir(stage), 'receipts', 'state.json'));
         if (state?.exitedAt) {
@@ -5098,16 +5284,16 @@ export class LocalStageExecutor implements StageExecutor {
     };
   }
 
-  private sessionBase(stage: StageTask) {
+  private sessionBase(stage: StageTask, retain = true) {
     const chain = this.sessionChain(stage);
     const baseSignature = this.sessionBaseSignature(stage, chain);
-    return this.sessionCache.resolve(stage, baseSignature, () => this.sessionUncached(stage, chain));
+    return this.sessionCache.resolve(stage, baseSignature, () => this.sessionUncached(stage, chain), retain);
   }
 
   /** 内部只读轮次、状态、审批与目标。复用不含队列/Git 覆盖层的投影，不能把 HTTP 首轮占位当成真实执行。 */
-  sessionSnapshotForRuntime(stage: StageTask): LocalCockpitSession {
+  sessionSnapshotForRuntime(stage: StageTask, options?: { retain?: boolean }): LocalCockpitSession {
     if (!stage.attempts) return this.session(stage);
-    const entry = this.sessionBase(stage);
+    const entry = this.sessionBase(stage, options?.retain);
     if (entry.latest && !entry.base.initialSource && !entry.latest.fault) return entry.latest;
     return this.sessionProjection(stage, entry, 'auto', 'default', 'default', undefined, 'default', true);
   }
@@ -8410,7 +8596,7 @@ export class LocalStageExecutor implements StageExecutor {
     }];
   }
 
-  accept(stage: StageTask): void {
+  accept(stage: StageTask, meta?: { acceptedBy?: 'steward' | 'human' | 'external'; acceptedActionKey?: string; onAcceptedRecorded?: () => void }): void {
     const view = this.session(stage);
     if (!view.canAccept) throw new Error('当前没有可验收的完成轮次，请看最新状态');
     const record = this.record(stage)!;
@@ -8439,7 +8625,9 @@ export class LocalStageExecutor implements StageExecutor {
         }
       } catch { /* best-effort clear lingering goal before accept */ }
     }
-    this.writeAcceptedRecord(stage, record);
+    this.writeAcceptedRecord(stage, record, meta);
+    // P1-3：紧贴落盘 acceptedAt 后、关闭 inbox（通知 CLI 退出）前同步执行回调将 DB 置为 accepted，杜绝 finishStage 抢跑触发器误取消
+    meta?.onAcceptedRecorded?.();
     if (!parked) {
       const inbox = this.inbox(stage);
       if (clearSeq !== undefined && !inbox.closed() && inbox.acked() < clearSeq) {
@@ -8462,14 +8650,61 @@ export class LocalStageExecutor implements StageExecutor {
   }
 
   /** 在数据库已原子提交休眠验收之后再落盘 acceptedAt，防止 DB/磁盘状态撕裂 */
-  markParkedAccepted(stage: StageTask): void {
+  markParkedAccepted(stage: StageTask, meta?: { acceptedBy?: 'steward' | 'human' | 'external'; acceptedActionKey?: string }): void {
     const record = this.record(stage);
     if (!record) return;
-    this.writeAcceptedRecord(stage, record);
+    this.writeAcceptedRecord(stage, record, meta);
   }
 
-  private writeAcceptedRecord(stage: StageTask, record: LocalRecord): void {
-    const next: LocalRecord = { ...record, acceptedAt: new Date().toISOString(), goalCleared: true };
+  /** 只读读取阶段磁盘上的验收与工作区元信息，供 ST-08 对账区分操作者与工作区挂载状态。 */
+  acceptedRecordMeta(stage: StageTask): {
+    acceptedAt?: string;
+    acceptedBy?: 'steward' | 'human' | 'external';
+    acceptedActionKey?: string;
+    worktreeState?: 'mounted' | 'unloaded';
+    worktree?: string;
+    workspaceMode?: SessionWorkspaceMode;
+    exitCode?: number;
+    exitedAt?: string;
+  } | undefined {
+    const record = this.record(stage);
+    if (!record) return undefined;
+    const receipt = readJson<{ exitedAt?: string; exitCode?: number }>(join(this.dir(stage), 'receipts', 'state.json'));
+    return {
+      ...(record.acceptedAt ? { acceptedAt: record.acceptedAt } : {}),
+      ...(record.acceptedBy ? { acceptedBy: record.acceptedBy } : {}),
+      ...(record.acceptedActionKey ? { acceptedActionKey: record.acceptedActionKey } : {}),
+      ...(record.worktreeState ? { worktreeState: record.worktreeState } : {}),
+      ...(record.worktree ? { worktree: record.worktree } : {}),
+      ...(record.workspaceMode ? { workspaceMode: record.workspaceMode } : {}),
+      ...(receipt?.exitedAt ? { exitedAt: receipt.exitedAt } : {}),
+      ...(typeof receipt?.exitCode === 'number' ? { exitCode: receipt.exitCode } : {}),
+    };
+  }
+
+  /** 检测是否存在进行中的休眠/回收请求（含空闲超时休眠执行期），防止与验收或返工竞态。 */
+  hasRetireRequest(stage: StageTask): boolean {
+    if (stage.attempts <= 0) return false;
+    if (this.parkingStages.has(stage.id)) return true;
+    const run = this.activeRuns.get(stage.id);
+    if (run?.retireRequested) return true;
+    const record = this.record(stage);
+    if (record?.retireAfterTurn) return true;
+    return existsSync(join(this.dir(stage), 'retire-request.json'));
+  }
+
+  private writeAcceptedRecord(
+    stage: StageTask,
+    record: LocalRecord,
+    meta?: { acceptedBy?: 'steward' | 'human' | 'external'; acceptedActionKey?: string },
+  ): void {
+    const next: LocalRecord = {
+      ...record,
+      acceptedAt: new Date().toISOString(),
+      ...(meta?.acceptedBy ? { acceptedBy: meta.acceptedBy } : {}),
+      ...(meta?.acceptedActionKey ? { acceptedActionKey: meta.acceptedActionKey } : {}),
+      goalCleared: true,
+    };
     delete next.parkedAt; delete next.parkedReason; delete next.parkedMessage; delete next.retireAfterTurn; delete next.retireReason; delete next.goal;
     try { unlinkSync(join(this.dir(stage), 'pending-goal-action.json')); } catch { /* ignore */ }
     writeJson(join(this.dir(stage), 'local.json'), next);
@@ -8996,6 +9231,67 @@ export class LocalStageExecutor implements StageExecutor {
     this.changeStatusCache.delete(stage.id);
   }
 
+  /** 只读脱敏投影：仅暴露管家审批/提问所需白名单元数据（绝不回传原始 input 密钥或历史密钥答案）。 */
+  pendingApprovalDetails(stage: StageTask): Array<{
+    id: string;
+    tool: string;
+    detail: string;
+    at: string;
+    method?: string;
+    unsupported?: boolean;
+    scope?: 'turn';
+    hasAllowOnce: boolean;
+    declaredWorkdir?: string;
+    questions?: ReturnType<typeof questionsOf>;
+    safetyHits?: ApprovalView['safetyHits'];
+    protocol: EngineProtocol;
+    engine: string;
+    worktree?: string;
+    workspaceMode?: SessionWorkspaceMode;
+  }> {
+    if (!stage.attempts) return [];
+    const rec = this.record(stage);
+    const engine = rec?.engine ?? 'claude-code';
+    const protocol = this.protocolFor(engine, rec?.protocol);
+    const inbox = new AttemptInbox(this.dir(stage), { readOnly: true });
+    const out: Array<{
+      id: string; tool: string; detail: string; at: string; method?: string; unsupported?: boolean;
+      scope?: 'turn'; hasAllowOnce: boolean; declaredWorkdir?: string;
+      questions?: ReturnType<typeof questionsOf>; safetyHits?: ApprovalView['safetyHits'];
+      protocol: EngineProtocol; engine: string; worktree?: string; workspaceMode?: SessionWorkspaceMode;
+    }> = [];
+    for (const request of inbox.approvals()) {
+      if (request.status !== 'pending') continue;
+      const questions = questionsOf(request);
+      const rawInput = request.input && typeof request.input === 'object' ? request.input : {};
+      const declared = typeof rawInput.cwd === 'string' && rawInput.cwd.trim()
+        ? rawInput.cwd.trim()
+        : typeof rawInput.workdir === 'string' && rawInput.workdir.trim()
+          ? rawInput.workdir.trim()
+          : undefined;
+      const opts = Array.isArray(request.options) ? request.options as Array<Record<string, unknown>> : [];
+      const hasAllowOnce = opts.some(c => c?.kind === 'allow_once' && typeof c.optionId === 'string');
+      out.push({
+        id: request.id,
+        tool: request.tool,
+        detail: approvalDetail(request),
+        at: request.at,
+        ...(request.method ? { method: request.method } : {}),
+        ...(request.unsupported ? { unsupported: true } : {}),
+        ...(request.method === 'item/permissions/requestApproval' ? { scope: 'turn' as const } : {}),
+        hasAllowOnce,
+        ...(declared ? { declaredWorkdir: declared } : {}),
+        ...(questions.length ? { questions } : {}),
+        ...(request.safetyHits?.length ? { safetyHits: request.safetyHits } : {}),
+        protocol,
+        engine,
+        ...(rec?.worktree ? { worktree: rec.worktree } : {}),
+        ...(rec?.workspaceMode ? { workspaceMode: rec.workspaceMode } : {}),
+      });
+    }
+    return out;
+  }
+
   private approvals(inbox: AttemptInbox, preloadedEntries?: readonly InboxEntry[]): ApprovalView[] {
     return inbox.approvals(preloadedEntries).map(request => {
       const questions = questionsOf(request);
@@ -9030,6 +9326,15 @@ export class LocalStageExecutor implements StageExecutor {
    * @param attachments 已核对存在的附件：复制进工作项的附件目录，图片另按引擎的原生格式随消息送达
    * @param skills 已核对合法的显式调用 Skill：Codex 走原生 UserInput.skill，所有引擎记入公开摘要供回放徽标显示
    */
+  /** 按指定尝试号检查 AttemptInbox 中是否已有指定 deliveryKey 的输入（供重启崩溃对账使用，不依赖当前 stage.attempts）。 */
+  findInputByDeliveryKeyForAttempt(stageId: string, attempt: number, deliveryKey: string): { seq: number; at: string } | undefined {
+    if (!deliveryKey || attempt <= 0) return undefined;
+    const dir = join(this.options.dataDir, 'control', `${stageId}-a${attempt}`);
+    if (!existsSync(dir)) return undefined;
+    const found = new AttemptInbox(dir).findByDeliveryKey(deliveryKey);
+    return found ? { seq: found.seq, at: found.at } : undefined;
+  }
+
   async sendInput(
     stage: StageTask,
     text: string,
@@ -9040,7 +9345,7 @@ export class LocalStageExecutor implements StageExecutor {
     goalAction?: CodexWakeupGoalAction,
     deliveryKey?: string,
     replay = false,
-    steerOptions?: { midTurnSteer?: boolean; injectionKind?: 'native-steer' | 'interrupt-redirect' },
+    steerOptions?: { midTurnSteer?: boolean; injectionKind?: 'native-steer' | 'interrupt-redirect'; assertBeforeWrite?: () => void },
   ): Promise<number> {
     if (deliveryKey) {
       const existing = this.inbox(stage).findByDeliveryKey(deliveryKey);
@@ -9060,7 +9365,7 @@ export class LocalStageExecutor implements StageExecutor {
     const preGoal = preSession?.goal;
     let goalChanged = hasGoalSet || goalCommand;
     let queuedCollabRound: number | undefined;
-    if (record?.collaborationEnabled && !record.isDelegationChild && actor !== 'core' && !hasGoalSet && !replay) {
+    if (record?.collaborationEnabled && !record.isDelegationChild && actor !== 'core' && actor !== 'steward' && !hasGoalSet && !replay) {
       const currentSession = preSession ?? this.sessionSnapshotForRuntime(stage);
       const lastRound = currentSession.rounds.at(-1);
       const nextRoundNumber = lastRound
@@ -9129,6 +9434,8 @@ export class LocalStageExecutor implements StageExecutor {
       ...(steerOptions?.midTurnSteer ? { midTurnSteer: true } : {}),
       ...(steerOptions?.injectionKind ? { injectionKind: steerOptions.injectionKind } : {}),
     };
+    // 在最后一次 await（liveState）之后、落盘写入 AttemptInbox 前执行同步终检，杜绝控制权撤销/休眠 TOCTOU
+    steerOptions?.assertBeforeWrite?.();
     let seq: number;
     let goalPendingSeq: number | undefined;
     let dismissedCompletedGoalSeq: number | undefined;
@@ -10211,7 +10518,15 @@ export class LocalStageExecutor implements StageExecutor {
    * 回答一次审批或结构化提问。
    * @param answers 结构化提问的回答：只收问到的题；有选项且不允许自己填写的题，回答须是其中一项
    */
-  async decide(stage: StageTask, requestId: string, allow: boolean, actor: string, message?: string, answers?: ApprovalAnswers): Promise<{ seq: number; request: ApprovalView }> {
+  async decide(
+    stage: StageTask,
+    requestId: string,
+    allow: boolean,
+    actor: string,
+    message?: string,
+    answers?: ApprovalAnswers,
+    options?: { allowOnceOnly?: boolean },
+  ): Promise<{ seq: number; request: ApprovalView }> {
     if (!(await this.liveState(stage)).available) throw new Error('本机会话当前不能审批');
     const inbox = this.inbox(stage);
     const request = inbox.approvals().find(candidate => candidate.id === requestId);
@@ -10221,7 +10536,9 @@ export class LocalStageExecutor implements StageExecutor {
     const checked = allow && questions.length ? checkAnswers(questions, answers ?? {}) : undefined;
     const rec = this.record(stage);
     const proto = rec ? this.protocolFor(rec.engine, rec.protocol) : 'claude-stream';
-    const responder = proto === 'acp' ? agyApprovalLine : proto === 'pi-rpc' ? piApprovalLine : proto === 'codex-rpc' ? codexApprovalLine : undefined;
+    const responder = proto === 'acp'
+      ? (req: Parameters<typeof agyApprovalLine>[0], ok: boolean, msg: string) => agyApprovalLine(req, ok, msg, undefined, options)
+      : proto === 'pi-rpc' ? piApprovalLine : proto === 'codex-rpc' ? codexApprovalLine : undefined;
     const seq = inbox.answer(requestId, allow, actor, message?.trim() || (questions.length ? '管理员跳过了这次提问' : '管理员拒绝了这次工具调用'), responder,
       checked);
     if (this.record(stage)?.isDelegationChild) {
@@ -10260,6 +10577,16 @@ export class LocalStageExecutor implements StageExecutor {
       }
     }
     return next;
+  }
+
+  /** 交出申请可能要等当前轮结束；这段时间也不能接入新的托管。 */
+  isSessionLeaving(stage: StageTask, allowStarting = false, options?: { excludeAccepted?: boolean }): boolean {
+    const record = this.record(stage);
+    return (!record && !allowStarting)
+      || (!options?.excludeAccepted && !!record?.acceptedAt)
+      || !!record?.handedOffAt
+      || existsSync(join(this.dir(stage), 'handoff-request.json'))
+      || existsSync(join(this.dir(stage), 'switch-request.json'));
   }
 
   /** 在不中断活跃进程前，只读核验指定阶段是否存在外部终端或 elsewhere 占用 */
@@ -10698,6 +11025,7 @@ export class LocalStageExecutor implements StageExecutor {
   private isWorktreeLruExempt(workItem: WorkItem, stage: StageTask, record: LocalRecord): boolean {
     if (workItem.parentWorkItemId) return true;
     if (workItem.worktreePinned) return true;
+    for (const exempt of this.lruExemptions) if (exempt(workItem.id)) return true;
     if (this.delegationHooks?.isWaitingForDelegations?.(workItem.id)) return true;
     if (stage.status === 'claimed' || stage.status === 'ready') return true;
     const processes = this.processStates(record, record.controlDir);
@@ -11095,7 +11423,16 @@ export class LocalStageExecutor implements StageExecutor {
     const record = this.record(stage);
     if (!record) return { kind: 'unknown', reason: '本机会话记录不完整，原 worktree 可能仍保留' };
     const { relay, cli } = this.processStates(record, record.controlDir);
-    if (relay === 'alive' && (cli === 'alive' || cli === 'starting')) return { kind: 'reattach' };
+    if (relay === 'alive' && (cli === 'alive' || cli === 'starting')) {
+      // P0-3：若重启前已落盘 acceptedAt 但因 400ms 延迟未关闭 inbox，立即补发 close 避免重启后永久挂死
+      if (record.acceptedAt) {
+        try {
+          const inbox = this.inbox(stage);
+          if (!inbox.closed()) inbox.close();
+        } catch { /* ignore */ }
+      }
+      return { kind: 'reattach' };
+    }
     if (relay === 'unknown' || cli === 'unknown') return { kind: 'unknown', reason: '无法核实 relay / Agent 进程身份，避免误接回或双写' };
     // 本会话交接已停掉进程、调度器还没换人时核心重启：接回跟随循环，由它按登记的交接换人
     if (record.switchedAt && relay === 'dead' && cli === 'dead' && existsSync(join(record.controlDir, 'switch-request.json'))) return { kind: 'reattach' };

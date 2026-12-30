@@ -74,8 +74,14 @@ test('cockpit DOM: publish the filled goal, preserve drafts, submit answers, acc
   document.querySelector('[data-approval="approval-1"][data-decision="deny"]').click();
   await until(() => requests.some(request => request.path.includes('/approvals/')));
   assert.deepEqual(requests.find(request => request.path.includes('/approvals/')).input, { decision: 'deny', message: '保留构建产物，改用增量构建。' });
-  await until(() => !document.querySelector('[data-approval="approval-1"][data-escalate-mode="bypassPermissions"]').disabled);
-  document.querySelector('[data-approval="approval-1"][data-escalate-mode="bypassPermissions"]').click();
+  assert.equal(document.querySelector('[data-approval="approval-1"][data-escalate-mode="bypassPermissions"]').disabled, true, 'settled approval stays locked until server removes it');
+  snapshot.items[0].session.approvals = [{ id: 'approval-2', tool: 'Bash', detail: 'rm -rf build', at, status: 'pending' }];
+  update(0);
+  await until(() => {
+    const btn = document.querySelector('[data-approval="approval-2"][data-escalate-mode="bypassPermissions"]');
+    return Boolean(btn && !btn.disabled);
+  });
+  document.querySelector('[data-approval="approval-2"][data-escalate-mode="bypassPermissions"]').click();
   await until(() => requests.some(request => request.path.includes('/permission-mode')));
   assert.deepEqual(requests.filter(request => request.path.includes('/approvals/')).at(-1).input, { decision: 'allow' });
   assert.deepEqual(requests.find(request => request.path.includes('/permission-mode')).input, { mode: 'bypassPermissions' });
