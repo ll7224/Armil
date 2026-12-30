@@ -506,6 +506,9 @@
 .cockpit-core-url { color: var(--ink-3); font-size: 12px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cockpit-core-version { color: var(--ink-3); font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }
 .cockpit-notification-note { color: var(--stop); font-size: 12px; }
+.cockpit-local-confirm { display: grid; gap: 4px; margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--border); }
+.cockpit-local-confirm[hidden] { display: none; }
+.cockpit-local-confirm-note { color: var(--ink-3); font-size: 11px; line-height: 1.4; }
 .cockpit-today { color: var(--ink-3); font-size: 12px; }
 .cockpit-today b { color: var(--ink-2); font-variant-numeric: tabular-nums; }
 .cockpit-popover-actions { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; min-width: 0; }

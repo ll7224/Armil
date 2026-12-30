@@ -760,6 +760,22 @@ export class HostRegistry {
     return next;
   }
 
+  /** 将已保存的非默认端口本机回环管理员配置确认为可信同机核心（开放管家、Finder 与终端；拒绝远端/设备/forceRemote）。 */
+  confirmLocalHost(profileId: string): SavedHostProfile | undefined {
+    const profiles = this.list();
+    const idx = profiles.findIndex(p => p.id === profileId);
+    if (idx < 0) return undefined;
+    const prev = profiles[idx]!;
+    if (prev.authKind !== 'admin' || prev.forceRemote || !isLoopbackEndpoint(prev.baseUrl).loopback) {
+      return undefined;
+    }
+    if (prev.localHostConfirmed === true) return prev;
+    const next: SavedHostProfile = { ...prev, localHostConfirmed: true };
+    profiles[idx] = next;
+    this.writeAll(profiles);
+    return next;
+  }
+
   /** 将令牌写入该主机专属 keychainAccount，并单调递增 credentialRevision（禁止外部写入 `sidecar:*` 保留槽，P1-01） */
   async saveProfileCredential(profileId: string, token: string): Promise<SavedHostProfile> {
     const profiles = this.list();
