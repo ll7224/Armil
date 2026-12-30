@@ -118,10 +118,27 @@ function resolveGitRef(dirs: { gitDir: string; commonDir: string }, refName: str
   return undefined;
 }
 
-export function readDiskCodeFingerprint(repoRoot: string): { version: string; commit?: string } {
+function readBundleManifest(repoRoot: string): { commit?: string; builtAt?: string } {
+  try {
+    const raw = JSON.parse(readFileSync(join(repoRoot, 'manifest.json'), 'utf8')) as {
+      buildCommit?: unknown;
+      builtAt?: unknown;
+    };
+    const commitRaw = typeof raw.buildCommit === 'string' ? raw.buildCommit.trim().toLowerCase() : '';
+    const commit = /^[0-9a-f]{7,40}$/.test(commitRaw) ? commitRaw.slice(0, 7) : undefined;
+    const builtAt = typeof raw.builtAt === 'string' && raw.builtAt.trim() ? raw.builtAt.trim() : undefined;
+    return { ...(commit ? { commit } : {}), ...(builtAt ? { builtAt } : {}) };
+  } catch { /* ignore */ }
+  return {};
+}
+
+export function readDiskCodeFingerprint(repoRoot: string): { version: string; commit?: string; builtAt?: string } {
   const version = readPackageVersion(repoRoot);
   const dirs = resolveGitDir(repoRoot);
-  if (!dirs) return { version };
+  if (!dirs) {
+    const manifest = readBundleManifest(repoRoot);
+    return { version, ...manifest };
+  }
   try {
     const head = readFileSync(join(dirs.gitDir, 'HEAD'), 'utf8').trim();
     if (/^[0-9a-f]{7,40}$/i.test(head)) {
@@ -166,11 +183,13 @@ export function createCoreRuntimeInspector(options: CoreRuntimeInspectorOptions 
   const initialDisk = readDiskCodeFingerprint(repoRoot);
   const coreVersion = initialDisk.version;
   const buildCommit = env.ARMIL_BUILD_COMMIT?.trim().slice(0, 12) || initialDisk.commit;
+  const initialBuiltAt = initialDisk.builtAt;
 
-  let cachedDisk: { at: number; version: string; commit?: string } = {
+  let cachedDisk: { at: number; version: string; commit?: string; builtAt?: string } = {
     at: now(),
     version: initialDisk.version,
     commit: initialDisk.commit,
+    builtAt: initialDisk.builtAt,
   };
 
   return {
@@ -178,11 +197,12 @@ export function createCoreRuntimeInspector(options: CoreRuntimeInspectorOptions 
       const ts = now();
       if (forceRefresh || ts - cachedDisk.at >= ttlMs) {
         const latest = readDiskCodeFingerprint(repoRoot);
-        cachedDisk = { at: ts, version: latest.version, commit: latest.commit };
+        cachedDisk = { at: ts, version: latest.version, commit: latest.commit, builtAt: latest.builtAt };
       }
       const versionChanged = cachedDisk.version !== coreVersion;
       const commitChanged = Boolean(buildCommit && cachedDisk.commit && cachedDisk.commit !== buildCommit);
-      const codeUpdatePending = versionChanged || commitChanged;
+      const builtAtChanged = Boolean(initialBuiltAt && cachedDisk.builtAt && cachedDisk.builtAt !== initialBuiltAt);
+      const codeUpdatePending = versionChanged || commitChanged || builtAtChanged;
       const configRestartRequired = Boolean(options.isConfigRestartRequired?.());
       return {
         coreVersion,

@@ -302,9 +302,19 @@ function main() {
   // 5. 纯生产 node_modules（零符号链接、无 devDependencies、强校验必需依赖与 node-pty）
   const pkgCount = stageProductionNodeModules(rootPkg, join(outRoot, 'node_modules'), targetPrebuild);
 
-  // 6. 构建元信息清单
+  // 6. 构建元信息清单（含 Git 短哈希，供 launchd 等直接运行内嵌核心时自动感知 Armil.app 更新）
+  let buildCommit;
+  try {
+    const sha = execFileSync('git', ['rev-parse', '--short=7', 'HEAD'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim().toLowerCase();
+    if (/^[0-9a-f]{7,40}$/.test(sha)) buildCommit = sha.slice(0, 7);
+  } catch { /* ignore when built outside git */ }
   const manifest = {
     version: minimalPkg.version,
+    ...(buildCommit ? { buildCommit } : {}),
     schemaVersion: readExpectedSchemaVersion(),
     nodeVersion: nodeMeta.version,
     platform: nodeMeta.platform,
