@@ -1,6 +1,6 @@
 [package]
 name = "agent-os-desktop"
-version = "1.3.6"
+version = "1.3.7"
 description = "Agent OS 指挥台"
 edition = "2021"
 
