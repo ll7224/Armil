@@ -1481,3 +1481,52 @@ test('ST-13~ST-16 增强与长期托管面板、项目菜单直达、两步内�
     legacy.stop();
   }
 });
+
+test('非默认本机端口（如 17421）默认按远端隐藏管家，点击「确认为本机核心」后持久化并立即启用管家', async t => {
+  const { app, make, client } = await setup(t);
+  app.stop();
+  const { HostRegistry } = await import('../desktop/src/hosts.ts');
+  const store = new Map();
+  const storage = {
+    getItem: k => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => { store.set(k, String(v)); },
+    removeItem: k => { store.delete(k); },
+  };
+  const registry = new HostRegistry({
+    storage,
+    loadToken: async () => null,
+    saveToken: async () => {},
+    deleteToken: async () => {},
+  });
+  const profile = registry.upsertProfile({
+    id: 'legacy-primary',
+    baseUrl: client.baseUrl,
+    authKind: 'admin',
+    localHostConfirmed: false,
+    hostName: 'MacBook-Pro-2',
+    keychainAccount: client.baseUrl,
+  });
+  // 安全边界：远端或设备配置绝不允许通过 confirmLocalHost 放宽
+  const remoteDev = registry.upsertProfile({
+    baseUrl: 'https://remote-mac.ts.net',
+    authKind: 'device',
+    scope: 'remote_desktop',
+    keychainAccount: 'device:https://remote-mac.ts.net:dev1',
+  });
+  assert.equal(registry.confirmLocalHost(remoteDev.id), undefined);
+
+  const nonDefault = make({ profile, registry, authKind: 'admin' });
+  try {
+    await nonDefault.start();
+    await until(() => nonDefault.coreHealth?.capabilities?.steward === true);
+    // 确认前按 SSH 隧道防误信策略隐藏管家，同时核心浮层暴露一键确认入口
+    assert.equal($('[data-steward]'), null);
+    assert.equal($('[data-confirm-local-host-box]').hidden, false);
+    $('[data-confirm-local-host]').click();
+    await until(() => $('[data-steward]') && $('[data-steward-profile]')?.disabled === false);
+    assert.equal($('[data-confirm-local-host-box]').hidden, true);
+    assert.equal(registry.get('legacy-primary')?.localHostConfirmed, true);
+  } finally {
+    nonDefault.stop();
+  }
+});

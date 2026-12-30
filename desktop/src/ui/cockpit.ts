@@ -2592,6 +2592,13 @@ export class CockpitApp {
     return isLoopbackCoreUrl(this.client.baseUrl);
   }
 
+  private canConfirmLocalLoopbackHost(): boolean {
+    const profile = this.hostContext?.profile;
+    if (!profile || !this.hostContext?.registry) return false;
+    if (this.authKind !== 'admin' || profile.authKind !== 'admin' || profile.forceRemote) return false;
+    return isLoopbackCoreUrl(profile.baseUrl) && !this.isLocalCore();
+  }
+
   private handleAuthFailure(code: string | undefined, reason: string): void {
     if (this.hostContext?.onAuthRevoked) {
       this.hostContext.onAuthRevoked(code, reason);
@@ -2671,6 +2678,10 @@ export class CockpitApp {
                 <span class="cockpit-core-version" data-cockpit-core-version hidden></span>
                 <span class="cockpit-today" data-cockpit-today aria-label="今日介入"></span>
                 <span class="cockpit-notification-note" data-cockpit-notification role="status" hidden></span>
+                <div class="cockpit-local-confirm" data-confirm-local-host-box${this.canConfirmLocalLoopbackHost() ? '' : ' hidden'}>
+                  <span class="cockpit-local-confirm-note">非默认端口默认按远端隔离，确认后启用管家与本机终端</span>
+                  <button type="button" class="cockpit-menu-row is-accent" data-confirm-local-host>确认为本机核心</button>
+                </div>
               </div>
               ${this.hostContext?.registry ? '<div class="cockpit-host-switcher-slot" data-host-switcher-slot></div>' : ''}
               <div class="cockpit-popover-actions">
@@ -4798,7 +4809,11 @@ export class CockpitApp {
             : '';
     }
     const corePanel = shell ? shell.corePanel : this.root.querySelector<HTMLElement>('[data-rail-popover="core"]');
-    if (corePanel) corePanel.hidden = this.railPopover !== 'core';
+    if (corePanel) {
+      corePanel.hidden = this.railPopover !== 'core';
+      const confirmLocalBox = corePanel.querySelector<HTMLElement>('[data-confirm-local-host-box]');
+      if (confirmLocalBox) confirmLocalBox.hidden = !this.canConfirmLocalLoopbackHost();
+    }
     if (this.railPopover !== 'core' && this.disconnectArmed) {
       this.disconnectArmed = false;
       const disconnectBtn = this.root.querySelector<HTMLButtonElement>('[data-cockpit-disconnect]');
@@ -14885,6 +14900,20 @@ export class CockpitApp {
         this.applyTheme(target.dataset.themeChoice as 'system' | 'light' | 'dark');
         this.railPopover = null;
         this.renderRailState();
+        return;
+      }
+      if (target.hasAttribute('data-confirm-local-host')) {
+        const profile = this.hostContext?.profile;
+        const registry = this.hostContext?.registry;
+        if (profile && registry && this.canConfirmLocalLoopbackHost()) {
+          const updated = registry.confirmLocalHost(profile.id);
+          if (updated) {
+            this.hostContext.profile = updated;
+            this.syncSteward();
+            this.renderRailState();
+            this.render();
+          }
+        }
         return;
       }
       if (target.hasAttribute('data-cockpit-engines-refresh')) { void this.refreshEngines(); return; }
