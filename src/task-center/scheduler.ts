@@ -3,7 +3,8 @@
  *
  * 每轮 tick：
  * 1. 先核对中断的认领（其他实例留下的、或租约过期的），交给执行器判断重跑 / 接回 / 回填 / 待人处理；
- * 2. 再按项目轮转填补空闲槽位，同时受项目级与全局并发上限约束（协作子会话受独立并发上限约束）；
+ * 2. 再按项目轮转填补空闲槽位，同时受项目级、Agent 与全局并发上限约束（协作子会话受独立并发上限约束）；
+ *    停下来等人的会话仍被认领，但不占这些名额，否则几个待验收会话就能挡住所有新会话；
  * 3. 每个运行中的阶段按租约 1/3 周期续租，续租失败（被接管）立即中止执行。
  */
 import { isBlockedStage, isBlockedStatus, WorkItemControlError, type WorkItemControlAction, type WorkItemControlInput, type WorkItemControls } from './stage-control.js';
@@ -58,6 +59,8 @@ interface Run {
   lastActivity: number;
   /** 是否为驾驶舱协作子会话（受协作编排器自身的 3 只读 / 1 可写锁治理，不被空闲等待中的父会话槽位死锁） */
   isDelegationChild?: boolean;
+  /** 执行器报告会话正停下来等人；期间不占常规并发名额 */
+  idle?: boolean;
 }
 
 /** 项目未配置时间限制时的默认值（与配置默认值一致） */
@@ -106,10 +109,10 @@ export class TaskScheduler {
     return [...this.runs.values()].map(run => ({ stageId: run.stage.id, projectId: run.projectId }));
   }
 
-  /** 当前阶段使用的常规并发槽位 */
+  /** 正占用常规并发名额的执行：不含协作子会话（另有上限）和停下来等人的会话 */
   get activeRuns(): ReadonlyArray<{ projectId: string; agentId: string }> {
     return [...this.runs.values()]
-      .filter(run => !run.isDelegationChild)
+      .filter(run => !run.isDelegationChild && !run.idle)
       .map(run => ({ projectId: run.projectId, agentId: run.agent.id }));
   }
 
@@ -341,9 +344,7 @@ export class TaskScheduler {
 
   /** 本机还有没有空位 */
   private localSlotFree(): boolean {
-    let local = 0;
-    for (const run of this.runs.values()) if (!run.isDelegationChild) local++;
-    return local < (this.options.globalConcurrency ?? 1);
+    return this.activeRuns.length < (this.options.globalConcurrency ?? 1);
   }
 
   private claimFromNextProject(): { stage: StageTask; agent: AgentConfig } | undefined {
@@ -408,18 +409,23 @@ export class TaskScheduler {
     return undefined;
   }
 
-  /** 每个 Agent 当前在本核心上执行的阶段数 */
+  /** 每个 Agent 当前在本核心上占用的并发名额 */
   private agentLoad(): Map<string, number> {
     const load = new Map<string, number>();
     for (const run of this.activeRuns) load.set(run.agentId, (load.get(run.agentId) ?? 0) + 1);
     return load;
   }
 
-  /** 某项目在本核心上正在执行的常规阶段数（协作子会话由协作并发上限独立约束） */
+  /** 某项目在本核心上占用的常规并发名额 */
   private runningIn(projectId: string): number {
-    let count = 0;
-    for (const run of this.runs.values()) if (run.projectId === projectId && !run.isDelegationChild) count++;
-    return count;
+    return this.activeRuns.filter(run => run.projectId === projectId).length;
+  }
+
+  /** 会话停下来等人时让出名额并立即补位；重新开始干活时直接计回，不排队，因此可能短暂超过上限 */
+  private setIdle(run: Run, idle: boolean): void {
+    if (Boolean(run.idle) === idle) return;
+    run.idle = idle;
+    if (idle && !run.isDelegationChild && this.timer !== undefined) this.nudge();
   }
 
   /** 登记并异步启动一次执行；结束后移出 runs 并立即尝试补位 */
@@ -492,6 +498,7 @@ export class TaskScheduler {
       agent,
       signal: abort.signal,
       onActivity: () => { run.lastActivity = Date.now(); },
+      onIdleChange: (idle: boolean) => this.setIdle(run, idle),
     };
     try {
       const { output, needsAttention, interrupted, switchTo } = run.mode === 'reattach'
